@@ -177,6 +177,17 @@ pub struct AgentSection {
     /// `world.run` 是否逐命令确认（P5；默认 false = 仅 ToolAccess，与 shell 同权）。
     #[serde(default = "default_false")]
     pub workflow_command_confirm: bool,
+    /// ask_user（docs/ask-user-design.md v3）：等待时长（秒）。0 = 禁用向用户提问；
+    /// 上限 86400（构造时钳制）。缺省 1800。
+    #[serde(default = "default_ask_user_wait_secs")]
+    pub ask_user_wait_secs: u64,
+    /// ask_user 每会话并发 pending 上限。缺省 2。
+    #[serde(default = "default_ask_user_max_per_chat")]
+    pub ask_user_max_per_chat: usize,
+    /// ask_user 全局并发 pending 上限（装配期与 max_concurrent_turns 联动钳制）。
+    /// 缺省 4。
+    #[serde(default = "default_ask_user_max_global")]
+    pub ask_user_max_global: usize,
     /// 动态工作流的启用方式：`"command"` = 只能由 `/workflow` 命令触发；`"always"`（默认）=
     /// 命令与对话里的明确要求都启用，模型也可按用户意图主动启动。非法取值在解析期拒绝。
     #[serde(default)]
@@ -216,6 +227,9 @@ impl Default for AgentSection {
             workflow_legacy_tool: false,
             max_active_workflow_runs: default_max_active_workflow_runs(),
             workflow_command_confirm: false,
+            ask_user_wait_secs: default_ask_user_wait_secs(),
+            ask_user_max_per_chat: default_ask_user_max_per_chat(),
+            ask_user_max_global: default_ask_user_max_global(),
             workflow_activation: WorkflowActivation::default(),
         }
     }
@@ -225,6 +239,15 @@ fn default_base_dir() -> String {
 }
 fn default_max_concurrent_turns() -> usize {
     8
+}
+fn default_ask_user_wait_secs() -> u64 {
+    1800
+}
+fn default_ask_user_max_per_chat() -> usize {
+    2
+}
+fn default_ask_user_max_global() -> usize {
+    4
 }
 fn default_tool_result_artifact_bytes() -> usize {
     32 * 1024

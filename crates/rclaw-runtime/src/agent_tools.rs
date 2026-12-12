@@ -36,6 +36,7 @@ use crate::turn::{
 };
 
 mod amend_workflow;
+pub mod ask_user;
 mod cancel_workflow_run;
 mod create_workflow;
 mod eval_workflow_snippet;
@@ -106,6 +107,7 @@ pub const SUBAGENT_RESUME_MARKER: &str = "## Execution resumed\n\n\
 
 mod escalate;
 pub use amend_workflow::AmendWorkflowTool;
+pub use ask_user::{AskAnswer, AskQuestion, AskTerminal, AskUserEvent, AskUserTool};
 pub use cancel_workflow_run::CancelWorkflowRunTool;
 pub use create_workflow::{CreateWorkflowTool, WorkflowRunTool};
 pub use escalate::{EscalateTool, ResolveWorkflowQuestionTool};
@@ -320,6 +322,9 @@ pub(crate) struct InheritedTurnContext {
     workflow: Option<Arc<workflow_service::WorkflowAskContext>>,
     /// 父轮的附件读取作用域（R20-12）：仅前台等待阶段继承，detach 时撤销。
     attachment: Option<rclaw_tools::files::AttachmentScope>,
+    /// 父轮的工作目录三态（codex r1 P1-02）：task_local 不过 tokio::spawn，
+    /// 前台子代理必须显式捕获/恢复，否则同名相对路径会静默落到存储根。
+    workspace: rclaw_tools::access::TurnWorkspace,
 }
 
 impl InheritedTurnContext {
@@ -341,6 +346,7 @@ impl InheritedTurnContext {
             bot_ctx: crate::bots::current_bot_ctx(),
             workflow: workflow_service::current_workflow_ask(),
             attachment,
+            workspace: rclaw_tools::access::current_turn_workspace(),
         }
     }
 
@@ -364,6 +370,9 @@ impl InheritedTurnContext {
             workflow: None,
             // 进程重启后的恢复没有父轮可联动：不继承附件作用域（R20-12）。
             attachment: None,
+            // 工作目录三态随任务持久化尚未实现（设计 §4.5 的 execution_config
+            // 快照属未做清单）：恢复任务先按 Storage 语义运行。
+            workspace: rclaw_tools::access::TurnWorkspace::Storage,
         }
     }
 
@@ -385,7 +394,8 @@ impl InheritedTurnContext {
         };
         let fut = crate::turn::rewind::CURRENT_CHAT.scope(
             self.chat,
-            rclaw_tools::access::scope_access(self.access, scoped),
+            // 权限 + 工作目录合一单层包裹（scope_turn，同 turn.rs 装配点）。
+            rclaw_tools::access::scope_turn(self.access, self.workspace, scoped),
         );
         let workflow = self.workflow;
         let bot_ctx = self.bot_ctx;
@@ -443,6 +453,12 @@ pub struct AgentToolRuntime {
     /// 子代理附件作用域的撤销令牌（R20-12）：agent_id → 令牌。自动转后台
     /// （detach）或任务结束时置位，之后该子代理不再能读用户附件。
     attachment_revokers: Arc<StdMutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    /// ask_user 注册表（docs/ask-user-design.md v3）：pending 表 + tombstone + 事件广播。
+    /// 全局上限在装配期与 max_concurrent_turns 联动钳制（给用户前台轮留槽）。
+    ask_user: Arc<ask_user::AskUserRegistry>,
+    /// 交互宿主标志：桌面 GUI / APK GUI 装配后置位；无头宿主 false（execute 门控拒绝）。
+    /// Arc 包装：AgentToolRuntime 是 Clone 结构，所有 clone 共享同一标志。
+    interactive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AgentToolRuntime {
@@ -466,6 +482,18 @@ impl AgentToolRuntime {
         let collaboration = CollaborationState::open(journal.clone(), transcript.clone());
         let (wake_enabled, wake_debounce) =
             (opts.background_wake_enabled, opts.background_wake_debounce);
+        // ask_user：全局 pending 上限不超过 max_concurrent_turns - 2（给用户前台轮留槽，
+        // docs §3）；配置字段与 AgentLoop 共享同一份 AgentOptions（两处 opts 同源）。
+        // 不做 max(1)（codex r1 P1-13）：0/1 并发时容量应为 0 = 禁用——注册表按 0
+        // 拒绝登记，而不是伪造成「还有 1 个名额」占满唯一执行槽。
+        let ask_user_max_global = opts
+            .ask_user_max_global
+            .min(opts.max_concurrent_turns.saturating_sub(2));
+        let ask_user = Arc::new(ask_user::AskUserRegistry::new(
+            opts.ask_user_wait_secs,
+            opts.ask_user_max_per_chat,
+            ask_user_max_global,
+        ));
         AgentToolRuntime {
             provider,
             search,
@@ -487,7 +515,49 @@ impl AgentToolRuntime {
             model_cache: Arc::new(StdMutex::new(HashMap::new())),
             pending_escalations: Arc::new(StdMutex::new(HashMap::new())),
             attachment_revokers: Arc::new(StdMutex::new(HashMap::new())),
+            ask_user,
+            interactive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// ask_user 注册表（工具与桌面桥共用）。
+    pub(crate) fn ask_registry(&self) -> &ask_user::AskUserRegistry {
+        &self.ask_user
+    }
+
+    pub(crate) fn ask_registry_arc(&self) -> Arc<ask_user::AskUserRegistry> {
+        Arc::clone(&self.ask_user)
+    }
+
+    /// 交互宿主标志（docs §1 门控）：桌面 GUI 装配 / APK GUI attach 后置位。
+    pub fn set_interactive(&self, interactive: bool) {
+        self.interactive
+            .store(interactive, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.interactive.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// ask_events 订阅（桌面/APK 桥装配期调用一次；事件见 [`ask_user::AskUserEvent`]）。
+    pub fn subscribe_ask_events(&self) -> tokio::sync::broadcast::Receiver<ask_user::AskUserEvent> {
+        self.ask_user.subscribe()
+    }
+
+    /// ask_user pending 快照（桌面重载/重连后重建卡片与徽标，docs §3）。
+    pub fn ask_pending_list(&self) -> Value {
+        self.ask_user.pending_list()
+    }
+
+    /// 用户应答入口（Tauri `ask_user_resolve`）：归属核对 + 答案强校验，失败返回
+    /// Err（waiter 保留，可改正重试）。同步内存投递，无需阻塞线程池。
+    pub fn ask_resolve(
+        &self,
+        question_id: &str,
+        chat_id: &str,
+        answers: &[ask_user::AskAnswer],
+    ) -> Result<Value, String> {
+        self.ask_user.resolve(question_id, chat_id, answers)
     }
 
     /// detach/结束时撤销子代理的附件作用域（R20-12）：置位并回收令牌。
@@ -614,6 +684,9 @@ impl AgentToolRuntime {
             workflow: None,
             // 后台 driver 没有父轮 task：不继承附件作用域（R20-12）。
             attachment: None,
+            // 后台 driver 的工作目录快照随 execution_config 持久化属未做清单
+            //（设计 §4.5）：先按 Storage 语义运行。
+            workspace: rclaw_tools::access::TurnWorkspace::Storage,
         }
     }
 
@@ -1807,6 +1880,19 @@ impl AgentToolRuntime {
                 )
             }
         };
+        // 项目工作目录（codex r2 P1-02）：子代理工具层已按继承的轮级快照切换，
+        // 提示必须同源——否则「相对路径以存储根解析」的 Storage 口径会让子代理
+        // 把项目文件写进存储区（或反向）。Project/Unavailable 态追加同主轮一致的
+        // 路径说明段；Storage 态保持原文。
+        match rclaw_tools::access::current_turn_workspace() {
+            rclaw_tools::access::TurnWorkspace::Project(cwd) => {
+                system = crate::turn::append_workspace_prompt_section(system, &cwd, &self.layout);
+            }
+            rclaw_tools::access::TurnWorkspace::Unavailable(reason) => {
+                system = crate::turn::append_workspace_unavailable_section(system, reason);
+            }
+            rclaw_tools::access::TurnWorkspace::Storage => {}
+        }
         system.push_str(
             "\n## Sub-agent Mode\n\
              You are running as a focused RClaw sub-agent. Complete only the delegated task. \

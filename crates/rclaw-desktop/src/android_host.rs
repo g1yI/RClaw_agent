@@ -393,6 +393,9 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeSetForeground(
     foreground: jboolean,
 ) {
     crate::sync_host::set_foreground(foreground != JNI_FALSE);
+    // ask_user 退后台补发（docs/ask-user-design.md §6）：离开前台时把仍 pending
+    // 的提问补发通知；回到前台不撤（通知由 Settled 撤销）。
+    crate::ask_notify::on_foreground(foreground != JNI_FALSE);
 }
 
 /// MainActivity 在 nativeInit 后推送当前 APK 版本（与内置 skill marker 同源，

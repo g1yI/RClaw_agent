@@ -36,6 +36,7 @@ export default function SettingsProjects(props: SettingsProjectsProps) {
     const seq = ++reloadSeq.current;
     api
       .projectList(true)
+      .then((overview) => overview.projects)
       .then((list) => {
         if (seq !== reloadSeq.current) return;
         setAll(list);
@@ -74,6 +75,8 @@ export default function SettingsProjects(props: SettingsProjectsProps) {
         <h2 className="text-sm font-semibold text-gray-100">项目管理</h2>
         <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
           移除项目只把它从侧栏拿掉，会话不受影响。项目分组仅保存在本机，不随多端同步。
+          配置了「工作目录」的项目：成员会话的文件与命令操作以该目录为工作根（📁
+          标记；目录数据同样仅本机）。
         </p>
 
         {loadError && (
@@ -91,7 +94,17 @@ export default function SettingsProjects(props: SettingsProjectsProps) {
               <span className="shrink-0 text-gray-500">
                 <FolderIcon />
               </span>
-              <span className="min-w-0 flex-1 truncate text-xs text-gray-200">{p.name}</span>
+              <span
+                className="min-w-0 flex-1 truncate text-xs text-gray-200"
+                title={p.dir ?? undefined}
+              >
+                {p.name}
+                {p.dir && (
+                  <span className="ml-1.5 text-[10px] text-gray-500" title={p.dir}>
+                    📁
+                  </span>
+                )}
+              </span>
               {p.pinned && (
                 <span title="已置顶" className="shrink-0 text-amber-400/90">
                   <PinIcon />

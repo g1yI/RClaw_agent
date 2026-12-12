@@ -97,6 +97,9 @@ export interface ProjectMeta {
   deleted_at: number | null;
   created_at: number;
   updated_at: number;
+  /** 项目工作目录（docs/projects-directory-design.md v3 §5）：已通过命令层
+   *  校验的物理路径（正斜杠）；null = 纯分组。仅本机数据。 */
+  dir: string | null;
   members: ProjectMemberMeta[];
 }
 
@@ -394,6 +397,86 @@ export interface ToolCallSummary {
   /** turn 被取消、该调用没有执行完（链以 aborted 占位结果闭合）。 */
   aborted?: boolean;
 }
+
+// -------------------------------------------------------------------
+// ask_user（docs/ask-user-design.md v3）：模型向用户结构化提问。
+// -------------------------------------------------------------------
+
+export interface AskOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export interface AskQuestion {
+  header: string;
+  question: string;
+  options: AskOption[];
+  allowFreeText?: boolean;
+  multiSelect?: boolean;
+}
+
+/** 单题应答：selected 是选项 value（多选可多个）；other 仅 allowFreeText 题。 */
+export interface AskAnswer {
+  selected: string[];
+  other?: string;
+}
+
+/** 终态标签（事件与 RPC 回包共用，R3-P3-02）。 */
+export type AskTerminalKind =
+  | "answered"
+  | "timed_out"
+  | "cancelled"
+  | "aborted"
+  | "expired"
+  | "unknown";
+
+/** runtime → 前端广播：pending（登记）/ settled（终态，卡片与徽标收口）。 */
+export type AskUserEvent =
+  | {
+      kind: "pending";
+      question_id: string;
+      channel: string;
+      chat_id: string;
+      questions: AskQuestion[];
+      deadline_epoch_ms: number;
+      /** 注册时刻墙钟（R4-P2-03）：与同进程 UI 同钟——会话换代时 UI 记下时间戳，
+       *  注册于其前的旧问题不得进入换代后的新会话。 */
+      created_at_ms: number;
+      /** 注册表单调序号（快照合并用，codex r2 P1-03）。 */
+      seq: number;
+    }
+  | {
+      kind: "settled";
+      question_id: string;
+      terminal: AskTerminalKind;
+      answers?: AskAnswer[];
+      /** 注册表序号（settle 时刻）。 */
+      seq: number;
+    }
+  | {
+      // 桥侧对账快照（R3-P2-02）：事件流 Lagged / runtime 新装配时，桥把
+      // ask_user_pending_list 的完整快照连同 seq 直接推给 UI，替换式合并——
+      // 常驻前台的 UI 不再因丢包错过提问。
+      kind: "snapshot";
+      seq: number;
+      items: AskUserPendingItem[];
+    };
+
+/** pending 快照条目（ask_user_pending_list；字段与 Pending 事件一致）。
+ *  `seq` 是该条目的**注册**序号（R4-P2-03）：UI 每 chat 换代水位据此区分
+ *  旧代/新代问题。 */
+export type AskUserPendingItem = {
+  question_id: string;
+  channel: string;
+  chat_id: string;
+  questions: AskQuestion[];
+  deadline_epoch_ms: number;
+  /** 注册序号（R4-P2-03）：快照合并判「比快照新」的增量。 */
+  seq: number;
+  /** 注册时刻墙钟（R4-P2-03）：会话换代判据（同进程同钟）。 */
+  created_at_ms: number;
+};
 
 /** 运行时 `tool_calls` 事件：一批工具调用开始 / 结束（直播通道；历史由库回放）。 */
 export type ToolCallsEvent =
@@ -1373,6 +1456,14 @@ export const api = {
     sendTicket?: string | null,
     clientSendId?: string | null,
     clientRef?: string,
+    /** 项目工作目录 hint（pending 分组意图的首轮发送携带；一次性消费）。 */
+    workspaceHint?: string | null,
+    /** hint 的目标项目 id（R3-P1-05）：运行时消费 hint 前复核项目仍活跃——
+     *  pending 归属的目标被软删后，在途消息不得再按旧 hint 落到原目录。 */
+    workspaceHintProjectId?: number | null,
+    /** hint **冻结时刻**的归属版本（R6-P1-01）：必须取 UI 缓存值，不能由后端
+     *  在消息执行时现读（现读会掩盖冻结后发生的归属变更）。 */
+    workspaceHintVersion?: number | null,
   ) =>
     invoke<void>("send_message", {
       chatId,
@@ -1383,6 +1474,9 @@ export const api = {
       sendTicket,
       clientSendId,
       clientRef,
+      workspaceHint,
+      workspaceHintProjectId,
+      workspaceHintVersion,
     }),
 
   /** 只读消息分类：UI 在登录检查/签票/预检之前分流（不是审批凭据）。 */
@@ -1816,20 +1910,35 @@ export const api = {
   // 侧栏项目分组（docs/projects-sidebar-design.md）：本机数据，不参与多端同步。
   // -------------------------------------------------------------------
 
-  /** 侧栏项目列表（includeDeleted=true 时含软删项目，设置›项目管理用）。 */
+  /** 侧栏项目列表 + 归属版本表（R7-P2-01：二者出自后端**同一读快照**——
+   *  includeDeleted=true 时含软删项目，设置›项目管理用）。 */
   projectList: (includeDeleted: boolean) =>
-    invoke<ProjectMeta[]>("project_list", { includeDeleted }),
+    invoke<{ projects: ProjectMeta[]; membershipVersions: Record<string, number> }>(
+      "project_list",
+      { includeDeleted },
+    ),
 
-  /** 新建项目（空名由后端回退「新项目」；前插到列表最前）。 */
-  projectCreate: (name: string) => invoke<ProjectMeta>("project_create", { name }),
+  /** 原生目录选择框（docs/projects-directory-design.md v3 §5）：取消 = null。
+   *  Android 端无路径语义，恒返回 null（UI 也不显示入口）。 */
+  pickDir: () => invoke<string | null>("pick_dir"),
 
-  /** 编辑项目（单事务：名称 + 成员增删；record_id = 编辑时捕获的行主键）。 */
+  /** 新建项目（空名由后端回退「新项目」；前插到列表最前）。`dir` 是项目工作
+   *  目录（docs/projects-directory-design.md v3 §5），由后端命令层校验物理落点。 */
+  projectCreate: (name: string, dir?: string) =>
+    invoke<ProjectMeta>("project_create", { name, dir }),
+
+  /** 编辑项目（单事务：名称 + 成员增删；record_id = 编辑时捕获的行主键）。
+   *  `dir` 三态用显式 tag 枚举（codex r1 P1-06：`Option<Option<String>>` 在
+   *  Tauri 2.11 的 IPC 层无法区分缺字段与 JSON null，Clear 不可达）：
+   *  undefined = 不动（Keep）、{mode:"clear"} = 清除、{mode:"set", path} = 设置
+   *  （后端命令层校验物理落点）。 */
   projectEdit: (
     id: number,
     name: string | null,
     added: ProjectMemberChange[],
     removed: ProjectMemberChange[],
-  ) => invoke<void>("project_edit", { id, name, added, removed }),
+    dir?: { mode: "keep" } | { mode: "clear" } | { mode: "set"; path: string },
+  ) => invoke<ProjectMeta>("project_edit", { id, name, added, removed, dir }),
 
   /** 置顶 / 取消置顶项目。 */
   projectPin: (id: number, pinned: boolean) => invoke<void>("project_pin", { id, pinned }),
@@ -2358,6 +2467,27 @@ export const api = {
   /** 运行时工具调用直播事件（批次开始 / 结束；结束事件带落库行 id）。 */
   onToolCalls: (cb: (payload: ToolCallsEvent) => void): Promise<UnlistenFn> =>
     listen<ToolCallsEvent>("tool_calls", (event) => cb(event.payload)),
+
+  // -------------------------------------------------------------------
+  // ask_user（docs/ask-user-design.md v3）：模型向用户结构化提问。
+  // -------------------------------------------------------------------
+
+  /** ask_user 广播事件（Pending/Settled；与 pending_list 快照按 union 合并）。 */
+  onAskUser: (cb: (payload: AskUserEvent) => void): Promise<UnlistenFn> =>
+    listen<AskUserEvent>("ask-user", (event) => cb(event.payload)),
+
+  /** 当前 pending 提问快照（UI 挂载 / 回前台 / 重载后拉取重建）。 */
+  /** pending 快照（携带注册表序号 seq：UI 替换式合并据此保留比快照新的条目）。 */
+  askUserPendingList: () =>
+    invoke<{ seq: number; items: AskUserPendingItem[] }>("ask_user_pending_list"),
+
+  /** 用户应答回传（chat 归属核对 + 强校验；失败 reject，waiter 保留）。 */
+  askUserResolve: (questionId: string, chatId: string, answers: AskAnswer[]) =>
+    invoke<{ status: string; terminal?: AskTerminalKind }>("ask_user_resolve", {
+      questionId,
+      chatId,
+      answers,
+    }),
 
   /** turn 开始权威事件（r12）：覆盖运行时实际开轮的所有路径（含残留重路由）。
    *  前端在此事件置 busy/owner——解决「B 被重路由为独立 turn 但前端无事件可消费」

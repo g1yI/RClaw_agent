@@ -806,6 +806,9 @@ public final class NativeBridge {
 
     private static final String DONE_CHANNEL_ID = "rclaw_done";
     private static final int DONE_NOTIFICATION_ID = 1002;
+    /** ask_user 待应答通知渠道（与「任务完成」分离；每问一个通知，散列 ID）。 */
+    private static final String ASK_USER_CHANNEL_ID = "rclaw_ask_user";
+    private static final int ASK_USER_NOTIFICATION_ID_BASE = 2000;
 
     /** MainActivity onResume/onPause 上报：GUI 在前台时 turn 完成不再发
      *  提醒通知（用户正看着聊天流，提醒只会打扰）。 */
@@ -930,6 +933,108 @@ public final class NativeBridge {
         } catch (RuntimeException error) {
             android.util.Log.e("NativeBridge", "notifyTurnDone failed", error);
         }
+    }
+
+    /** ask_user 待应答通知（独立「提问确认」通道，有声/横幅；autoCancel 点开进应用）。
+     *  调用方（Rust）已按前台门闸过滤；正文为通用文案（不回显题面，锁屏不泄露）。
+     *  P2-04：以 questionId 作通知 tag（配对 notify/cancel；固定数字 ID），
+     *  不再用散列 ID——64 槽散列会让并存的两问互相覆盖/误撤。 */
+    static void notifyAskUser(String questionId, String title, String body) {
+        android.content.Context context = appContext;
+        if (context == null || questionId == null || questionId.isEmpty()) {
+            return;
+        }
+        try {
+            android.app.NotificationManager manager =
+                    context.getSystemService(android.app.NotificationManager.class);
+            if (manager == null) {
+                return;
+            }
+            manager.createNotificationChannel(new android.app.NotificationChannel(
+                    ASK_USER_CHANNEL_ID,
+                    context.getString(R.string.ask_user_channel),
+                    android.app.NotificationManager.IMPORTANCE_HIGH));
+            android.content.Intent open = new android.content.Intent(context, MainActivity.class);
+            // tag + 固定 ID：PendingIntent request code 用散列槽（仅点击分发），
+            // 通知本体按 (tag, id) 精确配对，两问并存互不覆盖。
+            android.app.PendingIntent openIntent = android.app.PendingIntent.getActivity(
+                    context,
+                    askUserRequestId(questionId),
+                    open,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification notification =
+                    new android.app.Notification.Builder(context, ASK_USER_CHANNEL_ID)
+                            .setSmallIcon(R.drawable.ic_bagua)
+                            .setContentTitle(title)
+                            .setContentText(body)
+                            .setContentIntent(openIntent)
+                            .setAutoCancel(true)
+                            .setOnlyAlertOnce(true)
+                            .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
+                            .build();
+            manager.notify(questionId, ASK_USER_NOTIFICATION_ID_BASE, notification);
+        } catch (RuntimeException error) {
+            android.util.Log.e("NativeBridge", "notifyAskUser failed", error);
+        }
+    }
+
+    /** 撤销一条 ask_user 通知（应答/超时/取消时由 Rust 调用；tag 与 notify 配对）。 */
+    static void cancelAskUser(String questionId) {
+        android.content.Context context = appContext;
+        if (context == null || questionId == null || questionId.isEmpty()) {
+            return;
+        }
+        try {
+            android.app.NotificationManager manager =
+                    context.getSystemService(android.app.NotificationManager.class);
+            if (manager != null) {
+                manager.cancel(questionId, ASK_USER_NOTIFICATION_ID_BASE);
+            }
+        } catch (RuntimeException error) {
+            android.util.Log.e("NativeBridge", "cancelAskUser failed", error);
+        }
+    }
+
+    /** 清理全部 ask_user 通知（runtime 启动时清进程死亡残留）。 */
+    static void cancelAllAskUser() {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return;
+        }
+        try {
+            android.app.NotificationManager manager =
+                    context.getSystemService(android.app.NotificationManager.class);
+            if (manager != null) {
+                // 只撤「提问确认」渠道且带 tag 的通知（codex r2 P3-06：按任意非空
+                // tag 清理会在未来其它通知采用 tag 时误撤它们）。
+                // R3-P0-02：getActiveNotifications() 返回
+                // android.service.notification.StatusBarNotification[]，
+                // NotificationManager.ActiveNotification 这个类型不存在（javac 编译失败）。
+                for (android.service.notification.StatusBarNotification active
+                        : manager.getActiveNotifications()) {
+                    String tag = active.getTag();
+                    String channelId;
+                    try {
+                        channelId = active.getNotification().getChannelId();
+                    } catch (RuntimeException channelError) {
+                        channelId = null;
+                    }
+                    if (tag != null && !tag.isEmpty() && ASK_USER_CHANNEL_ID.equals(channelId)) {
+                        manager.cancel(tag, active.getId());
+                    }
+                }
+            }
+        } catch (RuntimeException error) {
+            android.util.Log.e("NativeBridge", "cancelAllAskUser failed", error);
+        }
+    }
+
+    /** ask_user 点击请求码：与通知身份隔离的稳定散列（仅 request code 用，
+     *  碰撞只影响点击分发，通知本体按 tag 精确配对）。 */
+    private static int askUserRequestId(String questionId) {
+        return ASK_USER_NOTIFICATION_ID_BASE
+                + (Math.abs(questionId.hashCode()) % 64);
     }
 
     /** MainActivity 生命周期最早期调用：同步记录宿主上下文（Rust 侧 home 解析与

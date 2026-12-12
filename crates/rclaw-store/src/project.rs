@@ -34,12 +34,44 @@ pub struct Project {
     pub deleted_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 项目工作目录（docs/projects-directory-design.md v3 §5）：本机绝对路径；
+    /// `None` = 纯分组项目（v2.8.66 行为）。**非法值不降格**——派生侧按
+    /// [`DirSource::Unavailable`] fail-closed 处理（codex r2 P1-2）。
+    pub dir: Option<String>,
     /// 成员按加入顺序；会话行可能在读取后换代/被删，渲染侧按真实状态回退。
     pub members: Vec<ProjectMember>,
 }
 
 /// 单项目归属不变式 / 身份校验失败：会话行与操作者所见不一致。
 const SESSION_CHANGED: &str = "会话记录已变化，请刷新列表后再试";
+
+/// 会话的项目目录派生结果（docs/projects-directory-design.md v3 §3.1）。
+/// `Ok(None)` = 确实无可生效配置；非法已存值与 DB 错误都走
+/// [`DirSource::Unavailable`] fail-closed（**不降格为 None**）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirSource {
+    /// 该会话不在任何活跃项目中（无正式归属）：pending 意图的 hint 可生效。
+    None,
+    /// 成员行 + 项目目录 + 行身份三者齐备（v16 派生）。
+    Project(String),
+    /// 有正式归属但无可用目录（R4-P1-01 + R5-P1-02）：项目纯分组、或项目已被
+    /// 软删（成员行保留）。hint 一律不生效——会话已归属项目 B 时不得再按在途
+    /// 旧 hint 落到其它项目 A 的目录；工具基座保持 agent storage。
+    MemberWithoutDir,
+    /// 有配置但不可用（目录值非法 / DB 查询失败 / 行身份失配）：文件工具
+    /// fail-closed，不回落 storage。
+    Unavailable(&'static str),
+}
+
+/// `project_edit` 的目录三态（codex r2 P2-01）：`Keep` 让改名/成员编辑不动目录；
+/// `Set` 校验后写入；`Clear` 对失效目录也允许清除。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DirEdit {
+    #[default]
+    Keep,
+    Set(String),
+    Clear,
+}
 /// 项目不存在或已软删（写侧 `deleted_at IS NULL` 谓词 0 行命中）。
 const PROJECT_GONE: &str = "项目不存在或已删除";
 
@@ -56,60 +88,30 @@ impl ProjectStore {
     /// 全部项目（含成员）。`include_deleted=false` 只返回活跃项目。
     /// 排序 `(position, id)`：恢复软删项目保留原 position，撞号时顺序仍稳定。
     pub fn list(&self, include_deleted: bool) -> Result<Vec<Project>> {
-        self.db.read_snapshot(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, position, pinned, deleted_at, created_at, updated_at \
-                 FROM project \
-                 WHERE (?1 OR deleted_at IS NULL) \
-                 ORDER BY position ASC, id ASC",
-            )?;
-            let mut projects = stmt
-                .query_map(params![include_deleted], row_project)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            // 成员一次取全（按加入顺序），在内存里分桶——项目数量是十的量级。
-            let mut stmt = conn.prepare(
-                "SELECT project_id, chat_id, record_id FROM project_member \
-                 ORDER BY added_at ASC, rowid ASC",
-            )?;
-            let mut members = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        ProjectMember {
-                            chat_id: row.get(1)?,
-                            record_id: row.get(2)?,
-                        },
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for project in &mut projects {
-                let pid = project.id;
-                project.members = members
-                    .iter_mut()
-                    .filter(|(owner, _)| *owner == pid)
-                    .map(|(_, member)| {
-                        std::mem::replace(
-                            member,
-                            ProjectMember {
-                                chat_id: String::new(),
-                                record_id: 0,
-                            },
-                        )
-                    })
-                    .collect();
-            }
-            Ok(projects)
-        })
+        self.db.read_snapshot(|conn| list_tx(conn, include_deleted))
+    }
+
+    /// 项目列表 + 归属版本表，**同一读快照**（R7-P2-01）：两条独立查询之间
+    /// 发生移出时，UI 会拿到「旧列表 + 新版本」的组合，把冻结版本配错。
+    pub fn list_with_membership_versions(
+        &self,
+        include_deleted: bool,
+    ) -> Result<(Vec<Project>, std::collections::HashMap<String, u64>)> {
+        self.db
+            .read_snapshot(|conn| Ok((list_tx(conn, include_deleted)?, versions_tx(conn)?)))
     }
 
     /// 新建项目（名称由调用方 trim；UI 空名回退「新项目」）。前插到列表最前。
-    pub fn create(&self, name: &str) -> Result<Project> {
+    /// `dir` 为可选工作目录（Some 时 store 层校验非空绝对路径——codex r2
+    /// P2-02；存在性/禁区校验在命令层）。
+    pub fn create(&self, name: &str, dir: Option<&str>) -> Result<Project> {
+        // 写入校验与 edit 的 Set 路径同口径（codex r1 P2-01）：非空 + 绝对路径形态。
+        let dir = dir.map(validate_dir_value).transpose()?;
         self.db.transaction(|tx| {
             tx.execute(
-                "INSERT INTO project(name, position, pinned, created_at, updated_at) \
-                 VALUES (?1, (SELECT COALESCE(MIN(position), 0) - 1 FROM project), 0, ?2, ?2)",
-                params![name, now_ms()],
+                "INSERT INTO project(name, position, pinned, dir, created_at, updated_at) \
+                 VALUES (?1, (SELECT COALESCE(MIN(position), 0) - 1 FROM project), 0, ?3, ?2, ?2)",
+                params![name, now_ms(), dir.as_deref()],
             )?;
             project_by_id(tx, tx.last_insert_rowid())
         })
@@ -120,15 +122,36 @@ impl ProjectStore {
     /// 整笔，包括已写成功的改名）。added 还要求会话当前不归属**其它**项目（防
     /// 弹窗打开期间被归组后抢走）；removed 要求当前确实归属本项目（0 行命中 =
     /// 来源已变，拒绝）。项目必须活跃。
+    /// 返回提交后的完整快照（R3-P1-04）：项目行 + 有序成员在**同一事务内**读取，
+    /// 随提交一起返回——调用方（UI）拿到的回包不会丢成员，也不需要提交后再开
+    /// 一次独立读取（那次读失败会被误当成「编辑未生效」）。
     pub fn edit(
         &self,
         id: i64,
         name: Option<&str>,
         added: &[(String, i64)],
         removed: &[(String, i64)],
-    ) -> Result<()> {
+        dir: DirEdit,
+    ) -> Result<Project> {
         self.db.transaction(|tx| {
             require_active_project(tx, id)?;
+            match &dir {
+                DirEdit::Keep => {}
+                DirEdit::Set(path) => {
+                    let dir = validate_dir_value(path)?;
+                    tx.execute(
+                        "UPDATE project SET dir = ?1, updated_at = ?2 \n                         WHERE id = ?3 AND deleted_at IS NULL",
+                        params![dir, now_ms(), id],
+                    )?;
+                }
+                DirEdit::Clear => {
+                    // Clear 对失效目录也允许（目录被移走后用户仍能清除重配）。
+                    tx.execute(
+                        "UPDATE project SET dir = NULL, updated_at = ?1 \n                         WHERE id = ?2 AND deleted_at IS NULL",
+                        params![now_ms(), id],
+                    )?;
+                }
+            }
             if let Some(name) = name {
                 let name = name.trim();
                 if name.is_empty() {
@@ -166,12 +189,25 @@ impl ProjectStore {
                     // 来源快照过期——回滚整笔，让 UI 刷新后重试。
                     return Err(StoreError::Other(SESSION_CHANGED.into()));
                 }
+                // R5-P1-02：编辑移出 = 归属变更 → 版本自增。
+                bump_membership_version_tx(tx, "desktop", chat_id)?;
             }
-            Ok(())
+            let mut project = project_by_id(tx, id)?;
+            project.members = project_members_tx(tx, id)?;
+            Ok(project)
         })
     }
 
     /// 置顶 / 取消置顶。项目必须活跃。
+    /// 读取单个项目（含软删与成员快照）。不存在 = Err（NoRows）。
+    pub fn get(&self, id: i64) -> Result<Project> {
+        self.db.read_snapshot(|tx| {
+            let mut project = project_by_id(tx, id)?;
+            project.members = project_members_tx(tx, id)?;
+            Ok(project)
+        })
+    }
+
     pub fn pin(&self, id: i64, pinned: bool) -> Result<()> {
         self.db.transaction(|tx| {
             require_active_project(tx, id)?;
@@ -250,11 +286,101 @@ impl ProjectStore {
                  WHERE project_id = ?1 AND channel = ?2 AND chat_id = ?3 AND record_id = ?4",
                 params![project_id, channel, chat_id, expected_record_id],
             )?;
+            if n > 0 {
+                // R5-P1-02：移出 = 归属变更 → 版本自增。
+                bump_membership_version_tx(tx, channel, chat_id)?;
+            }
             Ok(n > 0)
         })
     }
 
     /// 拖拽排序：按入参顺序写 `position = idx`（只写活跃项目）。
+    /// 会话的项目目录派生（docs/projects-directory-design.md v3 §3.1）：
+    /// `project_member JOIN project JOIN session`——行身份（`record_id = session.id`）
+    /// 是换代防线（codex r2 P1-01）。非法已存值与 DB 错误都由调用方转
+    /// `DirSource::Unavailable`（不降格）。
+    /// R4-P1-01：同一读快照两步判定——先查「有目录的活跃归属」；查不到再查
+    /// 「任何活跃归属（行身份同口径）」：有 = [`DirSource::MemberWithoutDir`]
+    ///（正式归属已存在，hint 一律不生效），无 = [`DirSource::None`]（确实未
+    /// 归属，pending 意图的 hint 可生效）。
+    pub fn project_dir_source(&self, channel: &str, chat_id: &str) -> Result<DirSource> {
+        self.db.read_snapshot(|conn| {
+            let dir: Option<String> = match conn.query_row(
+                "SELECT p.dir FROM project_member m                  JOIN project p ON p.id = m.project_id                  JOIN session s ON s.channel = m.channel AND s.chat_id = m.chat_id                  WHERE m.channel = ?1 AND m.chat_id = ?2                    AND s.id = m.record_id                    AND p.deleted_at IS NULL AND p.dir IS NOT NULL                  LIMIT 1",
+                params![channel, chat_id],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(value) => Some(value),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                // DB 错误保留 Err 通道：调用方（runtime）把它转 Unavailable，
+                // 与 Ok(None)（确实无配置）严格区分（codex r2 P1-2）。
+                Err(error) => return Err(StoreError::from(error)),
+            };
+            if let Some(dir) = dir {
+                return Ok(if is_valid_dir_value(&dir) {
+                    DirSource::Project(dir)
+                } else {
+                    // WHERE 已滤 NULL，此处仅为类型完备；防御性按非法值处理。
+                    DirSource::Unavailable("项目目录配置非法")
+                });
+            }
+            // R5-P1-02：成员行**不因项目软删而失效**——B 软删后成员行保留，此时
+            // 归派应为「已有正式归属（不可用）」而不是「未归属」：否则在途旧
+            // hint 会把消息带回 A 的目录。
+            let member: i64 = match conn.query_row(
+                "SELECT 1 FROM project_member m                  JOIN project p ON p.id = m.project_id                  JOIN session s ON s.channel = m.channel AND s.chat_id = m.chat_id                  WHERE m.channel = ?1 AND m.chat_id = ?2                    AND s.id = m.record_id                  LIMIT 1",
+                params![channel, chat_id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(_) => 1,
+                Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+                Err(error) => return Err(StoreError::from(error)),
+            };
+            Ok(if member != 0 {
+                DirSource::MemberWithoutDir
+            } else {
+                DirSource::None
+            })
+        })
+    }
+
+    /// 全部会话的归属版本（R6-P1-01）：UI 在 project_list 时一次取回并缓存，
+    /// hint 冻结时随消息携带**冻结时刻**的版本（不是消息执行时刻的现读值）。
+    pub fn all_membership_versions(&self) -> Result<std::collections::HashMap<String, u64>> {
+        self.db.read_snapshot(versions_tx)
+    }
+
+    /// 会话归属版本（R5-P1-02；无记录 = 0）：发送侧随 hint 携带，开轮侧比对
+    /// ——不一致 = 消息发出后归属已变更，hint 作废。
+    pub fn membership_version(&self, channel: &str, chat_id: &str) -> Result<u64> {
+        self.db.read_snapshot(|conn| {
+            let key = membership_version_key(channel, chat_id);
+            let text: Option<String> = conn
+                .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(text
+                .and_then(|t| serde_json::from_str::<u64>(&t).ok())
+                .unwrap_or(0))
+        })
+    }
+
+    /// 项目是否仍活跃（存在且未软删）。R3-P1-05：hint 消费侧的复核——pending
+    /// 归属的目标项目被软删后，在途消息不得再按 hint 落到原目录。
+    pub fn project_is_active(&self, id: i64) -> Result<bool> {
+        self.db.read_snapshot(|conn| {
+            let deleted_at: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT deleted_at FROM project WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(deleted_at == Some(None))
+        })
+    }
+
     pub fn reorder(&self, ids: &[i64]) -> Result<()> {
         self.db.transaction(|tx| {
             for (idx, id) in ids.iter().enumerate() {
@@ -320,10 +446,16 @@ impl ProjectStore {
                 // 迁出旧项目是本操作的目的，allow_migrate = true。
                 insert_member_tx(tx, pid, channel, chat_id, expected_record_id, true)?;
             } else {
-                tx.execute(
+                let n = tx.execute(
                     "DELETE FROM project_member WHERE channel = ?1 AND chat_id = ?2",
                     params![channel, chat_id],
                 )?;
+                // R6-P1-01：明确移出（set_member(null)）也是归属变更——真实删除
+                // 时自增版本，在途旧 hint 作废（r5 只接了 remove_member_from/
+                // edit 移除，漏了这条真实路径）。
+                if n > 0 {
+                    bump_membership_version_tx(tx, channel, chat_id)?;
+                }
             }
             Ok(())
         })
@@ -392,17 +524,148 @@ fn insert_member_tx(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![project_id, channel, chat_id, record_id, now_ms()],
     )?;
+    // R5-P1-02：归属真实变更 → 版本自增（在途旧 hint 作废）。
+    bump_membership_version_tx(tx, channel, chat_id)?;
     Ok(())
+}
+
+/// store 层目录值校验（写入路径）：非空 + 绝对路径。存在性/禁区/符号链接
+/// 校验在命令层（docs §5），store 只守「可持久化的形态」。
+fn validate_dir_value(path: &str) -> Result<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(StoreError::Other("项目目录不能为空".into()));
+    }
+    let candidate = std::path::Path::new(path);
+    if !candidate.is_absolute() {
+        return Err(StoreError::Other("项目目录必须是绝对路径".into()));
+    }
+    Ok(path.to_string())
+}
+
+/// 读取侧防御：已存值不符合形态（空/相对路径）→ Unavailable 而不是 None
+/// （codex r2 P1-2：非法已存值不降格）。
+fn is_valid_dir_value(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty() && std::path::Path::new(path).is_absolute()
 }
 
 fn project_by_id(tx: &Connection, id: i64) -> Result<Project> {
     tx.query_row(
-        "SELECT id, name, position, pinned, deleted_at, created_at, updated_at \
+        "SELECT id, name, position, pinned, deleted_at, created_at, updated_at, dir \
          FROM project WHERE id = ?1",
         params![id],
         row_project,
     )
     .map_err(|_| StoreError::Other(PROJECT_GONE.into()))
+}
+
+/// 会话归属版本键（R5-P1-02）：归属每次**变更**（加入/迁移/移出）自增，
+/// hint 携带发送时刻的版本，开轮时版本不一致即视为旧意图（hint 不生效）。
+fn membership_version_key(channel: &str, chat_id: &str) -> String {
+    format!("project_membership_version:{channel}:{chat_id}")
+}
+
+/// 事务内自增版本（与成员写入同事务，回滚即不生效）。
+fn bump_membership_version_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<()> {
+    let key = membership_version_key(channel, chat_id);
+    let current: Option<String> = tx
+        .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let next = current
+        .and_then(|text| serde_json::from_str::<u64>(&text).ok())
+        .unwrap_or(0)
+        + 1;
+    tx.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, serde_json::to_string(&next)?, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// 项目列表查询体（`list` 与 `list_with_membership_versions` 共用；调用方保证
+/// 同一读快照）。
+fn list_tx(conn: &Connection, include_deleted: bool) -> Result<Vec<Project>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, position, pinned, deleted_at, created_at, updated_at, dir          FROM project          WHERE (?1 OR deleted_at IS NULL)          ORDER BY position ASC, id ASC",
+    )?;
+    let mut projects = stmt
+        .query_map(params![include_deleted], row_project)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // 成员一次取全（按加入顺序），在内存里分桶——项目数量是十的量级。
+    let mut stmt = conn.prepare(
+        "SELECT project_id, chat_id, record_id FROM project_member          ORDER BY added_at ASC, rowid ASC",
+    )?;
+    let mut members = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                ProjectMember {
+                    chat_id: row.get(1)?,
+                    record_id: row.get(2)?,
+                },
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for project in &mut projects {
+        let pid = project.id;
+        project.members = members
+            .iter_mut()
+            .filter(|(owner, _)| *owner == pid)
+            .map(|(_, member)| {
+                std::mem::replace(
+                    member,
+                    ProjectMember {
+                        chat_id: String::new(),
+                        record_id: 0,
+                    },
+                )
+            })
+            .collect();
+    }
+    Ok(projects)
+}
+
+/// 归属版本表查询体（桌面通道；键 `project_membership_version:desktop:{chat}`）。
+fn versions_tx(conn: &Connection) -> Result<std::collections::HashMap<String, u64>> {
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'project_membership_version:%'")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = std::collections::HashMap::new();
+    let prefix = "project_membership_version:desktop:";
+    for (key, value) in rows {
+        if let Some(chat) = key.strip_prefix(prefix) {
+            if let Ok(version) = serde_json::from_str::<u64>(&value) {
+                out.insert(chat.to_string(), version);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 单项目的有序成员（加入顺序，与 [`ProjectStore::list`] 同口径）。
+fn project_members_tx(tx: &Connection, project_id: i64) -> Result<Vec<ProjectMember>> {
+    let mut stmt = tx.prepare(
+        "SELECT chat_id, record_id FROM project_member \
+         WHERE project_id = ?1 \
+         ORDER BY added_at ASC, rowid ASC",
+    )?;
+    let members = stmt
+        .query_map(params![project_id], |row| {
+            Ok(ProjectMember {
+                chat_id: row.get(0)?,
+                record_id: row.get(1)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(members)
 }
 
 fn row_project(row: &rusqlite::Row<'_>) -> std::result::Result<Project, rusqlite::Error> {
@@ -414,6 +677,7 @@ fn row_project(row: &rusqlite::Row<'_>) -> std::result::Result<Project, rusqlite
         deleted_at: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        dir: row.get(7)?,
         members: Vec::new(),
     })
 }
@@ -441,11 +705,136 @@ mod tests {
     }
 
     #[test]
+    fn membership_version_bumps_on_every_change() {
+        // R5-P1-02：归属每次真实变更（加入/迁移/移出）版本 +1；幂等加入不增。
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = setup(dir.path());
+        let row = add_session(&s, "chat-v");
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 0);
+        let a = p.create("A", None).unwrap();
+        let b = p.create("B", None).unwrap();
+        p.set_member(Some(a.id), "desktop", "chat-v", row, None)
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 1);
+        // 幂等（已是 A 的成员）不再自增。
+        p.set_member(Some(a.id), "desktop", "chat-v", row, None)
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 1);
+        // 迁移 A→B 自增（expected_source = 当前来源 A）。
+        p.set_member(Some(b.id), "desktop", "chat-v", row, Some(a.id))
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 2);
+        // 条件移出自增。
+        assert!(p
+            .remove_member_from(b.id, "desktop", "chat-v", row)
+            .unwrap());
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 3);
+        // 零命中移除不增。
+        assert!(!p
+            .remove_member_from(b.id, "desktop", "chat-v", row)
+            .unwrap());
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 3);
+        // 明确移出（set_member(None)，真实 IPC 路径）同样自增（R6-P1-01）。
+        p.set_member(Some(a.id), "desktop", "chat-v", row, None)
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 4);
+        p.set_member(None, "desktop", "chat-v", row, Some(a.id))
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 5);
+        // 已无归属时再移出不增（n=0）。
+        p.set_member(None, "desktop", "chat-v", row, None).unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-v").unwrap(), 5);
+    }
+
+    #[test]
+    fn list_with_membership_versions_returns_consistent_pair() {
+        // R7-P2-01 / R8 复核：列表与版本表同一快照返回——成员与版本必须同时可见。
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = setup(dir.path());
+        let project = p.create("A", None).unwrap();
+        let row = add_session(&s, "chat-lv");
+        p.set_member(Some(project.id), "desktop", "chat-lv", row, None)
+            .unwrap();
+        let (list, versions) = p.list_with_membership_versions(false).unwrap();
+        let got = list.iter().find(|x| x.id == project.id).unwrap();
+        assert_eq!(got.members.len(), 1);
+        assert_eq!(versions.get("chat-lv"), Some(&1));
+    }
+
+    #[test]
+    fn project_dir_source_covers_lifecycle_states() {
+        // codex r2 P3-03：派生五态——有目录/无目录/未归属/stale record/软删项目。
+        let dir = tempfile::tempdir().unwrap();
+        let (session, p) = setup(dir.path());
+        // R3-P3-01：目录值用本机绝对路径（tempdir 拼接）——"C:/..." 在 Unix 的
+        // Path 下是相对路径，会被 store 层拒绝。
+        let proj_dir = dir.path().join("proj").to_string_lossy().to_string();
+        let old_dir = dir.path().join("old").to_string_lossy().to_string();
+        let with_dir = p.create("有目录", Some(&proj_dir)).unwrap();
+        let without_dir = p.create("纯分组", None).unwrap();
+        let removed = p.create("已删", Some(&old_dir)).unwrap();
+
+        // 已归属 + 项目有目录 → Project。
+        let row1 = add_session(&session, "chat-1");
+        p.set_member(Some(with_dir.id), "desktop", "chat-1", row1, None)
+            .unwrap();
+        assert!(matches!(
+            p.project_dir_source("desktop", "chat-1").unwrap(),
+            DirSource::Project(ref path) if *path == proj_dir
+        ));
+
+        // 已归属 + 项目无目录 → MemberWithoutDir（R4-P1-01：正式归属已存在，
+        // pending hint 一律不生效——即使该 hint 指向的其它项目仍活跃）。
+        let row2 = add_session(&session, "chat-2");
+        p.set_member(Some(without_dir.id), "desktop", "chat-2", row2, None)
+            .unwrap();
+        assert!(matches!(
+            p.project_dir_source("desktop", "chat-2").unwrap(),
+            DirSource::MemberWithoutDir
+        ));
+
+        // 未归属 → None。
+        let row3 = add_session(&session, "chat-3");
+        assert!(matches!(
+            p.project_dir_source("desktop", "chat-3").unwrap(),
+            DirSource::None
+        ));
+
+        // 软删项目的成员行保留 → MemberWithoutDir（R5-P1-02：已有正式归属但
+        // 项目不可用，在途旧 hint 不生效；不等于「未归属」）。
+        p.set_member(Some(removed.id), "desktop", "chat-3", row3, None)
+            .unwrap();
+        p.delete(removed.id).unwrap();
+        assert!(matches!(
+            p.project_dir_source("desktop", "chat-3").unwrap(),
+            DirSource::MemberWithoutDir
+        ));
+
+        // stale record（换代后旧行主键）→ None（行身份防线）：归属绑定旧行，
+        // 旧行删除重建（新 id）后 JOIN 不命中。
+        let row4 = add_session(&session, "chat-4");
+        p.set_member(Some(with_dir.id), "desktop", "chat-4", row4, None)
+            .unwrap();
+        session
+            .db()
+            .with(|conn| {
+                conn.execute("DELETE FROM session WHERE id = ?1", [row4])
+                    .map_err(crate::StoreError::from)
+            })
+            .unwrap();
+        let _row4_new = add_session(&session, "chat-4");
+        assert!(matches!(
+            p.project_dir_source("desktop", "chat-4").unwrap(),
+            DirSource::None
+        ));
+    }
+
+    #[test]
     fn create_prepends_and_list_orders_by_position() {
         let dir = tempfile::tempdir().unwrap();
         let (_s, p) = setup(dir.path());
-        let a = p.create("甲").unwrap();
-        let b = p.create("乙").unwrap();
+        let a = p.create("甲", None).unwrap();
+        let b = p.create("乙", None).unwrap();
         // 新项目前插：乙（后建）排最前。
         let listed = p.list(false).unwrap();
         assert_eq!(
@@ -459,11 +848,28 @@ mod tests {
     fn edit_renames_and_members_in_one_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("旧名").unwrap();
+        let project = p.create("旧名", None).unwrap();
         let row = add_session(&s, "chat-1");
         // 名称 + 成员一次提交。
-        p.edit(project.id, Some("新名"), &[("chat-1".into(), row)], &[])
+        // R3-P1-04：edit 返回提交后的完整快照——成员在**同一事务内**随提交读出，
+        // 回包不再丢正式成员（调用方据此合并缓存，不依赖二次读取）。
+        let edited = p
+            .edit(
+                project.id,
+                Some("新名"),
+                &[("chat-1".into(), row)],
+                &[],
+                DirEdit::Keep,
+            )
             .unwrap();
+        assert_eq!(edited.name, "新名");
+        assert_eq!(
+            edited.members,
+            vec![ProjectMember {
+                chat_id: "chat-1".into(),
+                record_id: row
+            }]
+        );
         let listed = p.list(false).unwrap();
         assert_eq!(listed[0].name, "新名");
         assert_eq!(
@@ -473,23 +879,43 @@ mod tests {
                 record_id: row
             }]
         );
+        // get 与 list 同口径带成员（R3-P1-04：单读接口不再是空成员陷阱）。
+        assert_eq!(p.get(project.id).unwrap().members.len(), 1);
 
         // record_id 换代（同键重建）拒绝增删。
         let row2 = add_session(&s, "chat-2");
         let err = p
-            .edit(project.id, None, &[("chat-2".into(), row + 100)], &[])
+            .edit(
+                project.id,
+                None,
+                &[("chat-2".into(), row + 100)],
+                &[],
+                DirEdit::Keep,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("已变化"), "{err}");
         let err = p
-            .edit(project.id, None, &[], &[("chat-2".into(), row + 100)])
+            .edit(
+                project.id,
+                None,
+                &[],
+                &[("chat-2".into(), row + 100)],
+                DirEdit::Keep,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("已变化"), "{err}");
         // 正确身份的**真实成员**移除成功（先置入再删，成员数真实变化）。
         p.set_member(Some(project.id), "desktop", "chat-2", row2, None)
             .unwrap();
         assert_eq!(p.list(false).unwrap()[0].members.len(), 2);
-        p.edit(project.id, None, &[], &[("chat-2".into(), row2)])
-            .unwrap();
+        p.edit(
+            project.id,
+            None,
+            &[],
+            &[("chat-2".into(), row2)],
+            DirEdit::Keep,
+        )
+        .unwrap();
         let listed = p.list(false).unwrap();
         assert_eq!(listed[0].members.len(), 1);
         assert_eq!(listed[0].members[0].chat_id, "chat-1");
@@ -502,7 +928,7 @@ mod tests {
     fn edit_rolls_back_on_member_precondition_failure() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("原名").unwrap();
+        let project = p.create("原名", None).unwrap();
         let row = add_session(&s, "chat-1");
         let row_stray = add_session(&s, "chat-2");
         // 改名成功 + 第一项增员成功 + 第二项 removed 零行命中（真实会话但
@@ -513,6 +939,7 @@ mod tests {
                 Some("新名"),
                 &[("chat-1".into(), row)],
                 &[("chat-2".into(), row_stray)],
+                DirEdit::Keep,
             )
             .unwrap_err();
         assert!(err.to_string().contains("已变化"), "{err}");
@@ -527,19 +954,19 @@ mod tests {
     fn edit_member_preconditions_reject_stale_source() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let a = p.create("A").unwrap();
-        let b = p.create("B").unwrap();
+        let a = p.create("A", None).unwrap();
+        let b = p.create("B", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.set_member(Some(b.id), "desktop", "chat-1", row, None)
             .unwrap();
         // A 的编辑弹窗（打开期间会话被归到 B）想加 chat-1 → 拒绝。
         let err = p
-            .edit(a.id, None, &[("chat-1".into(), row)], &[])
+            .edit(a.id, None, &[("chat-1".into(), row)], &[], DirEdit::Keep)
             .unwrap_err();
         assert!(err.to_string().contains("已变化"), "{err}");
         // A 的编辑以为 chat-1 还是自己的成员（陈旧快照）想移除 → 零行命中拒绝。
         let err = p
-            .edit(a.id, None, &[], &[("chat-1".into(), row)])
+            .edit(a.id, None, &[], &[("chat-1".into(), row)], DirEdit::Keep)
             .unwrap_err();
         assert!(err.to_string().contains("已变化"), "{err}");
     }
@@ -548,8 +975,8 @@ mod tests {
     fn set_member_moves_between_projects_and_validates_identity() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let a = p.create("A").unwrap();
-        let b = p.create("B").unwrap();
+        let a = p.create("A", None).unwrap();
+        let b = p.create("B", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.set_member(Some(a.id), "desktop", "chat-1", row, None)
             .unwrap();
@@ -584,7 +1011,7 @@ mod tests {
     fn set_member_rejects_soft_deleted_project() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("P").unwrap();
+        let project = p.create("P", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.delete(project.id).unwrap();
         let err = p
@@ -593,7 +1020,9 @@ mod tests {
         assert!(err.to_string().contains("已删除"), "{err}");
         let err = p.pin(project.id, true).unwrap_err();
         assert!(err.to_string().contains("已删除"), "{err}");
-        let err = p.edit(project.id, Some("x"), &[], &[]).unwrap_err();
+        let err = p
+            .edit(project.id, Some("x"), &[], &[], DirEdit::Keep)
+            .unwrap_err();
         assert!(err.to_string().contains("已删除"), "{err}");
     }
 
@@ -601,7 +1030,7 @@ mod tests {
     fn soft_delete_keeps_members_and_restore_reassembles() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("P").unwrap();
+        let project = p.create("P", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.set_member(Some(project.id), "desktop", "chat-1", row, None)
             .unwrap();
@@ -632,9 +1061,9 @@ mod tests {
     fn reorder_writes_positions_for_active_projects() {
         let dir = tempfile::tempdir().unwrap();
         let (_s, p) = setup(dir.path());
-        let a = p.create("甲").unwrap();
-        let b = p.create("乙").unwrap();
-        let c = p.create("丙").unwrap();
+        let a = p.create("甲", None).unwrap();
+        let b = p.create("乙", None).unwrap();
+        let c = p.create("丙", None).unwrap();
         p.reorder(&[c.id, a.id, b.id]).unwrap();
         let listed = p.list(false).unwrap();
         assert_eq!(
@@ -651,7 +1080,7 @@ mod tests {
     fn deleting_session_clears_membership_in_delete_tx() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("P").unwrap();
+        let project = p.create("P", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.set_member(Some(project.id), "desktop", "chat-1", row, None)
             .unwrap();
@@ -665,7 +1094,7 @@ mod tests {
     fn remove_member_from_is_conditional() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("P").unwrap();
+        let project = p.create("P", None).unwrap();
         let row = add_session(&s, "chat-1");
         let row2 = add_session(&s, "chat-2");
         p.set_member(Some(project.id), "desktop", "chat-1", row, None)
@@ -690,7 +1119,7 @@ mod tests {
     fn clear_all_sessions_clears_membership() {
         let dir = tempfile::tempdir().unwrap();
         let (s, p) = setup(dir.path());
-        let project = p.create("P").unwrap();
+        let project = p.create("P", None).unwrap();
         let row = add_session(&s, "chat-1");
         p.set_member(Some(project.id), "desktop", "chat-1", row, None)
             .unwrap();

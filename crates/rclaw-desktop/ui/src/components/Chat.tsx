@@ -115,6 +115,12 @@ interface Props {
   onPlanPause?: (planId: string, paused: boolean) => void;
   /** 当前会话的排队消息（App 级状态；Chat 随页面切换卸载，队列不能活在组件里）。 */
   queue: QueueItem[];
+  /** ask_user 待应答面板（docs/ask-user-design.md v3 §5；App 按 activeId 组装，
+   *  无 pending 时传 null——面板渲染在输入框上方，与排队横幅同区）。 */
+  askPanel?: React.ReactNode;
+  /** 当前会话下一轮的项目工作目录（docs/projects-directory-design.md v3 §7，
+   *  数据源 = 配置值）：null = 纯分组/无目录，不显示。 */
+  workspaceDir?: string | null;
   /** 排队入队（agent 运行期间点发送）。 */
   onQueueEnqueue: (
     text: string,
@@ -662,6 +668,8 @@ export default function Chat({
   plans,
   onPlanPause,
   queue,
+  askPanel,
+  workspaceDir,
   onQueueEnqueue,
   onQueueRemove,
   onQueueSendNow,
@@ -3653,6 +3661,21 @@ export default function Chat({
           </div>
         )}
 
+        {/* 项目工作目录一行（docs/projects-directory-design.md v3 §7）：会话头部
+            显示下一轮配置目录（数据源 = 配置值）。纯分组/无目录不显示。 */}
+        {workspaceDir && (
+          <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] text-gray-500">
+            <span className="shrink-0 text-gray-600" aria-hidden>
+              📁
+            </span>
+            <span className="min-w-0 flex-1 truncate" title={`${workspaceDir}（下一轮生效）`}>
+              {workspaceDir}
+            </span>
+          </div>
+        )}
+        {/* ask_user 待应答面板（docs/ask-user-design.md §5）：模型在等用户应答，
+            与排队横幅同区常驻——不滚出视野，提交走 ask_user_resolve。 */}
+        {askPanel}
         {/* 排队消息（zcode 同款，第十二轮）：agent 运行期间发送的消息在此排队，
             可删除 / 编辑 / 立即投递；会话收尾后由 App 逐条自动发出（App 级状态，
             页面切换不丢）。props.queue 已是当前会话的队列。限高自滚动：页面本身

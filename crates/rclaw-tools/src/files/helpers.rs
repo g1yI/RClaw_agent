@@ -46,7 +46,20 @@ pub(super) async fn resolve_path_with(
     if path.is_empty() {
         return Err(ToolResult::err("路径不能为空"));
     }
-    let resolved = join_workspace_path(base, path)?;
+    // 解析基准（docs/projects-directory-design.md v3 §4.2 + codex r1 P0-02 三态）：
+    // Project 态相对路径按项目工作目录（P1-04：不用 Storage 的「根名前缀」旧语法）；
+    // Storage 态保持 base；Unavailable 态 fail-closed 全拒（不静默回落存储根）。
+    // 绝对路径两种可用状态都保持原义。
+    let resolved = match crate::access::current_turn_workspace() {
+        crate::access::TurnWorkspace::Unavailable(reason) => {
+            return Err(ToolResult::err(format!(
+                "项目工作目录不可用（{reason}）：本轮不回落到存储目录，文件与命令操作已停止；\
+                 请在设置›项目管理修正该项目的目录后重试"
+            )));
+        }
+        crate::access::TurnWorkspace::Project(cwd) => join_project_path(&cwd, path)?,
+        crate::access::TurnWorkspace::Storage => join_workspace_path(base, path)?,
+    };
     // 禁区目录（多端同步的密钥与状态）任何权限模式下都拒绝，而且排在沙箱门之前：反正
     // 不会放行，不该先弹窗问用户要不要授权。禁区的位置是固定的（数据根下的 `sync/`），
     // 这条文案不泄露工作区外别的路径存在与否。
@@ -55,13 +68,17 @@ pub(super) async fn resolve_path_with(
     }
     // Unrestricted（max 权限）直放任意路径；工作区内直放；工作区外在宿主注册了
     // 确认钩子时（桌面版）弹窗询问用户，允许才放行——见 [`ensure_path_allowed`]。
-    crate::access::ensure_path_allowed(
-        base,
-        &resolved,
-        op,
-        &format!("路径必须位于 {}/ 内且不能包含 '..'", base_str(base)),
-    )
-    .await?;
+    // （Project 态的双基座授权在 ensure_path_allowed 内部处理——读 {cwd ∪ base}、
+    // 写仅 cwd；deny 文案提及两个根。）
+    let deny = match crate::access::current_turn_cwd() {
+        Some(cwd) => format!(
+            "路径必须位于 {}/ 或 {}/ 内且不能包含 '..'",
+            base_str(&cwd),
+            base_str(base)
+        ),
+        None => format!("路径必须位于 {}/ 内且不能包含 '..'", base_str(base)),
+    };
+    crate::access::ensure_path_allowed(base, &resolved, op, &deny).await?;
     // 运行时数据库在工作区根内，任何权限模式下都不经文件工具读写。根下叫伴生保留名的
     // 符号链接只对读 / 写类工具拒绝（原子写会把链接换成真的保留名文件）；delete 删的是
     // 链接条目本身，放行（见 is_reserved_name_link）。叫 `state.sqlite` 本名的链接对 delete
@@ -87,37 +104,12 @@ pub(super) async fn resolve_path_with(
     Ok(resolved)
 }
 
-/// 把工具给的路径拼成待校验的绝对路径（文件工具与 shell 的 `cwd` 同一规则）：绝对路径保持
-/// 原义；相对路径相对 agent 根；已显式带根目录名前缀的旧式相对路径（`agent/sub`）不重复
-/// 拼接。Windows 盘符相对路径（`C:`、`C:foo`）拒绝：有前缀没有根，落点是该盘的「当前目录」
-/// ——进程级、随 cd 漂移，`base.join` 又会被它整个顶掉，任何权限 / 策略下都不表示一个
-/// 确定的文件。类 Unix 下没有 Prefix 分量，这一条恒为假。
+/// Storage 态（docs v3 §4.2「根名前缀」旧语法）把工具给的路径拼成待校验的绝对路径
+/// （文件工具与 shell 的 `cwd` 同一规则）：绝对路径保持原义；相对路径相对 agent 根；
+/// 已显式带根目录名前缀的旧式相对路径（`agent/sub`）不重复拼接。
 pub(crate) fn join_workspace_path(base: &Path, path: &str) -> Result<PathBuf, ToolResult> {
+    reject_lexical_hazards(base, path)?;
     let raw = Path::new(path);
-    if matches!(
-        raw.components().next(),
-        Some(std::path::Component::Prefix(_))
-    ) && !raw.has_root()
-    {
-        return Err(ToolResult::err(format!(
-            "拒绝盘符相对路径 {path}：请写成带根的绝对路径（如 C:\\dir\\file）或相对 {}/ 的路径",
-            base_str(base)
-        )));
-    }
-    // Windows 的 DOS 设备名分量（`con`、`nul.md`、`COM¹`）打开的是设备不是文件：`read con`
-    // 在控制台 CLI 里会卡在键盘输入上，`write con.txt` 凭空消失。按拼写拦（纯词法，不探测
-    // 文件系统，放在沙箱门之前不泄露存在性）；桌面面板同一判定。
-    if let Some(device) = raw.components().find_map(|comp| match comp {
-        std::path::Component::Normal(name) => {
-            let name = name.to_string_lossy();
-            is_dos_device_name(&name).then(|| name.into_owned())
-        }
-        _ => None,
-    }) {
-        return Err(ToolResult::err(format!(
-            "拒绝路径 {path}：{device} 是 Windows 设备名（CON / PRN / AUX / NUL / COM1-9 / LPT1-9），不是文件"
-        )));
-    }
     Ok(if raw.is_absolute() || raw.starts_with(base) {
         raw.to_path_buf()
     } else if base
@@ -131,6 +123,51 @@ pub(crate) fn join_workspace_path(base: &Path, path: &str) -> Result<PathBuf, To
     } else {
         base.join(raw)
     })
+}
+
+/// Project 态的路径拼接（codex r1 P1-04）：共享词法检查（盘符相对路径 / DOS 设备名），
+/// 但**不用** Storage 的「根名前缀」兼容分支——普通相对路径一律 `cwd.join(raw)`，
+/// 项目内与根同名的子目录不再被吞（`demo/p.txt` 在根 `demo` 下指它自己）。
+/// 旧式 `agent/...` 前缀按字面子目录处理（不递归到存储根；本轮提示已交代改用绝对路径）。
+pub(crate) fn join_project_path(cwd: &Path, path: &str) -> Result<PathBuf, ToolResult> {
+    reject_lexical_hazards(cwd, path)?;
+    let raw = Path::new(path);
+    Ok(if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    })
+}
+
+/// 两种工作目录态共用的词法检查：Windows 盘符相对路径（`C:`、`C:foo`）拒绝：有前缀
+/// 没有根，落点是该盘的「当前目录」——进程级、随 cd 漂移，`base.join` 又会被它整个
+/// 顶掉，任何权限 / 策略下都不表示一个确定的文件。类 Unix 下没有 Prefix 分量，这一条
+/// 恒为假。DOS 设备名分量（`con`、`nul.md`、`COM¹`）同理按拼写拦（纯词法，不探测
+/// 文件系统，放在沙箱门之前不泄露存在性）；桌面面板同一判定。
+fn reject_lexical_hazards(base: &Path, path: &str) -> Result<(), ToolResult> {
+    let raw = Path::new(path);
+    if matches!(
+        raw.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) && !raw.has_root()
+    {
+        return Err(ToolResult::err(format!(
+            "拒绝盘符相对路径 {path}：请写成带根的绝对路径（如 C:\\dir\\file）或相对 {}/ 的路径",
+            base_str(base)
+        )));
+    }
+    if let Some(device) = raw.components().find_map(|comp| match comp {
+        std::path::Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            is_dos_device_name(&name).then(|| name.into_owned())
+        }
+        _ => None,
+    }) {
+        return Err(ToolResult::err(format!(
+            "拒绝路径 {path}：{device} 是 Windows 设备名（CON / PRN / AUX / NUL / COM1-9 / LPT1-9），不是文件"
+        )));
+    }
+    Ok(())
 }
 
 /// Windows 的 DOS 设备名：`CON` / `PRN` / `AUX` / `NUL` / `COM1`–`COM9` / `LPT1`–`LPT9`

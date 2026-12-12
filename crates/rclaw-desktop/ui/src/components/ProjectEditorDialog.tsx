@@ -11,6 +11,8 @@
 import { useEffect, useMemo, useState } from "react";
 
 import type { ChatMeta, ProjectMemberChange, ProjectMeta } from "../lib/api.ts";
+import { api } from "../lib/api.ts";
+import { isAndroidDevice } from "../lib/useIsMobile";
 import { PlusIcon } from "./NavIcons";
 
 export interface ProjectEditorDialogProps {
@@ -36,7 +38,7 @@ export interface ProjectEditorDialogProps {
   pending: Record<string, number>;
   busy: boolean;
   onClose: () => void;
-  onCreate: (name: string) => Promise<boolean>;
+  onCreate: (name: string, dir?: string) => Promise<boolean>;
   /** DB 保存（名称 + 成员变更单事务）。返回 false = 失败（保留弹窗）。 */
   onSave: (
     id: number,
@@ -46,6 +48,10 @@ export interface ProjectEditorDialogProps {
     /** 保存瞬间仍为同代占位的待归属增删（保存成功后由 App 复核身份后应用）。 */
     placeholderAdds: { chatId: string; epoch: number }[],
     placeholderRemoves: { chatId: string; epoch: number }[],
+    /** 项目工作目录三态（docs/projects-directory-design.md v3 §5，显式 tag 枚举）：
+     *  undefined = 不动、{mode:"clear"} = 清除、{mode:"set", path} = 设置
+     *  （后端校验物理落点）。 */
+    dir?: { mode: "clear" } | { mode: "set"; path: string },
   ) => Promise<{
     ok: boolean;
     appliedFormal: boolean;
@@ -83,6 +89,10 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
   );
   const [pickerQuery, setPickerQuery] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
+  /** 项目工作目录草稿（docs/projects-directory-design.md v3 §5）：undefined =
+   *  不动、null = 清除、字符串 = 设置。Android 端不渲染该行（无路径语义）。 */
+  const [dirDraft, setDirDraft] = useState<string | null | undefined>(undefined);
+  const isAndroid = isAndroidDevice();
 
   // 草稿按弹窗实例初始化（key 含请求身份 + 目标是否已取得，r3 P2：设置页先开
   // 弹窗、App 快照晚到时，「目标缺失态 → 目标出现」会重新初始化名称——此间输入
@@ -101,6 +111,7 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
     setPlaceholderRemoves([]);
     setPickerQuery("");
     setSaveError(null);
+    setDirDraft(undefined);
   }
   if (!open && initializedFor !== null) {
     setInitializedFor(null);
@@ -250,12 +261,25 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
   if (!open) return null;
 
   const dirtyName = nameDraft.trim();
+  /** 当前生效的目录值（草稿未动时回显已保存值）。 */
+  const effectiveDir = dirDraft === undefined ? (project?.dir ?? null) : dirDraft;
   const hasChanges =
     dirtyName !== (project?.name ?? "") ||
+    (dirDraft !== undefined && dirDraft !== (project?.dir ?? null)) ||
     added.length > 0 ||
     removed.length > 0 ||
     placeholderAdds.length > 0 ||
     placeholderRemoves.length > 0;
+
+  /** 打开原生目录选择框；选中的原始路径进入草稿，物理校验在保存时由后端做。 */
+  const pickDir = async () => {
+    try {
+      const picked = await api.pickDir();
+      if (picked) setDirDraft(picked);
+    } catch (e) {
+      setSaveError(`打开目录选择失败: ${String(e)}`);
+    }
+  };
 
   /** 既有成员判定（r7-2）：正式成员（DB）或本项目 pending 成员都算——「加回」
    *  对两者的语义都是撤销移除草稿，不得产生新增（否则「移除→加回→再移除」
@@ -326,7 +350,10 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
   const save = async () => {
     setSaveError(null);
     if (isCreate) {
-      const ok = await onCreate(dirtyName || "新项目");
+      const ok = await onCreate(
+        dirtyName || "新项目",
+        typeof dirDraft === "string" ? dirDraft : undefined,
+      );
       if (ok) onClose();
       else setSaveError("创建失败，请重试");
       return;
@@ -405,6 +432,12 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
           !addedNow.some((x) => x.chat_id === a.chatId) &&
           !removedNow.some((r) => r.chat_id === a.chatId),
       ),
+      // 目录三态映射（undefined=Keep 不传 / null=Clear / string=Set）。
+      dirDraft === undefined
+        ? undefined
+        : dirDraft === null
+          ? { mode: "clear" as const }
+          : { mode: "set" as const, path: dirDraft },
     );
     if (result.ok) {
       onClose();
@@ -417,6 +450,10 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
       setAdded([]);
       setRemoved([]);
       setPlaceholderAdds([]);
+      // R3-P3-04：目录已随正式变更提交——重置为 undefined（回显 App 已合并的
+      // 已提交规范化路径）。保留 dirDraft 会让重试把已成功的 Set 原样重发，
+      // 目录被移走/网络盘断开时会被目录校验挡住，原本只需重试的成员补偿卡死。
+      setDirDraft(undefined);
       const remaining = result.failedRemovals.filter(
         (f) => getChatEpoch(f.chatId) === f.epoch,
       );
@@ -461,6 +498,51 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
             disabled={busy || (!isCreate && targetMissing)}
             className="w-full rounded-lg border border-[#2a2f3a] bg-[#10141c] px-2.5 py-1.5 text-xs text-gray-200 outline-none focus:border-indigo-500/50 disabled:opacity-40"
           />
+          {/* 项目工作目录（docs/projects-directory-design.md v3 §5）：桌面专属——
+              成员会话的文件工具/shell 将以此目录为工作根；Android 无路径语义，
+              不提供设置入口。 */}
+          {!isAndroid && (
+            <>
+              <label className="mb-1 mt-3 block text-[11px] text-gray-500">
+                工作目录（成员会话的文件操作在此目录进行）
+              </label>
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="min-w-0 flex-1 truncate rounded-lg border border-[#2a2f3a] bg-[#10141c] px-2.5 py-1.5 text-xs text-gray-400"
+                  title={effectiveDir ?? undefined}
+                >
+                  {effectiveDir ?? "未设置（仅项目分组）"}
+                </span>
+                <button
+                  onClick={() => void pickDir()}
+                  disabled={busy || (!isCreate && targetMissing)}
+                  className="shrink-0 rounded-lg border border-[#2a2f3a] px-2 py-1.5 text-xs text-gray-300 transition hover:bg-[#1a1f29] disabled:opacity-40"
+                >
+                  选择目录
+                </button>
+                {effectiveDir !== null && (
+                  <button
+                    onClick={() => setDirDraft(null)}
+                    disabled={busy || (!isCreate && targetMissing)}
+                    className="shrink-0 rounded-lg px-1.5 py-1.5 text-xs text-gray-500 transition hover:text-red-300 disabled:opacity-40"
+                    title="清除工作目录"
+                  >
+                    清除
+                  </button>
+                )}
+                {dirDraft !== undefined && dirDraft !== (project?.dir ?? null) && (
+                  <button
+                    onClick={() => setDirDraft(undefined)}
+                    disabled={busy}
+                    className="shrink-0 rounded-lg px-1.5 py-1.5 text-xs text-indigo-300 transition hover:text-indigo-200 disabled:opacity-40"
+                    title="还原为已保存的目录"
+                  >
+                    还原
+                  </button>
+                )}
+              </div>
+            </>
+          )}
           {!isCreate && !targetMissing && (
             <>
               <div className="mb-1 mt-3 text-[11px] text-gray-500">

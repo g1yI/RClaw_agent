@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -645,6 +645,12 @@ const SCHEMA_V14_MIGRATION: &str =
 /// docs/projects-sidebar-design.md §5.8），record_id 失配的成员行由 UI 按会话
 /// 真实状态回退显示、由会话删除路径兜底清理。UNIQUE 索引 = 单项目归属不变式：
 /// 一个会话最多属于一个项目（拖拽/菜单移动先删旧行再插入）。
+/// v16：项目工作目录（docs/projects-directory-design.md v3 §5）。`dir` 是本机
+/// 绝对路径（仅配置机器生效），NULL = 纯分组项目；单列设计，多根演进另立迁移。
+const SCHEMA_V16_MIGRATION: &str = r#"
+ALTER TABLE project ADD COLUMN dir TEXT;
+"#;
+
 const SCHEMA_V15_MIGRATION: &str = r#"
 CREATE TABLE project (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -800,6 +806,9 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 15 {
             conn.execute_batch(SCHEMA_V15_MIGRATION)?;
+        }
+        if version < 16 {
+            conn.execute_batch(SCHEMA_V16_MIGRATION)?;
         }
 
         // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
@@ -1057,6 +1066,57 @@ mod tests {
 #[cfg(test)]
 mod v2_migration_tests {
     use super::*;
+
+    #[test]
+    fn v15_to_v16_adds_project_dir_and_preserves_rows() {
+        // codex r2 P3-03：v15→v16 迁移（project.dir 列）保数据。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO project(name, position, pinned, dir, created_at, updated_at)                      VALUES ('P', 0, 0, 'C:/proj', 1, 1)",
+                    [],
+                )?;
+                let pid: i64 = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO session(channel, chat_id, created_at, updated_at)                      VALUES ('desktop','c1',1,1)",
+                    [],
+                )?;
+                let sid: i64 = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO project_member(project_id, channel, chat_id, record_id, added_at)                      VALUES (?1,'desktop','c1',?2,1)",
+                    [pid, sid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            // 模拟 v15：撤 dir 列、版本回退到 15。
+            db.with(|conn| {
+                conn.execute_batch("ALTER TABLE project DROP COLUMN dir; PRAGMA user_version=15;")
+                    .map_err(crate::StoreError::from)
+            })
+            .unwrap();
+        }
+        // 重新打开：迁移回 v16，project/member 保留，dir 归 NULL（不降格语义由
+        // 读取侧处理）。
+        let db = Db::open(&path).unwrap();
+        db.with(|conn| {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, SCHEMA_VERSION);
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM project", [], |r| r.get(0))?;
+            assert_eq!(count, 1);
+            let members: i64 =
+                conn.query_row("SELECT COUNT(*) FROM project_member", [], |r| r.get(0))?;
+            assert_eq!(members, 1);
+            let dir_none: Option<String> =
+                conn.query_row("SELECT dir FROM project", [], |r| r.get(0))?;
+            assert_eq!(dir_none, None, "迁移后 dir 为 NULL");
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn v1_database_migrates_to_v2_with_checkpoint_anchor_column() {

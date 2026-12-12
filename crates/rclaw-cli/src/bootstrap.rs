@@ -1370,6 +1370,14 @@ pub async fn assemble_core_with(
         max_active_workflow_runs: cfg.agent.max_active_workflow_runs.max(1),
         workflow_command_confirm: cfg.agent.workflow_command_confirm,
         workflow_activation: cfg.agent.workflow_activation,
+        // ask_user 的等待/容量必须写进 runtime_opts（codex r1 P1-13）：工具运行时只读
+        // 这一份 opts；max_concurrent_turns 供装配期与全局 pending 上限联动钳制。
+        // 传原始值不做 max(1)——0/1 并发意味着 ask 容量应为 0（禁用），伪造成 1
+        // 会把无人能答的轮次占满唯一执行槽。
+        max_concurrent_turns: cfg.agent.max_concurrent_turns,
+        ask_user_wait_secs: cfg.agent.ask_user_wait_secs,
+        ask_user_max_per_chat: cfg.agent.ask_user_max_per_chat,
+        ask_user_max_global: cfg.agent.ask_user_max_global,
         ..AgentOptions::default()
     };
 
@@ -1422,6 +1430,11 @@ pub async fn assemble_core_with(
     tools.register(Box::new(
         rclaw_runtime::agent_tools::ResolveWorkflowQuestionTool::new(agent_runtime.clone()),
     ));
+    // ask_user（ZCode AskUserQuestion 对标）：主会话向用户结构化提问（桌面 GUI 专属，
+    // 子代理被 is_subagent_blocked_tool 拒绝；无头宿主经 interactive 门控拒绝）。
+    tools.register(Box::new(rclaw_runtime::agent_tools::AskUserTool::new(
+        agent_runtime.clone(),
+    )));
     // Layer 5（ZCode 移植）：write/edit/delete 文件 checkpoint + 按 messageId 选点回滚
     //（checkpoint 与会话消息同库，按当前会话键隔离）。
     tools.register(Box::new(rclaw_runtime::turn::rewind::RewindFilesTool::new(

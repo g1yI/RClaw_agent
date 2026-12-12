@@ -8,7 +8,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test:logic": "node --test src/lib/renameLogic.test.ts src/lib/projectTime.test.ts src/lib/projectView.test.ts"
+    "test:logic": "node --test src/lib/renameLogic.test.ts src/lib/projectTime.test.ts src/lib/projectView.test.ts src/lib/askUserState.test.ts src/lib/workspaceHint.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

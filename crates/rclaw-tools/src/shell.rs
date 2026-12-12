@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 use tokio::time::timeout;
 
-use crate::files::helpers::join_workspace_path;
+use crate::files::helpers::{join_project_path, join_workspace_path};
 use crate::shell_jobs::{spawn_background_job, ShellJobTable};
 use crate::{truncate::HeadTailBuffer, Tool, ToolResult};
 
@@ -274,12 +274,35 @@ fn parse_timeout_ms(input: &Value) -> Result<u64, ToolResult> {
 /// [`join_workspace_path`]——否则会相对【进程】的当前目录解析，随 cd 漂移：`cwd:"memory"`
 /// 要么指到进程目录下的同名目录、要么以一个裸相对串去弹窗）。
 async fn resolve_cwd(base: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolResult> {
+    // 轮级工作目录三态（codex r1 P0-02）：Unavailable fail-closed——命令执行前即拒绝，
+    // 不静默回落存储根跑命令。Project 态默认 cwd = 项目工作目录（docs v3 §4.2）；
+    // 显式入参仍优先；相对 cwd 在 Project 态按项目目录拼（P1-04：不走根名前缀旧语法）。
+    match crate::access::current_turn_workspace() {
+        crate::access::TurnWorkspace::Unavailable(reason) => {
+            return Err(ToolResult::err(format!(
+                "项目工作目录不可用（{reason}）：本轮不回落到存储目录，命令执行已停止；\
+                 请在设置›项目管理修正该项目的目录后重试"
+            )));
+        }
+        crate::access::TurnWorkspace::Storage => {}
+        crate::access::TurnWorkspace::Project(_) => {}
+    }
+    let fallback_cwd =
+        crate::access::current_turn_cwd().map(|value| value.to_string_lossy().into_owned());
+    let cwd = cwd.or(fallback_cwd.as_deref());
+    // 解析基准（docs v3 §4.2）：Project 态相对 cwd 相对项目工作目录；显式绝对
+    // 路径保持原义。join 的基准基座 = cwd（无 cwd 入参时即 base，行为不变）。
+    let join_base = crate::access::current_turn_cwd().unwrap_or_else(|| base.to_path_buf());
     let path = match cwd {
-        Some(s) if !s.trim().is_empty() => join_workspace_path(base, s)?,
-        _ => base.to_path_buf(),
+        Some(s) if !s.trim().is_empty() => match crate::access::current_turn_cwd() {
+            Some(project_cwd) => join_project_path(&project_cwd, s)?,
+            None => join_workspace_path(&join_base, s)?,
+        },
+        _ => join_base.clone(),
     };
     // Unrestricted（max 权限）直放任意目录；工作区内直放；工作区外在宿主注册了
     // 确认钩子时（桌面版）弹窗询问用户，允许才放行——见 [`ensure_path_allowed`]。
+    // （Project 态双基座授权在 ensure_path_allowed 内部处理。）
     crate::access::ensure_path_allowed(
         base,
         &path,

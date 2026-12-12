@@ -90,6 +90,13 @@ pub struct AgentOptions {
     /// （走 journal 协议：ResolveWorkflowQuestion + resume_plan_id 在下一轮注入答案）。
     /// 未来 PlanRun 后台化后可调大，启用真·阻塞式实时应答。
     pub plan_escalation_wait_secs: u64,
+    /// ask_user（docs/ask-user-design.md v3）：等待时长（秒）。0 = 该宿主禁用
+    /// ask_user（工具直接 unavailable）；上限 86400 由构造方钳制。
+    pub ask_user_wait_secs: u64,
+    /// ask_user 每会话并发 pending 上限。
+    pub ask_user_max_per_chat: usize,
+    /// ask_user 全局并发 pending 上限（装配期与 max_concurrent_turns 联动钳制）。
+    pub ask_user_max_global: usize,
     /// 模型上下文窗口大小（token）。`0` = 未声明，按 [`COMPRESSION_DEFAULT_ASSUMED_CONTEXT_LENGTH`]
     /// （128K）假设。
     ///
@@ -251,6 +258,9 @@ impl Default for AgentOptions {
             subagent_request_stagger: Duration::from_secs(2),
             subagent_auto_background: Duration::from_secs(600),
             plan_escalation_wait_secs: 0,
+            ask_user_wait_secs: 1800,
+            ask_user_max_per_chat: 2,
+            ask_user_max_global: 4,
             context_length: COMPRESSION_DEFAULT_ASSUMED_CONTEXT_LENGTH,
             session_compression_enabled: true,
             compression_protect_first: 3,

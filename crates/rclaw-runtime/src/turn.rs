@@ -538,6 +538,165 @@ fn final_reply_msg(msg: &BusMessage, text: String) -> BusMessage {
     message
 }
 
+/// 项目工作目录 hint 校验（docs/projects-directory-design.md v3 §3.2/§5）。
+///
+/// hint 只可能来自桌面发送入口（与 `with_tool_access` 同级私有字段，外部文本无法
+/// 伪造），但登记到派发之间目录可能被移动/删除/替换，必须按 §5 规则复核后才能
+/// 生效；不通过返回 None（不静默换根——派生 None 且 hint 无效时本轮落 Storage，
+/// 文案差异由 §4.4 系统提示补足）。
+///
+/// 规则与桌面 `validate_project_dir` 同源：绝对路径、存在且是目录（canonicalize
+/// 跟随符号链接取物理落点）、非文件系统根、与存储 base 及其祖先与子树不重叠、
+/// 非 RClaw 数据目录内（桌面存储 = `<data-home>/agent`，从 base 父目录推导）、不含同步保护区。
+fn validate_workspace_hint(
+    hint: &str,
+    layout: &rclaw_store::fs::Layout,
+) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+    let raw = Path::new(hint.trim());
+    if raw.as_os_str().is_empty() || !raw.is_absolute() {
+        return None;
+    }
+    let physical = raw.canonicalize().ok()?;
+    if !physical.is_dir() {
+        return None;
+    }
+    physical.parent()?; // 文件系统根（无父目录）拒绝。
+    let storage = layout
+        .base
+        .canonicalize()
+        .unwrap_or_else(|_| layout.base.clone());
+    if physical == storage || physical.starts_with(&storage) || storage.starts_with(&physical) {
+        return None;
+    }
+    if let Some(home) = storage.parent() {
+        if physical == home || physical.starts_with(home) {
+            return None;
+        }
+    }
+    if physical.join("sync").exists() {
+        return None;
+    }
+    Some(physical)
+}
+
+/// R3-P3-05 + R4-P3-02：目录物理校验（canonicalize / is_dir / exists）移出
+/// Tokio 工作线程——断开的网络盘会让这些同步调用占住 worker 到进入可取消的
+/// 工具执行之前。取消语义三层：
+/// ① 提交前预检取消（轮已停直接 None，不入队）；
+/// ② 等待期间取消分支对**排队中**的任务 abort（不给阻塞池排队执行）；
+/// ③ 闭包开始时复检令牌（刚出队就被取消的也不做无用 I/O）。
+/// 已进入同步文件系统调用的任务无法靠 abort 打断（内核态，接受边界）；
+/// 阻塞任务自身失败（join err）同样按校验失败收口（Unavailable）。
+async fn validate_workspace_hint_off_thread(
+    hint: &str,
+    layout: &rclaw_store::fs::Layout,
+    cancel: &CancellationToken,
+) -> Option<std::path::PathBuf> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let hint = hint.to_string();
+    let layout = layout.clone();
+    let token = cancel.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        if token.is_cancelled() {
+            return None;
+        }
+        validate_workspace_hint(&hint, &layout)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            task.abort();
+            None
+        }
+        joined = &mut task => joined.ok().flatten(),
+    }
+}
+
+/// hint 是否仍可消费（R3-P1-05 + R5-P1-02）：目标项目活跃 + 归属版本与发送
+/// 时刻一致。有 hint 但目标 id 或版本缺失一律不可用（fail-closed；新发送路径
+/// 总是成对携带，重放/门面路径不带 hint 不走到这里）。
+fn workspace_hint_usable(
+    projects: &rclaw_store::project::ProjectStore,
+    channel: &str,
+    chat_id: &str,
+    msg: &BusMessage,
+) -> bool {
+    if msg.workspace_hint().is_none() {
+        return false;
+    }
+    let project_ok = match msg.workspace_hint_project() {
+        Some(project_id) => projects.project_is_active(project_id).unwrap_or(false),
+        None => false,
+    };
+    if !project_ok {
+        return false;
+    }
+    match msg.workspace_hint_version() {
+        Some(sent) => projects
+            .membership_version(channel, chat_id)
+            .map(|current| current == sent)
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Project 态轮级提示段（docs/projects-directory-design.md v3 §4.4）：cwd + 存储
+/// 根双绝对路径 + 相对路径/技能脚本/授权规则的差异说明。追加在基础提示之后——
+/// 基础提示的「相对路径以 agent 存储根解析 / shell 默认 cwd 位于存储根」是
+/// Storage 口径，本轮以本段为准。
+/// 提示段里的路径编码（codex r1 P2-09）：路径是【数据】不是正文——剥离控制字符
+/// （含换行，防目录名在提示里造出额外行/伪造条目），统一正斜杠；含空白或引号时
+/// 用引号包裹并把内嵌双引号转义，避免提前闭合。
+fn encode_prompt_path(p: &str) -> String {
+    let normalized: String = p
+        .replace('\\', "/")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if normalized.contains(' ') || normalized.contains('"') {
+        format!("\"{}\"", normalized.replace('"', "\\\""))
+    } else {
+        normalized
+    }
+}
+
+pub(crate) fn append_workspace_prompt_section(
+    mut system: String,
+    cwd: &std::path::Path,
+    layout: &Layout,
+) -> String {
+    let cwd_q = encode_prompt_path(&cwd.to_string_lossy());
+    let base_q = encode_prompt_path(&layout.base.to_string_lossy());
+    system.push_str(&format!(
+        "\n\n## 本轮工作目录（项目模式）\n\n\
+- 本轮文件工具（read/write/edit/list/delete/grep）与 shell 的工作根是 {cwd_q}：相对路径相对它解析，shell 未显式传 cwd 时默认也在它。\n\
+- agent 存储根是 {base_q}：记忆、技能、会话状态等内部文件一律用存储区【绝对路径】或专用工具访问；不要把项目文件写进存储区。\n\
+- 技能脚本路径用存储区绝对路径（如 {base_q}/skills/...），本轮【不要】再用相对 `skills/` 前缀——它现在指向项目目录。\n\
+- 授权：读取 {cwd_q} 与存储根自动放行；写入/编辑/删除仅允许 {cwd_q} 之内——写存储区需要确认（同一落点的同类操作在本轮内可能复用已授予的授权，不会每次重复询问）。\n\
+- 项目目录被移走或替换时，文件操作会返回「项目目录不可用」，本轮不会自动换根。\n"
+    ));
+    system
+}
+
+/// Unavailable 态的提示段（codex r1 P0-02 配套）：让模型知道本轮文件/命令工具都会
+/// 拒绝以及原因，能向用户解释并建议修正，而不是反复重试或臆测路径。
+pub(crate) fn append_workspace_unavailable_section(mut system: String, reason: &str) -> String {
+    let reason = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>();
+    system.push_str(&format!(
+        "\n\n## 本轮工作目录（不可用）\n\n\
+本项目配置了工作目录，但当前不可用（{reason}）：本轮所有文件工具与命令执行都会被拒绝，\
+且不会回落到存储目录。请告知用户到 设置›项目管理 检查并修正该项目的目录；不要尝试改用其他路径绕过。\n"
+    ));
+    system
+}
+
 /// 拒绝的空回复）→ 维持纯错误路径。抽成纯函数便于单测。
 fn gate_exhausted_outcome(
     finalized_reply: &str,
@@ -4511,6 +4670,79 @@ impl TurnManager {
         // 内层也要事件通道发送端：终局投递标记按它校验 active 条目身份（防误标换代
         // 后的新 turn）；外壳自身在清理时还要用，克隆一份随闭包 move。
         let event_tx_for_inner = event_tx.clone();
+        // 项目工作目录派生（docs/projects-directory-design.md v3 §3.1/§3.2/§4.1）：
+        // 每轮开始查一次（三表 JOIN + 行身份校验）。Err（DB 失败）与非法值在 store
+        // 侧已归一为 Unavailable——这里把 Unavailable 视为「目录不可用」并保留
+        // turn_cwd = Some(哨兵不可行)，故 Unavailable 与 None 都落 Storage 态，
+        // 差异仅在系统提示文案（后续由 hint/pending 消费端补足）。
+        //
+        // hint（§3.2）：派生优先——成员行已提交则派生覆盖 hint；仅 `Ok(None)`
+        //（确实无可生效配置）且消息携带 hint 时，经 §5 规则校验后生效。Err/
+        // Unavailable 不消费 hint（fail-closed，不猜测）；非法 hint 同样不生效
+        //（不静默换根，当前架构下落 Storage，系统提示文案在 §4.4 补足差异）。
+        let turn_workspace: rclaw_tools::access::TurnWorkspace = {
+            let source = self
+                .session
+                .projects()
+                .project_dir_source(&attach_scope.0, &attach_scope.1);
+            match source {
+                Ok(rclaw_store::project::DirSource::Project(dir)) => {
+                    // 已存值与 hint 同规则校验（codex r1 P1-01）：两轮之间目录可能被
+                    // 删除/替换/改成指向存储子树的链接——失效即 Unavailable，不带着
+                    // 未复核的值进授权层。物理校验在阻塞线程池（R3-P3-05）。
+                    match validate_workspace_hint_off_thread(&dir, &self.layout, &cancel).await {
+                        Some(physical) => rclaw_tools::access::TurnWorkspace::Project(physical),
+                        None => rclaw_tools::access::TurnWorkspace::Unavailable(
+                            "项目目录配置非法或已失效",
+                        ),
+                    }
+                }
+                Ok(rclaw_store::project::DirSource::MemberWithoutDir) => {
+                    // R4-P1-01：正式归属已存在但项目纯分组——在途旧 hint 一律
+                    // 不生效（会话已归属 B 时不得落进其它项目 A 的目录），
+                    // 工具基座按 agent storage。
+                    rclaw_tools::access::TurnWorkspace::Storage
+                }
+                Ok(rclaw_store::project::DirSource::None) => {
+                    // hint（§3.2）：派生优先——成员行已提交则派生覆盖 hint；仅
+                    // 「确实无可生效配置」且消息携带 hint 时经 §5 规则校验后生效。
+                    // Err/Unavailable 不消费 hint（fail-closed，不猜测）。
+                    // R3-P1-05：hint 附带目标项目 id 时先复核项目仍活跃——pending
+                    // 归属的目标被软删后（DB 已查无活跃归属，正是本分支前提），
+                    // 在途消息不得再按旧 hint 落到原目录；复核失败/项目已删都
+                    // 忽略 hint（与「软删回落 Storage」同语义）。
+                    // R5-P1-02：再核对归属版本——消息发出后归属被迁移/移出时
+                    // （成员行已不存在，本分支前提）版本已推进，旧意图作废。
+                    // 有 hint 但版本缺失一律不消费（fail-closed：新发送路径总是
+                    // 带版本；无 hint 的重放/门面路径不受影响）。
+                    let projects = self.session.projects();
+                    let hint_usable =
+                        workspace_hint_usable(&projects, &attach_scope.0, &attach_scope.1, &msg);
+                    match msg.workspace_hint() {
+                        Some(hint) if hint_usable => {
+                            // 物理校验在阻塞线程池（R3-P3-05）：hint 来自本机磁盘路径，
+                            // 断开的网络盘不得占住 Tokio worker。
+                            match validate_workspace_hint_off_thread(hint, &self.layout, &cancel)
+                                .await
+                            {
+                                Some(physical) => {
+                                    rclaw_tools::access::TurnWorkspace::Project(physical)
+                                }
+                                // 非法 hint 不静默换根（P0-02）：拒绝而非回落存储目录。
+                                None => rclaw_tools::access::TurnWorkspace::Unavailable(
+                                    "项目目录配置非法或已失效",
+                                ),
+                            }
+                        }
+                        _ => rclaw_tools::access::TurnWorkspace::Storage,
+                    }
+                }
+                Ok(rclaw_store::project::DirSource::Unavailable(reason)) => {
+                    rclaw_tools::access::TurnWorkspace::Unavailable(reason)
+                }
+                Err(_) => rclaw_tools::access::TurnWorkspace::Unavailable("查询项目目录失败"),
+            }
+        };
         let inner: JoinHandle<Vec<BusMessage>> = tokio::spawn(async move {
             let fut = rewind::CURRENT_CHAT.scope(
                 chat_scope,
@@ -4520,8 +4752,11 @@ impl TurnManager {
                     rclaw_tools::files::scope_attachment_chat(
                         attach_scope.0,
                         attach_scope.1,
-                        rclaw_tools::access::scope_access(
+                        // 权限 + 工作目录合一单层包裹（scope_turn）：权限与目录同点
+                        // 建立，深 future 树不再为目录态多付一层 task_local。
+                        rclaw_tools::access::scope_turn(
                             access,
+                            turn_workspace,
                             mgr.run_turn_inner(msg, cancel, event_rx, event_tx_for_inner, persona),
                         ),
                     ),
@@ -4819,6 +5054,20 @@ impl TurnManager {
         let system = match &persona {
             Some(p) => (*p.base_prompt).clone(),
             None => (*self.base_system_prompt).clone(),
+        };
+        // 项目工作目录（docs/projects-directory-design.md v3 §4.4）：路径说明从
+        // 同一轮级快照（TURN_WORKSPACE task_local）生成——Project 态在基础提示
+        // 之后追加 cwd + 存储根双绝对路径与授权规则（覆盖基础提示里「相对路径
+        // 以存储根解析」的 Storage 口径）；Unavailable 态追加不可用说明（工具会
+        // 拒绝，模型要能向用户解释）；Storage 态保持原文。
+        let system = match rclaw_tools::access::current_turn_workspace() {
+            rclaw_tools::access::TurnWorkspace::Project(cwd) => {
+                append_workspace_prompt_section(system, &cwd, &self.layout)
+            }
+            rclaw_tools::access::TurnWorkspace::Unavailable(reason) => {
+                append_workspace_unavailable_section(system, reason)
+            }
+            rclaw_tools::access::TurnWorkspace::Storage => system,
         };
         let mut run = Run::new_with_base(&msg.content, self.opts.max_tool_iter, &self.layout.base);
         run.seed_effect_receipts(self.ledger_seed(&msg.channel, &msg.chat_id));

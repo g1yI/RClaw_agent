@@ -370,14 +370,41 @@ impl SkillCatalog {
             .filter(|tc| tc.name == "read")
             .filter_map(|tc| serde_json::from_str::<serde_json::Value>(&tc.input).ok())
             .filter_map(|input| input.get("path")?.as_str().map(str::to_string))
-            .filter_map(|path| normalize_agent_tool_path(Path::new(&path), &base))
-            .filter(|path| is_potential_skill_entry_path(&skills_root, path))
+            .filter_map(|path| {
+                // 技能激活按实际读取目标判定（docs/projects-directory-design.md v3
+                // §4.4）：read.path 先经轮级工作目录解析出物理落点，再与 skills 目录
+                // 匹配——Project 态下项目内同名 skills/ 文件不再被误判为已安装技能。
+                match rclaw_tools::access::current_turn_cwd() {
+                    Some(cwd) if !Path::new(&path).is_absolute() => {
+                        normalize_absolute_lexical_path(Path::new(&path), Some(&cwd))
+                    }
+                    _ => normalize_agent_tool_path(Path::new(&path), &base),
+                }
+            })
+            // 物理落点复核（codex r1 P2-08）：项目内的目录联接可能指向真实技能目录
+            // ——文件工具按物理落点读到了合法 SKILL.md，识别端若只比词法路径会漏记。
+            // 已存在的目标 canonicalize 后比对（跟随链接）；不存在的目标保留词法值
+            // （read 失败本来也不会激活）。
+            .map(|path| {
+                path.canonicalize().unwrap_or_else(|_| {
+                    normalize_absolute_lexical_path(&path, None).unwrap_or(path)
+                })
+            })
+            // 比对基准同步物理化（Windows 上 canonicalize 带 `\\?\` 前缀，词法
+            // skills_root 与物理落点的 starts_with 恒为假——两侧必须同一表示）。
+            .filter(|path| {
+                let skills_root_physical = skills_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| skills_root.clone());
+                is_potential_skill_entry_path(&skills_root_physical, path)
+            })
             .collect::<Vec<_>>();
         if read_targets.is_empty() {
             return Vec::new();
         }
 
-        // 摘要走每 turn 缓存；这里按规范化路径建索引供读取目标反查名称与技能包。
+        // 摘要走每 turn 缓存；索引键与读取目标同一物理表示（canonicalize 失败的
+        // 技能条目退回词法值——目录被删的技能本来也无法被成功读取）。
         let summaries = self.summaries();
         let catalog = summaries
             .iter()
@@ -394,10 +421,11 @@ impl SkillCatalog {
                     return None;
                 }
                 let package = skill_package_label(&self.layout, &skill.path, &name);
-                let path = normalize_absolute_lexical_path(
+                let lexical = normalize_absolute_lexical_path(
                     Path::new(&skill.path),
                     current_dir.as_deref(),
                 )?;
+                let path = lexical.canonicalize().unwrap_or(lexical);
                 Some((path, (name, package)))
             })
             .collect::<HashMap<_, _>>();

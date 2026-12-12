@@ -387,7 +387,18 @@ pub(crate) fn load_package_skill(
     else {
         return PackageSkillLoad::NotApplicable;
     };
-    let Ok(relative) = skill_path.strip_prefix(&skills_root) else {
+    // skill_path 可能是检测端给出的【物理落点】（canonicalize 产物，P2-08：项目内
+    // 联接指向真实技能目录时按物理路径匹配）——strip_prefix 两侧必须同一表示，
+    // 用 canonicalize 后的 skills_root 兜底比对（Windows 上词法根与 `\\?\` 物理路径
+    // 的前缀分量不同，词法比对会恒失败）。
+    let skills_root_physical = skills_root
+        .canonicalize()
+        .unwrap_or_else(|_| skills_root.clone());
+    let relative = skill_path
+        .strip_prefix(&skills_root_physical)
+        .or_else(|_| skill_path.strip_prefix(&skills_root))
+        .map(|value| value.to_path_buf());
+    let Ok(relative) = relative else {
         return PackageSkillLoad::NotApplicable;
     };
     let mut parts = relative.components();

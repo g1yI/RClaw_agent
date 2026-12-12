@@ -11807,3 +11807,168 @@ fn fallback_keeps_both_prior_rounds_and_escapes_markers() {
         "{third}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 项目工作目录 hint 校验（docs/projects-directory-design.md v3 §3.2/§5）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workspace_hint_validation_rejects_invalid_targets() {
+    let tmp = std::env::temp_dir().join(format!("rclaw-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let layout = layout_in(&tmp); // base = tmp/agent（init_layout 保证存在，可 canonicalize）
+    let valid_dir = std::env::temp_dir().join(format!("rclaw-hint-valid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&valid_dir);
+    std::fs::create_dir_all(&valid_dir).unwrap();
+
+    // 有效：临时根下、home（= tmp）之外的真实目录 → 物理落点。
+    let hint = valid_dir.to_string_lossy().into_owned();
+    let accepted = crate::turn::validate_workspace_hint(&hint, &layout).expect("有效目录应通过");
+    assert!(
+        accepted.starts_with(std::fs::canonicalize(&valid_dir).unwrap()),
+        "返回值必须是 canonicalize 物理落点"
+    );
+
+    // 不存在的目录 → 拒绝。
+    assert!(crate::turn::validate_workspace_hint(
+        &tmp.join("no-such-dir").to_string_lossy(),
+        &layout
+    )
+    .is_none());
+
+    // 相对路径 / 空串 → 拒绝。
+    // R5-P1-02：hint 消费的版本门——目标活跃 + 版本一致才可用；归属变更后旧
+    // 消息的 hint 一律作废（成员行被移出的场景派生为 None，只有版本能拦住）。
+    {
+        use rclaw_core::Message as CoreMessage;
+        let session = rclaw_store::SessionStore::new(rclaw_store::Layout::new(
+            layout.base.parent().unwrap().join("hv"),
+        ));
+        let projects = session.projects();
+        let row = session
+            .append(
+                "desktop",
+                "chat-h",
+                &CoreMessage::plain(rclaw_core::Role::User, "hi"),
+            )
+            .unwrap();
+        let project = projects.create("A", None).unwrap();
+        let msg = rclaw_core::BusMessage::new("desktop", "chat-h", "x")
+            .with_workspace_hint(Some("/tmp/whatever".to_string()))
+            .with_workspace_hint_project(Some(project.id))
+            .with_workspace_hint_version(Some(
+                projects.membership_version("desktop", "chat-h").unwrap(),
+            ));
+        // 从未归属：版本 0 一致 + 项目活跃 → 可用。
+        assert!(crate::turn::workspace_hint_usable(
+            &projects, "desktop", "chat-h", &msg
+        ));
+        // 归属建立（版本 1）后同一消息作废。
+        projects
+            .set_member(Some(project.id), "desktop", "chat-h", row, None)
+            .unwrap();
+        assert!(!crate::turn::workspace_hint_usable(
+            &projects, "desktop", "chat-h", &msg
+        ));
+        // 版本缺失 → fail-closed。
+        let no_version = rclaw_core::BusMessage::new("desktop", "chat-h", "x")
+            .with_workspace_hint(Some("/tmp/whatever".to_string()))
+            .with_workspace_hint_project(Some(project.id));
+        assert!(!crate::turn::workspace_hint_usable(
+            &projects,
+            "desktop",
+            "chat-h",
+            &no_version
+        ));
+        // R6-P1-01 顺序回归：T0 冻结消息（版本 0）→ T1 移入（版本+）→ T2 移出
+        // （版本再+）→ 开轮：版本不一致，旧 hint 不生效（含先移入 B 再移出）。
+        {
+            let chat = "chat-seq";
+            let seq_row = session
+                .append(
+                    "desktop",
+                    chat,
+                    &CoreMessage::plain(rclaw_core::Role::User, "hi"),
+                )
+                .unwrap();
+            let frozen = projects.membership_version("desktop", chat).unwrap();
+            let msg = rclaw_core::BusMessage::new("desktop", chat, "x")
+                .with_workspace_hint(Some("/tmp/whatever".to_string()))
+                .with_workspace_hint_project(Some(project.id))
+                .with_workspace_hint_version(Some(frozen));
+            projects
+                .set_member(Some(project.id), "desktop", chat, seq_row, None)
+                .unwrap();
+            projects
+                .set_member(None, "desktop", chat, seq_row, Some(project.id))
+                .unwrap();
+            assert!(
+                !crate::turn::workspace_hint_usable(&projects, "desktop", chat, &msg),
+                "冻结后发生移入+移出，旧 hint 必须作废"
+            );
+        }
+        // 目标项目软删 → 不可用。
+        projects.delete(project.id).unwrap();
+        let fresh = rclaw_core::BusMessage::new("desktop", "chat-h", "x")
+            .with_workspace_hint(Some("/tmp/whatever".to_string()))
+            .with_workspace_hint_project(Some(project.id))
+            .with_workspace_hint_version(Some(
+                projects.membership_version("desktop", "chat-h").unwrap(),
+            ));
+        assert!(!crate::turn::workspace_hint_usable(
+            &projects, "desktop", "chat-h", &fresh
+        ));
+    }
+    assert!(crate::turn::validate_workspace_hint("relative/dir", &layout).is_none());
+    assert!(crate::turn::validate_workspace_hint("", &layout).is_none());
+    assert!(crate::turn::validate_workspace_hint("   ", &layout).is_none());
+
+    // 存储 base 本身 / base 之内 / base 的祖先 → 拒绝。
+    assert!(
+        crate::turn::validate_workspace_hint(layout.base.to_string_lossy().as_ref(), &layout)
+            .is_none(),
+        "base 本身"
+    );
+    assert!(
+        crate::turn::validate_workspace_hint(
+            layout.base.join("skills").to_string_lossy().as_ref(),
+            &layout
+        )
+        .is_none(),
+        "base 子树"
+    );
+    assert!(
+        crate::turn::validate_workspace_hint(tmp.to_string_lossy().as_ref(), &layout).is_none(),
+        "base 祖先"
+    );
+
+    // 用户主目录（= base 父目录）之内 → 拒绝（桌面同规则）。
+    assert!(
+        crate::turn::validate_workspace_hint(tmp.join("docs").to_string_lossy().as_ref(), &layout)
+            .is_none(),
+        "home 子树"
+    );
+
+    // 含同步保护区子目录 → 拒绝。
+    let with_sync = std::env::temp_dir().join(format!("rclaw-hint-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&with_sync);
+    std::fs::create_dir_all(with_sync.join("sync")).unwrap();
+    assert!(
+        crate::turn::validate_workspace_hint(with_sync.to_string_lossy().as_ref(), &layout)
+            .is_none(),
+        "sync 保护区"
+    );
+
+    // 文件（非目录）→ 拒绝。
+    let file = std::env::temp_dir().join(format!("rclaw-hint-file-{}.txt", std::process::id()));
+    std::fs::write(&file, "x").unwrap();
+    assert!(
+        crate::turn::validate_workspace_hint(file.to_string_lossy().as_ref(), &layout).is_none()
+    );
+
+    // 清理。
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&valid_dir);
+    let _ = std::fs::remove_dir_all(&with_sync);
+    let _ = std::fs::remove_file(&file);
+}

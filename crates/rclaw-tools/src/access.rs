@@ -23,22 +23,87 @@ use rclaw_core::ToolAccess;
 use crate::files::helpers::{is_symlink_leaf, physical_normalize, same_name_folded, within_folded};
 use crate::ToolResult;
 
+/// 轮级执行作用域快照：权限 + 工作目录三态合一（单一 task_local——权限与目录
+/// 总是同点建立/继承，两态分开既要两层 task_local 嵌套（深 future 树在测试线程
+/// 默认栈上溢出），也留出「只有权限、目录回默认」的隐性组合）。
+#[derive(Clone, Debug, Default)]
+pub struct TurnScope {
+    /// 工具沙箱权限（Sandboxed / Unrestricted）。
+    pub access: ToolAccess,
+    /// 项目工作目录三态（见 [`TurnWorkspace`]）。
+    pub workspace: TurnWorkspace,
+}
+
 tokio::task_local! {
-    /// 当前 turn 的工具沙箱权限。
-    static TURN_ACCESS: ToolAccess
+    /// 当前 turn 的执行作用域（权限 + 工作目录；不在 turn task 内 = 默认
+    /// Sandboxed + Storage——两种缺失对工具行为与「显式默认」等价）。
+    static TURN_SCOPE: TurnScope
+}
+
+/// 轮级工作目录三态（docs/projects-directory-design.md v3 §4.1；codex r1 P0-02）：
+/// - `Storage`：无生效配置——解析与授权都按存储根（现状语义）。
+/// - `Project(root)`：项目目录生效——相对路径按 root、授权分权（读 {root ∪ base}、
+///   写仅 root）。
+/// - `Unavailable(reason)`：配置存在但不可用（DB 查询失败 / 目录缺失或非法 / hint
+///   校验失败）——【fail-closed】：文件与 shell 操作一律拒绝并给出原因，
+///   **不静默回落存储根**（回落会让本该写进项目的文件落进存储区）。
+///
+/// 「不在 turn task 内」读取为 [`TurnWorkspace::Storage`]——与显式 Storage 对工具
+/// 行为等价（解析基准与授权都以 storage_base）。
+#[derive(Clone, Debug, Default)]
+pub enum TurnWorkspace {
+    #[default]
+    Storage,
+    Project(std::path::PathBuf),
+    Unavailable(&'static str),
 }
 
 /// 读取当前 task 的工具沙箱权限；读不到（不在 turn task 内）回退 [`ToolAccess::Sandboxed`]。
 pub fn current_access() -> ToolAccess {
-    TURN_ACCESS.try_with(|a| *a).unwrap_or_default()
+    TURN_SCOPE
+        .try_with(|scope| scope.access)
+        .unwrap_or_default()
 }
 
-/// 在给定权限下执行 future（供 turn spawn 点包裹 `run_turn_inner`）。
+/// 当前 turn 的工作目录三态；不在 turn task 内 = [`TurnWorkspace::Storage`]。
+pub fn current_turn_workspace() -> TurnWorkspace {
+    TURN_SCOPE
+        .try_with(|scope| scope.workspace.clone())
+        .unwrap_or_default()
+}
+
+/// 当前 turn 的项目工作目录（仅 [`TurnWorkspace::Project`] 有值）；None = Storage /
+/// Unavailable / 不在 turn task 内。**注意**：调用方在用它做解析或提示前，必须先经
+/// [`current_turn_workspace`] 处理 Unavailable——该态下 cwd 读取为 None 不代表可以
+/// 按 Storage 语义放行（P0-02 的教训：两态合一会把不可用静默降级成存储根）。
+pub fn current_turn_cwd() -> Option<std::path::PathBuf> {
+    match current_turn_workspace() {
+        TurnWorkspace::Project(cwd) => Some(cwd),
+        _ => None,
+    }
+}
+
+/// 在给定执行作用域（权限 + 工作目录）内执行 future：run_turn 轮级快照点与子代理
+/// `InheritedTurnContext` 显式继承共用（task_local 不过 `tokio::spawn`）。
+/// 单层包裹——替代旧「scope_turn_workspace(scope_access(…))」的双层嵌套。
+pub fn scope_turn<F>(
+    access: ToolAccess,
+    workspace: TurnWorkspace,
+    fut: F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    TURN_SCOPE.scope(TurnScope { access, workspace }, fut)
+}
+
+/// 在给定权限（工作目录按 Storage 默认）下执行 future：仅测试与无工作目录语义的
+/// 入口使用；turn / 子代理装配一律走 [`scope_turn`]。
 pub fn scope_access<F>(access: ToolAccess, fut: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    TURN_ACCESS.scope(access, fut)
+    scope_turn(access, TurnWorkspace::Storage, fut)
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +313,16 @@ pub enum PathOp {
     Search,
     /// 作为 shell 命令的工作目录。
     ShellCwd,
+}
+
+impl PathOp {
+    /// 不改变工作区内容的操作（读/列/搜索/shell cwd）：双基座读放行用。
+    pub fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Read | Self::List | Self::Search | Self::ShellCwd
+        )
+    }
 }
 
 impl PathOp {
@@ -484,9 +559,83 @@ pub async fn ensure_path_allowed(
     op: PathOp,
     deny: &str,
 ) -> Result<(), ToolResult> {
+    // 不可用态 fail-closed（P0-02，docs v3 §4.1「不回落」）：配置存在但目录不可用
+    // 时，全部路径操作（含读）都拒绝并说明原因——静默回落存储根会让本该写进项目
+    // 的文件落进 agent 存储区，且模型毫无察觉。用户修正目录（设置›项目管理）后
+    // 下一轮恢复。
+    if let TurnWorkspace::Unavailable(reason) = current_turn_workspace() {
+        return Err(ToolResult::err(format!(
+            "项目工作目录不可用（{reason}）：本轮不回落到存储目录，文件与命令操作已停止；\
+             请在设置›项目管理修正该项目的目录后重试"
+        )));
+    }
+    // Unrestricted（用户逐次显式授权的完全访问）优先于 Project/Storage 的默认分权
+    // （P1-05：此前 Project 分支先返回，把 max 权限挡在了 base 写之外）。
     if current_access() == ToolAccess::Unrestricted {
         return Ok(());
     }
+    // 项目工作目录（Project 态）：解析基准与授权集合按 docs v3 §4.2 分权——
+    // 读 {cwd ∪ storage_base} 自动放行；写仅 {cwd}（storage_base 的通用写走
+    // 确认钩子，收窄 prompt 注入面）。Storage 态走原单基座路径。
+    if let Some(cwd) = current_turn_cwd() {
+        if rclaw_store::validate_agent_path(base, &resolved.to_string_lossy()) {
+            // 存储区内路径：读直放（内部状态可读）；写走确认钩子（§4.2 收口）。
+            if op.is_read_only() {
+                return Ok(());
+            }
+        }
+        if rclaw_store::validate_agent_path(&cwd, &resolved.to_string_lossy()) {
+            return Ok(()); // cwd 内读/写均直放（validate 已排除 .. 穿越）。
+        }
+        let followed = physical_target(resolved);
+        if folds_into_workspace(&cwd, resolved, &followed) {
+            return Ok(());
+        }
+        if op.is_read_only() && folds_into_workspace(base, resolved, &followed) {
+            return Ok(()); // base 的读放行（记忆/技能/状态可无缝读）。
+        }
+        // 其余（base 内写、双基座外路径）→ 走确认钩子（granted 缓存沿用）。
+        let (physical, kind, note) = affected_target(resolved, op, &followed);
+        let key = GrantKey {
+            path: granted_key(&physical),
+            kind,
+        };
+        if granted_paths()
+            .lock()
+            .expect("GRANTED_PATHS 锁未被毒化")
+            .get(&key)
+            .is_some_and(|ops| ops.contains(&op))
+        {
+            return Ok(());
+        }
+        let request = confirm_request(resolved, op, &physical, note);
+        let hook = PATH_CONFIRM_HOOK
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .expect("PATH_CONFIRM_HOOK 锁未被毒化")
+            .as_ref()
+            .cloned();
+        let decision = match hook {
+            Some(hook) => hook(request).await,
+            None => OutsideDecision::NoHook,
+        };
+        return match decision {
+            OutsideDecision::Allowed => {
+                granted_paths()
+                    .lock()
+                    .expect("GRANTED_PATHS 锁未被毒化")
+                    .entry(key)
+                    .or_default()
+                    .insert(op);
+                Ok(())
+            }
+            OutsideDecision::UserDenied | OutsideDecision::Timeout => {
+                Err(ToolResult::err(deny.to_string()))
+            }
+            OutsideDecision::NoHook => Err(ToolResult::err(deny.to_string())),
+        };
+    }
+    // Storage 态（Unrestricted 已在函数顶部处理——P1-05）。
     if rclaw_store::validate_agent_path(base, &resolved.to_string_lossy()) {
         return Ok(());
     }

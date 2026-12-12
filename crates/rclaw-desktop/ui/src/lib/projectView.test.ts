@@ -21,6 +21,7 @@ const project = (
   deleted_at: null,
   created_at: 0,
   updated_at: 0,
+  dir: null,
   ...overrides,
 });
 

@@ -171,6 +171,19 @@ pub struct BusMessage {
     /// 终止回执。停放重投带着同一身份反复过准入，守卫释放后的重投同样拦下。
     /// 私有字段 + [`BusMessage::with_expected_record_id`]，默认 None。
     expected_record_id: Option<i64>,
+    /// 项目工作目录 hint（docs/projects-directory-design.md v3 §3.2）：桌面在
+    /// pending 分组意图未提交的首轮发送携带；运行时按「派生优先」消费。
+    /// 与 `tool_access` 同级私有字段：仅可信通道层构造时设置，外部文本无法伪造。
+    /// 默认 None（cron / 其他通道 / 派生已生效的后续轮次均不携带）。
+    workspace_hint: Option<String>,
+    /// hint 的目标项目 id（R3-P1-05）：运行时消费 hint 前复核该项目仍活跃——
+    /// pending 归属的目标被软删后，在途消息不得再按旧 hint 落到原目录。
+    /// 与 `workspace_hint` 同生命周期：仅桌面发送入口成对设置，默认 None。
+    workspace_hint_project: Option<i64>,
+    /// hint 携带时的会话归属版本（R5-P1-02）：发送时刻从 store 读取；开轮消费
+    /// hint 前比对当前版本——不一致 = 消息发出后归属已变更（迁移/移出/再次
+    /// 归属），旧意图作废，hint 不生效。默认 None（无 hint 或旧路径）。
+    workspace_hint_version: Option<u64>,
 }
 
 impl BusMessage {
@@ -207,6 +220,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -267,6 +283,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -306,6 +325,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -342,6 +364,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -383,6 +408,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -419,6 +447,9 @@ impl BusMessage {
             entry_generation: None,
             client_ref: None,
             expected_record_id: None,
+            workspace_hint: None,
+            workspace_hint_project: None,
+            workspace_hint_version: None,
         }
     }
 
@@ -595,6 +626,39 @@ impl BusMessage {
     /// 期望行主键（见上；None = 未绑定，消费方按会话键处理）。
     pub fn expected_record_id(&self) -> Option<i64> {
         self.expected_record_id
+    }
+
+    /// 附带项目工作目录 hint（仅桌面发送入口调用；见 [`Self::workspace_hint`]）。
+    pub fn with_workspace_hint(mut self, hint: Option<String>) -> Self {
+        self.workspace_hint = hint;
+        self
+    }
+
+    /// 项目工作目录 hint（运行时按「派生优先」消费；None = 不携带）。
+    pub fn workspace_hint(&self) -> Option<&str> {
+        self.workspace_hint.as_deref()
+    }
+
+    /// 附带 hint 的目标项目 id（R3-P1-05）：运行时消费 hint 前据此复核项目仍活跃。
+    pub fn with_workspace_hint_project(mut self, project_id: Option<i64>) -> Self {
+        self.workspace_hint_project = project_id;
+        self
+    }
+
+    /// hint 目标项目 id（见 [`Self::with_workspace_hint_project`]）。
+    pub fn workspace_hint_project(&self) -> Option<i64> {
+        self.workspace_hint_project
+    }
+
+    /// 附带 hint 的归属版本（R5-P1-02，见 [`Self::workspace_hint_version`]）。
+    pub fn with_workspace_hint_version(mut self, version: Option<u64>) -> Self {
+        self.workspace_hint_version = version;
+        self
+    }
+
+    /// hint 的归属版本（见 [`Self::with_workspace_hint_version`]）。
+    pub fn workspace_hint_version(&self) -> Option<u64> {
+        self.workspace_hint_version
     }
 
     /// 是否中间过程消息（false = turn 的最终回复 / 收尾确认）。

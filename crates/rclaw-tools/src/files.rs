@@ -559,6 +559,18 @@ impl Tool for DeleteFile {
                 base_str(&self.base)
             ));
         }
+        // 项目工作目录根（Project 态，codex r1 P0-04）：`delete(".")` 等根/祖先删除会
+        // 把整个项目目录连同其下未入库内容一并 remove_dir_all——与存储根同口径拒绝
+        // （根本身及其祖先都不放行；普通子目录不受影响）。
+        if let Some(cwd) = crate::access::current_turn_cwd() {
+            if contains_workspace_root(&cwd, &path) {
+                return ToolResult::err(format!(
+                    "不能删除项目工作目录根 {}（或其上级目录）：它是本轮全部文件操作的根；\
+                     请逐个删除其下的文件 / 子目录",
+                    base_str(&cwd)
+                ));
+            }
+        }
         // 文件系统根 / 盘符根 / 挂载点与工作区是什么关系都不能删（Unrestricted 下别的盘的
         // 根不是工作区祖先，上一道拦不住）。
         if is_filesystem_root(&path) {
@@ -754,10 +766,22 @@ impl Tool for ListDir {
                 Ok(path) => path,
                 Err(error) => return error,
             },
-            _ => {
-                let _ = rclaw_store::ensure_dir(&self.base);
-                self.base.clone()
-            }
+            // 缺省遍历根按轮级工作目录三态（codex r1 P1-03）：Project 态 = 项目目录
+            // 且【不建根】（目录缺失 fail-closed，不 mkdir）；Unavailable 拒绝；
+            // Storage 态维持 agent 存储根现状语义。
+            _ => match crate::access::current_turn_workspace() {
+                crate::access::TurnWorkspace::Unavailable(reason) => {
+                    return ToolResult::err(format!(
+                        "项目工作目录不可用（{reason}）：本轮不回落到存储目录，文件与命令操作已停止；\
+                         请在设置›项目管理修正该项目的目录后重试"
+                    ));
+                }
+                crate::access::TurnWorkspace::Project(cwd) => cwd,
+                crate::access::TurnWorkspace::Storage => {
+                    let _ = rclaw_store::ensure_dir(&self.base);
+                    self.base.clone()
+                }
+            },
         };
         // Android 路径别名（/data/user/0/<pkg> ↔ /data/data/<pkg>）：resolve_path
         // 归一后的遍历根与调用者书写的 base 域可能不同域，条目展示路径若用归一域，

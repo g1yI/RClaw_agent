@@ -158,7 +158,11 @@ function ProjectRow(props: {
             props.onOpenMenu(e.clientX, e.clientY);
           }}
           className="flex min-w-0 flex-1 items-center gap-1.5 px-1.5 py-1 text-left"
-          title={`${project.name}（${bucket.members.length} 个会话，右键/⋯ 更多操作）`}
+          title={
+            project.dir
+              ? `${project.name}（${bucket.members.length} 个会话，右键/⋯ 更多操作）\n工作目录：${project.dir}`
+              : `${project.name}（${bucket.members.length} 个会话，右键/⋯ 更多操作）`
+          }
           data-project-row={project.name}
         >
           <span className="shrink-0 text-gray-500">

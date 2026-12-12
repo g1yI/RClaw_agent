@@ -986,6 +986,9 @@ pub(crate) fn is_subagent_blocked_tool(name: &str) -> bool {
             | "cron_add"
             | "cron_list"
             | "cron_remove"
+            // ask_user（ZCode AskUserQuestion 对标）：向用户提问是主会话专属——
+            // 子代理的工具调用不进聊天流（无卡片/无应答入口），提问走 escalate。
+            | "ask_user"
             // Layer 3：应答与引擎入口都是编排者（主代理）专属；子代理只能 escalate 提问。
             | "ResolveWorkflowQuestion"
             | "WorkflowRun"

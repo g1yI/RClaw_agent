@@ -171,6 +171,8 @@ export interface SidebarProps {
     dragEpoch?: number,
   ) => void;
   onOpenProjectManagement: () => void;
+  /** 有 pending ask_user 提问的会话键（docs/ask-user-design.md v3 §5 徽标）。 */
+  pendingAskChats: string[];
 }
 
 type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "multi" | "archived";
@@ -251,6 +253,7 @@ export default function Sidebar({
   onProjectReorder,
   onMoveChatToProject,
   onOpenProjectManagement,
+  pendingAskChats,
 }: SidebarProps) {
   const [search, setSearch] = useState("");
   // 视图切换（按类型 / 按项目；docs/projects-sidebar-design.md §5.2）。
@@ -669,6 +672,15 @@ export default function Sidebar({
           ) : (
             <span title="空闲" className="ml-3 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
           ))}
+        {pendingAskChats.includes(chat.chat_id) && (
+          <span
+            title="有提问等待你的应答（进入会话在输入框上方作答）"
+            aria-label="待应答提问"
+            className="ml-1 flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 px-1 text-[10px] font-semibold text-amber-300"
+          >
+            ?
+          </span>
+        )}
         {renamingId === chat.chat_id ? (
           <input
             ref={renameInputRef}

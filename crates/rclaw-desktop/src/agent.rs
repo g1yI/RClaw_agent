@@ -114,6 +114,94 @@ pub async fn start_agent(app: tauri::AppHandle, home: PathBuf) -> Result<(), Str
     }
 }
 
+/// ask_user 事件桥（docs/ask-user-design.md v3 §3）：runtime 广播 → Webview
+/// `ask-user` 事件；安卓端在同一事件流上按前台门闸发/撤通知（ask_notify 按平台门控）。
+/// 桥随装配启动一次（每个 runtime 恰好一个消费者：桌面 start_agent_inner 或
+/// APK GUI 接管路径）；启动前先清理进程死亡残留的通知。
+///
+/// 全平台编译：桌面与 APK 宿主两处装配都调用它（P0-01：不得按目标裁剪）。
+fn spawn_ask_event_bridge(app: &tauri::AppHandle, runtime: &rclaw_runtime::AgentToolRuntime) {
+    crate::ask_notify::cancel_all();
+    let mut rx = runtime.subscribe_ask_events();
+    let ask_runtime = runtime.clone();
+    let ask_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // R3-P2-02：订阅完成后先推一次完整快照——runtime 新装配/接管时 UI 可能
+        // 常驻前台且不会重拉（此前只有挂载/回前台两个拉取时机），由此补齐装配
+        // 期已存在的 pending；通知登记表按同一份快照对账（桌面 no-op）。
+        // R4-P2-02：记录本次对账的 seq——此后「seq ≤ 对账 seq」的事件已被快照
+        // 体现（注册表侧表变更与序号同锁对齐），不得再驱动原生通知：否则丢包
+        // 后滞后入队的旧事件会为空快照补发/撤销一轮通知。
+        let mut reconciled_seq = emit_ask_snapshot(&ask_app, &ask_runtime);
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    // R4-P2-02：对账前的旧事件只推 UI（UI 有快照序号门自行拦截），
+                    // 不驱动通知。
+                    let fresh = event_seq(&event) > reconciled_seq;
+                    if fresh {
+                        crate::ask_notify::handle_event(
+                            &serde_json::to_value(&event).unwrap_or_default(),
+                        );
+                    }
+                    let payload = serde_json::to_value(&event).unwrap_or_default();
+                    if let Err(error) = ask_app.emit("ask-user", payload) {
+                        tracing::debug!("ask_user 事件推送失败: {error}");
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    // R3-P2-02：丢包对账——完整快照连同 seq 直接推给 UI（替换式
+                    // 合并重建卡片与徽标；常驻前台不再错过提问），通知登记表按
+                    // 同一份快照对账（codex r2 P2-03：丢掉的 Settled 若不撤通知，
+                    // 退后台补发会复活已收口的问题）。对账 seq 推进后，滞后入队
+                    // 的旧事件不再驱动通知（R4-P2-02）。
+                    tracing::warn!("ask_user 事件接收落后 {n} 条，推快照对账");
+                    reconciled_seq = emit_ask_snapshot(&ask_app, &ask_runtime);
+                }
+                Err(_) => break, // 发送端已 drop（runtime 退出）
+            }
+        }
+    });
+}
+
+/// 事件携带的注册表序号（Pending/Settled 都有；桥对账门用）。
+fn event_seq(event: &rclaw_runtime::agent_tools::AskUserEvent) -> u64 {
+    match event {
+        rclaw_runtime::agent_tools::AskUserEvent::Pending { seq, .. }
+        | rclaw_runtime::agent_tools::AskUserEvent::Settled { seq, .. } => *seq,
+    }
+}
+
+/// 拉一次 pending 快照：通知登记表对账 + 把 `{kind:"snapshot", seq, items}`
+/// 推给 Webview（UI 按 mergeAskSnapshot 替换式合并；R3-P2-02）。返回对账
+/// seq（R4-P2-02：桥用它做通知侧的事故门）。
+fn emit_ask_snapshot(app: &tauri::AppHandle, runtime: &rclaw_runtime::AgentToolRuntime) -> u64 {
+    let snapshot = runtime.ask_pending_list();
+    let empty = Vec::new();
+    let items = snapshot
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or(empty);
+    crate::ask_notify::resync(&items);
+    let seq = snapshot
+        .get("seq")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "kind": "snapshot",
+        "seq": seq,
+        "items": items,
+    });
+    if let Err(error) = app.emit("ask-user", payload) {
+        tracing::debug!("ask_user 快照推送失败: {error}");
+    }
+    seq
+}
+
+// 桌面（非 APK 宿主）的启动装配。APK 宿主的同名函数在
+// `assemble_apk_agent` 一侧（P0-01：该 cfg 必须回到本函数——插入桥定义时
+// 曾被抢走，导致 android+apk-host 目标下两个 start_agent_inner 同时编译）。
 #[cfg(not(all(target_os = "android", feature = "apk-host")))]
 async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), String> {
     // 工具工作区外访问的弹窗确认钩子（进程级只装一次；完全访问模式下消息直接
@@ -222,6 +310,10 @@ async fn start_agent_inner(app: &tauri::AppHandle, home: PathBuf) -> Result<(), 
     core.agent_runtime
         .background_wake()
         .attach(inbound_tx.clone());
+    // ask_user（docs/ask-user-design.md）：桌面 GUI 是交互宿主（门控放行）；
+    // 广播事件桥 → Webview `ask-user` 事件 + 安卓通知（ask_notify 按平台门控）。
+    core.agent_runtime.set_interactive(true);
+    spawn_ask_event_bridge(app, &core.agent_runtime);
 
     // 会话存储克隆一份给状态层（多会话列表 / 历史 / 归档），本体进 agent loop。
     let session_for_state = core.session.clone();
@@ -739,6 +831,9 @@ async fn replay_recovered_pending(app: &tauri::AppHandle) {
             Some(replay_deadline),
             None,
             None,
+            None,
+            None,
+            None,
         )
         .await
         .is_err()
@@ -918,6 +1013,9 @@ pub async fn send(
         None,
         client_ref,
         expected_record_id,
+        None,
+        None,
+        None,
     )
     .await
 }
@@ -959,6 +1057,14 @@ pub async fn send_with_web_send_id(
     client_ref: Option<String>,
     // 期望行主键随消息入站：运行时在实际准入前对库复核（删除/同键换行即丢弃）。
     expected_record_id: Option<i64>,
+    // 项目工作目录 hint（docs/projects-directory-design.md v3 §3.2）：首轮 pending
+    // 分组意图随消息携带，运行时校验后消费；派生已生效的后续轮次为 None。
+    workspace_hint: Option<String>,
+    // hint 的目标项目 id（R3-P1-05）：运行时消费前复核项目仍活跃（软删即忽略）。
+    workspace_hint_project: Option<i64>,
+    // hint 的归属版本（R5-P1-02）：开轮比对当前版本，不一致 = 归属已变更，
+    // 旧意图作废（hint 不生效）。
+    workspace_hint_version: Option<u64>,
 ) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
@@ -1027,6 +1133,15 @@ pub async fn send_with_web_send_id(
     }
     if let Some(record_id) = expected_record_id {
         msg = msg.with_expected_record_id(record_id);
+    }
+    if let Some(hint) = workspace_hint {
+        msg = msg.with_workspace_hint(Some(hint));
+    }
+    if let Some(project_id) = workspace_hint_project {
+        msg = msg.with_workspace_hint_project(Some(project_id));
+    }
+    if let Some(version) = workspace_hint_version {
+        msg = msg.with_workspace_hint_version(Some(version));
     }
     permit.send(msg);
     Ok(())
@@ -1434,6 +1549,9 @@ async fn start_agent_inner(app: &tauri::AppHandle, _home: PathBuf) -> Result<(),
     // None（当时无窗口可转发），GUI 接管共享 runtime 在这里补装。
     install_web_event_sink(app, &runtime.agent.slash);
     crate::tool_events::attach_app();
+    // ask_user：无头期装配的 runtime 由 GUI 接管——置交互宿主并补装事件桥。
+    runtime.agent.agent_runtime.set_interactive(true);
+    spawn_ask_event_bridge(app, &runtime.agent.agent_runtime);
     *app.state::<AppState>()
         .agent
         .write()
@@ -1648,6 +1766,19 @@ pub(crate) async fn assemble_apk_agent(
     core.agent_runtime
         .background_wake()
         .attach(inbound_tx.clone());
+    // ask_user：GUI 在场装配 = 交互宿主；无头装配保持 false（GUI 接管时在
+    // host_gui_adopted 路径置位并补装事件桥）。桥不在这里装（P2-03）：GUI 首启
+    // 时下方 start_agent_inner 的接管路径也会装一次，两个订阅者会造成重复
+    // emit / 重复通知；全进程每个 runtime 只允许一个消费者。
+    if app.is_some() {
+        core.agent_runtime.set_interactive(true);
+    }
+    // R3-P2-05：新运行时首次装配即清理进程死亡残留的通知——本注册表从空开始，
+    // 上个进程的 ask_user 通知已无对应 waiter，只有用户打开 GUI 触发建桥才清理
+    // 的话，无头服务运行期间残留通知会一直挂着。本函数只在新建 runtime 时调用
+    //（GUI 接管复用已有 runtime 走 adopt 路径，不会进这里），不会清掉当前
+    // 有效通知；接管路径的桥启动时会按当前快照对账补齐。
+    crate::ask_notify::cancel_all();
 
     let session_for_state = core.session.clone();
     let tools_for_state = core.tools.clone();

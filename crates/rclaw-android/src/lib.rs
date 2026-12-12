@@ -422,6 +422,45 @@ pub fn notify_turn_done(text: &str) -> Result<()> {
     }
 }
 
+/// ask_user 待应答通知（独立「提问确认」通道；调用方负责前台门闸过滤）。
+/// 桌面平台 no-op。
+pub fn notify_ask_user(question_id: &str, title: &str, body: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::notify_ask_user(question_id, title, body)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (question_id, title, body);
+        Ok(())
+    }
+}
+
+/// 撤销一条 ask_user 通知（终态时调用）。桌面平台 no-op。
+pub fn cancel_ask_user_notification(question_id: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::cancel_ask_user_notification(question_id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = question_id;
+        Ok(())
+    }
+}
+
+/// 清理全部 ask_user 通知（runtime 启动时清进程死亡残留）。桌面平台 no-op。
+pub fn cancel_all_ask_user_notifications() -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::cancel_all_ask_user_notifications()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
 /// 应用 GUI 是否在前台（完成通知的门闸）。桌面恒 true。
 pub fn app_foreground() -> bool {
     #[cfg(target_os = "android")]
@@ -4051,6 +4090,73 @@ pub mod jni_bridge {
             let _ = env.exception_clear();
             anyhow!("调用 NativeBridge.notifyTurnDone 失败: {error}")
         })?;
+        Ok(())
+    }
+
+    /// ask_user 待应答通知（NativeBridge.notifyAskUser，独立「提问确认」通道）。
+    /// 每问独立通知 ID（questionId 散列），点开进应用；正文为通用文案（不回显题面）。
+    pub(super) fn notify_ask_user(question_id: &str, title: &str, body: &str) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加 ask_user 通知线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jid = env.new_string(question_id)?;
+        let jtitle = env.new_string(title)?;
+        let jbody = env.new_string(body)?;
+        env.call_static_method(
+            class,
+            "notifyAskUser",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&JObject::from(jid)),
+                JValue::Object(&JObject::from(jtitle)),
+                JValue::Object(&JObject::from(jbody)),
+            ],
+        )
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            anyhow!("调用 NativeBridge.notifyAskUser 失败: {error}")
+        })?;
+        Ok(())
+    }
+
+    /// 撤销一条 ask_user 通知（终态时调用；Java 侧按 questionId 散列取消）。
+    pub(super) fn cancel_ask_user_notification(question_id: &str) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加 ask_user 撤销线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jid = env.new_string(question_id)?;
+        env.call_static_method(
+            class,
+            "cancelAskUser",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(jid))],
+        )
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            anyhow!("调用 NativeBridge.cancelAskUser 失败: {error}")
+        })?;
+        Ok(())
+    }
+
+    /// 清理全部 ask_user 通知（runtime 启动时清进程死亡残留）。
+    pub(super) fn cancel_all_ask_user_notifications() -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加 ask_user 清理线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        env.call_static_method(class, "cancelAllAskUser", "()V", &[])
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.cancelAllAskUser 失败: {error}")
+            })?;
         Ok(())
     }
 

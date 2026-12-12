@@ -42,6 +42,12 @@ serde_json = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-utils = "2"
 url = "2"
+# 项目工作目录选择（docs/projects-directory-design.md v3 §5 pick_dir）：原生目录
+# 选择框。直接用 rfd 而不是 tauri-plugin-dialog（见上方 opener 插件的耦合教训）；
+# Android 无文件系统路径语义，不编译（scoped storage 下不提供目录入口）。
+# xdg-portal 的异步后端需要显式指定运行时（codex r1 P2-10：build.rs 对
+# Linux 目标硬性要求 tokio 或 async-std 特性，缺了直接 panic）——选 tokio。
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 # APK 宿主（可选）：tauri 无托盘 feature；jni 供 android_host 导出符号。
 # （rclaw-channels 原在此表按 apk-host 可选；wxbot 联系人查询命令需要在所有

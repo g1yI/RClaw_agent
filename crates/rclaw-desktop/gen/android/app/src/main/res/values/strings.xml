@@ -10,6 +10,7 @@
     <string name="stop">停止</string>
     <string name="keepalive_hint">⚠ 未加入电池白名单：息屏后可能被系统停止。打开 RClaw →「关于与设置」→「后台保活」一键开启。</string>
     <string name="done_channel">任务完成</string>
+    <string name="ask_user_channel">提问确认</string>
     <string name="turn_done_title">RClaw 任务完成</string>
     <string name="browser_channel">浏览器</string>
     <string name="browser_overlay_title">RClaw 浏览器</string>

@@ -16,6 +16,8 @@ mod agent;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod android_status;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+mod ask_notify;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod busy_settle;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod c2_entry;
@@ -210,6 +212,8 @@ pub fn run() {
         .manage(AppState::new(home.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
+            commands::ask_user_resolve,
+            commands::ask_user_pending_list,
             commands::chat_llm_state,
             commands::chat_set_model,
             commands::chat_set_thinking,
@@ -315,6 +319,7 @@ pub fn run() {
             commands::chat_record_id,
             commands::chat_pin,
             commands::project_list,
+            commands::pick_dir,
             commands::project_create,
             commands::project_edit,
             commands::project_pin,

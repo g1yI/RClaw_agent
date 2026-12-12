@@ -1608,6 +1608,15 @@ pub async fn send_message(
     client_send_id: Option<String>,
     // 提交关联标识：运行时的拒绝回执原样带回，前端据此结算到对应提交。
     client_ref: Option<String>,
+    // 项目工作目录 hint（docs/projects-directory-design.md v3 §3.2）：pending
+    // 分组意图的首轮发送携带，随提交闸门后的消息入站；运行时按派生优先消费。
+    workspace_hint: Option<String>,
+    // hint 的目标项目 id（R3-P1-05）：运行时消费 hint 前复核项目仍活跃——
+    // pending 归属的目标被软删后，在途消息不得再按旧 hint 落到原目录。
+    workspace_hint_project_id: Option<i64>,
+    // hint 冻结时刻的归属版本（R6-P1-01）：必须由 UI 在冻结 hint 时取自缓存并
+    // 随消息携带——命令执行时的现读值会晚于冻结、掩盖冻结后的归属变更。
+    workspace_hint_version: Option<u64>,
 ) -> Result<(), String> {
     // typed `/cancel`（精确匹配）走同一条命令时也要撤销在途待投递（后端兜底；前端已把
     // typed `/cancel` 路由到停止入口）。`/cancellation` 之类的正文不算。
@@ -1851,6 +1860,10 @@ pub async fn send_message(
             None,
             client_ref,
             carried_record_id,
+            // 本地控制命令不开 turn，不携带 hint。
+            None,
+            None,
+            None,
         )
         .await;
         scope.disarmed = true;
@@ -2425,6 +2438,9 @@ pub async fn send_message(
         None,
         client_ref,
         carried_record_id,
+        workspace_hint,
+        workspace_hint_project_id,
+        workspace_hint_version,
     )
     .await;
     // 正常返回：守卫 disarm（登记/清理已由上方显式路径处理，R14-09/P2）。
@@ -2645,6 +2661,8 @@ pub struct ProjectDto {
     pub deleted_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 项目工作目录（docs/projects-directory-design.md v3 §5；本机数据）。
+    pub dir: Option<String>,
     pub members: Vec<ProjectMemberDto>,
 }
 
@@ -2657,6 +2675,7 @@ fn project_dto(p: rclaw_store::project::Project) -> ProjectDto {
         deleted_at: p.deleted_at,
         created_at: p.created_at,
         updated_at: p.updated_at,
+        dir: p.dir,
         members: p
             .members
             .into_iter()
@@ -2687,26 +2706,68 @@ fn project_change_to_pair(items: Vec<ProjectMemberChange>) -> Result<Vec<(String
         .collect()
 }
 
+/// 项目列表回包（R7-P2-01）：列表与归属版本表出自**同一读快照**——分两次
+/// IPC/两次查询时，期间的移出会让 UI 组合出「旧列表 + 新版本」。
+/// R8-P1-01：Tauri 命令**返回值**不做参数那样的 camelCase 转换，必须显式
+/// rename——前端按 `membershipVersions` 取用（否则 undefined → 待归属主路径
+/// 在 `versions[chatId]` 处 TypeError）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectListDto {
+    pub projects: Vec<ProjectDto>,
+    pub membership_versions: std::collections::HashMap<String, u64>,
+}
+
 #[tauri::command]
 pub async fn project_list(
     state: State<'_, AppState>,
     include_deleted: bool,
-) -> Result<Vec<ProjectDto>, String> {
+) -> Result<ProjectListDto, String> {
     let session = state.session().ok_or("agent 尚未启动")?;
     run_blocking("读取项目列表", move || {
         session
             .projects()
-            .list(include_deleted)
-            .map(|list| list.into_iter().map(project_dto).collect())
+            .list_with_membership_versions(include_deleted)
+            .map(|(list, versions)| ProjectListDto {
+                projects: list.into_iter().map(project_dto).collect(),
+                membership_versions: versions,
+            })
             .map_err(|e| format!("读取项目列表失败: {e}"))
     })
     .await
+}
+
+/// 原生目录选择框（docs/projects-directory-design.md v3 §5 pick_dir）：返回用户
+/// 选中的目录路径（未规范化——落库前的存在/禁区校验由 project_create/project_edit
+/// 的 validate_project_dir 统一做）。取消 = None。
+///
+/// Android 不编译 rfd（scoped storage 无路径语义），命令返回 None；UI 侧也按
+/// isAndroidDevice 隐藏入口。
+#[tauri::command]
+pub async fn pick_dir() -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(None)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // 对话框必须占住前台焦点，且 rfd 同步阻塞——放阻塞线程池，不占 async 运行时。
+        let picked = run_blocking("选择目录", || {
+            Ok(rfd::FileDialog::new()
+                .set_title("选择项目工作目录")
+                .pick_folder()
+                .map(|path| path.to_string_lossy().into_owned()))
+        })
+        .await?;
+        Ok(picked)
+    }
 }
 
 #[tauri::command]
 pub async fn project_create(
     state: State<'_, AppState>,
     name: String,
+    dir: Option<String>,
 ) -> Result<ProjectDto, String> {
     let name = name.trim().to_string();
     let name = if name.is_empty() {
@@ -2715,14 +2776,84 @@ pub async fn project_create(
         name
     };
     let session = state.session().ok_or("agent 尚未启动")?;
+    // 目录校验（canonicalize/exists 是文件系统 I/O）放进同一个阻塞任务
+    // （codex r2 P3-07）：网络盘路径不得阻塞 Tauri 的 async worker。
     run_blocking("创建项目", move || {
+        let dir = dir.map(|value| validate_project_dir(&value)).transpose()?;
         session
             .projects()
-            .create(&name)
+            .create(&name, dir.as_deref())
             .map(project_dto)
             .map_err(|e| format!("创建项目失败: {e}"))
     })
     .await
+}
+
+/// 项目目录的命令层校验（docs/projects-directory-design.md v3 §5，codex r2 P1-09）：
+/// 存在且是目录、非文件系统根 / home / agent storage 及其祖先与子树、非 sync 保护区；
+/// 符号链接 canonicalize 后复检并返回物理路径（UI 展示物理落点）。store 层只守形态。
+fn validate_project_dir(raw: &str) -> Result<String, String> {
+    use std::path::{Path, PathBuf};
+    let trimmed = raw.trim();
+    let path = Path::new(trimmed);
+    if path.as_os_str().is_empty() {
+        return Err("项目目录不能为空".to_string());
+    }
+    // 相对路径先拒绝（codex r1 P2-01）：canonicalize 会把它按【进程 cwd】展开成
+    // 另一个合法目录——store 校验前必须拦住，落库值只能是用户显式给出的绝对路径。
+    if !path.is_absolute() {
+        return Err("项目目录必须是绝对路径".to_string());
+    }
+    // 物理落点（跟随符号链接/junction）：canonicalize 失败 = 不存在。
+    let physical: PathBuf = path
+        .canonicalize()
+        .map_err(|error| format!("项目目录不存在或不可访问: {error}"))?;
+    if !physical.is_dir() {
+        return Err("项目目录不是文件夹".to_string());
+    }
+    // 文件系统根 / home：整盘授权面过大（codex r2 P1-09）。
+    if physical.parent().is_none() {
+        return Err("项目目录不能是文件系统根".to_string());
+    }
+    // Windows 比较两侧必须同处【物理表示】（codex r1 P0-03）：canonicalize 产物带
+    // `\\?\` verbatim 前缀，普通 home/storage 拼接不带——starts_with 的前缀分量
+    // 不同会让「home 内 / 存储区重叠」全部漏判。home（及其下的 agent）一并
+    // canonicalize 后再比对；canonicalize 失败（目录不存在）时用原值兜底，
+    // 但 agent 目录由运行时保证存在。
+    let home = crate::home::resolve_home();
+    let home_c = home.canonicalize().unwrap_or_else(|_| home.clone());
+    if physical == home_c || physical.starts_with(&home_c) {
+        // resolve_home() 是 RClaw 数据目录（~/.rclaw / %APPDATA%\RClaw），不是 OS
+        // 主目录——文案按实际口径（codex r2 P3-02）。agent 存储子树另有专门检查。
+        return Err("项目目录不能位于 RClaw 数据目录内".to_string());
+    }
+    // agent storage base 及其祖先与子树：防 prompt 注入写 skills/config、防
+    // `delete .` 递归删代理存储（codex r2 P1-06/P1-09）。
+    // agent storage base：cfg.agent.base_dir 由宿主装配为 <home>/agent
+    // （start_agent_inner/assemble_apk_agent 同源），此处按同一规则推导。
+    let storage = home_c.join("agent");
+    let storage_c = storage.canonicalize().unwrap_or(storage);
+    if physical.starts_with(&storage_c) || storage_c.starts_with(&physical) {
+        return Err("项目目录不能与代理存储目录重叠".to_string());
+    }
+    if physical.join("sync").exists() {
+        return Err("项目目录不能包含多端同步保护区".to_string());
+    }
+    Ok(physical
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/"))
+}
+
+/// 目录编辑三态的 IPC 载荷（codex r1 P1-06）：不能用 `Option<Option<String>>`——
+/// Tauri 2.11 的 IPC 层把「缺字段」与「JSON null」都交给外层 Option 的
+/// `visit_none`，null 到达时无法与 Keep 区分，Clear 不可达。显式 tag 枚举无歧义。
+/// pub：tauri::command 的参数类型须对 generate_handler! 宏可见。
+#[derive(serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DirEditInput {
+    Keep,
+    Clear,
+    Set { path: String },
 }
 
 #[tauri::command]
@@ -2732,14 +2863,32 @@ pub async fn project_edit(
     name: Option<String>,
     added: Vec<ProjectMemberChange>,
     removed: Vec<ProjectMemberChange>,
-) -> Result<(), String> {
+    dir: Option<DirEditInput>,
+) -> Result<ProjectDto, String> {
+    // dir 三态（docs §5）：None/Keep = 不动目录（改名/成员编辑）、Clear = 清除、
+    // Set = 物理化校验后写入。
     let added = project_change_to_pair(added)?;
     let removed = project_change_to_pair(removed)?;
     let session = state.session().ok_or("agent 尚未启动")?;
+    // 返回提交后的项目快照（codex r2 P2-02）：调用方据此立即更新前端项目缓存，
+    // 占位登记的目录冻结不再依赖后续 project_list IPC 的成败。Set 分支的目录
+    // 物理化校验同样在阻塞任务里做（codex r2 P3-07）。
     run_blocking("编辑项目", move || {
+        let dir = match dir {
+            None | Some(DirEditInput::Keep) => rclaw_store::project::DirEdit::Keep,
+            Some(DirEditInput::Clear) => rclaw_store::project::DirEdit::Clear,
+            Some(DirEditInput::Set { path }) => {
+                let physical = validate_project_dir(&path)?;
+                rclaw_store::project::DirEdit::Set(physical)
+            }
+        };
+        // edit 随提交返回完整快照（含成员，R3-P1-04）：不再提交后单独 get——
+        // 那次读失败会把「已生效的编辑」误判成未生效，且旧 get 不带成员，
+        // 回包覆盖缓存会清空正式成员。
         session
             .projects()
-            .edit(id, name.as_deref(), &added, &removed)
+            .edit(id, name.as_deref(), &added, &removed, dir)
+            .map(project_dto)
             .map_err(|e| format!("编辑项目失败: {e}"))
     })
     .await
@@ -3530,6 +3679,33 @@ pub async fn workflow_resolve_question(
         rclaw_runtime::agent_tools::workflow_api::resolve_question(&question_id, &answer)
     })
     .await
+}
+
+/// ask_user 应答（用户在卡片点选/填写后回传，docs/ask-user-design.md §5）：
+/// chat 归属核对 + 答案强校验（失败返回 Err，waiter 保留可改正重试）→ settle。
+/// 同步内存投递，不经 run_blocking。
+#[tauri::command]
+pub async fn ask_user_resolve(
+    state: State<'_, AppState>,
+    question_id: String,
+    chat_id: String,
+    answers: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let runtime = state
+        .agent_runtime()
+        .ok_or_else(|| "agent 尚未启动".to_string())?;
+    let parsed: Vec<rclaw_runtime::agent_tools::AskAnswer> =
+        serde_json::from_value(answers).map_err(|error| format!("应答格式不合法: {error}"))?;
+    runtime.ask_resolve(&question_id, &chat_id, &parsed)
+}
+
+/// ask_user pending 快照（UI 挂载/回前台/重载后重建卡片与徽标）。
+#[tauri::command]
+pub fn ask_user_pending_list(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let runtime = state
+        .agent_runtime()
+        .ok_or_else(|| "agent 尚未启动".to_string())?;
+    Ok(runtime.ask_pending_list())
 }
 
 /// 暂停 / 继续一个 PlanRun 计划（ZCode 任务暂停/继续，第十二轮）：写 kv 暂停标志
@@ -6599,6 +6775,26 @@ fn describe_cron(job: &rclaw_store::CronJob) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::merge_archived_skills;
+
+    /// R8-P1-01：project_list 回包字段必须是 camelCase（Tauri 返回值不做参数
+    /// 那样的自动转换），前端按 `membershipVersions` 解构。
+    #[test]
+    fn project_list_dto_serializes_camel_case_membership_versions() {
+        let dto = super::ProjectListDto {
+            projects: Vec::new(),
+            membership_versions: std::iter::once(("c1".to_string(), 3u64)).collect(),
+        };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert!(
+            value.get("membershipVersions").is_some(),
+            "缺 camelCase 字段：{value}"
+        );
+        assert!(
+            value.get("membership_versions").is_none(),
+            "不应出现 snake_case：{value}"
+        );
+        assert_eq!(value["membershipVersions"]["c1"], 3);
+    }
     use rclaw_tools::{SkillOwner, SkillUsageStore};
 
     fn test_session(dir: &std::path::Path) -> rclaw_store::session::SessionStore {
