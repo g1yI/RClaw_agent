@@ -284,6 +284,18 @@ html.theme-light #root {
 .theme-light .bg-\[\#141821\] {
   background-color: #ffffff;
 }
+/* 项目编辑弹窗（创建/编辑项目）与 ask 提问卡片的输入框、工作目录显示、选项按钮
+   底（bg-[#10141c]）：浅色主题下弹窗容器已翻转为白底，这块没有覆盖会保持近黑——
+   名称输入黑底黑字（gray-200/300 文本已反转），几乎不可读。 */
+.theme-light .bg-\[\#10141c\] {
+  background-color: #f1f3f6;
+}
+/* 占位文字：Preflight 的 ::placeholder（#9ca3af）在浅灰底上只剩 2.28:1
+   （codex 评审 P2）——ask 自由输入框的占位提示含「勿输入凭据/密钥」安全
+   提示，必须可读。#4b5563 达 6.80:1，仅限定在这批输入框、不动全局。 */
+.theme-light input.bg-\[\#10141c\]::placeholder {
+  color: #4b5563;
+}
 .theme-light .bg-\[\#161a22\] {
   background-color: #f1f3f6;
 }
