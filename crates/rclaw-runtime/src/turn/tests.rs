@@ -11972,3 +11972,121 @@ fn workspace_hint_validation_rejects_invalid_targets() {
     let _ = std::fs::remove_dir_all(&with_sync);
     let _ = std::fs::remove_file(&file);
 }
+
+#[test]
+fn workspace_hint_rejects_padded_and_retargeted_dirs() {
+    // R11-P1-02：首尾空白（含 U+3000 全角空格）不得被 trim 改写后继续绑定。
+    // R11-P1-01：保存的物理落点与开轮复解析结果不一致 → 拒收（不静默换根）。
+    //
+    // 布局口径与生产一致：layout.base = <data>/agent（home = <data>），项目
+    // 目录必须在 home 之外——用两个互不嵌套的临时目录。
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("rclaw-hint-r11-{pid}"));
+    let layout_dir = base.join("layout");
+    std::fs::create_dir_all(&layout_dir).unwrap();
+    let layout = Layout::new(&layout_dir);
+    let project = std::env::temp_dir().join(format!("rclaw-hint-r11-proj-{pid}"));
+    let dir = project.join("real");
+    std::fs::create_dir_all(&dir).unwrap();
+    let resolved = dir.canonicalize().unwrap();
+    let stored = resolved
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+
+    // 保存值往返：同一落点（含 Windows verbatim 前缀/分隔符差异）判定相等。
+    assert!(crate::turn::physical_dir_matches_recorded(
+        &stored, &resolved
+    ));
+    // 复解析到另一个目录（模拟原位置被替换成指向别处的链接）→ 不相等。
+    let other = project.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(!crate::turn::physical_dir_matches_recorded(
+        &stored,
+        &other.canonicalize().unwrap()
+    ));
+
+    // 合法路径可消费；首尾任意空白（含 U+3000）即便目录存在也拒绝。
+    assert!(crate::turn::validate_workspace_hint(&stored, &layout).is_some());
+    assert!(crate::turn::validate_workspace_hint(&format!(" {stored}"), &layout).is_none());
+    assert!(crate::turn::validate_workspace_hint(&format!("{stored}\u{3000}"), &layout).is_none());
+
+    #[cfg(windows)]
+    {
+        // R13-P1-02：不做大小写折叠——Windows 可按目录启用大小写敏感，`Repo` 与
+        // `repo` 可能是两个目录；大小写差异按保守拒收（重新选择目录）。
+        let upper: String = stored
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(!crate::turn::physical_dir_matches_recorded(
+            &upper, &resolved
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_hint_does_not_fold_backslashes_on_unix() {
+    // R12-P1-01：Unix 允许反斜杠作为普通文件名字符。比较逻辑不得把 '\' 折成
+    // '/'——否则「名为反斜杠的子目录」被替换为指向父目录的链接后，会把父目录
+    // 当作保存落点接受，扩大写入范围。
+    use std::os::unix::fs::symlink;
+    let pid = std::process::id();
+    let layout_root = std::env::temp_dir().join(format!("rclaw-hint-bs-layout-{pid}"));
+    let layout_dir = layout_root.join("layout");
+    std::fs::create_dir_all(&layout_dir).unwrap();
+    let layout = Layout::new(&layout_dir);
+    let project_root = std::env::temp_dir().join(format!("rclaw-hint-bs-proj-{pid}"));
+    let team = project_root.join("team");
+    let backslash_dir = team.join("\\");
+    std::fs::create_dir_all(&backslash_dir).unwrap();
+
+    let stored = backslash_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    assert!(crate::turn::validate_workspace_hint(&stored, &layout).is_some());
+
+    // 把「反斜杠目录」替换为指向父目录 team 的链接：复解析得到 team。
+    std::fs::remove_dir(&backslash_dir).unwrap();
+    symlink(&team, &backslash_dir).unwrap();
+    assert!(
+        crate::turn::validate_workspace_hint(&stored, &layout).is_none(),
+        "反斜杠文件名不得折叠成父目录"
+    );
+    let _ = std::fs::remove_dir_all(&layout_root);
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_hint_rejects_non_utf8_physical_dir() {
+    // R12-P1-02：非 UTF-8 物理路径不得用 to_string_lossy 参与相等比较
+    //（非法字节 vs 合法 U+FFFD 名会在有损转换后得到同一键）。
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let pid = std::process::id();
+    let layout_root = std::env::temp_dir().join(format!("rclaw-hint-nu8-layout-{pid}"));
+    std::fs::create_dir_all(&layout_root).unwrap();
+    let project_root = std::env::temp_dir().join(format!("rclaw-hint-nu8-proj-{pid}"));
+    let dir = project_root.join(OsString::from_vec(vec![0x66, 0x66, 0xff]));
+    std::fs::create_dir_all(&dir).unwrap();
+    let resolved = dir.canonicalize().unwrap();
+    let lossy = resolved.to_string_lossy().to_string();
+    assert!(
+        !crate::turn::physical_dir_matches_recorded(&lossy, &resolved),
+        "有损转码不得与真实物理路径判等"
+    );
+    let _ = std::fs::remove_dir_all(&layout_root);
+    let _ = std::fs::remove_dir_all(&project_root);
+}

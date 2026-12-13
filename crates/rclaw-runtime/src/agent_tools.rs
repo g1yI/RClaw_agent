@@ -551,13 +551,29 @@ impl AgentToolRuntime {
 
     /// 用户应答入口（Tauri `ask_user_resolve`）：归属核对 + 答案强校验，失败返回
     /// Err（waiter 保留，可改正重试）。同步内存投递，无需阻塞线程池。
+    /// `record_id` = 提交方当前会话行身份（R11-P2-01 换代绑定）。
+    ///
+    /// R12-P2-01：注册项带行身份时，以**库中当前会话行**做权威核对——调用方
+    /// 自报的 record_id 可能直接来自旧快照（旧 ID 与注册项相同，能通过注册表
+    /// 比对）。读库失败/缺行一律拒绝（fail-closed）。
     pub fn ask_resolve(
         &self,
         question_id: &str,
         chat_id: &str,
+        record_id: Option<i64>,
         answers: &[ask_user::AskAnswer],
     ) -> Result<Value, String> {
-        self.ask_user.resolve(question_id, chat_id, answers)
+        if let Some((channel, Some(entry_record))) = self.ask_user.pending_scope(question_id) {
+            let current = self
+                .transcript
+                .session_row_id(&channel, chat_id)
+                .map_err(|error| format!("校验会话记录失败: {error}"))?;
+            if current != Some(entry_record) {
+                return Err("提问所属的会话记录已换代；请等待新会话的提问".to_string());
+            }
+        }
+        self.ask_user
+            .resolve_with_record(question_id, chat_id, record_id, answers)
     }
 
     /// detach/结束时撤销子代理的附件作用域（R20-12）：置位并回收令牌。

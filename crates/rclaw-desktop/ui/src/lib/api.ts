@@ -438,6 +438,10 @@ export type AskUserEvent =
       question_id: string;
       channel: string;
       chat_id: string;
+      /** 会话行身份（R11-P2-01）：与当前 chats 行的 record_id 比对，不一致 =
+       *  旧代提问（含 WebView 重载后迟到的快照/事件），一律拒收。null/缺省 =
+       *  该轮没有行身份（退回墙钟/序号防线）。 */
+      record_id?: number | null;
       questions: AskQuestion[];
       deadline_epoch_ms: number;
       /** 注册时刻墙钟（R4-P2-03）：与同进程 UI 同钟——会话换代时 UI 记下时间戳，
@@ -470,6 +474,8 @@ export type AskUserPendingItem = {
   question_id: string;
   channel: string;
   chat_id: string;
+  /** 会话行身份（R11-P2-01）：快照合并与当前 chats 行比对（重载后排除旧代）。 */
+  record_id?: number | null;
   questions: AskQuestion[];
   deadline_epoch_ms: number;
   /** 注册序号（R4-P2-03）：快照合并判「比快照新」的增量。 */
@@ -2481,11 +2487,18 @@ export const api = {
   askUserPendingList: () =>
     invoke<{ seq: number; items: AskUserPendingItem[] }>("ask_user_pending_list"),
 
-  /** 用户应答回传（chat 归属核对 + 强校验；失败 reject，waiter 保留）。 */
-  askUserResolve: (questionId: string, chatId: string, answers: AskAnswer[]) =>
+  /** 用户应答回传（chat 归属核对 + 强校验；失败 reject，waiter 保留）。
+   *  `recordId` = 提交方当前会话行身份（R11-P2-01：换代后旧 waiter 拒绝应答）。 */
+  askUserResolve: (
+    questionId: string,
+    chatId: string,
+    recordId: number | null | undefined,
+    answers: AskAnswer[],
+  ) =>
     invoke<{ status: string; terminal?: AskTerminalKind }>("ask_user_resolve", {
       questionId,
       chatId,
+      recordId: recordId ?? null,
       answers,
     }),
 

@@ -42,12 +42,22 @@ serde_json = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-utils = "2"
 url = "2"
+
 # 项目工作目录选择（docs/projects-directory-design.md v3 §5 pick_dir）：原生目录
 # 选择框。直接用 rfd 而不是 tauri-plugin-dialog（见上方 opener 插件的耦合教训）；
 # Android 无文件系统路径语义，不编译（scoped storage 下不提供目录入口）。
-# xdg-portal 的异步后端需要显式指定运行时（codex r1 P2-10：build.rs 对
-# Linux 目标硬性要求 tokio 或 async-std 特性，缺了直接 panic）——选 tokio。
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+#
+# Linux 专用 gtk3 后端（R14-P1-01/P1-02）：rfd 的 xdg-portal 后端在 portal 不可用
+# 时回退 zenity——zenity 是**文本**协议（路径后追加 LF，且受 locale 影响做控制台
+# 编码转换，非 UTF-8 字符会被替换成 '?'），末级空白/CR/非 UTF-8 名称会在选择器层
+# 被改写；GTK3 后端直接返回原生文件名字节（GtkFileChooser::get_filename），无
+# 文本/编码层，非 UTF-8 名称按取消（None）处理、绝不误绑。要求构建机安装
+# gtk3 开发包（Debian/Ubuntu: libgtk-3-dev，Fedora: gtk3-devel）。
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+# Windows / macOS：原生对话框（IFileDialog / NSOpenPanel），无需 Linux 后端特性。
+[target.'cfg(all(not(target_os = "android"), not(target_os = "linux")))'.dependencies]
+rfd = { version = "0.15", default-features = false }
 
 # APK 宿主（可选）：tauri 无托盘 feature；jni 供 android_host 导出符号。
 # （rclaw-channels 原在此表按 apk-host 可选；wxbot 联系人查询命令需要在所有

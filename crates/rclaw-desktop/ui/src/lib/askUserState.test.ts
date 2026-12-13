@@ -9,6 +9,7 @@ import {
   dropChatAsks,
   emptyAskState,
   mergeAskSnapshot,
+  reconcileChatRecordIds,
   settleAskLocal,
 } from "./askUserState.ts";
 import type { AskUserPendingItem } from "./api.ts";
@@ -308,4 +309,288 @@ test("asksForChat 按会话过滤并按 deadline 升序", () => {
   state = applyAskEvent(state, pendingEvent("q9", "chat-2"));
   const list = asksForChat(state, "chat-1");
   assert.deepEqual(list.map((entry) => entry.questionId), ["q0", "q1"]);
+});
+
+test("行身份绑定：冲突项暂存候选、确认后丢弃；当代与无绑定正常（R11-P2-01 + R12-P2-02）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "chat-1", record_id: 2 }]);
+  // 旧记录（record_id=1）的迟到 Pending：与当前行 2 不符 → 暂存候选，不渲染。
+  state = applyAskEvent(state, {
+    ...pendingEvent("q-old", "chat-1", 1, 50),
+    record_id: 1,
+  });
+  assert.equal(state.map["q-old"], undefined, "旧代 Pending 不得渲染");
+  assert.ok(state.parkedByRecord["q-old"], "冲突项暂存等列表确认");
+  // 旧代快照项同样暂存（不因一次快照直接丢弃新代可能）。
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q-old2", "chat-1", 1, 50), record_id: 1 }],
+    2,
+  );
+  assert.equal(state.map["q-old2"], undefined, "旧代快照项不得渲染");
+  // 当前记录（2）正常进入，并记录行身份供提交核对。
+  state = applyAskEvent(state, {
+    ...pendingEvent("q-new", "chat-1", 3, 300),
+    record_id: 2,
+  });
+  assert.equal(state.map["q-new"].record_id, 2);
+  // 无行身份的旧形态事件不按行身份误杀（退回墙钟/序号防线）。
+  state = applyAskEvent(state, pendingEvent("q-legacy", "chat-1", 4, 300));
+  assert.equal(state.map["q-legacy"].chat_id, "chat-1");
+  // 列表再次确认当前仍是 2：快照源候选确认旧代——保持隐藏（rowid 不复用，
+  // 永不投影），不渲染、不提交。事件源 q-old 已被后续快照缺席清理。
+  state = reconcileChatRecordIds(state, [{ chat_id: "chat-1", record_id: 2 }]);
+  assert.equal(state.map["q-old"], undefined);
+  assert.equal(state.map["q-old2"], undefined);
+  assert.ok(state.parkedByRecord["q-old2"], "候选保留但永不投影（隐藏）");
+});
+
+test("重载补刀：快照先到（行身份未知）暂存候选，列表到达后按当前行投影/丢弃（R12-P2-02）", () => {
+  let state = emptyAskState();
+  // WebView 重载：状态清空，快照先到——chatRecordIds 尚空，不能直接渲染。
+  state = mergeAskSnapshot(
+    state,
+    [
+      { ...snapshotItem("q-old", "chat-1", 1, 50), record_id: 1 },
+      { ...snapshotItem("q-keep", "chat-2", 2, 50), record_id: 9 },
+    ],
+    2,
+  );
+  assert.equal(state.map["q-old"], undefined, "当前行未知：不渲染");
+  assert.equal(state.map["q-keep"], undefined, "当前行未知：不渲染");
+  assert.ok(state.parkedByRecord["q-old"], "旧项暂存");
+  assert.ok(state.parkedByRecord["q-keep"], "当代项暂存");
+  // chats 列表到达：chat-1 当前行是 2（换代过）；chat-2 是 9（未换代）。
+  state = reconcileChatRecordIds(state, [
+    { chat_id: "chat-1", record_id: 2 },
+    { chat_id: "chat-2", record_id: 9 },
+  ]);
+  assert.equal(state.map["q-old"], undefined, "旧代候选不渲染");
+  assert.equal(state.map["q-keep"].chat_id, "chat-2", "当代候选投影回可见");
+  assert.ok(state.parkedByRecord["q-old"], "旧代候选保持隐藏（不删除）");
+  assert.equal(state.parkedByRecord["q-keep"], undefined);
+  // 列表无变化时返回原引用（避免无谓重渲染）。
+  assert.equal(
+    reconcileChatRecordIds(state, [
+      { chat_id: "chat-1", record_id: 2 },
+      { chat_id: "chat-2", record_id: 9 },
+    ]),
+    state,
+  );
+});
+
+test("缓存落后：新代提问被暂存，列表更新后恢复且不被旧代水位误杀（R12-P2-02）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  // 快照同时含旧代 q7 与新代 q8（x/8）——UI 缓存仍是 7。
+  state = mergeAskSnapshot(
+    state,
+    [
+      { ...snapshotItem("q7", "x", 11, 100), record_id: 7 },
+      { ...snapshotItem("q8", "x", 12, 100), record_id: 8 },
+    ],
+    12,
+  );
+  assert.equal(state.map["q7"].chat_id, "x", "缓存内旧代条目按旧判据可见");
+  assert.equal(state.map["q8"], undefined, "新代条目不能按旧缓存直接渲染");
+  assert.ok(state.parkedByRecord["q8"], "新代候选暂存");
+  // 换代检测与列表更新：dropChatAsks 记录旧代水位（时间晚于 q8 注册）。
+  state = dropChatAsks(state, "x", 200);
+  assert.equal(state.map["q7"], undefined, "旧代可见条目被清理");
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.equal(state.map["q8"].chat_id, "x", "新代候选投影回可见（不受旧代水位误杀）");
+  assert.equal(state.parkedByRecord["q8"], undefined);
+  assert.equal(state.map["q7"], undefined, "旧代不复活");
+  // 原序号快照重放被序号门拒收，q8 保留。
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q8", "x", 12, 100), record_id: 8 }],
+    12,
+  );
+  assert.equal(state.map["q8"].chat_id, "x");
+});
+
+test("事件源候选：确认后投影；被更新快照覆盖且缺失则丢弃（R12-P2-02）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 13, 100),
+    record_id: 8,
+  });
+  assert.ok(state.parkedByRecord["q8"]);
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.ok(state.map["q8"], "事件源候选（seq 13 > 快照号）投影");
+  // 另一路：事件源候选被后续快照（seq 13）覆盖且快照不含它 = 已收口。
+  let s2 = emptyAskState();
+  s2 = reconcileChatRecordIds(s2, [{ chat_id: "y", record_id: 7 }]);
+  s2 = applyAskEvent(s2, {
+    ...pendingEvent("q9", "y", 13, 100),
+    record_id: 8,
+  });
+  assert.ok(s2.parkedByRecord["q9"]);
+  s2 = mergeAskSnapshot(s2, [], 13);
+  assert.equal(s2.parkedByRecord["q9"], undefined, "被快照覆盖且缺失 = 已收口");
+});
+
+test("候选收到 Settled 也收口，后续列表确认不复活", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 1, 100),
+    record_id: 8,
+  });
+  assert.ok(state.parkedByRecord["q8"]);
+  state = applyAskEvent(state, settledEvent("q8", 2));
+  assert.equal(state.parkedByRecord["q8"], undefined);
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.equal(state.map["q8"], undefined);
+});
+
+test("事件先到、随后快照仍含该项：候选升级为快照来源并正常投影（R13-P2-01）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 12, 100),
+    record_id: 8,
+  });
+  assert.ok(state.parkedByRecord["q8"], "事件先到：暂存");
+  // 订阅先行后的正常时序：包含 q8 的全量快照（同注册序号）随后到达。
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q8", "x", 12, 100), record_id: 8 }],
+    12,
+  );
+  assert.equal(
+    state.parkedByRecord["q8"].fromSnapshot,
+    true,
+    "同序号快照项必须覆盖事件候选来源",
+  );
+  state = dropChatAsks(state, "x", 200);
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.ok(state.map["q8"], "列表确认后恢复，不被误判为已收口");
+});
+
+test("旧列表回包不得删除新代候选（R13-P2-02）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q8", "x", 12, 100), record_id: 8 }],
+    12,
+  );
+  assert.ok(state.parkedByRecord["q8"]);
+  // 早于换代发出的列表回包（仍为 7）到达：快照已把历史最大行号推进到 8，
+  // 旧列表不得降级当前身份——候选不会被删除（按 floor 投影为可见）。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  assert.ok(state.map["q8"], "旧列表不删除/不降级候选（floor=8 生效）");
+  // 新列表确认 8：仍可见。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.ok(state.map["q8"]);
+});
+
+test("行身份退回未知：可见条目撤回候选，不写墓碑（R13-P2-03）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 1, 100),
+    record_id: 8,
+  });
+  assert.ok(state.map["q8"]);
+  // 列表变为同键占位行（无 record_id）：撤回隐藏，不可提交。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x" }]);
+  assert.equal(state.map["q8"], undefined, "身份未知不渲染");
+  assert.ok(state.parkedByRecord["q8"], "撤回候选等待复核");
+  assert.equal(state.settledIds.has("q8"), false, "不得误写终态墓碑");
+  // 再次确认 8：恢复。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.ok(state.map["q8"]);
+});
+
+test("换代撤销已确认行身份：旧代问题不得按旧身份进入可见（R13-P2-03）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = dropChatAsks(state, "x", 200);
+  assert.equal(state.chatRecordIds.has("x"), false, "换代后撤销旧行确认");
+  // 旧代 q7 的迟到 Pending：身份未知 → 隐藏候选，不渲染。
+  state = applyAskEvent(state, {
+    ...pendingEvent("q7", "x", 9, 300),
+    record_id: 7,
+  });
+  assert.equal(state.map["q7"], undefined);
+  assert.ok(state.parkedByRecord["q7"]);
+});
+
+test("换代后旧列表回包不能重新确认旧行（R14-P2-03）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  state = dropChatAsks(state, "x", 200);
+  assert.equal(state.chatRecordIds.has("x"), false, "展示资格已撤销");
+  assert.equal(state.chatRecordMax.get("x"), 8, "历史最大行号保留");
+  // 旧列表（7）到达：历史最大 8 仍生效，不得降级重新采信。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  assert.equal(state.chatRecordIds.get("x"), 8);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q7", "x", 9, 300),
+    record_id: 7,
+  });
+  assert.equal(state.map["q7"], undefined, "旧代问题不因旧列表重新可见");
+  assert.ok(state.parkedByRecord["q7"]);
+});
+
+test("快照候选撤回后再投影仍保留快照来源（R14-P3-01）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q8", "x", 1, 100), record_id: 8 }],
+    1,
+  );
+  assert.ok(state.map["q8"]);
+  // 身份退回未知：撤回隐藏，来源保持快照（不受事件候选容量淘汰）。
+  state = reconcileChatRecordIds(state, [{ chat_id: "x" }]);
+  assert.equal(state.parkedByRecord["q8"].fromSnapshot, true);
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 8 }]);
+  assert.ok(state.map["q8"]);
+});
+
+test("事件/快照的 record_id 推进历史最大行号（R15-P3-03）", () => {
+  let state = emptyAskState();
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 1, 100),
+    record_id: 8,
+  });
+  assert.equal(state.chatRecordMax.get("x"), 8, "Pending 推进 floor");
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q9", "x", 2, 100), record_id: 9 }],
+    2,
+  );
+  assert.equal(state.chatRecordMax.get("x"), 9, "快照推进 floor");
+  // 更低值不回退（旧事件/旧快照）。
+  state = applyAskEvent(state, {
+    ...pendingEvent("q7", "x", 3, 100),
+    record_id: 7,
+  });
+  assert.equal(state.chatRecordMax.get("x"), 9);
+});
+
+test("高序号事件候选覆盖快照候选时保留快照来源（R15-P3-02）", () => {
+  let state = emptyAskState();
+  state = reconcileChatRecordIds(state, [{ chat_id: "x", record_id: 7 }]);
+  state = mergeAskSnapshot(
+    state,
+    [{ ...snapshotItem("q8", "x", 5, 100), record_id: 8 }],
+    5,
+  );
+  assert.equal(state.parkedByRecord["q8"].fromSnapshot, true);
+  state = applyAskEvent(state, {
+    ...pendingEvent("q8", "x", 6, 100),
+    record_id: 8,
+  });
+  assert.equal(
+    state.parkedByRecord["q8"].fromSnapshot,
+    true,
+    "替换时保留快照来源（不降级为事件候选）",
+  );
+  assert.equal(state.parkedByRecord["q8"].lastSeq, 6);
 });

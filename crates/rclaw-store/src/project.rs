@@ -360,9 +360,14 @@ impl ProjectStore {
                     row.get(0)
                 })
                 .optional()?;
-            Ok(text
-                .and_then(|t| serde_json::from_str::<u64>(&t).ok())
-                .unwrap_or(0))
+            // R11-P2-04：缺行 = 从未归属（0）；已有值解析失败返回 Err（调用方
+            // workspace_hint_usable 按不可用处理，fail-closed），不得当成 0——
+            // 「损坏 = 从未归属」会让冻结于 0 的旧 hint 重新通过版本比对。
+            match text {
+                None => Ok(0),
+                Some(t) => serde_json::from_str::<u64>(&t)
+                    .map_err(|_| StoreError::Other("归属版本数据损坏".into())),
+            }
         })
     }
 
@@ -531,8 +536,15 @@ fn insert_member_tx(
 
 /// store 层目录值校验（写入路径）：非空 + 绝对路径。存在性/禁区/符号链接
 /// 校验在命令层（docs §5），store 只守「可持久化的形态」。
+///
+/// R11-P1-02：不改写传入值——首尾含空白视为不可无损表示直接拒绝（trim 会把
+/// 用户选定的目录静默扩成父目录/另一个同名目录）。
 fn validate_dir_value(path: &str) -> Result<String> {
-    let path = path.trim();
+    if path.trim() != path {
+        return Err(StoreError::Other(
+            "项目目录路径首尾含空白字符，无法无损绑定".into(),
+        ));
+    }
     if path.is_empty() {
         return Err(StoreError::Other("项目目录不能为空".into()));
     }
@@ -543,11 +555,11 @@ fn validate_dir_value(path: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
-/// 读取侧防御：已存值不符合形态（空/相对路径）→ Unavailable 而不是 None
-/// （codex r2 P1-2：非法已存值不降格）。
+/// 读取侧防御：已存值不符合形态（空/相对路径/首尾空白）→ Unavailable 而不是
+/// None（codex r2 P1-2：非法已存值不降格；R11-P1-02：带空白的旧值同样不可
+/// 安全解析，按不可用处理）。
 fn is_valid_dir_value(path: &str) -> bool {
-    let path = path.trim();
-    !path.is_empty() && std::path::Path::new(path).is_absolute()
+    path.trim() == path && !path.is_empty() && std::path::Path::new(path).is_absolute()
 }
 
 fn project_by_id(tx: &Connection, id: i64) -> Result<Project> {
@@ -567,6 +579,9 @@ fn membership_version_key(channel: &str, chat_id: &str) -> String {
 }
 
 /// 事务内自增版本（与成员写入同事务，回滚即不生效）。
+///
+/// R11-P2-04：缺行 = 0 → 1；已有值解析失败或溢出必须报错（事务回滚），不得
+/// 按 0 重置——损坏的版本一旦被写成 1，旧 hint（冻结版本 0）会重新通过比对。
 fn bump_membership_version_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<()> {
     let key = membership_version_key(channel, chat_id);
     let current: Option<String> = tx
@@ -574,10 +589,13 @@ fn bump_membership_version_tx(tx: &Connection, channel: &str, chat_id: &str) -> 
             row.get(0)
         })
         .optional()?;
-    let next = current
-        .and_then(|text| serde_json::from_str::<u64>(&text).ok())
-        .unwrap_or(0)
-        + 1;
+    let next = match current {
+        None => 1,
+        Some(text) => serde_json::from_str::<u64>(&text)
+            .map_err(|_| StoreError::Other("归属版本数据损坏".into()))?
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Other("归属版本溢出".into()))?,
+    };
     tx.execute(
         "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params![key, serde_json::to_string(&next)?, now_ms()],
@@ -759,6 +777,64 @@ mod tests {
         let got = list.iter().find(|x| x.id == project.id).unwrap();
         assert_eq!(got.members.len(), 1);
         assert_eq!(versions.get("chat-lv"), Some(&1));
+    }
+
+    #[test]
+    fn corrupt_membership_version_is_rejected_not_zeroed() {
+        // R11-P2-04：损坏的版本 = 数据异常，不是「从未归属」。读取报错、写事务
+        // 拒绝（回滚），不得把计数重置为 1 让旧 hint（冻结 0）重新通过。
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = setup(dir.path());
+        let row = add_session(&s, "chat-corrupt");
+        let a = p.create("A", None).unwrap();
+        let b = p.create("B", None).unwrap();
+        p.set_member(Some(a.id), "desktop", "chat-corrupt", row, None)
+            .unwrap();
+        assert_eq!(p.membership_version("desktop", "chat-corrupt").unwrap(), 1);
+        s.db()
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE kv SET value = '\"not-a-number\"' \
+                     WHERE key = 'project_membership_version:desktop:chat-corrupt'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            p.membership_version("desktop", "chat-corrupt").is_err(),
+            "损坏值必须报错（开轮侧 hint 按不可用 fail-closed）"
+        );
+        // 写路径同样拒绝，且事务回滚——成员仍在 A、值仍是损坏原文（未被重置）。
+        assert!(p
+            .set_member(Some(b.id), "desktop", "chat-corrupt", row, Some(a.id))
+            .is_err());
+        assert!(p.membership_version("desktop", "chat-corrupt").is_err());
+        let projects = p.list(false).unwrap();
+        let a_rows = projects.iter().find(|project| project.id == a.id).unwrap();
+        assert!(
+            a_rows
+                .members
+                .iter()
+                .any(|member| member.chat_id == "chat-corrupt"),
+            "失败的迁移必须整体回滚（成员仍在 A）"
+        );
+    }
+
+    #[test]
+    fn padded_dir_values_are_rejected_not_trimmed() {
+        // R11-P1-02：首尾空白（含 U+3000 全角空格）不可无损表示，写入拒绝；
+        // 读取侧旧值按 Unavailable 处理（不 trim 成父目录/另一个同名目录）。
+        let dir = tempfile::tempdir().unwrap();
+        let (_s, p) = setup(dir.path());
+        let base = dir.path().join("proj").to_string_lossy().to_string();
+        assert!(p.create("x", Some(&format!("{base}\u{3000}"))).is_err());
+        assert!(p.create("x", Some(&format!(" {base}"))).is_err());
+        assert!(p.create("x", Some(&format!("{base} "))).is_err());
+        assert!(p.create("x", Some(&base)).is_ok());
+        assert!(is_valid_dir_value(&base));
+        assert!(!is_valid_dir_value(&format!("{base}\u{3000}")));
+        assert!(!is_valid_dir_value(&format!(" {base}")));
     }
 
     #[test]

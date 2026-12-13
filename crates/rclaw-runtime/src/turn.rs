@@ -548,16 +548,80 @@ fn final_reply_msg(msg: &BusMessage, text: String) -> BusMessage {
 /// 规则与桌面 `validate_project_dir` 同源：绝对路径、存在且是目录（canonicalize
 /// 跟随符号链接取物理落点）、非文件系统根、与存储 base 及其祖先与子树不重叠、
 /// 非 RClaw 数据目录内（桌面存储 = `<data-home>/agent`，从 base 父目录推导）、不含同步保护区。
+///
+/// R11-P1-01：保存值与 hint 都是首次选择时 canonicalize 过的**物理落点**；开轮
+/// 复解析后必须仍是同一落点——原位置在两轮之间被替换为指向别处的链接时，
+/// canonicalize 会给出另一个目录，必须拒收（Unavailable）而不是静默换根。
+///
+/// R12-P1-01：分隔符/大小写归一**只在 Windows 做**。Unix 允许反斜杠作为普通
+/// 文件名字符——全平台替换 `\`→`/` 会把 `team/\` 与 `team/` 折叠成同一个比较
+/// 键，复解析到父目录时被错误接受。
+/// R12-P1-02：物理路径无法无损转成 UTF-8（[`Path::to_str`] 为 None）时拒收——
+/// `to_string_lossy` 会把非法字节折叠成 U+FFFD，让两个不同目录得到同一比较键。
+fn physical_dir_matches_recorded(recorded: &str, resolved: &std::path::Path) -> bool {
+    /// ASCII 大小写不敏感的前缀剥离（verbatim/UNC 标记大小写按 Windows 约定）。
+    #[cfg(windows)]
+    fn strip_prefix_ascii_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = text.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(&text[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    fn normalize(text: &str) -> String {
+        #[cfg(windows)]
+        {
+            let mut text = text.replace('\\', "/");
+            // Windows canonicalize 的 verbatim 前缀（`\\?\C:\...` 与
+            // `\\?\UNC\server\share\...`）与保存值的普通形态统一后再比较。
+            // R13-P1-02：**不做大小写折叠**——Windows 支持按目录启用大小写敏感，
+            // `Repo` 与 `repo` 可以是两个独立目录，统一小写会把链接改向折叠成
+            // 同一键而错误接受。保存值与复解析值都来自 canonicalize（磁盘真实
+            // 大小写），正常往返完全相等；大小写差异按保守拒收处理。
+            if let Some(rest) = strip_prefix_ascii_ci(&text, "//?/unc/") {
+                text = format!("//{rest}");
+            } else if let Some(rest) = strip_prefix_ascii_ci(&text, "//?/") {
+                text = rest.to_string();
+            }
+            while text.len() > 1 && text.ends_with('/') {
+                text.pop();
+            }
+            text
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix：按原生字符串精确比较，不做任何折叠/裁剪（大小写敏感、
+            // 反斜杠是合法文件名字符）。
+            text.to_string()
+        }
+    }
+    let Some(resolved_text) = resolved.to_str() else {
+        return false;
+    };
+    normalize(recorded) == normalize(resolved_text)
+}
+
 fn validate_workspace_hint(
     hint: &str,
     layout: &rclaw_store::fs::Layout,
 ) -> Option<std::path::PathBuf> {
     use std::path::Path;
-    let raw = Path::new(hint.trim());
+    // R11-P1-02：目录值按原样解析。trim 会改写落点——末级目录名全是空白时被
+    // 裁成父目录（把整层同级目录纳入默认写入范围），尾空白目录被绑到另一个
+    // 同名目录。首尾含空白一律视为不可无损表示，fail-closed 不消费。
+    if hint.trim() != hint {
+        return None;
+    }
+    let raw = Path::new(hint);
     if raw.as_os_str().is_empty() || !raw.is_absolute() {
         return None;
     }
     let physical = raw.canonicalize().ok()?;
+    // R11-P1-01：落点必须与保存值一致（见上）。
+    if !physical_dir_matches_recorded(hint, &physical) {
+        return None;
+    }
     if !physical.is_dir() {
         return None;
     }
@@ -651,11 +715,13 @@ fn workspace_hint_usable(
 /// （含换行，防目录名在提示里造出额外行/伪造条目），统一正斜杠；含空白或引号时
 /// 用引号包裹并把内嵌双引号转义，避免提前闭合。
 fn encode_prompt_path(p: &str) -> String {
-    let normalized: String = p
-        .replace('\\', "/")
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    // R13-P3-04：分隔符归一仅 Windows——Unix 反斜杠是合法文件名字符，改成 '/'
+    // 会让提示里的绝对路径指向父目录（授权根本身已正确保留，仅文案失真）。
+    #[cfg(windows)]
+    let source = p.replace('\\', "/");
+    #[cfg(not(windows))]
+    let source = p.to_string();
+    let normalized: String = source.chars().filter(|c| !c.is_control()).collect();
     if normalized.contains(' ') || normalized.contains('"') {
         format!("\"{}\"", normalized.replace('"', "\\\""))
     } else {
@@ -4744,20 +4810,32 @@ impl TurnManager {
             }
         };
         let inner: JoinHandle<Vec<BusMessage>> = tokio::spawn(async move {
+            // ask_user 代次绑定（R11-P2-01）：本轮登记的问题记下会话行身份——
+            // 会话同键换代后，新会话（新 record_id）不得看到/应答旧代提问。
+            let turn_record_id = msg.expected_record_id();
             let fut = rewind::CURRENT_CHAT.scope(
                 chat_scope,
                 rclaw_tools::turn_state::scope_top_level(
                     persona_memory,
                     Some(cancel_for_scope),
-                    rclaw_tools::files::scope_attachment_chat(
-                        attach_scope.0,
-                        attach_scope.1,
-                        // 权限 + 工作目录合一单层包裹（scope_turn）：权限与目录同点
-                        // 建立，深 future 树不再为目录态多付一层 task_local。
-                        rclaw_tools::access::scope_turn(
-                            access,
-                            turn_workspace,
-                            mgr.run_turn_inner(msg, cancel, event_rx, event_tx_for_inner, persona),
+                    crate::agent_tools::ask_user::scope_ask_chat_record(
+                        turn_record_id,
+                        rclaw_tools::files::scope_attachment_chat(
+                            attach_scope.0,
+                            attach_scope.1,
+                            // 权限 + 工作目录合一单层包裹（scope_turn）：权限与目录同点
+                            // 建立，深 future 树不再为目录态多付一层 task_local。
+                            rclaw_tools::access::scope_turn(
+                                access,
+                                turn_workspace,
+                                mgr.run_turn_inner(
+                                    msg,
+                                    cancel,
+                                    event_rx,
+                                    event_tx_for_inner,
+                                    persona,
+                                ),
+                            ),
                         ),
                     ),
                 ),
@@ -5324,6 +5402,10 @@ impl TurnManager {
                 return drain_leftovers(&mut event_rx);
             };
             committed_record = inner_committed_record;
+            // ask_user 代次绑定（R11-P2-01）：占位会话首条消息在派发时没有行身份，
+            // 准入事务返回的会话行主键此刻才确定——回填轮内作用域，之后本轮注册的
+            // 提问都绑定该行（中途同键换代也不会漂移到新行）。
+            crate::agent_tools::ask_user::bind_turn_record_id(committed_record);
 
             match appended {
                 Ok(id) => {

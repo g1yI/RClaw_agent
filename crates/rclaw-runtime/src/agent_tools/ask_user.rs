@@ -102,6 +102,10 @@ pub enum AskUserEvent {
         question_id: String,
         channel: String,
         chat_id: String,
+        /// 会话行身份（R11-P2-01）：UI 与当前 chats 行的 record_id 比对，
+        /// 不一致 = 旧代提问（含 WebView 重载后的快照），一律拒收。
+        #[serde(default)]
+        record_id: Option<i64>,
         questions: Vec<AskQuestion>,
         /// 绝对毫秒时间戳（UI 展示用；运行时判定一律用单调时钟）。
         deadline_epoch_ms: u64,
@@ -121,9 +125,53 @@ pub enum AskUserEvent {
     },
 }
 
+tokio::task_local! {
+    /// 当前轮次所属的会话行身份（R11-P2-01）：由 turn 外壳按本轮消息的
+    /// `expected_record_id` 初始化；占位会话的首条消息在派发时还没有行身份，
+    /// 准入写入后用事务返回的会话行主键回填（[`bind_turn_record_id`]）。
+    /// 会话同键换代 = 新记录行 = 新 id；注册项、事件与快照都携带它——UI 据此
+    /// 拒收旧代提问（含 WebView 重载后的快照），resolve 据此拒绝旧 waiter
+    /// （同键新会话无法应答旧代问题）。用 Cell 支持准入后的回填；轮内一旦
+    /// 绑定即固定（中途换代也不会漂移到新行）。
+    static ASK_CHAT_RECORD_ID: std::cell::Cell<Option<i64>>;
+}
+
+/// 在给定会话行身份作用域内执行一轮（turn.rs 包住工具执行 future）。
+pub(crate) fn scope_ask_chat_record<F>(
+    record_id: Option<i64>,
+    fut: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    ASK_CHAT_RECORD_ID.scope(std::cell::Cell::new(record_id), fut)
+}
+
+/// 准入写入后回填会话行主键（仅当尚未绑定；Some 不被 None 覆盖）。
+///
+/// 无作用域（非 turn 路径/测试）时静默忽略。
+pub(crate) fn bind_turn_record_id(record_id: Option<i64>) {
+    let _ = ASK_CHAT_RECORD_ID.try_with(|cell| {
+        if cell.get().is_none() {
+            cell.set(record_id);
+        }
+    });
+}
+
+/// 当前作用域的会话行身份（无作用域/无 id = None，按旧行为不绑代次）。
+fn current_ask_chat_record_id() -> Option<i64> {
+    ASK_CHAT_RECORD_ID
+        .try_with(|cell| cell.get())
+        .ok()
+        .flatten()
+}
+
 struct PendingAsk {
     channel: String,
     chat_id: String,
+    /// 注册时的会话行身份（R11-P2-01）：换代绑定用；None = 该轮没有行身份
+    /// （非桌面发送路径），退回墙钟/序号防线。
+    record_id: Option<i64>,
     questions: Vec<AskQuestion>,
     deadline: tokio::time::Instant,
     sender: Option<oneshot::Sender<Vec<AskAnswer>>>,
@@ -199,12 +247,25 @@ impl AskUserRegistry {
             .retain(|_, (_, at, _)| now.duration_since(*at) < TOMBSTONE_TTL);
     }
 
-    /// 登记：容量（每 chat / 全局）与查重在同一临界区原子完成；发布 Pending。
-    /// 返回 (question_id, 应答接收端, 单调 deadline, deadline 绝对毫秒)。
+    /// 登记（测试专用）：等价于 `register_with_record(..., None, ...)`。
+    #[cfg(test)]
     fn register(
         &self,
         channel: &str,
         chat_id: &str,
+        questions: Vec<AskQuestion>,
+    ) -> Result<AskRegistration, String> {
+        self.register_with_record(channel, chat_id, None, questions)
+    }
+
+    /// 登记：容量（每 chat / 全局）与查重在同一临界区原子完成；发布 Pending。
+    /// 返回 (question_id, 应答接收端, 单调 deadline, deadline 绝对毫秒)。
+    /// `record_id` = 本轮会话行身份（R11-P2-01；见 [`ASK_CHAT_RECORD_ID`]）。
+    fn register_with_record(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
         questions: Vec<AskQuestion>,
     ) -> Result<AskRegistration, String> {
         let mut asks = self.asks.lock().expect("ask_user 注册锁中毒");
@@ -268,6 +329,7 @@ impl AskUserRegistry {
             PendingAsk {
                 channel: channel.to_string(),
                 chat_id: chat_id.to_string(),
+                record_id,
                 questions: questions.clone(),
                 deadline,
                 sender: Some(sender),
@@ -280,6 +342,7 @@ impl AskUserRegistry {
             question_id: question_id.clone(),
             channel: channel.to_string(),
             chat_id: chat_id.to_string(),
+            record_id,
             questions,
             deadline_epoch_ms,
             created_at_ms,
@@ -383,12 +446,36 @@ impl AskUserRegistry {
             .and_then(|(_, _, answers)| answers.clone())
     }
 
-    /// 用户应答入口（Tauri `ask_user_resolve`）：归属核对 + 答案强校验（失败**不摘
-    /// waiter**，可改正重试）→ settle(Answered)。
+    /// 注册项的会话作用域（R12-P2-01）：channel + 注册时的行身份。
+    /// 命令层用它做**权威当前行**核对——调用方自报的 record_id 可能来自
+    /// 旧快照（旧 ID 与注册项相同，能通过注册表自身的比对）。
+    pub(crate) fn pending_scope(&self, question_id: &str) -> Option<(String, Option<i64>)> {
+        let asks = self.asks.lock().expect("ask_user 注册锁中毒");
+        asks.get(question_id)
+            .map(|entry| (entry.channel.clone(), entry.record_id))
+    }
+
+    /// 用户应答入口（测试专用）：等价于 `resolve_with_record(..., None, ...)`。
+    #[cfg(test)]
     pub(crate) fn resolve(
         &self,
         question_id: &str,
         chat_id: &str,
+        answers: &[AskAnswer],
+    ) -> Result<Value, String> {
+        self.resolve_with_record(question_id, chat_id, None, answers)
+    }
+
+    /// 用户应答入口（Tauri `ask_user_resolve`）：归属核对 + 答案强校验（失败**不摘
+    /// waiter**，可改正重试）→ settle(Answered)。
+    ///
+    /// R11-P2-01：注册项带会话行身份时，调用方必须携带相同身份——同键换代后的
+    /// 新会话（新 record_id）不能向旧代 waiter 提交答案；缺行身份按旧行为。
+    pub(crate) fn resolve_with_record(
+        &self,
+        question_id: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
         answers: &[AskAnswer],
     ) -> Result<Value, String> {
         {
@@ -408,6 +495,14 @@ impl AskUserRegistry {
             };
             if entry.chat_id != chat_id {
                 return Err("提问归属的会话不匹配".to_string());
+            }
+            // R11-P2-01：行身份绑定——同键换代后的新会话（新 record_id）不得
+            // 向旧代 waiter 提交答案。注册项无行身份（非桌面发送路径）时保留
+            // 旧的 chat_id 单判据。
+            if let Some(expected_record) = entry.record_id {
+                if record_id != Some(expected_record) {
+                    return Err("提问所属的会话记录已换代；请等待新会话的提问".to_string());
+                }
             }
             validate_answers(&entry.questions, answers)?;
         }
@@ -447,6 +542,8 @@ impl AskUserRegistry {
                     "question_id": id,
                     "channel": entry.channel,
                     "chat_id": entry.chat_id,
+                    // 会话行身份（R11-P2-01）：UI 快照合并与当前 chats 行比对。
+                    "record_id": entry.record_id,
                     "questions": entry.questions,
                     // 注册序号（R4-P2-03）：UI 快照合并判「比快照新」的增量。
                     "seq": entry.registered_seq,
@@ -760,8 +857,12 @@ impl Tool for AskUserTool {
         let (question_id, mut rx, deadline, deadline_epoch_ms) = match self
             .runtime
             .ask_registry()
-            .register(&scope.channel, &scope.chat_id, questions.clone())
-        {
+            .register_with_record(
+                &scope.channel,
+                &scope.chat_id,
+                current_ask_chat_record_id(),
+                questions.clone(),
+            ) {
             Ok(ok) => ok,
             Err(error) => {
                 // 机器可读失败态（codex r1 P2-06）：unavailable = 永久禁用（wait=0
@@ -864,20 +965,10 @@ impl Tool for AskUserTool {
                 }
             }
             // 用户显式取消（P2-05）：裁决 Cancelled 与广播一致；模型按「用户停止」
-            // 处理而不是超时。
-            Err(WaitLoss::Cancelled) => {
-                let outcome =
-                    self.runtime
-                        .ask_registry()
-                        .settle(&question_id, AskTerminal::Cancelled, None);
-                json!({
-                    "status": "timeout",
-                    "question_id": question_id,
-                    "answered": false,
-                    "terminal": terminal_str(&outcome),
-                    "note": "提问已随用户停止而取消；如需继续请重新发起提问。",
-                })
-            }
+            // 处理而不是超时。R11-P2-02：与超时分支同口径——按 settle 的实际裁决
+            // 生成结果；select 选中取消后、settle 前并发 resolve 抢先收口时，
+            // 恢复已投递的答案，不能无条件返回 timeout。
+            Err(WaitLoss::Cancelled) => settle_cancelled(self.runtime.ask_registry(), &question_id),
             Err(WaitLoss::Closed) => json!({
                 "status": "timeout",
                 "question_id": question_id,
@@ -912,6 +1003,61 @@ enum WaitLoss {
     TimedOut,
     Cancelled,
     Closed,
+}
+
+/// 取消分支的实际裁决（R11-P2-02）：select 选中取消分支后、settle 之前，并发
+/// resolve 可能已经收口（用户恰好点了提交）。此时 settle(Cancelled) 返回
+/// AlreadyAnswered——必须从 tombstone 恢复已投递的答案（与超时分支同口径）；
+/// 只有取消真正胜出时才返回取消结果。
+fn settle_cancelled(registry: &AskUserRegistry, question_id: &str) -> Value {
+    match registry.settle(question_id, AskTerminal::Cancelled, None) {
+        SettleOutcome::Settled(AskTerminal::Cancelled)
+        | SettleOutcome::Expired(AskTerminal::Cancelled) => json!({
+            "status": "timeout",
+            "question_id": question_id,
+            "answered": false,
+            "terminal": "cancelled",
+            "note": "提问已随用户停止而取消；如需继续请重新发起提问。",
+        }),
+        SettleOutcome::Settled(AskTerminal::Answered)
+        | SettleOutcome::AlreadyAnswered
+        | SettleOutcome::Expired(AskTerminal::Answered) => {
+            let answers = registry.tombstone_answers(question_id).unwrap_or_default();
+            json!({
+                "status": "answered",
+                "question_id": question_id,
+                "answers": answers,
+                "note": "这是用户的输入（在取消边界收口），与其它工具结果同源；据此继续任务。",
+            })
+        }
+        // R12-P3-02：取消分支可能读到并发应答在锁内被 deadline 降级的真实
+        // 终态——说明文字按实际终态生成，不把超时/中止说成「用户停止」。
+        SettleOutcome::Settled(AskTerminal::TimedOut)
+        | SettleOutcome::Expired(AskTerminal::TimedOut) => json!({
+            "status": "timeout",
+            "question_id": question_id,
+            "answered": false,
+            "terminal": "timed_out",
+            "note": "用户未在时限内应答；继续前请显式声明你采用的假设。不要把超时当作任何形式的授权。",
+        }),
+        SettleOutcome::Settled(AskTerminal::Aborted)
+        | SettleOutcome::Expired(AskTerminal::Aborted) => json!({
+            "status": "timeout",
+            "question_id": question_id,
+            "answered": false,
+            "terminal": "aborted",
+            "terminal_note": "提问已随轮次结束而终止。",
+            "note": "提问未获得应答；继续前请显式声明你采用的假设。不要把超时当作任何形式的授权。",
+        }),
+        SettleOutcome::Unknown => json!({
+            "status": "timeout",
+            "question_id": question_id,
+            "answered": false,
+            "terminal": "unknown",
+            "terminal_note": "提问已被取消或终止（用户停止/轮次结束）。",
+            "note": "提问未获得应答；继续前请显式声明你采用的假设。不要把超时当作任何形式的授权。",
+        }),
+    }
 }
 
 /// 裁决结果的终态字符串（journal/结果载荷用）。
@@ -1386,5 +1532,114 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn bind_turn_record_fills_once_without_overwrite() {
+        // R11-P2-01：占位会话首条消息派发时无行身份，准入写入后回填一次；
+        // 已有身份不被覆盖，作用域外静默忽略。
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(scope_ask_chat_record(None, async {
+            assert_eq!(current_ask_chat_record_id(), None);
+            bind_turn_record_id(Some(9));
+            assert_eq!(current_ask_chat_record_id(), Some(9));
+            bind_turn_record_id(Some(11));
+            assert_eq!(current_ask_chat_record_id(), Some(9), "已绑定不覆盖");
+        }));
+        bind_turn_record_id(Some(1));
+        assert_eq!(current_ask_chat_record_id(), None, "作用域外不得泄漏");
+        // 带身份初始化：回填 None 不覆盖。
+        rt.block_on(scope_ask_chat_record(Some(7), async {
+            bind_turn_record_id(None);
+            assert_eq!(current_ask_chat_record_id(), Some(7));
+        }));
+    }
+
+    #[test]
+    fn cancelled_branch_recovers_answer_that_won_the_race() {
+        // R11-P2-02：select 选中取消分支后、settle 前并发应答抢先——取消分支
+        // 必须按实际裁决返回已投递的答案，而不是无条件 timeout。
+        let reg = registry(60, 4, 8);
+        let (id, _rx, _, _) = reg
+            .register("desktop", "chat-1", vec![question(&["a"], false)])
+            .unwrap();
+        reg.resolve(&id, "chat-1", &[answer(&["a"], None)]).unwrap();
+        let value = settle_cancelled(&reg, &id);
+        assert_eq!(value["status"], "answered", "{value}");
+        assert_eq!(value["answers"][0]["selected"][0], "a", "{value}");
+        // 取消真正胜出：返回取消结果（与广播终态一致）。
+        let (id2, _rx2, _, _) = reg
+            .register("desktop", "chat-2", vec![question(&["a"], false)])
+            .unwrap();
+        let value = settle_cancelled(&reg, &id2);
+        assert_eq!(value["status"], "timeout", "{value}");
+        assert_eq!(value["terminal"], "cancelled", "{value}");
+    }
+
+    #[test]
+    fn resolve_binds_chat_record_generation() {
+        // R11-P2-01：注册项带行身份时，缺身份/不同身份一律拒绝（同键新会话
+        // 不能应答旧 waiter）；正确身份照常送达。
+        let reg = registry(60, 4, 8);
+        let (id, _rx, _, _) = reg
+            .register_with_record(
+                "desktop",
+                "chat-gen",
+                Some(7),
+                vec![question(&["a"], false)],
+            )
+            .unwrap();
+        assert!(
+            reg.resolve_with_record(&id, "chat-gen", Some(8), &[answer(&["a"], None)])
+                .is_err(),
+            "新代行身份不得应答旧代提问"
+        );
+        assert!(
+            reg.resolve_with_record(&id, "chat-gen", None, &[answer(&["a"], None)])
+                .is_err(),
+            "缺行身份按不可核验处理（fail-closed）"
+        );
+        // 失败不摘 waiter：正确身份仍可应答。
+        let ok = reg
+            .resolve_with_record(&id, "chat-gen", Some(7), &[answer(&["a"], None)])
+            .unwrap();
+        assert_eq!(ok["status"], "ok", "{ok}");
+    }
+
+    #[test]
+    fn pending_events_and_snapshot_carry_record_id() {
+        // R11-P2-01：事件与快照都必须携带行身份，UI 才能在重载后排除旧代。
+        let reg = registry(60, 4, 8);
+        let mut events = reg.subscribe();
+        let (id, _rx, _, _) = reg
+            .register_with_record(
+                "desktop",
+                "chat-rec",
+                Some(42),
+                vec![question(&["a"], false)],
+            )
+            .unwrap();
+        match events.try_recv().expect("Pending 事件") {
+            AskUserEvent::Pending { record_id, .. } => assert_eq!(record_id, Some(42)),
+            other => panic!("期望 Pending，实际 {other:?}"),
+        }
+        let snapshot = reg.pending_list();
+        let item = &snapshot["items"][0];
+        assert_eq!(item["question_id"], id.as_str());
+        assert_eq!(item["record_id"], 42);
+        // 无行身份路径（None）也如实携带 null（UI 退回墙钟/序号防线）。
+        let (_id2, _rx2, _, _) = reg
+            .register("desktop", "chat-none", vec![question(&["a"], false)])
+            .unwrap();
+        let snapshot = reg.pending_list();
+        let item = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["chat_id"] == "chat-none")
+            .unwrap();
+        assert!(item["record_id"].is_null());
     }
 }

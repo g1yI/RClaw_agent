@@ -55,6 +55,7 @@ import {
   asksForChat,
   chatIdsWithPending,
   dropChatAsks,
+  reconcileChatRecordIds,
   settleAskLocal,
   emptyAskState,
   mergeAskSnapshot,
@@ -1289,6 +1290,9 @@ ${event.payload.command}
   entriesByChatRef.current = entriesByChat;
   const busyByChatRef = useRef(busyByChat);
   busyByChatRef.current = busyByChat;
+  // ask 状态的最新快照（提交回调按 question_id 取条目的行身份，R11-P2-01）。
+  const askStateRef = useRef(askState);
+  askStateRef.current = askState;
   // 之后新到的思考块是否默认收起（按会话）：由用户最近一次手动折叠（true）/
   // 展开（false）决定，只作为新块的初始状态，不改动已在屏上的块。
   const [futureThinkingCollapsed, setFutureThinkingCollapsed] = useState<Record<string, boolean>>({});
@@ -1452,13 +1456,22 @@ ${event.payload.command}
    *（提示条说 B、面板还显示 A 的分裂窗口）。 */
   const resolveChatSource = useCallback((chatId: string): number | null => {
     const chat = chatsRef.current.find((c) => c.chat_id === chatId);
-    if (chat && chat.record_id !== undefined) {
+    // R15-P2-01：chatsRef 可能保留旧回包行号；ask 状态内的历史最大行号作为
+    // 同一身份来源的下限——否则项目成员（新行）匹配失败会错误回落到 Storage。
+    const recordId =
+      chat?.record_id === undefined
+        ? undefined
+        : Math.max(
+            chat.record_id,
+            askStateRef.current.chatRecordMax.get(chatId) ?? 0,
+          );
+    if (recordId !== undefined) {
       const confirmed = lastConfirmedSource.current.get(chatId);
-      if (confirmed !== undefined && confirmed.recordId === chat.record_id) {
+      if (confirmed !== undefined && confirmed.recordId === recordId) {
         return confirmed.projectId;
       }
       for (const p of projectsRef.current) {
-        if (p.members.some((m) => m.chat_id === chatId && m.record_id === chat.record_id)) {
+        if (p.members.some((m) => m.chat_id === chatId && m.record_id === recordId)) {
           return p.id;
         }
       }
@@ -1591,10 +1604,28 @@ ${event.payload.command}
         delete localTitles.current[c.chat_id];
       });
       // 同键重建检测：曾经消失又出现，或 record_id 直接变化，都推进代次。
-      const ids = new Set(backend.map((c) => c.chat_id));
       const prev = chatsRef.current;
       const prevById = new Map(prev.map((c) => [c.chat_id, c]));
-      for (const c of backend) {
+      // R14-P2-02：列表回包可能早于最近一次换代（在途旧请求）。行身份单调
+      // 不降——回包里比已确认值更小的 record_id 视为过期（rowid AUTOINCREMENT
+      // 不复用），保留已确认值；其余字段仍取回包最新。这样 chatsRef / 列表 /
+      // ask 身份三处同源，提交核对不会因旧回包误判「已换代」。
+      const rows = backend.map((c) => {
+        const old = prevById.get(c.chat_id);
+        // R15-P2-01：单调下限同时取「上一份列表」与 ask 状态的历史最大行号——
+        // 上一份列表暂时缺行（陈旧/部分回包/重载窗口）时，ask 侧确认过的
+        // 更高行号仍是下限，避免 chatsRef/项目派生被旧回包压回旧代。
+        const floor = Math.max(
+          old?.record_id ?? 0,
+          askStateRef.current.chatRecordMax.get(c.chat_id) ?? 0,
+        );
+        if (c.record_id !== undefined && floor > 0 && c.record_id < floor) {
+          return { ...c, record_id: floor };
+        }
+        return c;
+      });
+      const ids = new Set(rows.map((c) => c.chat_id));
+      for (const c of rows) {
         const old = prevById.get(c.chat_id);
         const replaced =
           old !== undefined &&
@@ -1635,12 +1666,16 @@ ${event.payload.command}
           return typeof local === "string" ? { ...c, title: local } : c;
         });
       // 置顶优先，其余按最后修改时间倒序（本地占位永远是当前会话，参与同一排序）。
-      const next = [...locals, ...backend].sort(
+      const next = [...locals, ...rows].sort(
         (a, b) =>
           (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated_at - a.updated_at,
       );
       chatsRef.current = next;
       setChats(next);
+      // 会话行身份同步（R11-P2-01）：快照可能在 chats 列表之前到达（WebView
+      // 重载），旧代 ask 会先入表——列表到达后按 record_id 补刀清掉，并让后续
+      // 事件/快照都按当前行身份过滤。
+      setAskState((prev) => reconcileChatRecordIds(prev, next));
       // 项目待归属扫描（设计 §5.8 / r1..r4 各轮）：ref-first 同步判定。
       // - 淘汰 A：占位被换代（导入/恢复/同键重建推进代次；bumpChatEpoch 同时清
       //   首发凭据）或已确认删除（墓碑）；
@@ -1801,6 +1836,10 @@ ${event.payload.command}
     refreshQueue.current = safe;
     return opts?.throwOnError ? run : safe;
   }, [activeId, bumpChatEpoch, publishPending, refreshProjects]);
+  // ask 提交回调（空依赖 useCallback）用的最新刷新入口（R13-P2-03：身份未知时
+  // 触发一次列表复核，不写终态墓碑）。
+  const refreshChatsRef = useRef(refreshChats);
+  refreshChatsRef.current = refreshChats;
 
   // 多端同步：会话列表的角标（仅本机 / 已同步 / 分支 / 正在别的设备上运行，按 chat_id）
   // 与「多端同步」栏目上的待处理事项数。没开同步时两者都很便宜：角标只扫「仅本机」标记，
@@ -2085,7 +2124,54 @@ ${event.payload.command}
   const handleAskSubmit = useCallback(
     async (questionId: string, chatId: string, answers: AskAnswer[]) => {
       try {
-        const result = await api.askUserResolve(questionId, chatId, answers);
+        // R11-P2-01 + R12-P2-01 + R14-P2-02/03：提交前核对行身份。卡片条目的
+        // record_id 是提问注册时的会话行；展示中的卡片本应已被 reconcile 确认与
+        // 当前行一致。**禁止用条目自身携带的旧 ID 代替未经确认的当前身份**；
+        // 也无法区分「列表旧于卡片」与「卡片旧」时一律不写终态墓碑——只有确认
+        // 存在更新的一代、或后端权威核对确认失效，才允许本地收口。
+        const item = askStateRef.current.map[questionId];
+        if (item === undefined) {
+          // 卡片已不在可见集合（身份待确认/已撤回）：复核列表，不提交。
+          void refreshChatsRef.current({ throwOnError: true }).catch(() => {});
+          setErrorToast("提问状态待确认，请稍后重试");
+          return;
+        }
+        const itemRecordId = item.record_id ?? null;
+        // R15-P2-01：当前身份取「列表行号」与「ask 历史最大行号」的较大者——
+        // 与 refreshChats 的 rows floor、项目派生同一口径；旧回包不得让有效卡片
+        // 变成「可见但不可提交」。
+        const rowRecordId = chatsRef.current.find((c) => c.chat_id === chatId)?.record_id;
+        const currentRecordId =
+          rowRecordId === undefined
+            ? undefined
+            : Math.max(rowRecordId, askStateRef.current.chatRecordMax.get(chatId) ?? 0);
+        if (itemRecordId !== null) {
+          if (currentRecordId === undefined) {
+            // R13-P2-03：行身份未知时**不写终态墓碑**（问题在 runtime 仍有效）——
+            // 触发一次列表复核，卡片会在确认后恢复或按新代隐藏；本次点击不提交。
+            void refreshChatsRef.current({ throwOnError: true }).catch(() => {});
+            setErrorToast("会话记录尚未确认，请稍后重试");
+            return;
+          }
+          if (currentRecordId !== itemRecordId) {
+            if (currentRecordId > itemRecordId) {
+              // 当前行号更大 = 确认已换代（rowid 单调不复用）：卡片属于旧代，收口。
+              setAskState((prev) => settleAskLocal(prev, questionId));
+              setErrorToast("该提问所属的会话记录已换代，已失效");
+            } else {
+              // 当前列表比卡片旧（在途旧回包）：不判定旧代、不写墓碑，复核列表。
+              void refreshChatsRef.current({ throwOnError: true }).catch(() => {});
+              setErrorToast("会话列表正在刷新，请稍后重试");
+            }
+            return;
+          }
+        }
+        const result = await api.askUserResolve(
+          questionId,
+          chatId,
+          currentRecordId ?? null,
+          answers,
+        );
         if (result.status === "ok" || result.status === "already_answered") {
           // R5-P1-01：本地收口只删卡 + 墓碑，**不合成注册表序号**（合成
           // MAX_SAFE_INTEGER 会经换代水位复制到所有会话、永久拒收新问题）。
@@ -2103,7 +2189,12 @@ ${event.payload.command}
           }
         }
       } catch (e) {
-        setErrorToast(`提交应答失败: ${String(e)}`);
+        const text = String(e);
+        // 服务端权威核对判定旧代（R12-P2-01）：本地同步收口，避免卡片滞留。
+        if (text.includes("已换代") || text.includes("会话记录不存在")) {
+          setAskState((prev) => settleAskLocal(prev, questionId));
+        }
+        setErrorToast(`提交应答失败: ${text}`);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2422,55 +2513,157 @@ ${event.payload.command}
     // ask_user 事件（订阅先行）+ 快照合并（docs §3：先订阅后快照）。快照是替换式
     // 权威重建（P1-14）：拉取等待订阅注册完成后再发，避免「事件先注册、快照先返回」
     // 的顺序把刚登记的条目抹掉；agent 尚未启动的拒绝不静默——失败时由回前台路径重拉。
-    const unAsk = api.onAskUser((event: AskUserEvent) => {
-      // 桥侧对账快照（R3-P2-02）：事件流 Lagged / runtime 新装配时由桥推送完整
-      // 快照——常驻前台的 UI 不再因丢包错过提问（等不到自然重拉）。
-      if (event.kind === "snapshot") {
-        setAskState((prev) => mergeAskSnapshot(prev, event.items, event.seq));
+    //
+    // R11-P2-03：订阅本身必须可重试。首次 onAskUser 失败后旧 Promise 永远处于
+    // rejected 状态——若继续复用它，定时重试与回前台都无法重新建立订阅，也
+    // 永远走不到快照拉取。失败时清空单飞 Promise，下一次退避/回前台重新订阅。
+    let askDisposed = false;
+    let askUnlisten: (() => void) | null = null;
+    let askSubscribe: Promise<void> | null = null;
+    const askTimers = new Set<ReturnType<typeof setTimeout>>();
+    // R15-P3-01 + R16-P2-01：ask 链路的列表复核短窗合并——桥快照 / Pending /
+    // 主动拉取可能同时触发；refreshChats 只串行、不去重。采用**尾缘合并**：
+    // 窗口内到达的请求不丢弃，合并成一枚 trailing 定时器补发（首个刷新可能在
+    // 第二个会话行建立前就读了列表，直接丢请求会让新卡片一直停在候选态）。
+    let lastAskRefreshAt = 0;
+    let askRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const requestAskRefresh = (): void => {
+      const now = Date.now();
+      const elapsed = now - lastAskRefreshAt;
+      if (elapsed >= 300) {
+        lastAskRefreshAt = now;
+        void refreshChats({ throwOnError: false }).catch(() => {});
         return;
       }
-      // 终态短反馈（codex r1 P2-07 + R4-P2-02）：每个 question_id 只提示一次
-      //（RPC 路径与广播路径共用同一登记集）——对账快照后的滞后旧事件、重复
-      // 终态（RPC 已提示过）不再重复弹条。
-      if (event.kind === "settled") {
-        if (noteAskSettledOnce(event.question_id)) {
-          showNotice(askSettleNotice(event.terminal));
-        }
-        setAskState((prev) => applyAskEvent(prev, event));
-        return;
+      if (askRefreshTimer !== null) return;
+      const timer = setTimeout(() => {
+        askTimers.delete(timer);
+        askRefreshTimer = null;
+        if (askDisposed) return;
+        lastAskRefreshAt = Date.now();
+        void refreshChats({ throwOnError: false }).catch(() => {});
+      }, 300 - elapsed);
+      askRefreshTimer = timer;
+      askTimers.add(timer);
+    };
+    const subscribeAsk = (): Promise<void> => {
+      if (askDisposed) {
+        // R12-P3-01：卸载后不得再发订阅请求（迟到的失败/成功都会复活重试链）。
+        return Promise.reject(new Error("ask_user 订阅已卸载"));
       }
-      setAskState((prev) => applyAskEvent(prev, event));
-    });
-    // 快照拉取（订阅先行）：agent 未启动等瞬态失败按有限退避重试（R3-P2-02），
-    // 仍失败留待回前台 / 桥侧 snapshot 事件兜底。
-    const pullAskSnapshot = (attempt = 0): void => {
-      unAsk
-        .then(() => api.askUserPendingList())
-        .then((snapshot) => {
-          setAskState((prev) => mergeAskSnapshot(prev, snapshot.items, snapshot.seq));
+      if (askSubscribe) return askSubscribe;
+      askSubscribe = api
+        .onAskUser((event: AskUserEvent) => {
+          // R13-P3-01：卸载后迟到的监听回调不得再更新状态/弹提示。
+          if (askDisposed) return;
+          // 桥侧对账快照（R3-P2-02）：事件流 Lagged / runtime 新装配时由桥推送完整
+          // 快照——常驻前台的 UI 不再因丢包错过提问（等不到自然重拉）。
+          if (event.kind === "snapshot") {
+            setAskState((prev) => mergeAskSnapshot(prev, event.items, event.seq));
+            // R12-P2-02/R13-P2-01：行身份相关条目需要一次列表复核来投影/确认
+            // （快照先到、列表滞后是正常时序）。
+            if (event.items.some((item) => item.record_id != null)) {
+              requestAskRefresh();
+            }
+            return;
+          }
+          // 终态短反馈（codex r1 P2-07 + R4-P2-02）：每个 question_id 只提示一次
+          //（RPC 路径与广播路径共用同一登记集）——对账快照后的滞后旧事件、重复
+          // 终态（RPC 已提示过）不再重复弹条。
+          if (event.kind === "settled") {
+            if (noteAskSettledOnce(event.question_id)) {
+              showNotice(askSettleNotice(event.terminal));
+            }
+            setAskState((prev) => applyAskEvent(prev, event));
+            return;
+          }
+          setAskState((prev) => applyAskEvent(prev, event));
+          if (event.record_id != null) {
+            // 新登记的行身份提问：立即复核列表，尽量缩短「隐藏候选」窗口。
+            requestAskRefresh();
+          }
+        })
+        .then((fn) => {
+          if (askDisposed) {
+            // 卸载后才返回的订阅：立即注销，避免监听泄漏。
+            try {
+              fn();
+            } catch {
+              // 已卸载，忽略。
+            }
+            return;
+          }
+          askUnlisten = fn;
         })
         .catch((e) => {
+          // 失败：允许后续调用重新订阅（单飞只约束并发成功/在途）。
+          askSubscribe = null;
+          throw e;
+        });
+      return askSubscribe;
+    };
+    // 快照拉取（订阅先行）：agent 未启动等瞬态失败按有限退避重试（R3-P2-02），
+    // 仍失败留待回前台 / 桥侧 snapshot 事件兜底。重试同样重新走 subscribeAsk
+    // （首次订阅失败也能在退避中恢复）。
+    const pullAskSnapshot = (attempt = 0): void => {
+      // R12-P3-01：卸载后不再拉取/更新状态/安排重试（timers 清理只覆盖已登记项）。
+      if (askDisposed) return;
+      subscribeAsk()
+        .then(() => (askDisposed ? undefined : api.askUserPendingList()))
+        .then((snapshot) => {
+          if (askDisposed || snapshot === undefined) return;
+          setAskState((prev) => mergeAskSnapshot(prev, snapshot.items, snapshot.seq));
+          // R14-P2-01：主动拉取（挂载/回前台/重试成功）与桥推送走同一复核口径——
+          // 快照含行身份条目或仍有待核对候选时，安排一次列表复核（合并去重），
+          // 否则「快照先到、事件丢失」时卡片会一直隐藏到下一次无关刷新。
+          if (
+            snapshot.items.some((item) => item.record_id != null) ||
+            Object.keys(askStateRef.current.parkedByRecord).length > 0
+          ) {
+            requestAskRefresh();
+          }
+        })
+        .catch((e) => {
+          if (askDisposed) return;
           if (attempt < 2) {
-            setTimeout(() => pullAskSnapshot(attempt + 1), 1500 * (attempt + 1));
+            const timer = setTimeout(() => {
+              askTimers.delete(timer);
+              pullAskSnapshot(attempt + 1);
+            }, 1500 * (attempt + 1));
+            askTimers.add(timer);
             return;
           }
           console.warn("ask_user 快照拉取失败（重试后仍失败）:", e);
         });
     };
     pullAskSnapshot();
-    // 回前台补拉快照：WebView 重载 / 安卓 Activity 重建后恢复卡片与徽标。
+    // 回前台补拉快照：WebView 重载 / 安卓 Activity 重建后恢复卡片与徽标；
+    // 订阅失败时这里同样会重新订阅。
     const onAskVisible = () => {
       if (document.visibilityState !== "visible") return;
       pullAskSnapshot();
     };
     document.addEventListener("visibilitychange", onAskVisible);
     return () => {
+      askDisposed = true;
+      for (const timer of askTimers) clearTimeout(timer);
+      askTimers.clear();
       unAgent.then((fn) => fn());
       unBus.then((fn) => fn());
       unTools.then((fn) => fn());
       unTurnBegun.then((fn) => fn());
       unTurnEnded.then((fn) => fn());
-      unAsk.then((fn) => fn());
+      if (askUnlisten) {
+        try {
+          askUnlisten();
+        } catch {
+          // 已卸载，忽略。
+        }
+        askUnlisten = null;
+      } else {
+        // 订阅仍在途：then 分支按 askDisposed 自行注销。
+        askSubscribe?.catch(() => {});
+      }
       document.removeEventListener("visibilitychange", onAskVisible);
     };
   }, [appendEntries, mergeThinking, refreshChats, applyStatus, resyncChat, handleToolCalls, settleRunningTools]);

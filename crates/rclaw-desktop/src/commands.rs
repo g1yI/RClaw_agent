@@ -2752,11 +2752,22 @@ pub async fn pick_dir() -> Result<Option<String>, String> {
     #[cfg(not(target_os = "android"))]
     {
         // 对话框必须占住前台焦点，且 rfd 同步阻塞——放阻塞线程池，不占 async 运行时。
+        // R12-P1-02：原生路径必须**无损**转成 String——to_string_lossy 会把非法
+        // UTF-8 字节折叠成 U+FFFD，两个不同目录（原始字节 vs 合法 U+FFFD 名）
+        // 会得到同一保存值，首次保存即可绑到另一个目录。无法无损表示则明确拒绝。
+        // R14-P1-01/P1-02：Linux 走 rfd 的 gtk3 后端（Cargo.toml 按目标启用）——
+        // 直接返回原生文件名字节，不经 zenity 文本协议/控制台编码转换，尾空白、
+        // CR、非 UTF-8 名称都不会在选择器层被改写（非 UTF-8 由 rfd 按取消返回）。
         let picked = run_blocking("选择目录", || {
-            Ok(rfd::FileDialog::new()
+            match rfd::FileDialog::new()
                 .set_title("选择项目工作目录")
                 .pick_folder()
-                .map(|path| path.to_string_lossy().into_owned()))
+            {
+                None => Ok(None),
+                Some(path) => path.into_os_string().into_string().map(Some).map_err(|_| {
+                    "所选目录名称包含无法表示的字符（非 UTF-8），暂不支持".to_string()
+                }),
+            }
         })
         .await?;
         Ok(picked)
@@ -2794,8 +2805,13 @@ pub async fn project_create(
 /// 符号链接 canonicalize 后复检并返回物理路径（UI 展示物理落点）。store 层只守形态。
 fn validate_project_dir(raw: &str) -> Result<String, String> {
     use std::path::{Path, PathBuf};
-    let trimmed = raw.trim();
-    let path = Path::new(trimmed);
+    // R11-P1-02：路径必须按原值使用。trim 会把「末级目录名仅为空白」的选择
+    // 扩成父目录（整层同级目录进入默认写入范围），或把尾空白目录绑到另一个
+    // 同名目录。首尾空白视为不可无损表示，直接拒绝而不是改写后继续绑定。
+    if raw.trim() != raw {
+        return Err("项目目录路径首尾含空白字符，无法无损绑定；请重命名目录后再选择".to_string());
+    }
+    let path = Path::new(raw);
     if path.as_os_str().is_empty() {
         return Err("项目目录不能为空".to_string());
     }
@@ -2839,9 +2855,13 @@ fn validate_project_dir(raw: &str) -> Result<String, String> {
     if physical.join("sync").exists() {
         return Err("项目目录不能包含多端同步保护区".to_string());
     }
-    Ok(physical
-        .to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR_STR, "/"))
+    // R12-P1-02：物理路径必须无损转成 String（非 UTF-8 直接拒绝）。to_string_lossy
+    // 会把非法字节折叠成 U+FFFD——两个不同目录（原始字节 vs 合法 U+FFFD 名）会
+    // 得到同一保存值，开轮按保存值解析就会绑到另一个目录。
+    let physical_text = physical
+        .to_str()
+        .ok_or_else(|| "项目目录路径包含无法表示的字符（非 UTF-8），暂不支持".to_string())?;
+    Ok(physical_text.replace(std::path::MAIN_SEPARATOR_STR, "/"))
 }
 
 /// 目录编辑三态的 IPC 载荷（codex r1 P1-06）：不能用 `Option<Option<String>>`——
@@ -3689,6 +3709,7 @@ pub async fn ask_user_resolve(
     state: State<'_, AppState>,
     question_id: String,
     chat_id: String,
+    record_id: Option<i64>,
     answers: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let runtime = state
@@ -3696,7 +3717,8 @@ pub async fn ask_user_resolve(
         .ok_or_else(|| "agent 尚未启动".to_string())?;
     let parsed: Vec<rclaw_runtime::agent_tools::AskAnswer> =
         serde_json::from_value(answers).map_err(|error| format!("应答格式不合法: {error}"))?;
-    runtime.ask_resolve(&question_id, &chat_id, &parsed)
+    // R11-P2-01：行身份随应答回传——同键换代后的新会话不能应答旧代 waiter。
+    runtime.ask_resolve(&question_id, &chat_id, record_id, &parsed)
 }
 
 /// ask_user pending 快照（UI 挂载/回前台/重载后重建卡片与徽标）。
@@ -6795,6 +6817,21 @@ mod tests {
         );
         assert_eq!(value["membershipVersions"]["c1"], 3);
     }
+
+    /// R11-P1-02：命令层不得 trim 后继续绑定——首尾空白（含全角空格）会让
+    /// 「末级目录名为空白」的选择扩成父目录、尾空白目录绑到另一个同名目录。
+    #[test]
+    fn project_dir_validation_rejects_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let text = real.to_string_lossy().to_string();
+        assert!(super::validate_project_dir(&text).is_ok());
+        assert!(super::validate_project_dir(&format!(" {text}")).is_err());
+        assert!(super::validate_project_dir(&format!("{text} ")).is_err());
+        assert!(super::validate_project_dir(&format!("{text}\u{3000}")).is_err());
+    }
+
     use rclaw_tools::{SkillOwner, SkillUsageStore};
 
     fn test_session(dir: &std::path::Path) -> rclaw_store::session::SessionStore {
