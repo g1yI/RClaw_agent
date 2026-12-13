@@ -1253,6 +1253,12 @@ ${event.payload.command}
   // 多会话状态（提升到 App：切页 / 切会话不丢历史）。
   const [chats, setChats] = useState<ChatMeta[]>([]);
   const [activeId, setActiveId] = useState<string>(DEFAULT_CHAT);
+  // chatsRef 的声明必须先于任何**渲染期求值**读到它的代码（activeWorkspaceDir
+  // useMemo → nextWorkspaceDir → resolveChatSource 在首渲染就同步执行）：放在
+  // App 体后段会让首次渲染在 const 初始化前触达 TDZ，整树白屏（v2.8.67 真机
+  // 白屏根因）。事件回调同样经它读最新列表，赋值保持每渲染同步。
+  const chatsRef = useRef(chats);
+  chatsRef.current = chats;
   // 安卓/紧凑顶栏显示当前会话名（用户要求：不轮播标语）。群房间优先显示房间名；
   // bot 会话没有列表项时退回 @名字；空白工作会话显示「新对话」。
   const activityHint =
@@ -2924,7 +2930,10 @@ ${event.payload.command}
 
   const activeWorkspaceDir = useMemo(
     () => (activeId ? nextWorkspaceDir(activeId) : null),
-    [activeId, nextWorkspaceDir, pendingProjectByChat],
+    // resolveChatSource 还会读 chatsRef（随 chats 同步）与 askStateRef 的
+    // chatRecordMax（ask 事件可独立推进）：这两者变化时必须重算，否则新代提问
+    // 已到而列表未刷新的窗口里面板会滞留旧目录（codex 评审 P2）。
+    [activeId, nextWorkspaceDir, pendingProjectByChat, chats, askState.chatRecordMax],
   );
 
   /** 已追加到界面、但还在等改名队列结算的待投递消息。停止（/cancel）时先撤销它们：
@@ -4487,10 +4496,8 @@ ${event.payload.command}
   );
 
   // ---- 多端同步：别的设备带来的变化 ----
-  // 事件回调要读最新的会话列表 / 当前会话，但不能把它们放进依赖（否则每次列表变化都
-  // 重新订阅一遍事件）：经 ref 读取。
-  const chatsRef = useRef(chats);
-  chatsRef.current = chats;
+  // 事件回调要读当前会话，但不把它放进依赖（否则每次导航都重新订阅一遍事件）：
+  // 经 ref 读取。（chatsRef 的声明已上提到 chats/activeId state 之后，见彼处注释。）
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
 
