@@ -490,7 +490,8 @@ function CopyButton({
 /** 消息「分叉到新会话」小按钮（内联形态，桌面与窄屏共用）：从该消息（含）复制
  *  出一条新会话分支，并自动回滚锚点之后的文件改动，原会话不动（ZCode fork
  *  同款语义）。只显示分支符号（文字标签在悬停提示与 aria-label 里）；窄屏
- *  （手机）点击即分叉，长按菜单里保留同名项，触点略放大保证可点中。 */
+ *  （手机）点击即分叉，触点略放大保证可点中；触屏长按菜单不再重复该项
+ *  （桌面右键菜单保留，见 openMsgMenu 的 fromTouch 与菜单项渲染）。 */
 function ForkButton({ onFork }: { onFork: () => void }) {
   return (
     <button
@@ -780,11 +781,14 @@ export default function Chat({
   const [selectIds, setSelectIds] = useState<Set<number> | null>(null);
   // 统一消息操作菜单（微信式）：长按 / 右键消息或媒体卡弹出，含引用 / 复制 /
   // 多选；长按媒体卡时附带媒体动作（放大 / 保存 / 转发 / 打开）。
+  // fromTouch = 本次菜单由触屏长按弹出（用户/助手消息的操作行已内联复制/引用/
+  // 分叉，长按菜单不再重复这三项；桌面右键菜单仍保留全部）。
   const [msgMenu, setMsgMenu] = useState<{
     entry: Entry;
     media: MenuMedia | null;
     x: number;
     y: number;
+    fromTouch: boolean;
   } | null>(null);
   // 菜单打开时的一发式 click 吞吐：长按触发菜单后，抬指的合成 click 会落在
   // 菜单遮罩上把菜单瞬间关掉（真机/模拟器同病）。吞掉下一次 click——吞的
@@ -881,7 +885,7 @@ export default function Chat({
         window.removeEventListener("touchstart", onTouchStart, { capture: true });
       };
     }
-    setMsgMenu(payload);
+    setMsgMenu({ ...payload, fromTouch });
   };
   // 全屏媒体画廊（图片查看器与视频播放器的统一入口）：媒体卡单击与菜单
   // 「放大查看」都从这里打开；打开时把全会话的图片/视频按消息顺序拼成
@@ -4346,7 +4350,8 @@ export default function Chat({
       </div>
 
       {/* 统一消息操作菜单（长按 / 右键弹出，微信式）：媒体卡附带下载/转发/打开，
-          消息级动作 = 引用 / 复制 / 多选。 */}
+          消息级动作 = 引用 / 复制 / 分叉 / 多选（触屏长按时用户/助手消息隐藏
+          已内联的 引用/复制/分叉，桌面右键保留全部，见下方菜单项）。 */}
       {msgMenu && (
         <div
           className="fixed inset-0 z-50"
@@ -4420,38 +4425,46 @@ export default function Chat({
                 <div className="my-1 border-t border-[#2a2f3a]" />
               </>
             )}
-            <button
-              className={MENU_ITEM}
-              onClick={closeMenuAnd((m) => {
-                // 与 buildPackageText 同一套角色称谓。
-                const who =
-                  m.entry.role === "user"
-                    ? "用户"
-                    : m.entry.role === "assistant"
-                      ? "助手"
-                      : m.entry.role === "thinking"
-                        ? "思考"
-                        : "工具";
-                setQuote({ who, text: buildQuoteText(m.entry.content) });
-              })}
-            >
-              引用
-            </button>
-            <button
-              className={MENU_ITEM}
-              onClick={closeMenuAnd((m) => {
-                const text = stripMediaMarkers(m.entry.content).trim();
-                if (!text) {
-                  flashNotice("纯媒体消息，请长按媒体卡操作");
-                  return;
-                }
-                copyText(text)
-                  .then(() => flashNotice("已复制"))
-                  .catch((err) => onError?.(String(err)));
-              })}
-            >
-              复制
-            </button>
+            {/* 触屏长按菜单：用户/助手消息的操作行已内联 复制 → 引用 → 分叉，
+                这里不再重复这三项（减少重复入口与误触；思考/状态行没有内联操作
+                行，仍保留 引用/复制；桌面右键菜单 fromTouch=false 维持原样）。 */}
+            {(!msgMenu.fromTouch ||
+              (msgMenu.entry.role !== "user" && msgMenu.entry.role !== "assistant")) && (
+              <>
+                <button
+                  className={MENU_ITEM}
+                  onClick={closeMenuAnd((m) => {
+                    // 与 buildPackageText 同一套角色称谓。
+                    const who =
+                      m.entry.role === "user"
+                        ? "用户"
+                        : m.entry.role === "assistant"
+                          ? "助手"
+                          : m.entry.role === "thinking"
+                            ? "思考"
+                            : "工具";
+                    setQuote({ who, text: buildQuoteText(m.entry.content) });
+                  })}
+                >
+                  引用
+                </button>
+                <button
+                  className={MENU_ITEM}
+                  onClick={closeMenuAnd((m) => {
+                    const text = stripMediaMarkers(m.entry.content).trim();
+                    if (!text) {
+                      flashNotice("纯媒体消息，请长按媒体卡操作");
+                      return;
+                    }
+                    copyText(text)
+                      .then(() => flashNotice("已复制"))
+                      .catch((err) => onError?.(String(err)));
+                  })}
+                >
+                  复制
+                </button>
+              </>
+            )}
             {/* 选择文字（安卓限定；桌面本来就可用原生拖选；用户/助手正文 + 思考
                 块正文接了 text-selectable 渲染，工具/状态行没有）。进入该条消息的
                 原生选择模式，长按出手势手柄按范围复制。空正文（纯媒体/空思考）
@@ -4482,8 +4495,10 @@ export default function Chat({
               多选
             </button>
             {/* 分叉到新会话（用户/助手消息；一次做完：复制可见历史到新会话分支 +
-                自动回滚锚点之后的文件改动，原会话不动）。 */}
+                自动回滚锚点之后的文件改动，原会话不动）。触屏长按菜单里不重复
+                （操作行已内联带「分叉」短标签的按钮）；仅桌面右键菜单保留。 */}
             {onFork &&
+              !msgMenu.fromTouch &&
               (msgMenu.entry.role === "user" || msgMenu.entry.role === "assistant") && (
                 <button
                   className={MENU_ITEM}

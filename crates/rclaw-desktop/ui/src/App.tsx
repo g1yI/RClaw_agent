@@ -5068,7 +5068,7 @@ ${event.payload.command}
         const fork = await api.chatFork(activeId, anchorId);
         await refreshChats();
         setErrorToast(
-          `✅ 已分叉出新会话（复制 ${fork.copied} 条历史${
+          `✅ 已分叉出新会话（原会话保留；复制 ${fork.copied} 条历史${
             fork.restore_failed
               ? "，⚠️ 文件回滚未成功"
               : fork.restored_files > 0
