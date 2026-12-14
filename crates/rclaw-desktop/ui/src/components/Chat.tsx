@@ -489,21 +489,18 @@ function CopyButton({
 
 /** 消息「分叉到新会话」小按钮（内联形态，桌面与窄屏共用）：从该消息（含）复制
  *  出一条新会话分支，并自动回滚锚点之后的文件改动，原会话不动（ZCode fork
- *  同款语义）。只显示分支符号（文字标签在悬停提示与 aria-label 里）；窄屏
- *  （手机）点击即分叉，触点略放大保证可点中；触屏长按菜单不再重复该项
- *  （桌面右键菜单保留，见 openMsgMenu 的 fromTouch 与菜单项渲染）。 */
+ *  同款语义）。只显示分支符号（文字标签在悬停提示与 aria-label 里，窄屏也
+ *  不带文字）；窄屏（手机）点击即分叉，触点略放大保证可点中；触屏长按菜单
+ *  不再重复该项（桌面右键菜单保留，见 openMsgMenu 的 fromTouch 与菜单项渲染）。 */
 function ForkButton({ onFork }: { onFork: () => void }) {
   return (
     <button
       onClick={onFork}
       title="从这里分叉出新会话（原会话保留，之后的文件改动自动回滚）"
       aria-label="分叉到新会话（原会话保留，文件改动自动回滚）"
-      className="mt-1 flex items-center gap-1 rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
+      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
     >
       <ForkIcon />
-      {/* 窄屏补可见短标签：触屏看不到悬停提示，光秃秃的分支符号不自解释。
-          颜色走 .fork-label（index.css）：gray-500 小字在深色底不达 AA。 */}
-      <span className="fork-label hidden max-md:inline text-[10px] leading-none">分叉</span>
     </button>
   );
 }
@@ -4496,7 +4493,7 @@ export default function Chat({
             </button>
             {/* 分叉到新会话（用户/助手消息；一次做完：复制可见历史到新会话分支 +
                 自动回滚锚点之后的文件改动，原会话不动）。触屏长按菜单里不重复
-                （操作行已内联带「分叉」短标签的按钮）；仅桌面右键菜单保留。 */}
+                （操作行已内联分叉按钮）；仅桌面右键菜单保留。 */}
             {onFork &&
               !msgMenu.fromTouch &&
               (msgMenu.entry.role === "user" || msgMenu.entry.role === "assistant") && (

@@ -55,30 +55,6 @@ button:focus-visible {
 .no-flex-gap .gap-3:not(.grid) > * + * {
   margin-left: 12px;
 }
-/* 消息行「分叉」短标签（ForkButton）：沿用按钮的 gray-500 在深色底(#0f1117)
-   上 ≈3.9:1，低于 AA 4.5:1——深色提为 gray-400（#9ca3af，≈6.4:1），浅色主题
-   （theme-light 挂在 html，樱花/奶油复用）回落 gray-600（#4b5563，对 #f1f3f6
-   ≈7:1）。图标仍随按钮 gray-500（图形元素按 3:1 达标）。 */
-.fork-label {
-  color: #9ca3af;
-}
-.theme-light .fork-label {
-  color: #4b5563;
-}
-/* 装饰主题下给标签垫稳定底色：星空的大月亮（rgba(255,236,170,.95) 圆斑）与
-   樱花花瓣滚动后会与 10px 小字重合（实测 2.00 / 4.17∶1，低于 AA）——垫一层
-   各自聊天区底色的半透明片，对比度回到色值本身（≥7∶1）。森林的萤光点与奶油
-   的圆点（≤2.5px、低透明度）实测不构成失败，不加。 */
-.theme-starry .fork-label {
-  background: rgba(11, 16, 38, 0.88);
-  border-radius: 3px;
-  padding: 1px 3px;
-}
-.theme-sakura .fork-label {
-  background: rgba(246, 247, 249, 0.92);
-  border-radius: 3px;
-  padding: 1px 3px;
-}
 .no-flex-gap .flex-col.gap-1:not(.grid) > * + * {
   margin-left: 0;
   margin-top: 4px;
