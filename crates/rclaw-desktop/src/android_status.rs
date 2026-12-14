@@ -264,7 +264,10 @@ pub fn on_outbound(chat_id: &str, content: &str, intermediate: bool) {
         // 思考流是增量片段，内容不能直接展示；固定文案交给节流去重。思考流一定带
         // intermediate——以 💭 开头的终局回复不是思考（与前端同判定）。
         task_progress(chat_id, "💭 思考中…");
-    } else if is_status_line(content) || intermediate {
+    } else if (is_status_line(content) && !content.starts_with("💾")) || intermediate {
+        // 💾 仅在 intermediate 时算进度（后台 review 摘要现已标 intermediate）；
+        // 前端同样要求 intermediate && isStatusLine 才落状态行——以 💾 开头的
+        // 正式回复按普通正文渲染，不得把正文塞进常驻通知（r5 P2-3）。
         task_progress(chat_id, content);
     }
 }
@@ -480,6 +483,7 @@ fn is_status_line(content: &str) -> bool {
     content.starts_with("🟢")
         || content.starts_with("🧩")
         || content.starts_with("🔧")
+        || content.starts_with("💾")
         || content.starts_with("正在调用工具")
         || content.starts_with("（已停止当前任务）")
 }

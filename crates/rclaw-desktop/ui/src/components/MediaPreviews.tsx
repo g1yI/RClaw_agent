@@ -8,6 +8,7 @@ import {
 } from "react";
 import { api, type SyncAttachment } from "../lib/api";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
+import { getLastPointerDown, type PointerIdentity } from "../lib/recentPointer";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import { useCompactLayout } from "../lib/compactLayout";
 import {
@@ -218,7 +219,13 @@ export default function MediaPreviews({
   msgId?: number;
   onError?: (message: string) => void;
   selectMode?: boolean;
-  onMediaMenu?: (media: MediaMenuPayload, x: number, y: number, fromTouch: boolean) => void;
+  onMediaMenu?: (
+    media: MediaMenuPayload,
+    x: number,
+    y: number,
+    fromTouch: boolean,
+    launchPointer?: PointerIdentity | null,
+  ) => void;
   onViewImage?: (payload: {
     /** 预览图 data URL（卡片已加载的同一份）。 */
     src: string;
@@ -244,8 +251,6 @@ export default function MediaPreviews({
   const [videoUrls, setVideoUrls] = useState<Record<string, string>>({});
   const videoRequested = useRef<Set<string>>(new Set());
   const isMobile = useCompactLayout();
-  // 长按触发后吞掉紧随的 click（长按松手仍会派发 click，会误触「点开」/查看器）。
-  const suppressClickRef = useRef(false);
   // 组件还活着、还是同一个会话：点播/预览这类异步结果回来时再确认一次，别把上一个
   // 会话的画廊开到新会话上。
   const mountedRef = useRef(true);
@@ -425,6 +430,9 @@ export default function MediaPreviews({
   const pressGuardRef = useRef<LongPressGuard | null>(null);
   const pressItemRef = useRef<MediaMenuPayload | null>(null);
   const pressListElRef = useRef<Element | null>(null);
+  // 发起长按的指针（touchstart 时取最近一次 pointerdown）：菜单级 click 吞咽
+  // 按 pointerId 只认发起手势自己的合成 click（见 Chat.openMsgMenu）。
+  const pressPointerRef = useRef<PointerIdentity | null>(null);
   // 守卫只创建一次，onFire 闭包里不能直接用渲染期的 onMediaMenu（每渲染都是
   // 新箭头、捕获当轮 props）——经 ref 取最新，避免流式期间菜单拿到旧回调。
   const onMediaMenuRef = useRef(onMediaMenu);
@@ -444,12 +452,13 @@ export default function MediaPreviews({
           // 按下后 450ms 内进入了选择模式：菜单让位（点击语义已变为选中切换）。
           if (selectModeRef.current) return;
           if (!item || !onMediaMenuRef.current) return;
-          // 长按触发后的合成 click 必须吞掉（600ms 窗口），否则菜单弹出的
-          // 同一瞬间图片查看器 / 视频播放器跟着开。
-          suppressClickRef.current = true;
-          window.setTimeout(() => (suppressClickRef.current = false), 600);
+          // 长按松手的合成 click 由 Chat 的菜单级吞咽统一拦截（openMsgMenu
+          // fromTouch 布防、window capture 阶段吞掉，见该处注释）——本组件不
+          // 再保留本地吞咽标记：click 事件不带指针类型，本地拦不出「这是触摸
+          // 合成 click」，固定窗口会把紧随的键盘/鼠标主动激活也误吞一次
+          // （r3 P2-1）。
           if (navigator.vibrate) navigator.vibrate(15);
-          onMediaMenuRef.current(item, x, y, true);
+          onMediaMenuRef.current(item, x, y, true, pressPointerRef.current);
         },
       });
     }
@@ -459,6 +468,7 @@ export default function MediaPreviews({
     if (selectMode || !onMediaMenu) return;
     pressItemRef.current = { path: item.path, display: item.display, kind: item.kind };
     pressListElRef.current = el.closest(".chat-msg-list");
+    pressPointerRef.current = getLastPointerDown();
     getPressGuard().start(x, y);
   };
 
@@ -466,10 +476,6 @@ export default function MediaPreviews({
   useEffect(() => () => pressGuardRef.current?.cancel(), []);
 
   const openItem = (item: PreviewItem) => {
-    if (suppressClickRef.current) {
-      suppressClickRef.current = false;
-      return;
-    }
     // 这条消息登记过的附件：带上对象名打开，后端先核对内容——清单核过之后文件仍可能
     // 被改写，这是不让用户看到另一个版本的最后一道关。
     const attachment = mine.get(item.path);
@@ -621,12 +627,6 @@ export default function MediaPreviews({
               }}
               onClick={() => {
                 if (selectMode) return; // 冒泡到消息列的选中切换
-                // 长按菜单触发后的合成 click 吞掉（与图片卡同款），否则菜单
-                // 弹出的同一瞬间播放器跟着开。
-                if (suppressClickRef.current) {
-                  suppressClickRef.current = false;
-                  return;
-                }
                 // 点播：重新取一个「直读核对过」的流地址（海报那个是按缓存结论核的）。
                 const blob = mine.get(it.path)?.blob;
                 api
@@ -690,11 +690,6 @@ export default function MediaPreviews({
             className="max-h-72 w-auto max-w-full cursor-zoom-in self-start rounded-xl border border-[#2a2f3a]"
             onClick={(e) => {
               if (selectMode) return; // 冒泡到消息列的选中切换
-              // 长按菜单触发后的合成 click 吞掉，只有干净轻点才进查看器。
-              if (suppressClickRef.current) {
-                suppressClickRef.current = false;
-                return;
-              }
               // 卡片元素一并上抛（已解码，查看器 canvas 即时预览用）；
               // src 即预览图，放大看原图时查看器再按 path 加载原图。
               onViewImage?.({

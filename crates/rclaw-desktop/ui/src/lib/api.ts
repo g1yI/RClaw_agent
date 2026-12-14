@@ -2793,6 +2793,10 @@ export function isStatusLine(content: string): boolean {
     content.startsWith("🟢") ||
     content.startsWith("🧩") ||
     content.startsWith("🔧") ||
+    // 后台 self-improvement review 的动作摘要（runtime 侧标 intermediate 的
+    // 过程通告）：落为状态行渲染在最终回复之后，不抢占「最终回复」位——否则
+    // 展示段启发式会把真实回复挤进「已工作」折叠容器。
+    content.startsWith("💾") ||
     content.startsWith("正在调用工具") ||
     content.startsWith("（已停止当前任务）")
   );

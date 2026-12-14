@@ -10,6 +10,7 @@ import React, {
 import { api, type AttachmentInput, type LlmState, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
+import { getLastPointerDown, type PointerIdentity } from "../lib/recentPointer";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import {
   isCancelCommand,
@@ -433,14 +434,15 @@ function buildQuoteText(content: string): string {
 }
 
 /** 消息引用小按钮：点击把该消息原文（含媒体路径）填进输入区引用条。
- *  只显示符号（文字标签在悬停提示与 aria-label 里），与复制 / 分叉同一行。 */
+ *  只显示符号（文字标签在悬停提示与 aria-label 里），与复制 / 分叉同一行
+ *  （窄屏同样内联显示，与桌面一致；触点略放大）。 */
 function QuoteButton({ onQuote }: { onQuote: () => void }) {
   return (
     <button
       onClick={onQuote}
       title="引用此消息"
       aria-label="引用"
-      className="flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200"
+      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
     >
       <QuoteIcon />
     </button>
@@ -448,22 +450,28 @@ function QuoteButton({ onQuote }: { onQuote: () => void }) {
 }
 
 /** 消息一键复制小按钮：贴在消息正文下方，点击复制正文（助手消息为剥离媒体
- *  协议行后的文本，与消息展示一致），短暂显示对勾反馈。 */
+ *  协议行后的文本，与消息展示一致）。成功只把图标换成同尺寸对勾，并由调用方
+ *  弹「已复制」提示（flashNotice）：绝不在按钮里加文字——文字会撑宽按钮，把
+ *  右侧的引用/分叉挤走，按在引用上松手可能落到分叉（r7 P1-1）。 */
 function CopyButton({
   text,
   onError,
+  onCopied,
 }: {
   text: string;
   onError?: (message: string) => void;
+  onCopied?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const copiedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
   return (
     <button
       onClick={() => {
         copyText(text)
           .then(() => {
             setCopied(true);
+            onCopied?.();
             // 连续点击时重置反馈计时，避免上一次的定时器提前熄灭本次提示。
             window.clearTimeout(copiedTimer.current);
             copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
@@ -472,26 +480,29 @@ function CopyButton({
       }}
       title={copied ? "已复制" : "复制"}
       aria-label="复制"
-      className="flex items-center gap-1 rounded px-1 py-0.5 text-[10px] text-gray-500 transition hover:text-gray-200"
+      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
     >
       {copied ? <CheckIcon /> : <CopyIcon />}
-      {copied && <span>已复制</span>}
     </button>
   );
 }
 
-/** 消息「分叉到新会话」小按钮（桌面内联形态）：从该消息（含）复制出一条新会话
- *  分支，并自动回滚锚点之后的文件改动，原会话不动（ZCode fork 同款语义）。
- *  只显示分支符号（文字标签在悬停提示与 aria-label 里）。移动端走长按菜单项。 */
+/** 消息「分叉到新会话」小按钮（内联形态，桌面与窄屏共用）：从该消息（含）复制
+ *  出一条新会话分支，并自动回滚锚点之后的文件改动，原会话不动（ZCode fork
+ *  同款语义）。只显示分支符号（文字标签在悬停提示与 aria-label 里）；窄屏
+ *  （手机）点击即分叉，长按菜单里保留同名项，触点略放大保证可点中。 */
 function ForkButton({ onFork }: { onFork: () => void }) {
   return (
     <button
       onClick={onFork}
-      title="从这里分叉出新会话（原会话保留）"
-      aria-label="分叉到新会话"
-      className="flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200"
+      title="从这里分叉出新会话（原会话保留，之后的文件改动自动回滚）"
+      aria-label="分叉到新会话（原会话保留，文件改动自动回滚）"
+      className="mt-1 flex items-center gap-1 rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
     >
       <ForkIcon />
+      {/* 窄屏补可见短标签：触屏看不到悬停提示，光秃秃的分支符号不自解释。
+          颜色走 .fork-label（index.css）：gray-500 小字在深色底不达 AA。 */}
+      <span className="fork-label hidden max-md:inline text-[10px] leading-none">分叉</span>
     </button>
   );
 }
@@ -776,20 +787,99 @@ export default function Chat({
     y: number;
   } | null>(null);
   // 菜单打开时的一发式 click 吞吐：长按触发菜单后，抬指的合成 click 会落在
-  // 菜单遮罩上把菜单瞬间关掉（真机/模拟器同病）。吞掉下一次 click，1 秒兜底
-  // 复位（个别场景无合成 click 时不至于吞掉用户的真实点击太久）。
+  // 菜单遮罩上把菜单瞬间关掉（真机/模拟器同病）。吞掉下一次 click——吞的
+  // 位置在 window capture 阶段：长按松手的合成 click 会被 WebView 重新命中
+  // 测试，除遮罩外还可能落回原按钮（内联分叉/复制）或刚挂载的菜单项——只
+  // 靠遮罩上的 guard 拦不住这些目标（一次长按手势既开菜单又触发分叉）。
+  // 输入归属（只吞发起长按的那次手势的合成 click，绝不误吞其他输入）。
+  // 发起指针在长按计时开始时（onTouchStart 里取最近一次 pointerdown，见
+  // lib/recentPointer.ts）就记下——手指=touch；安卓触控笔的笔尖同时产生
+  // touch 事件与 pointerType="pen" 的指针事件（Chromium EventForwarder 把
+  // 普通笔尖送进触摸通道），所以笔发起的长按抬笔时 pointerup(pen) 与
+  // touchend 同至，其合成 click 必须同样吞掉。判据按「最近一次 pointerup
+  // 的 pointerId 是否等于发起指针」归属：
+  //  - detail > 0（键盘/脚本激活的 click 是 detail=0，无指针来源，放行）；
+  //  - 最近 pointerup 的 pointerId === 发起指针的 id 才吞（发起手势的合成
+  //    click）；其他指针的 click 一律放行且**不动保护**——独立笔（无论按
+  //    下发生在开菜单前还是后，r5/r6 P1）、鼠标、第二根手指的点击都走
+  //    这里；不能只按「最近 pointerup 的类型是 touch/pen」判，那样开菜单
+  //    前按下的笔在开菜单后抬起会被误当发起手势、吞掉并提前拆保护，随后
+  //    抬指 click 漏过（r6 P1 实测误分叉）；
+  //  - 无 pointer 事件环境（launchId 为 null）：有 pointerup 类型记录时按类
+  //    型兜底；完全没有 pointer 记录时能布防即触摸长按，detail>0 的 click
+  //    视为本手势合成 click 吞。
+  // 兜底定时从最后一个手指抬起的 touchend 起算 1s（第二指抬起不启动计时，
+  // r6 多指边界）：系统长按延迟可被调长（安卓最长 1500ms），应用在 450ms
+  // 就开了菜单，兜底若从开菜单起算，手指还没松开保护就到期了。独立的崭新
+  // 单指手势（新 touchstart）/触摸被系统接管（touchcancel）立即解除。
   const msgMenuClickGuard = useRef(false);
-  const msgMenuGuardTimer = useRef<number | undefined>(undefined);
+  const msgMenuGuardCleanup = useRef<(() => void) | null>(null);
+  // 统一消息菜单容器（实测高度定位收口用，见下方 useLayoutEffect）。
+  const msgMenuRef = useRef<HTMLDivElement | null>(null);
+  const disarmMsgMenuClickGuard = () => {
+    msgMenuClickGuard.current = false;
+    msgMenuGuardCleanup.current?.();
+    msgMenuGuardCleanup.current = null;
+  };
   const openMsgMenu = (
     payload: { entry: Entry; media: MenuMedia | null; x: number; y: number },
     fromTouch: boolean,
+    launchPointer: PointerIdentity | null = null,
   ) => {
     if (fromTouch) {
+      disarmMsgMenuClickGuard();
       msgMenuClickGuard.current = true;
-      window.clearTimeout(msgMenuGuardTimer.current);
-      msgMenuGuardTimer.current = window.setTimeout(() => {
-        msgMenuClickGuard.current = false;
-      }, 1000);
+      // capture 自 window 下行先于 React 根监听：stopPropagation 把被吞的
+      // click 连根拦下（不落到任何 onClick），preventDefault 抑制按钮激活
+      // 的默认行为。
+      let fallbackTimer: number | undefined = undefined;
+      let lastPointerUpId: number | null = null;
+      let lastPointerUpType: string | null = null;
+      const launchId = launchPointer?.id ?? null;
+      const swallowClick = (e: MouseEvent) => {
+        if (e.detail === 0) return; // 键盘/脚本激活，无指针来源，放行
+        if (launchId !== null) {
+          if (lastPointerUpId !== launchId) return; // 非发起指针的 click：放行、保护不动
+        } else if (lastPointerUpType !== null) {
+          // 没记录到发起指针但环境有 pointer 事件：退回类型判据兜底。
+          if (lastPointerUpType !== "touch" && lastPointerUpType !== "pen") return;
+        }
+        // 纯 Touch Events 环境（无 pointer 记录）：能布防即触摸长按，吞。
+        e.preventDefault();
+        e.stopPropagation();
+        disarmMsgMenuClickGuard();
+      };
+      const onPointerUp = (e: PointerEvent) => {
+        lastPointerUpId = e.pointerId;
+        lastPointerUpType = e.pointerType || null;
+      };
+      const onGestureEnd = (e: TouchEvent) => {
+        // 全部手指都抬起才起算 1s 兜底：第二指抬起（首指仍按着）不该启动
+        // 计时把保护提前拆掉（r6 多指边界）。
+        if (e.touches.length === 0 && fallbackTimer === undefined) {
+          fallbackTimer = window.setTimeout(disarmMsgMenuClickGuard, 1000);
+        }
+      };
+      const onTouchStart = (e: TouchEvent) => {
+        // 只在「崭新单指手势」时解除：第二根手指落下（多指）不解除在途保护
+        // ——否则两指捏合/第二指点按后，第一指抬起的合成 click 失去拦截。
+        // 单指新触摸仍是用户的主动手势，立即解除。
+        if (e.touches.length === 1) disarmMsgMenuClickGuard();
+      };
+      const onTouchCancel = () => disarmMsgMenuClickGuard();
+      window.addEventListener("click", swallowClick, { capture: true });
+      window.addEventListener("pointerup", onPointerUp, { capture: true, passive: true });
+      window.addEventListener("touchend", onGestureEnd, { capture: true, passive: true });
+      window.addEventListener("touchcancel", onTouchCancel, { capture: true, passive: true });
+      window.addEventListener("touchstart", onTouchStart, { capture: true, passive: true });
+      msgMenuGuardCleanup.current = () => {
+        window.clearTimeout(fallbackTimer);
+        window.removeEventListener("click", swallowClick, { capture: true });
+        window.removeEventListener("pointerup", onPointerUp, { capture: true });
+        window.removeEventListener("touchend", onGestureEnd, { capture: true });
+        window.removeEventListener("touchcancel", onTouchCancel, { capture: true });
+        window.removeEventListener("touchstart", onTouchStart, { capture: true });
+      };
     }
     setMsgMenu(payload);
   };
@@ -2103,6 +2193,9 @@ export default function Chat({
   // 挂在整行（而非气泡内层）上：行内任意位置长按都可触发，包括气泡外空白。
   const pressGuardRef = useRef<LongPressGuard | null>(null);
   const pressEntryIdRef = useRef<number | null>(null);
+  // 发起长按的指针（touchstart 时取最近一次 pointerdown）：菜单级 click 吞咽
+  // 按 pointerId 只认发起手势自己的合成 click（见 openMsgMenu 的归属注释）。
+  const pressPointerRef = useRef<PointerIdentity | null>(null);
   // 流式期间 entries 每个 chunk 都在变：触发时按 id 取最新条目，菜单复制到的
   // 是按下→触发之间增长后的完整内容。
   const entriesRef = useRef(entries);
@@ -2123,7 +2216,7 @@ export default function Chat({
             id === null ? undefined : entriesRef.current.find((e) => e.id === id);
           if (!entry) return;
           if (navigator.vibrate) navigator.vibrate(15);
-          openMsgMenu({ entry, media: null, x, y }, true);
+          openMsgMenu({ entry, media: null, x, y }, true, pressPointerRef.current);
         },
       });
     }
@@ -2135,6 +2228,7 @@ export default function Chat({
         if (!isMobile || e.touches.length !== 1) return;
         const { clientX, clientY } = e.touches[0];
         pressEntryIdRef.current = entry.id;
+        pressPointerRef.current = getLastPointerDown();
         getPressGuard().start(clientX, clientY);
       },
       onContextMenu: (e: React.MouseEvent) => {
@@ -2153,8 +2247,40 @@ export default function Chat({
       },
     };
   };
-  // 卸载清计时器与 window 监听。
-  useEffect(() => () => pressGuardRef.current?.cancel(), []);
+  // 卸载清计时器与 window 监听（含菜单 click 吞咽的在途监听）。
+  useEffect(
+    () => () => {
+      pressGuardRef.current?.cancel();
+      disarmMsgMenuClickGuard();
+      window.clearTimeout(noticeTimer.current);
+    },
+    [],
+  );
+
+  // 消息菜单定位收口：按实测尺寸把 top/left 压进「完整可见」范围——视口放得
+  // 下就完整显示，不出「要滚动才能看到最后一项（如分叉的回滚说明）」；真放不
+  // 下时贴边，由 maxHeight 兜底允许内部滚动。top/left 只由本 effect 管理
+  // （style prop 不含它们，重渲染不会把打开时的旧公式写回）；视口变化（缩窗/
+  // 转屏）时按新宽高重测。useLayoutEffect 绘制前生效，无首帧跳位。
+  useLayoutEffect(() => {
+    const el = msgMenuRef.current;
+    if (!el || !msgMenu) return;
+    const place = () => {
+      // 绝对定位的自动宽度受旧 left 限制（可用宽度 = 视口 - left）：先把
+      // left 落到 8px（最大可用宽度）测出稳定宽度，再按它夹紧 left——
+      // 夹紧后可用宽度仍 ≥ 实测宽度，宽度不再变化，offsets 一次收敛；缩窗
+      // 后不会再因「每轮宽度=剩余空间」逐轮左移/残留滚动（r6 P2-1）。最后
+      // 按（已按最终宽度排好的）高度定 top。
+      el.style.left = "8px";
+      const maxLeft = window.innerWidth - 8 - el.offsetWidth;
+      el.style.left = `${Math.max(8, Math.min(msgMenu.x, maxLeft))}px`;
+      const maxTop = window.innerHeight - 8 - el.offsetHeight;
+      el.style.top = `${Math.max(8, Math.min(msgMenu.y, maxTop))}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [msgMenu]);
 
   // 系统返回键关一层菜单 / 选择模式（与弹层栈共用管道）。
   useBackClose(msgMenu !== null, () => setMsgMenu(null));
@@ -2462,7 +2588,7 @@ export default function Chat({
                   ✓
                 </button>
               )}
-              <span className="rounded-full bg-[#1a1f29] px-3 py-1 text-xs text-gray-500">
+              <span className="rounded-full bg-[#1a1f29] px-3 py-1 text-xs text-gray-500 [overflow-wrap:anywhere]">
                 {e.content}
               </span>
             </div>
@@ -2563,8 +2689,8 @@ export default function Chat({
                   msgId={e.msgId}
                   onError={onError}
                   selectMode={!!selectIds}
-                  onMediaMenu={(media, x, y, fromTouch) =>
-                    openMsgMenu({ entry: e, media, x, y }, fromTouch)
+                  onMediaMenu={(media, x, y, fromTouch, launchPointer) =>
+                    openMsgMenu({ entry: e, media, x, y }, fromTouch, launchPointer)
                   }
                   onViewImage={({ src, path, card, blob }) =>
                     openGallery(path, { path, blob, src, preview: card ?? null }, blob)
@@ -2572,17 +2698,22 @@ export default function Chat({
                   onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
                 />
                 {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
-                    窄屏（手机）走长按菜单，图标行隐藏、只留时间（上边距各自带，
-                    没有有效时间的条目整行自然塌成 0 高度，不留空行）。 */}
+                    窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
+                    分叉 → 时间）。上边距各自带，没有有效时间且无按钮的条目整行
+                    自然塌成 0 高度，不留空行。 */}
                 <div className="flex items-center gap-1">
                   {!selectIds && (
-                    <div className="mt-1 flex items-center gap-1 max-md:hidden">
-                      <CopyButton text={e.content} onError={onError} />
+                    <>
+                      <CopyButton
+                        text={e.content}
+                        onError={onError}
+                        onCopied={() => flashNotice("已复制")}
+                      />
                       <QuoteButton
                         onQuote={() => setQuote({ who: "用户", text: buildQuoteText(e.content) })}
                       />
                       {onFork && <ForkButton onFork={() => onFork(e)} />}
-                    </div>
+                    </>
                   )}
                   <TimeTag ts={e.ts} />
                 </div>
@@ -2591,6 +2722,9 @@ export default function Chat({
           );
         }
         const selected = selectIds?.has(e.id) ?? false;
+        // 可复制正文：与长按菜单同一口径（剥媒体协议行 + 去空白）。纯媒体消息
+        // 没有正文可复制——不渲染复制入口，避免写入空串还提示成功（r7 P2-1）。
+        const copyBody = stripMediaMarkers(e.content).trim();
         return (
           <div
             key={e.id}
@@ -2631,8 +2765,8 @@ export default function Chat({
                 msgId={e.msgId}
                 onError={onError}
                 selectMode={!!selectIds}
-                onMediaMenu={(media, x, y, fromTouch) =>
-                  openMsgMenu({ entry: e, media, x, y }, fromTouch)
+                onMediaMenu={(media, x, y, fromTouch, launchPointer) =>
+                  openMsgMenu({ entry: e, media, x, y }, fromTouch, launchPointer)
                 }
                 onViewImage={({ src, path, card, blob }) =>
                   openGallery(path, { path, blob, src, preview: card ?? null }, blob)
@@ -2640,17 +2774,24 @@ export default function Chat({
                 onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
               />
               {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
-                  窄屏（手机）走长按菜单，图标行隐藏、只留时间（上边距各自带，
-                  没有有效时间的条目整行自然塌成 0 高度，不留空行）。 */}
+                  窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
+                  分叉 → 时间）。上边距各自带，没有有效时间且无按钮的条目整行
+                  自然塌成 0 高度，不留空行。 */}
               <div className="flex items-center gap-1">
                 {!selectIds && (
-                  <div className="mt-1 flex items-center gap-1 max-md:hidden">
-                    <CopyButton text={stripMediaMarkers(e.content)} onError={onError} />
+                  <>
+                    {copyBody && (
+                      <CopyButton
+                        text={copyBody}
+                        onError={onError}
+                        onCopied={() => flashNotice("已复制")}
+                      />
+                    )}
                     <QuoteButton
                       onQuote={() => setQuote({ who: "助手", text: buildQuoteText(e.content) })}
                     />
                     {onFork && <ForkButton onFork={() => onFork(e)} />}
-                  </div>
+                  </>
                 )}
                 <TimeTag ts={e.ts} />
               </div>
@@ -4210,11 +4351,10 @@ export default function Chat({
         <div
           className="fixed inset-0 z-50"
           onClick={() => {
-            // 长按打开后抬指的合成 click 吞掉，防菜单瞬间自关。
-            if (msgMenuClickGuard.current) {
-              msgMenuClickGuard.current = false;
-              return;
-            }
+            // 长按松手的合成 click 已由 openMsgMenu 的 window capture 吞咽拦下
+            // （输入归属判定，见该处注释）；能到达遮罩的 click 都通过了归属
+            // 判断——再查 guard 标记会把已放行的真实点击也挡成不关（r4 P2-1：
+            // 无合成点击时改用鼠标/笔首次点遮罩关不掉）。
             setMsgMenu(null);
           }}
           onContextMenu={(e) => {
@@ -4227,10 +4367,15 @@ export default function Chat({
           }}
         >
           <div
-            className="absolute min-w-44 rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
+            ref={msgMenuRef}
+            className="absolute min-w-44 rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl overflow-y-auto"
             style={{
-              left: Math.max(8, Math.min(msgMenu.x, window.innerWidth - 200)),
-              top: Math.max(8, Math.min(msgMenu.y, window.innerHeight - 320)),
+              // top/left 由上方 useLayoutEffect 按实测菜单尺寸设置并随视口变化
+              // 重测（style prop 不含它们，避免重渲染写回打开时的旧公式）；
+              // maxHeight 兜底超高菜单内部滚动；maxWidth 防止长文件名把菜单
+              // 撑出视口（truncate 标题在无上限的自动宽度里不会省略，r7 P2-2）。
+              maxHeight: "calc(100vh - 16px)",
+              maxWidth: "calc(100vw - 16px)",
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -4344,7 +4489,7 @@ export default function Chat({
                   className={MENU_ITEM}
                   onClick={closeMenuAnd((m) => onFork(m.entry))}
                 >
-                  ⑂ 从这里分叉到新会话
+                  ⑂ 从这里分叉到新会话（原会话保留，文件改动自动回滚）
                 </button>
               )}
           </div>
@@ -4352,7 +4497,11 @@ export default function Chat({
       )}
       {/* 媒体操作反馈气泡（保存成功 / 已复制）。 */}
       {notice && (
-        <div className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full border border-[#2a2f3a] bg-[#141821] px-4 py-1.5 text-xs text-gray-300 shadow-xl">
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full border border-[#2a2f3a] bg-[#141821] px-4 py-1.5 text-xs text-gray-300 shadow-xl"
+        >
           {notice}
         </div>
       )}

@@ -774,14 +774,23 @@ impl ReviewLifecycle {
             .join(" · ");
         let line = format!("💾 [self-improvement review] {summary}");
         tracing::info!("{} ({}:{})", line, msg.channel, msg.chat_id);
-        if msg.channel == CHANNEL_WEIXIN {
+        // 微信类通道不回发摘要（docs/self-evolution.md）：官方微信（weixin）与
+        // 个人微信（wxbot）两种通道常量都要排除——r5 P1 基线遗漏（原先只挡了
+        // weixin，wxbot 的私聊/群会收到含私人记忆片段的摘要）。
+        if msg.channel == CHANNEL_WEIXIN || msg.channel == CHANNEL_WXBOT {
             return;
         }
-        let _ = self.outbound_tx.try_send(BusMessage::new(
-            msg.channel.clone(),
-            msg.chat_id.clone(),
-            line,
-        ));
+        // intermediate（过程通告）而非最终回复：desktop/UI 的展示段启发式是
+        // 「完成段最终回复 = 段内最后一个 assistant 条目」，非 intermediate 会
+        // 抢占该位，把本轮真实回复挤进「已工作」折叠容器（切页/重挂载后默认
+        // 收起，用户要展开才能看到）。配合前端 isStatusLine 识别 💾 前缀落为
+        // 状态行（渲染在最终回复之后、容器外、始终可见）。best-effort 语义不
+        // 变：通道拥塞时按进度增量可丢、超时更短（与既有「发送失败仅告警」
+        // 一致）；微信通道已在上方显式跳过。
+        let _ = self.outbound_tx.try_send(
+            BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), line)
+                .with_intermediate(),
+        );
     }
 }
 

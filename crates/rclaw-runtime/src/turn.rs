@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use rclaw_core::{
     BusMessage, ChatRequest, ContentBlock, Message, MessageSource, Role, ToolSchema, CHANNEL_CLI,
-    CHANNEL_NAPCAT, CHANNEL_SYSTEM, CHANNEL_WEIXIN,
+    CHANNEL_NAPCAT, CHANNEL_SYSTEM, CHANNEL_WEIXIN, CHANNEL_WXBOT,
 };
 use rclaw_llm::{LlmError, LlmErrorClass, Provider};
 use rclaw_store::fs::Layout;
