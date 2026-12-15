@@ -4601,12 +4601,29 @@ pub async fn chat_delete(
     purge: Option<bool>,
     expected_record_id: Option<i64>,
 ) -> Result<(), String> {
+    delete_desktop_chat(
+        &state,
+        chat_id,
+        purge.unwrap_or(false),
+        expected_record_id,
+        None,
+    )
+    .await
+}
+
+/// 出厂重置也要先独占会话，再动配置与记忆，避免正在运行的回复写回旧内容。
+async fn delete_desktop_chat(
+    state: &AppState,
+    chat_id: String,
+    purge: bool,
+    expected_record_id: Option<i64>,
+    reset_bot: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
         return Err(format!("非法会话 id: {chat_id}"));
     }
     let engine = state.sync().ok_or("agent 尚未启动")?;
     let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
-    let purge = purge.unwrap_or(false);
     let cascade_chat_id = chat_id.clone();
     run_blocking("删除会话", move || {
         // 正在跑的会话不删：turn 收尾会把消息 / 检查点写回刚清空的 chat，变成一个只有
@@ -4621,6 +4638,10 @@ pub async fn chat_delete(
         let Some(guard) = lifecycle.begin_cleanup(CHANNEL_DESKTOP, &chat_id) else {
             return Err("该会话还有正在进行的回复或等待重投的消息，请先停止再删除".into());
         };
+        let factory_reset = reset_bot.is_some();
+        if let Some(reset) = reset_bot {
+            reset()?;
+        }
         // 行域登记先于删除：删除意图已确认，并发到达的绑定旧行/未绑定消息被
         // 准入拦下（守卫持有期间 spawn 全拦，登记先落定无窗口）。mark 原子返回
         // 【登记后的完整状态】（行值, 门, 新版本）——失败回滚用整个返回值恢复，
@@ -4672,6 +4693,12 @@ pub async fn chat_delete(
             );
         }
         drop(guard);
+        if factory_reset {
+            outcome.map_err(|e| format!("配置和记忆已重置，私聊未能清空，请重试。{e}"))?;
+            // 角色仍在花名册中，允许新的交接消息开启空白私聊。
+            lifecycle.revive_session(CHANNEL_DESKTOP, &chat_id);
+            return Ok(());
+        }
         outcome
     })
     .await?;
@@ -5537,9 +5564,9 @@ pub struct EvolutionInfo {
     pub auto_evolve: bool,
     pub skill_curator: bool,
     pub session_compression: bool,
-    /// MEMORY.md 正文（不存在为 null）。
+    /// MEMORY.md 全文（不存在为空串，读取失败为 null）。
     pub memory_md: Option<String>,
-    /// USER.md 正文（不存在为 null）。
+    /// USER.md 全文（不存在为空串，读取失败为 null）。
     pub user_md: Option<String>,
     /// 技能库路径。
     pub skills_dir: String,
@@ -5552,20 +5579,29 @@ pub async fn evolution_info(state: State<'_, AppState>) -> Result<EvolutionInfo,
     let cfg = rclaw_cli::config::Config::load_from_dir_readonly(&state.home)
         .map_err(|e| format!("加载配置失败: {e}"))?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
-    let read_opt = |path: &std::path::Path| -> Option<String> {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| text.chars().take(24_000).collect())
-    };
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
     Ok(EvolutionInfo {
         auto_memory: cfg.agent.auto_memory,
         auto_evolve: cfg.agent.auto_evolve,
         skill_curator: cfg.agent.skill_curator,
         session_compression: cfg.agent.session_compression,
-        memory_md: read_opt(&layout.memory_file),
-        user_md: read_opt(&layout.user_file),
+        memory_md: memory.read_document(rclaw_store::MemoryTarget::Memory).ok(),
+        user_md: memory.read_document(rclaw_store::MemoryTarget::User).ok(),
         skills_dir: layout.skills_dir.to_string_lossy().replace('\\', "/"),
     })
+}
+
+#[tauri::command]
+pub async fn evolution_memory_save(
+    state: State<'_, AppState>,
+    target: rclaw_store::MemoryTarget,
+    original: String,
+    content: String,
+) -> Result<(), String> {
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
+    memory
+        .edit_document(target, &original, &content)
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -7296,6 +7332,84 @@ mod tests {
             },
             rclaw_sync::SyncConfig::default(),
         )
+    }
+
+    #[test]
+    fn factory_reset_only_touches_builtin_memory_and_private_inbox() {
+        use rclaw_store::{BotStore, MemoryStore, MemoryTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path());
+        let layout = session.layout();
+        let store = BotStore::new(&layout.base);
+        store.seed_berkshire_bots().unwrap();
+        let mut def = store.get("buffett").unwrap();
+        def.title = "自定义名字".into();
+        store.save("buffett", def.clone()).unwrap();
+        store.save("demo", def).unwrap();
+        let registry = rclaw_runtime::BotRegistry::new(
+            layout,
+            std::sync::Arc::new(|_| None),
+            None,
+            2200,
+            1375,
+        );
+        let main = MemoryStore::new(layout.clone());
+        let target = registry.get("buffett").unwrap();
+        let other = registry.get("demo").unwrap();
+        let channel = super::CHANNEL_DESKTOP;
+        let inbox = rclaw_runtime::bot_inbox_chat_id("buffett");
+        let group = rclaw_runtime::group_member_chat_id("abc12345", "buffett");
+        for memory in [&main, &target.memory, &other.memory] {
+            memory.add_entry(MemoryTarget::Memory, "长期记忆").unwrap();
+            memory.add_entry(MemoryTarget::User, "用户画像").unwrap();
+            memory.append_today("笔记").unwrap();
+        }
+        for id in [inbox.as_str(), group.as_str(), "bot-demo", "main"] {
+            session
+                .append(
+                    channel,
+                    id,
+                    &rclaw_core::Message::plain(rclaw_core::Role::User, "聊天"),
+                )
+                .unwrap();
+            main.write_session_summary(channel, id, "摘要").unwrap();
+        }
+        session.set_archived(channel, &inbox, true).unwrap();
+        let row = session.session_row_id(channel, &inbox).unwrap().unwrap();
+        let reset =
+            |name: &str, id| super::reset_builtin_files(&session, &registry, None, name, id);
+        assert!(reset("demo", session.session_row_id(channel, "bot-demo").unwrap()).is_err());
+        assert!(reset("buffett", None).is_err());
+        assert!(reset("buffett", Some(row + 1)).is_err());
+        let review = target.memory_activity.try_read().unwrap();
+        registry.reload(None);
+        assert!(reset("buffett", Some(row)).is_err());
+        drop(review);
+        assert_eq!(store.get("buffett").unwrap().title, "自定义名字");
+        assert!(!target.memory.daily_files().unwrap().is_empty());
+        reset("buffett", Some(row)).unwrap();
+        let engine = idle_sync_engine(&session, dir.path());
+        assert!(engine.delete_session(channel, &inbox, true).unwrap());
+        assert_eq!(registry.get("buffett").unwrap().def.title, "巴菲特");
+        assert!(target.memory.daily_files().unwrap().is_empty());
+        for kind in [MemoryTarget::Memory, MemoryTarget::User] {
+            assert!(target.memory.read_document(kind).unwrap().is_empty());
+            assert!(!main.read_document(kind).unwrap().is_empty());
+            assert!(!other.memory.read_document(kind).unwrap().is_empty());
+        }
+        assert!(main
+            .read_session_summary(channel, &inbox)
+            .unwrap()
+            .is_empty());
+        assert!(session.session_row_id(channel, &inbox).unwrap().is_none());
+        for id in [group.as_str(), "bot-demo", "main"] {
+            assert!(session.session_row_id(channel, id).unwrap().is_some());
+            assert!(main
+                .read_session_summary(channel, id)
+                .unwrap()
+                .contains("摘要"));
+        }
+        reset("buffett", None).unwrap();
     }
 
     #[test]
@@ -9082,6 +9196,216 @@ pub async fn bots_list(state: State<'_, AppState>) -> Result<Vec<BotDto>, String
             denied_tools: p.def.denied_tools.clone(),
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn bot_templates(
+    state: State<'_, AppState>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    rclaw_store::BotStore::new(layout.base)
+        .builtin_templates()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn bot_restore(
+    state: State<'_, AppState>,
+    name: String,
+    recreate: bool,
+) -> Result<(), String> {
+    let (registry, _) = bot_components(&state)?;
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    rclaw_store::BotStore::new(layout.base)
+        .restore_builtin(&name, recreate)
+        .map_err(|e| e.to_string())?;
+    registry.reload(state.web_search().as_deref());
+    Ok(())
+}
+
+fn reset_builtin_files(
+    session: &rclaw_store::session::SessionStore,
+    registry: &rclaw_runtime::BotRegistry,
+    search: Option<&rclaw_tools::WebSearchControl>,
+    name: &str,
+    expected_record_id: Option<i64>,
+) -> Result<(), String> {
+    let bot = registry.get(name).ok_or("智能体不存在，请刷新")?;
+    let _activity = bot
+        .memory_activity
+        .try_write()
+        .map_err(|_| "此智能体正在对话或后台复盘，请等待任务结束后再恢复出厂设置")?;
+    let chat_id = rclaw_runtime::bot_inbox_chat_id(name);
+    let row = session
+        .session_row_id(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| e.to_string())?;
+    if row != expected_record_id {
+        return Err("私聊记录已变化，请刷新后重新确认".into());
+    }
+    let layout = session.layout();
+    let store = rclaw_store::BotStore::new(&layout.base);
+    store.check_memory_paths(name).map_err(|e| e.to_string())?;
+    // restore_builtin 核对内置来源标记，同名的自建角色也不能清空。
+    store
+        .restore_builtin(name, false)
+        .map_err(|e| e.to_string())?;
+    registry.reload(search);
+    // 压缩器可能把私聊摘要写在主控的摘要目录。只删精确的收件箱键，保留 grp- 会话。
+    bot.memory
+        .reset_notes()
+        .and_then(|_| bot.memory.remove_session_summary(CHANNEL_DESKTOP, &chat_id))
+        .and_then(|_| {
+            rclaw_store::MemoryStore::new(layout.clone())
+                .remove_session_summary(CHANNEL_DESKTOP, &chat_id)
+        })
+        .map_err(|e| format!("配置已恢复，记忆或私聊摘要清理未完成，请重试。{e}"))
+}
+
+#[tauri::command]
+pub async fn bot_factory_reset(
+    state: State<'_, AppState>,
+    name: String,
+    expected_record_id: Option<i64>,
+) -> Result<(), String> {
+    let (registry, _) = bot_components(&state)?;
+    let session = state.session().ok_or("agent 尚未启动")?;
+    let search = state.web_search();
+    delete_desktop_chat(
+        &state,
+        rclaw_runtime::bot_inbox_chat_id(&name),
+        true,
+        expected_record_id,
+        Some(Box::new(move || {
+            reset_builtin_files(
+                &session,
+                &registry,
+                search.as_deref(),
+                &name,
+                expected_record_id,
+            )
+        })),
+    )
+    .await
+}
+
+#[derive(Serialize)]
+pub struct BotMemoryDto {
+    memory: Vec<String>,
+    user: Vec<String>,
+    daily: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BotMemoryChange {
+    Add {
+        target: rclaw_store::MemoryTarget,
+        content: String,
+    },
+    Replace {
+        target: rclaw_store::MemoryTarget,
+        original: String,
+        content: String,
+    },
+    Remove {
+        target: rclaw_store::MemoryTarget,
+        original: String,
+    },
+    SaveDaily {
+        date: String,
+        original: Option<String>,
+        content: String,
+    },
+    RemoveDaily {
+        date: String,
+        original: String,
+    },
+    Reset,
+}
+
+/// 只接受已注册的 bot，沿用运行中实例的锁和字符预算。找不到时绝不回落主记忆。
+fn bot_memory_owner(
+    state: &State<'_, AppState>,
+    name: &str,
+) -> Result<std::sync::Arc<rclaw_runtime::bots::BotPersona>, String> {
+    let (registry, _) = bot_components(state)?;
+    let bot = registry.get(name).ok_or("智能体不存在，请刷新")?;
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    rclaw_store::BotStore::new(layout.base)
+        .check_memory_paths(name)
+        .map_err(|e| e.to_string())?;
+    Ok(bot)
+}
+
+#[tauri::command]
+pub async fn bot_memory(state: State<'_, AppState>, name: String) -> Result<BotMemoryDto, String> {
+    use rclaw_store::MemoryTarget;
+    let bot = bot_memory_owner(&state, &name)?;
+    let store = &bot.memory;
+    Ok(BotMemoryDto {
+        memory: store
+            .list_entries(MemoryTarget::Memory)
+            .map_err(|e| e.to_string())?,
+        user: store
+            .list_entries(MemoryTarget::User)
+            .map_err(|e| e.to_string())?,
+        daily: store
+            .daily_files()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .rev()
+            .map(|d| d.date)
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn bot_daily_read(
+    state: State<'_, AppState>,
+    name: String,
+    date: String,
+) -> Result<String, String> {
+    bot_memory_owner(&state, &name)?
+        .memory
+        .read_daily(&date)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "笔记已删除，请刷新".into())
+}
+
+#[tauri::command]
+pub async fn bot_memory_update(
+    state: State<'_, AppState>,
+    name: String,
+    change: BotMemoryChange,
+) -> Result<(), String> {
+    let bot = bot_memory_owner(&state, &name)?;
+    let store = &bot.memory;
+    use BotMemoryChange::*;
+    match change {
+        Add { target, content } => store.add_entry(target, &content).map(|_| ()),
+        Replace {
+            target,
+            original,
+            content,
+        } => store
+            .edit_exact(target, &original, Some(&content))
+            .map(|_| ()),
+        Remove { target, original } => store.edit_exact(target, &original, None).map(|_| ()),
+        SaveDaily {
+            date,
+            original,
+            content,
+        } => store.edit_daily(&date, original.as_deref(), Some(&content)),
+        RemoveDaily { date, original } => store.edit_daily(&date, Some(&original), None),
+        Reset => {
+            let _activity = bot
+                .memory_activity
+                .try_write()
+                .map_err(|_| "此智能体正在对话或后台复盘，请等待任务结束后再重置记忆")?;
+            store.reset_notes()
+        }
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// 可选 provider 名列表（bot 编辑器「固定模型」下拉）。

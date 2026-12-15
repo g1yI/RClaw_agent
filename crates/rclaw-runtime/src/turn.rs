@@ -4696,6 +4696,11 @@ impl TurnManager {
         // Bot Mode：bot 会话（bot-<name> / grp-<gid>-<member>）解析 persona；
         // 未命中（含全部普通会话）走主 persona，零行为差异。
         let persona = self.bots.persona_for_chat(&msg.channel, &msg.chat_id);
+        // 群成员轮也会使用同一份 bot 记忆。出厂重置时仅该成员需等待。
+        let _memory_activity = match &persona {
+            Some(p) => Some(p.memory_activity.clone().read_owned().await),
+            None => None,
+        };
         let bot_ctx = crate::bots::BotTurnCtx {
             bot_name: persona.as_ref().map(|p| p.name.clone()),
             identity_name: persona

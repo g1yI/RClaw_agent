@@ -27,7 +27,8 @@ const AUTO_DAILY_CHAR_LIMIT: usize = 12_000;
 ///
 /// - [`MemoryTarget::Memory`]：MEMORY.md，agent 自身的长期笔记（约定、工具特性、环境事实）。
 /// - [`MemoryTarget::User`]：USER.md，用户档案（偏好、风格、工作流）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MemoryTarget {
     Memory,
     User,
@@ -204,6 +205,52 @@ impl MemoryStore {
         crate::fs::atomic_write(&self.layout.memory_file, content.as_bytes())
     }
 
+    /// 面板需要未截断的原文，包括首条记录前的标题和手写说明。
+    pub fn read_document(&self, target: MemoryTarget) -> Result<String> {
+        let path = self.file_for(target);
+        check_memory_path(path.parent().unwrap())?;
+        check_memory_path(path)?;
+        read_memory_raw(path)
+    }
+
+    /// 与自动复盘、同步共用写锁。只允许覆盖用户开始编辑时看到的版本。
+    pub fn edit_document(&self, target: MemoryTarget, original: &str, text: &str) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.read_document(target)? != original {
+            return Err(StoreError::Other(
+                "内容已变化，未覆盖新版本。请复制草稿，取消编辑并刷新后再试。".into(),
+            ));
+        }
+        let text = if text.trim().is_empty() { "" } else { text };
+        let mut in_list = false;
+        for line in text.lines().map(str::trim_start) {
+            if let Some(entry) = line.strip_prefix("- ") {
+                in_list = true;
+                validate_bullet_entry(entry)?;
+            } else if in_list && !line.is_empty() {
+                return Err(StoreError::Other(
+                    "列表中每条记忆请另起一行，以「- 」开头。".into(),
+                ));
+            } else if first_memory_threat(line).is_some() {
+                return Err(StoreError::Other(
+                    "记忆中包含不安全的指令或控制字符。".into(),
+                ));
+            }
+        }
+        let mut clean = crate::redact_sensitive_text(text);
+        // 旧版自动复盘会直接追加下一条 bullet。
+        if !clean.is_empty() && !clean.ends_with('\n') {
+            clean.push('\n');
+        }
+        let limit = self.limit_for(target);
+        if clean.chars().count() > limit {
+            return Err(StoreError::Other(format!(
+                "内容超过 {limit} 字，请精简后再保存。"
+            )));
+        }
+        crate::fs::atomic_write(self.file_for(target), clean.as_bytes())
+    }
+
     /// 向长期记忆追加一条去重 bullet。
     ///
     /// 走配置后的 `self.memory_char_limit`（而非常量 `AUTO_MEMORY_CHAR_LIMIT`）：旧 post-turn
@@ -281,7 +328,7 @@ impl MemoryStore {
         new_content: &str,
     ) -> Result<MemOpResult> {
         let new_content = validate_bullet_entry(new_content)?; // 提前校验，闭包内只赋值
-        self.mutate_entry(target, old_substr, |entries, idx| {
+        self.mutate_entry(target, old_substr, false, |entries, idx| {
             entries[idx] = new_content.clone();
             Ok(())
         })
@@ -289,8 +336,25 @@ impl MemoryStore {
 
     /// 移除首个含 `old_substr` 的条目。
     pub fn remove_entry(&self, target: MemoryTarget, old_substr: &str) -> Result<MemOpResult> {
-        self.mutate_entry(target, old_substr, |entries, idx| {
+        self.mutate_entry(target, old_substr, false, |entries, idx| {
             entries.remove(idx);
+            Ok(())
+        })
+    }
+
+    /// 面板按选中条目的完整原文修改或删除，避免子串误命中及覆盖并发更新。
+    pub fn edit_exact(
+        &self,
+        target: MemoryTarget,
+        original: &str,
+        replacement: Option<&str>,
+    ) -> Result<MemOpResult> {
+        self.mutate_entry(target, original, true, |entries, idx| {
+            if let Some(text) = replacement {
+                entries[idx] = validate_bullet_entry(text)?;
+            } else {
+                entries.remove(idx);
+            }
             Ok(())
         })
     }
@@ -433,7 +497,13 @@ impl MemoryStore {
     }
 
     /// replace/remove 共享的读-改-写骨架：漂移检测 → 子串定位 → 单命中 → 闭包改动 → 落盘。
-    fn mutate_entry<F>(&self, target: MemoryTarget, old_substr: &str, f: F) -> Result<MemOpResult>
+    fn mutate_entry<F>(
+        &self,
+        target: MemoryTarget,
+        old_substr: &str,
+        exact: bool,
+        f: F,
+    ) -> Result<MemOpResult>
     where
         F: FnOnce(&mut Vec<String>, usize) -> Result<()>,
     {
@@ -456,9 +526,18 @@ impl MemoryStore {
         let hits: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.contains(old_substr))
+            .filter(|(_, e)| {
+                if exact {
+                    *e == old_substr
+                } else {
+                    e.contains(old_substr)
+                }
+            })
             .map(|(i, _)| i)
             .collect();
+        if exact && hits.is_empty() {
+            return Err(StoreError::Other("这条记忆已经变化，请刷新后重试".into()));
+        }
         let distinct_count = {
             let mut s: Vec<String> = hits.iter().map(|&i| entries[i].clone()).collect();
             s.sort();
@@ -491,7 +570,10 @@ impl MemoryStore {
         let idx = hits[0];
         f(&mut entries, idx)?;
         let serialized = serialize_entries(&header, &entries);
-        check_size(&serialized, limit, &entries)?;
+        // 多端合并可能已超限，面板仍应允许逐条删减。
+        if !exact || serialized.chars().count() >= raw.chars().count() {
+            check_size(&serialized, limit, &entries)?;
+        }
         crate::fs::atomic_write(path, serialized.as_bytes())?;
         Ok(MemOpResult {
             changed: 1,
@@ -520,6 +602,17 @@ impl MemoryStore {
         match fs::read_to_string(path) {
             Ok(content) => Ok(content),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// 仅清理指定会话的压缩副本，不遍历其他会话或群聊。
+    pub fn remove_session_summary(&self, channel: &str, chat_id: &str) -> Result<()> {
+        check_memory_path(&self.layout.memory_dir)?;
+        check_memory_path(&self.layout.session_summary_dir)?;
+        match fs::remove_file(self.session_summary_path(channel, chat_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StoreError::Io(e)),
         }
     }
@@ -682,11 +775,60 @@ impl MemoryStore {
         if !is_daily_date(date) {
             return Err(StoreError::InvalidPath(format!("非法日期: {date}")));
         }
-        match fs::read_to_string(self.daily_path(date)) {
+        let path = self.daily_path(date);
+        if path.is_symlink() {
+            return Err(StoreError::InvalidPath("每日笔记不能是符号链接".into()));
+        }
+        match fs::read_to_string(path) {
             Ok(content) => Ok(Some(content)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StoreError::Io(e)),
         }
+    }
+
+    /// 面板编辑一整天的笔记。创建要求原来不存在，编辑和删除要求原文仍一致。
+    pub fn edit_daily(
+        &self,
+        date: &str,
+        original: Option<&str>,
+        replacement: Option<&str>,
+    ) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.read_daily(date)?.as_deref() != original {
+            return Err(StoreError::Other("该日期的笔记已变化，请刷新后重试".into()));
+        }
+        let path = self.daily_path(date);
+        if let Some(text) = replacement {
+            let (clean, blocked) = sync_check_daily_block(text);
+            if blocked > 0 || clean.is_empty() || clean.chars().count() > AUTO_DAILY_CHAR_LIMIT {
+                return Err(StoreError::Other(format!(
+                    "每日笔记不能为空、包含不安全指令或超过 {AUTO_DAILY_CHAR_LIMIT} 字"
+                )));
+            }
+            crate::fs::atomic_write(path, format!("{clean}\n").as_bytes())?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// 重置个人记忆，保留会话摘要和其他非笔记文件。
+    pub fn reset_notes(&self) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let daily = self.daily_files()?;
+        let paths = [&self.layout.memory_file, &self.layout.user_file];
+        for path in paths
+            .into_iter()
+            .cloned()
+            .chain(daily.iter().map(|d| self.daily_path(&d.date)))
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+        }
+        Ok(())
     }
 
     /// 多端同步往某一天的每日笔记末尾追加 `tail`（原样写入；文件不存在时调用方自己带上
@@ -816,6 +958,23 @@ pub fn sync_check_daily_block(text: &str) -> (String, usize) {
 }
 
 // ---- 结构化 add/replace/remove 的纯辅助函数 ----
+
+/// 面板不得通过符号链接或 Windows 目录联接跨越记忆边界。
+pub(crate) fn check_memory_path(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+    #[cfg(not(windows))]
+    let linked = meta.is_symlink();
+    if linked {
+        return Err(StoreError::InvalidPath("记忆路径包含链接".into()));
+    }
+    Ok(())
+}
 
 fn read_memory_raw(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {

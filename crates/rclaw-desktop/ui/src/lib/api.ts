@@ -1039,6 +1039,16 @@ export interface BotEntry {
   denied_tools: string[];
 }
 
+export type BotMemoryTarget = "memory" | "user";
+export type BotMemory = Record<BotMemoryTarget | "daily", string[]>;
+export type BotMemoryChange =
+  | { action: "add"; target: BotMemoryTarget; content: string }
+  | { action: "replace"; target: BotMemoryTarget; original: string; content: string }
+  | { action: "remove"; target: BotMemoryTarget; original: string }
+  | { action: "save_daily"; date: string; original: string | null; content: string }
+  | { action: "remove_daily"; date: string; original: string }
+  | { action: "reset" };
+
 /** Bot Mode：群聊房间一行消息。 */
 export interface GroupLine {
   seq: number;
@@ -2049,6 +2059,8 @@ export const api = {
     invoke<void>("skill_set_enabled", { name, enabled }),
 
   evolutionInfo: () => invoke<EvolutionInfo>("evolution_info"),
+  evolutionMemorySave: (target: "memory" | "user", original: string, content: string) =>
+    invoke<void>("evolution_memory_save", { target, original, content }),
 
   configState: () => invoke<ConfigStateDto>("config_state"),
   soulPersonas: () => invoke<SoulStateDto>("soul_personas"),
@@ -2347,6 +2359,17 @@ export const api = {
 
   /** Bot Mode：bot 花名册（含 persona 全文）。 */
   botsList: () => invoke<BotEntry[]>("bots_list"),
+
+  botTemplates: () => invoke<Record<string, string>>("bot_templates"),
+  botRestore: (name: string, recreate: boolean) =>
+    invoke<void>("bot_restore", { name, recreate }),
+  botFactoryReset: (name: string, expectedRecordId?: number) =>
+    invoke<void>("bot_factory_reset", { name, expectedRecordId }),
+  botMemory: (name: string) => invoke<BotMemory>("bot_memory", { name }),
+  botDailyRead: (name: string, date: string) =>
+    invoke<string>("bot_daily_read", { name, date }),
+  botMemoryUpdate: (name: string, change: BotMemoryChange) =>
+    invoke<void>("bot_memory_update", { name, change }),
 
   /** Bot Mode：可选 provider 名（bot 编辑器固定模型下拉）。 */
   botProviders: () => invoke<string[]>("bot_providers"),

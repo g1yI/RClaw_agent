@@ -4511,11 +4511,11 @@ ${event.payload.command}
     multiCreatePendingRef.current = null;
   }, [roomId]);
 
-  // 一个会话在别的设备上被删掉了（合入之后本机库里已经没有它）：把它在内存里的转录、
+  // 远端删除或智能体恢复出厂设置（本机库里已经没有它）：把它在内存里的转录、
   // 游标和恢复标记清掉，与本机删除（deleteChat）清的是同一批东西。正开着它的话换到别的
   // 会话，并告诉用户它去哪了。
   const forgetChat = useCallback(
-    (chatId: string) => {
+    (chatId: string, remote = true) => {
       bumpChatEpoch(chatId);
       deletedChatIds.current.add(chatId);
       goneChatIds.current.add(chatId);
@@ -4546,7 +4546,7 @@ ${event.payload.command}
       } else {
         prepareChat(freshChatId(), true);
       }
-      setErrorToast("这个会话已经在另一台设备上删除。需要的话，可以在「多端同步」的回收站里恢复。");
+      if (remote) setErrorToast("这个会话已经在另一台设备上删除。需要的话，可以在「多端同步」的回收站里恢复。");
     },
     [bumpChatEpoch, openChat, prepareChat, publishPending],
   );
@@ -7211,6 +7211,21 @@ ${event.payload.command}
                   })();
                 }}
                 onDeleteRoom={requestRoomDelete}
+                onFactoryReset={async (name) => {
+                  const id = `bot-${name}`;
+                  // 确认框打开时的行号，不能让旧确认清空同步或导入重建的私聊。
+                  const row = chats.find((c) => c.chat_id === id)?.record_id;
+                  if (bundleImportInFlight.current) throw new Error("会话包导入中，请稍后再试");
+                  if (isBusyTrue(busyByChatRef.current, id)) throw new Error("请先停止该智能体的私聊任务");
+                  try {
+                    await api.botFactoryReset(name, row);
+                    localChatIds.current.delete(id);
+                    forgetChat(id, false);
+                    showNotice(`@${name} 已恢复出厂设置，独立记忆和本机私聊已清空`);
+                  } finally {
+                    await refreshChats();
+                  }
+                }}
                 onOpenChat={openChatChecked}
                 onOpenRoom={(id) =>
                   leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))

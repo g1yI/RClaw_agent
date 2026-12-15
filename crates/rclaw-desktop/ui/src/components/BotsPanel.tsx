@@ -9,7 +9,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type BotEntry, type GroupRoom } from "../lib/api";
 import { useCompactLayout } from "../lib/compactLayout";
+import BotMemoryPanel from "./BotMemoryPanel";
 import GroupCreateDialog from "./GroupCreateDialog";
+import { SyncConfirm } from "./SyncBits";
 
 const PANEL =
   "flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[#2a2f3a] bg-[#161a22]";
@@ -20,8 +22,13 @@ const BTN_PRIMARY =
 const INPUT =
   "w-full rounded-lg border border-[#2a2f3a] bg-[#141821] px-3 py-1.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/60";
 
+type BotConfirmation =
+  | { name: string; action: "reset" | "delete" }
+  | { name: string; action: "factory"; reset: (name: string) => Promise<void> };
+
 /** bot 编辑器草稿。 */
 interface BotDraft {
+  existing: boolean;
   name: string;
   title: string;
   description: string;
@@ -31,6 +38,7 @@ interface BotDraft {
 }
 
 const EMPTY_DRAFT: BotDraft = {
+  existing: false,
   name: "",
   title: "",
   description: "",
@@ -41,6 +49,7 @@ const EMPTY_DRAFT: BotDraft = {
 
 function draftOf(bot: BotEntry): BotDraft {
   return {
+    existing: true,
     name: bot.name,
     title: bot.title,
     description: bot.description,
@@ -55,6 +64,7 @@ export default function BotsPanel({
   rooms,
   onRoomsChanged,
   onDeleteRoom,
+  onFactoryReset,
   onOpenChat,
   onOpenRoom,
   onCreateIntent,
@@ -65,6 +75,7 @@ export default function BotsPanel({
   /** 创建/删除群聊后刷新 rooms。 */
   onRoomsChanged: () => void;
   onDeleteRoom: (room: GroupRoom) => void;
+  onFactoryReset: (name: string) => Promise<void>;
   onOpenChat: (chatId: string) => void;
   onOpenRoom: (roomId: string) => void;
   /** 「建群」弹窗的导航意图（codex r5 基线 P2）：App 推进前景代次，较早的
@@ -75,6 +86,13 @@ export default function BotsPanel({
   const [bots, setBots] = useState<BotEntry[]>([]);
   const [providers, setProviders] = useState<string[]>([]);
   const [draft, setDraft] = useState<BotDraft | null>(null);
+  const [templates, setTemplates] = useState(new Map<string, string>());
+  const [memoryBot, setMemoryBot] = useState<BotEntry | null>(null);
+  const [pending, setPending] = useState<BotConfirmation | null>(null);
+  const [busy, setBusy] = useState(false);
+  const active = draft?.existing ? bots.find((b) => b.name === draft.name) : undefined;
+  const duplicate = draft && !draft.existing && bots.some((b) => b.name === draft.name.trim());
+  const missing = [...templates].filter(([name]) => !bots.some((b) => b.name === name));
   const [creatingGroup, setCreatingGroup] = useState(false);
   /** 建群弹窗实例代次（codex r7 P2）：每次打开 +1 并作为 key——上一实例
    *  的迟到回执不得关闭（用户已重开的）新弹窗、丢掉新输入。 */
@@ -83,16 +101,15 @@ export default function BotsPanel({
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    try {
-      setBots(await api.botsList());
-    } catch (e) {
-      setError(String(e));
-    }
+    const [list, defaults] = await Promise.all([api.botsList(), api.botTemplates()]);
+    setBots(list);
+    setTemplates(new Map(Object.entries(defaults)));
+    return list;
   }, []);
 
   useEffect(() => {
     if (!agentReady) return;
-    void refresh();
+    void refresh().catch((e) => setError(String(e)));
     void api
       .botProviders()
       .then(setProviders)
@@ -100,7 +117,9 @@ export default function BotsPanel({
   }, [agentReady, refresh]);
 
   const saveBot = useCallback(async () => {
-    if (!draft) return;
+    if (!draft || busy || duplicate) return;
+    setBusy(true);
+    setError(null);
     try {
       await api.botSave({
         name: draft.name.trim(),
@@ -117,24 +136,36 @@ export default function BotsPanel({
       await refresh();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setBusy(false);
     }
-  }, [draft, refresh]);
+  }, [draft, busy, duplicate, refresh]);
 
-  const deleteBot = useCallback(
-    async (name: string) => {
-      // 删除会连数据目录（独立记忆）一起清掉，先确认。
-      if (!window.confirm(`删除 @${name}？其独立记忆与会话数据将一并清除（会话文件保留）。`)) {
-        return;
-      }
-      try {
+  async function changeBot(change: BotConfirmation | { name: string; action: "recreate" }) {
+    if (busy) return;
+    const { name, action } = change;
+    setBusy(true);
+    setError(null);
+    try {
+      if (action === "delete") {
         await api.botDelete(name);
-        await refresh();
-      } catch (e) {
-        setError(String(e));
+        setDraft((current) => current?.name === name ? null : current);
+      } else if (action === "factory") {
+        await change.reset(name);
+      } else {
+        await api.botRestore(name, action === "recreate");
       }
-    },
-    [refresh],
-  );
+      const list = await refresh();
+      const restored = list.find((b) => b.name === name);
+      if ((action === "reset" || action === "factory") && restored) setDraft(draftOf(restored));
+    } catch (e) {
+      setError(String(e));
+      if (action === "factory") await refresh().catch(() => {});
+    } finally {
+      setPending(null);
+      setBusy(false);
+    }
+  }
 
   if (!agentReady) {
     return (
@@ -146,6 +177,30 @@ export default function BotsPanel({
 
   return (
     <div className="flex h-full min-h-0 gap-3 p-3 max-md:flex-col max-md:overflow-y-auto">
+      {memoryBot && <BotMemoryPanel bot={memoryBot} onClose={() => setMemoryBot(null)} />}
+      {pending && (
+        <SyncConfirm
+          title={pending.action === "delete" ? `删除 @${pending.name}？`
+            : pending.action === "factory" ? `将 @${pending.name} 恢复出厂设置？`
+            : `恢复 @${pending.name} 的默认配置？`}
+          confirmText={pending.action === "delete" ? "确认删除" : pending.action === "factory" ? "确认恢复并清空" : "确认恢复"}
+          danger
+          busy={busy}
+          onCancel={() => setPending(null)}
+          onConfirm={() => void changeBot(pending)}
+        >
+          {pending.action === "delete"
+            ? "删除此智能体的配置和全部独立记忆。聊天记录会保留，重新添加也无法找回已删除的记忆。"
+            : pending.action === "factory" ? (
+              <>
+                <p>恢复「{templates.get(pending.name)}」的默认配置，放弃未保存的修改，清空长期记忆、用户画像和所有每日笔记。</p>
+                <p>彻底删除该智能体的私聊记录（含队友交接）和私聊摘要。保留群聊上下文、公共记录和其他智能体的数据。</p>
+                <p className="text-red-300">只清除本机私聊，不进回收站，无法撤销。配置、长期记忆和用户画像的变化可能同步到其他设备。</p>
+              </>
+            )
+            : `将覆盖当前配置和未保存的修改，恢复「${templates.get(pending.name)}」的显示名、职责、角色设定、模型和工具权限。记忆与聊天记录会保留。`}
+        </SyncConfirm>
+      )}
       {creatingGroup && (
         <GroupCreateDialog
           key={creatingSeq}
@@ -172,6 +227,7 @@ export default function BotsPanel({
             <span className="text-xs font-medium text-gray-200">🤖 智能体（{bots.length}）</span>
             <button
               className={BTN}
+              disabled={busy}
               onClick={() => {
                 setDraft({ ...EMPTY_DRAFT });
                 setError(null);
@@ -181,6 +237,7 @@ export default function BotsPanel({
             </button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
+            {!draft && error && <div role="alert" className="p-2 text-xs text-red-400">{error}</div>}
             {bots.length === 0 && (
               <div className="px-2 py-4 text-xs leading-relaxed text-gray-600">
                 还没有 bot。新建一个研究员 / 审查员 / 编辑，或组建一个群聊让它们协作。
@@ -206,17 +263,19 @@ export default function BotsPanel({
                     </div>
                   </button>
                   {/* 触屏无 hover：编辑/删除改为常显（桌面保持 hover 出现）。 */}
-                  <div className={`${compact ? "flex" : "hidden group-hover:flex"} shrink-0 gap-1`}>
+                  <div className={`${compact ? "flex" : "hidden group-hover:flex group-focus-within:flex"} shrink-0 gap-1`}>
                     <button
                       className="rounded px-1 text-[10px] text-gray-400 hover:text-indigo-300"
-                      onClick={() => setDraft(draftOf(b))}
+                      disabled={busy}
+                      onClick={() => { setError(null); setDraft(draftOf(b)); }}
                       title="编辑"
                     >
                       编辑
                     </button>
                     <button
                       className="rounded px-1 text-[10px] text-gray-400 hover:text-red-400"
-                      onClick={() => void deleteBot(b.name)}
+                      disabled={busy}
+                      onClick={() => setPending({ action: "delete", name: b.name })}
                       title="删除 bot 定义与数据目录"
                     >
                       删除
@@ -225,6 +284,17 @@ export default function BotsPanel({
                 </div>
               </div>
             ))}
+            {missing.length > 0 && (
+              <div className="mt-2 border-t border-[#2a2f3a] px-2 pt-3">
+                <div className="mb-2 text-[11px] text-gray-400">重新添加内置智能体</div>
+                <div className="flex flex-wrap gap-2">
+                  {missing.map(([name, title]) => (
+                    <button key={name} className={BTN} disabled={busy}
+                      onClick={() => void changeBot({ name, action: "recreate" })}>恢复{title}</button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -286,12 +356,15 @@ export default function BotsPanel({
       {/* 右列：编辑器 / 建群 / 房间视图。 */}
       <div className="min-h-0 min-w-0 flex-1 max-md:min-h-0">
         {draft ? (
-          <div className={`${PANEL} p-4 max-md:overflow-y-auto`}>
-            <div className="mb-3 flex items-center justify-between">
-              <span className="text-sm font-medium text-gray-100">
-                {bots.some((b) => b.name === draft.name) ? `编辑 @${draft.name}` : "新建智能体"}
+          <div className={`${PANEL} overflow-y-auto p-4`}>
+            <div className="mb-3 flex flex-wrap items-center gap-3">
+              <span className="mr-auto break-all text-sm font-medium text-gray-100">
+                {draft.existing ? `编辑 @${draft.name}` : "新建智能体"}
               </span>
-              <button className="text-xs text-gray-500 hover:text-gray-300" onClick={() => setDraft(null)}>
+              {active && (
+                <button className={BTN} disabled={busy} onClick={() => setMemoryBot(active)}>记忆管理</button>
+              )}
+              <button disabled={busy} className="text-xs text-gray-500 hover:text-gray-300" onClick={() => setDraft(null)}>
                 关闭
               </button>
             </div>
@@ -301,10 +374,11 @@ export default function BotsPanel({
                 <input
                   className={INPUT}
                   value={draft.name}
-                  disabled={bots.some((b) => b.name === draft.name)}
+                  disabled={draft.existing}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   placeholder="researcher（小写字母/数字/-/_，≤32 字符）"
                 />
+                {duplicate && <span className="text-red-400">标识已使用，请换一个名字</span>}
               </label>
               <label className="flex flex-col gap-1 text-[11px] text-gray-400">
                 显示名
@@ -361,20 +435,31 @@ export default function BotsPanel({
               </label>
             </div>
             {error && <div className="mt-2 text-xs text-red-400">{error}</div>}
-            <div className="mt-3 flex justify-end gap-2">
-              <button className={BTN} onClick={() => setDraft(null)}>
+            <div className="mt-3 flex flex-wrap justify-end gap-2">
+              {active && templates.has(active.name) && (
+                <div className="mr-auto flex flex-wrap gap-2 max-md:w-full">
+                  <button className={BTN} disabled={busy}
+                    onClick={() => setPending({ action: "reset", name: active.name })}>恢复默认配置</button>
+                  <button className="rounded-lg border border-red-500/40 px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/10 disabled:opacity-40"
+                    disabled={busy} onClick={() => setPending({ action: "factory", name: active.name, reset: onFactoryReset })}>
+                    恢复出厂设置
+                  </button>
+                </div>
+              )}
+              <button className={BTN} disabled={busy} onClick={() => setDraft(null)}>
                 取消
               </button>
               <button
                 className={BTN_PRIMARY}
                 disabled={
+                  busy || !!duplicate ||
                   draft.name.trim() === "" ||
                   draft.title.trim() === "" ||
                   draft.persona.trim() === ""
                 }
                 onClick={() => void saveBot()}
               >
-                保存（下一 turn 生效）
+                保存
               </button>
             </div>
           </div>

@@ -340,10 +340,8 @@ impl ReviewLifecycle {
         // 技能进化保持主 persona 专属——技能库在 RClaw 是共享的（ADR-0006）。
         // 必须在早退判定【之前】收敛：bot 会话若只到了技能节奏（evolve_due），
         // 强制归零后两者皆 false，应直接退出而不是空跑一次全量历史评审。
-        let bot_memory = self
-            .bots
-            .persona_for_chat(&msg.channel, &msg.chat_id)
-            .map(|p| p.memory.clone());
+        let bot = self.bots.persona_for_chat(&msg.channel, &msg.chat_id);
+        let bot_memory = bot.as_ref().map(|p| p.memory.clone());
         let review_evolve = review_evolve && bot_memory.is_none();
 
         if !review_memory && !review_evolve {
@@ -353,7 +351,16 @@ impl ReviewLifecycle {
 
         let lifecycle = Arc::clone(self);
         let guard = ReviewSlotGuard(self.gate.clone());
+        // 在前台 turn 结束前接过同一把锁，覆盖评审排队及实际写回的整个窗口。
+        let activity = match bot {
+            Some(p) => match p.memory_activity.clone().try_read_owned() {
+                Ok(lock) => Some(lock),
+                Err(_) => return,
+            },
+            None => None,
+        };
         tokio::spawn(async move {
+            let _memory_activity = activity;
             if lifecycle.opts.auto_review_tooled {
                 lifecycle
                     .run_tooled_review(&msg, &messages, review_memory, review_evolve, bot_memory)

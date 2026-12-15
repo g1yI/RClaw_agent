@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type EvolutionInfo, type Insights } from "../lib/api";
+import { SyncConfirm } from "./SyncBits";
 
 function Flag({ on, label }: { on: boolean; label: string }) {
   return (
@@ -38,6 +39,79 @@ function BarRow({
         {count}
         {suffix ?? ""}
       </span>
+    </div>
+  );
+}
+
+function MemoryDocument({ target, text, refresh }: {
+  target: "memory" | "user";
+  text: string | null;
+  refresh: () => Promise<void>;
+}) {
+  const label = target === "memory" ? "长期记忆" : "用户画像";
+  const [draft, setDraft] = useState<{ original: string; content: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save() {
+    if (!draft || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.evolutionMemorySave(target, draft.original, draft.content);
+      setDraft(null);
+      await refresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setConfirmClear(false);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-medium text-gray-200">
+          {target === "memory" ? "MEMORY.md" : "USER.md"}（{label}）
+        </h2>
+        {!draft && text !== null && (
+          <button className="rounded-lg border border-[#363e50] px-3 py-1 text-xs text-indigo-300 hover:bg-indigo-500/10"
+            onClick={() => setDraft({ original: text, content: text })}>编辑</button>
+        )}
+      </div>
+      {draft ? (
+        <>
+          <textarea autoFocus aria-label={label} value={draft.content} disabled={busy}
+            onChange={(e) => setDraft({ ...draft, content: e.target.value })}
+            className="w-full resize-y rounded-lg border border-[#363e50] bg-[#10141c] p-3 font-mono text-xs leading-relaxed text-gray-200 focus:border-indigo-400 focus:outline-none"
+            rows={9} placeholder="- 每行一条" />
+          <p className="mt-1 text-xs leading-relaxed text-gray-400">
+            编辑主控的{label}。说明写在列表前，每条记录以「- 」开头。保存时会自动隐藏密钥等敏感信息。
+          </p>
+          {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
+          <div className="mt-3 flex justify-end gap-2 text-xs">
+            <button disabled={busy} onClick={() => { setDraft(null); setError(""); }}
+              className="rounded-lg border border-[#363e50] px-3 py-1.5 text-gray-300">取消</button>
+            <button disabled={busy || draft.content === draft.original}
+              onClick={() => draft.content.trim() ? void save() : setConfirmClear(true)}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-white disabled:opacity-50">
+              {busy ? "保存中…" : "保存"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-400">
+          {text === null ? "读取失败，请检查文件权限和路径后刷新。" : text || "（空）"}
+        </pre>
+      )}
+      {confirmClear && (
+        <SyncConfirm title={`清空主控的${label}？`} confirmText="确认清空" danger busy={busy}
+          onCancel={() => setConfirmClear(false)} onConfirm={() => void save()}>
+          保存空白内容会删除主控的全部{label}。启用多端同步时，删除可能同步到其他设备。
+        </SyncConfirm>
+      )}
     </div>
   );
 }
@@ -204,22 +278,8 @@ export default function EvolutionPanel({ agentReady }: { agentReady: boolean }) 
             </div>
           )}
 
-          {info.memory_md !== null && (
-            <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
-              <h2 className="mb-2 text-sm font-medium text-gray-200">MEMORY.md（长期记忆）</h2>
-              <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-gray-400">
-                {info.memory_md || "（空）"}
-              </pre>
-            </div>
-          )}
-          {info.user_md !== null && (
-            <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
-              <h2 className="mb-2 text-sm font-medium text-gray-200">USER.md（用户画像）</h2>
-              <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-gray-400">
-                {info.user_md || "（空）"}
-              </pre>
-            </div>
-          )}
+          <MemoryDocument target="memory" text={info.memory_md} refresh={refresh} />
+          <MemoryDocument target="user" text={info.user_md} refresh={refresh} />
           <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
             <h2 className="mb-1 text-sm font-medium text-gray-200">技能库</h2>
             <p className="font-mono text-xs break-all text-gray-500">{info.skills_dir}</p>

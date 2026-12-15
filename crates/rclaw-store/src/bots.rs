@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{atomic_write, ensure_dir};
+use crate::fs::{atomic_create_private, atomic_write, ensure_dir};
 use crate::{Result, StoreError};
 
 /// 保留名：与群聊 @user 升级语义、主 persona 身份及全量指称冲突，不得用作 bot 名
@@ -65,11 +65,93 @@ pub struct BotStore {
     bots_dir: PathBuf,
 }
 
+const BUILTIN_BOTS: [(&str, &str); 4] = [
+    ("duan", include_str!("../assets/bots/duan.toml")),
+    ("buffett", include_str!("../assets/bots/buffett.toml")),
+    ("munger", include_str!("../assets/bots/munger.toml")),
+    ("lilu", include_str!("../assets/bots/lilu.toml")),
+];
+
 impl BotStore {
     /// `base` 为 agent 存储根（`Layout::base`）。
     pub fn new(base: impl AsRef<Path>) -> Self {
         BotStore {
             bots_dir: base.as_ref().join("bots"),
+        }
+    }
+
+    /// 每个数据目录只安装一次四大师。保留已有同名定义，后续启动尊重用户的编辑和删除。
+    pub fn seed_berkshire_bots(&self) -> Result<()> {
+        let marker = self.bots_dir.join(".ai-berkshire-seeded");
+        if marker.try_exists()? {
+            return Ok(());
+        }
+        for (name, _) in BUILTIN_BOTS {
+            let path = self.def_path(name)?;
+            if path.try_exists()? || path.is_symlink() {
+                continue;
+            }
+            self.restore_builtin(name, true)?;
+        }
+        // 全部成功后再写标记，中断后下次启动只补尚未创建的定义。
+        atomic_write(marker, b"")
+    }
+
+    // 来源标记跟随 bot 数据目录一起删除，避免把同名自建 bot 当作内置角色。
+    fn builtin_marker(&self, name: &str) -> PathBuf {
+        self.bots_dir.join(name).join(".builtin")
+    }
+
+    /// 记忆面板不能经链接读写另一位 bot 或主控的数据。允许尚未生成的目录和文件。
+    pub fn check_memory_paths(&self, name: &str) -> Result<()> {
+        self.def_path(name)?;
+        let bot = self.bots_dir.join(name);
+        for path in [
+            self.bots_dir.clone(),
+            bot.clone(),
+            bot.join("config"),
+            bot.join("config/USER.md"),
+            bot.join("memory"),
+            bot.join("memory/MEMORY.md"),
+            bot.join("memory/daily"),
+        ] {
+            crate::memory::check_memory_path(&path)?;
+        }
+        Ok(())
+    }
+
+    /// 仅列出可重置的内置角色和可重新添加的空位。
+    pub fn builtin_templates(&self) -> Result<BTreeMap<String, String>> {
+        let mut templates = BTreeMap::new();
+        for (name, source) in BUILTIN_BOTS {
+            if self.def_path(name)?.try_exists()? && !self.builtin_marker(name).is_file() {
+                continue;
+            }
+            let def: BotDef =
+                toml::from_str(source).map_err(|e| StoreError::Other(e.to_string()))?;
+            templates.insert(name.to_string(), def.title);
+        }
+        Ok(templates)
+    }
+
+    /// 重建必须独占创建；重置只替换已安装的内置定义，不碰记忆和会话。
+    pub fn restore_builtin(&self, name: &str, recreate: bool) -> Result<()> {
+        let (_, source) = BUILTIN_BOTS
+            .iter()
+            .find(|(id, _)| *id == name)
+            .ok_or_else(|| StoreError::Other("没有对应的内置模板".into()))?;
+        let path = self.def_path(name)?;
+        let marker = self.builtin_marker(name);
+        if recreate {
+            self.check_memory_paths(name)?;
+            ensure_dir(self.bots_dir.join(name).join("memory"))?;
+            atomic_create_private(path, source.as_bytes())?;
+            atomic_write(marker, b"")
+        } else {
+            if !marker.is_file() || !path.is_file() {
+                return Err(StoreError::Other("只能恢复已安装的内置智能体".into()));
+            }
+            atomic_write(path, source.as_bytes())
         }
     }
 
@@ -690,6 +772,82 @@ mod tests {
             assert!(!is_valid_bot_name(reserved), "{reserved} 是保留名");
         }
         assert!(is_valid_bot_name("userbot")); // 前缀撞保留名但整体不同 → 允许
+    }
+
+    #[test]
+    fn berkshire_bots_install_with_independent_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+
+        assert_eq!(store.list().len(), 4);
+        for (name, title, focus) in [
+            ("duan", "段永平", "护城河"),
+            ("buffett", "巴菲特", "安全边际"),
+            ("munger", "芒格", "竞争"),
+            ("lilu", "李录", "永久性资本损失"),
+        ] {
+            let bot = store.get(name).unwrap();
+            assert_eq!(bot.title, title);
+            assert!(bot.description.contains(focus));
+            assert!(bot.persona.contains(focus));
+            assert!(bot.provider.is_none());
+            assert!(store.bots_dir.join(name).join("memory").is_dir());
+        }
+    }
+
+    #[test]
+    fn berkshire_bots_preserve_existing_definitions_edits_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("duan", def()).unwrap();
+        store.seed_berkshire_bots().unwrap();
+        assert_eq!(store.get("duan").unwrap().title, "研究员");
+        assert_eq!(store.list().len(), 4);
+
+        store.save("munger", def()).unwrap();
+        assert!(store.delete("buffett").unwrap());
+        store.seed_berkshire_bots().unwrap();
+        assert_eq!(store.get("munger").unwrap().title, "研究员");
+        assert!(store.get("buffett").is_err());
+        assert_eq!(store.list().len(), 3);
+    }
+
+    #[test]
+    fn restore_builtin_keeps_memory_and_distinguishes_user_bots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("duan", def()).unwrap();
+        store.seed_berkshire_bots().unwrap();
+        let templates = store.builtin_templates().unwrap();
+        assert_eq!(templates.len(), 3);
+        assert!(!templates.contains_key("duan"));
+        assert!(store.restore_builtin("duan", false).is_err());
+        assert!(store.restore_builtin("duan", true).is_err());
+        assert!(store.restore_builtin("../other", true).is_err());
+        assert_eq!(store.get("duan").unwrap().title, "研究员");
+
+        let note = store.bots_dir.join("buffett/memory/MEMORY.md");
+        std::fs::write(&note, "保留").unwrap();
+        let mut changed = def();
+        changed.provider = Some("custom".into());
+        changed.denied_tools.push("shell".into());
+        store.save("buffett", changed).unwrap();
+        store.restore_builtin("buffett", false).unwrap();
+        let restored = store.get("buffett").unwrap();
+        assert_eq!(restored.title, "巴菲特");
+        assert!(restored.provider.is_none() && restored.denied_tools.is_empty());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "保留");
+
+        store.delete("buffett").unwrap();
+        assert!(store.restore_builtin("buffett", false).is_err());
+        assert_eq!(store.builtin_templates().unwrap()["buffett"], "巴菲特");
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().persona, restored.persona);
+        assert!(!note.exists());
+        store.delete("buffett").unwrap();
+        store.save("buffett", def()).unwrap();
+        assert!(store.restore_builtin("buffett", false).is_err());
     }
 
     #[test]

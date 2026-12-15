@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, RwLock};
 
 use rclaw_core::BusMessage;
 use rclaw_llm::Provider;
@@ -213,6 +213,8 @@ pub struct BotPersona {
     pub def: Arc<BotDef>,
     /// 独立记忆（MEMORY / USER / daily 都在 `agent/bots/<name>/` 下）。
     pub memory: MemoryStore,
+    /// 对话和后台复盘共享读锁，重置独占写锁，避免旧对话在重置完成后写回记忆。
+    pub memory_activity: Arc<RwLock<()>>,
     /// bot 专属基础提示（身份 + Bot Mode 协议）。
     pub base_prompt: Arc<String>,
     /// 固定 provider；None = 跟随主 provider。
@@ -226,7 +228,7 @@ pub struct BotRegistry {
     inner: Mutex<HashMap<String, Arc<BotPersona>>>,
     /// 每 bot 的 MemoryStore 在重载间保持同一实例：不同实例对同一 MEMORY.md
     /// 各持一把互斥锁做读改写，热重载恰逢在途 bot turn 时会丢一次写入。
-    memories: Mutex<HashMap<String, MemoryStore>>,
+    memories: Mutex<HashMap<String, (MemoryStore, Arc<RwLock<()>>)>>,
     provider_factory: ProviderFactory,
     memory_char_limit: usize,
     user_char_limit: usize,
@@ -277,7 +279,7 @@ impl BotRegistry {
         let mut map = HashMap::new();
         for (name, def) in defs {
             let def = Arc::new(def);
-            let memory = {
+            let (memory, memory_activity) = {
                 let mut memories = self
                     .memories
                     .lock()
@@ -285,10 +287,11 @@ impl BotRegistry {
                 memories
                     .entry(name.clone())
                     .or_insert_with(|| {
-                        MemoryStore::new(Layout::new(
+                        let memory = MemoryStore::new(Layout::new(
                             self.base_layout.base.join("bots").join(&name),
                         ))
-                        .with_char_limits(self.memory_char_limit, self.user_char_limit)
+                        .with_char_limits(self.memory_char_limit, self.user_char_limit);
+                        (memory, Arc::new(RwLock::new(())))
                     })
                     .clone()
             };
@@ -323,6 +326,7 @@ impl BotRegistry {
                     name: name.clone(),
                     def,
                     memory,
+                    memory_activity,
                     base_prompt,
                     provider,
                 }),
@@ -805,6 +809,7 @@ mod tests {
                 denied_tools: vec![],
             }),
             memory: MemoryStore::new(layout),
+            memory_activity: Arc::new(RwLock::new(())),
             base_prompt: Arc::new(String::new()),
             provider: None,
         })

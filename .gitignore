@@ -90,6 +90,7 @@ agent/logs/
 agent/memory/MEMORY.md
 agent/cron.json
 agent/skills/
+/agent/bots/
 docs/free-web-models-c2-design.md
 # 项目工作目录设计方案（本地方案文档，不入库）
 docs/projects-directory-design.md

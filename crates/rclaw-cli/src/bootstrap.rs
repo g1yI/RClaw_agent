@@ -83,6 +83,9 @@ pub fn prepare_storage(cfg: &Config) -> Result<Layout> {
         }
         Err(error) => tracing::warn!("SOUL 人格库准备失败（继续启动）: {error}"),
     }
+    if let Err(error) = rclaw_store::BotStore::new(&layout.base).seed_berkshire_bots() {
+        tracing::warn!("AI Berkshire 内置 bot 安装失败（继续启动）: {error}");
+    }
     Ok(layout)
 }
 

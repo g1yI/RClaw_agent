@@ -97,6 +97,7 @@ export default function SettingsOverlay({
   rooms,
   onRoomsChanged,
   onDeleteRoom,
+  onFactoryReset,
   projects,
   onEditProject,
   onDeleteProject,
@@ -138,6 +139,7 @@ export default function SettingsOverlay({
   rooms: GroupRoom[];
   onRoomsChanged: () => void;
   onDeleteRoom: (room: GroupRoom) => void;
+  onFactoryReset: (name: string) => Promise<void>;
   // ---- 侧栏项目分组（docs/projects-sidebar-design.md §5.7）----
   projects: ProjectMeta[];
   onEditProject: (id: number) => void;
@@ -203,6 +205,7 @@ export default function SettingsOverlay({
             rooms={rooms}
             onRoomsChanged={onRoomsChanged}
             onDeleteRoom={onDeleteRoom}
+            onFactoryReset={onFactoryReset}
             onOpenChat={onOpenChat}
             onOpenRoom={onOpenRoom}
             onCreateIntent={onGroupCreateIntent}
