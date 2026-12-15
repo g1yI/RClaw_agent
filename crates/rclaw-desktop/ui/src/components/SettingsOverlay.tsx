@@ -251,7 +251,7 @@ export default function SettingsOverlay({
   };
 
   const list = (
-    <div className="min-h-0 flex-1 overflow-y-auto p-3">
+    <div className="h-full overflow-y-auto p-3 pb-16">
       <div className="space-y-1">
         {SECTION_META.map((item) => (
           <button
