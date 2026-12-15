@@ -374,6 +374,8 @@ pub fn run() {
             commands::cron_remove,
             commands::bots_list,
             commands::bot_templates,
+            commands::bot_orphans,
+            commands::bot_cleanup_orphan,
             commands::bot_restore,
             commands::bot_factory_reset,
             commands::bot_memory,

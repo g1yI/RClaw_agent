@@ -28,6 +28,8 @@ docs/zhipu-mcp-credentials.toml
 # 桌面版前端：依赖与构建产物（tauri 编译期内嵌 dist，不入库）
 crates/rclaw-desktop/ui/node_modules/
 crates/rclaw-desktop/ui/dist/
+# 临时调试/替代构建目录（如 dist_nomini）不入库
+crates/rclaw-desktop/ui/dist_*/
 
 # Tauri Android 工程（v2 新基座）：源码提交，构建产物与本地配置忽略。
 crates/rclaw-desktop/gen/schemas/

@@ -355,7 +355,25 @@ impl ReviewLifecycle {
         let activity = match bot {
             Some(p) => match p.memory_activity.clone().try_read_owned() {
                 Ok(lock) => Some(lock),
-                Err(_) => return,
+                Err(_) => {
+                    tracing::warn!(
+                        channel = %msg.channel,
+                        chat_id = %msg.chat_id,
+                        "bot 记忆评审因活动锁被占用而延后"
+                    );
+                    // 到期计数已被本轮消费：放回，下一次 turn 仍会到期尝试。
+                    let key = TurnKey::from_msg(&msg);
+                    let mut states = self.review_state.lock().expect("review_state 锁未毒化");
+                    if let Some(state) = states.get_mut(&key) {
+                        if review_memory {
+                            state.memory_turns = memory_interval.saturating_sub(1);
+                        }
+                        if review_evolve {
+                            state.skill_iters = skill_interval.saturating_sub(1);
+                        }
+                    }
+                    return;
+                }
             },
             None => None,
         };
@@ -795,8 +813,7 @@ impl ReviewLifecycle {
         // 变：通道拥塞时按进度增量可丢、超时更短（与既有「发送失败仅告警」
         // 一致）；微信通道已在上方显式跳过。
         let _ = self.outbound_tx.try_send(
-            BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), line)
-                .with_intermediate(),
+            BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), line).with_intermediate(),
         );
     }
 }

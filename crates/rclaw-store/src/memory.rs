@@ -160,6 +160,7 @@ impl MemoryStore {
     /// - IO 错误（权限、磁盘故障等）或 UTF-8 非法 → 返回 `Err`，
     ///   由上层（`build_system_prompt`）记录 warning，避免静默丢失用户记忆。
     pub fn read_long_term(&self) -> Result<String> {
+        self.check_target_path(MemoryTarget::Memory)?;
         match fs::read_to_string(&self.layout.memory_file) {
             Ok(content) => Ok(content),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -174,6 +175,7 @@ impl MemoryStore {
     /// 写入扫描直接进系统提示。加载期复扫是最后一条防线（Hermes memory_tool
     /// load_from_disk 同款设计）。NotFound 返回空串，与 [`Self::read_long_term`] 一致。
     pub fn read_target_sanitized(&self, target: MemoryTarget) -> Result<String> {
+        self.check_target_path(target)?;
         let raw = read_memory_raw(self.file_for(target))?;
         if raw.is_empty() {
             return Ok(raw);
@@ -191,7 +193,11 @@ impl MemoryStore {
 
     /// 某目标的当前占用 / 上限（chars），供系统提示渲染用量指示。
     pub fn usage_report(&self, target: MemoryTarget) -> (usize, usize) {
-        let raw = read_memory_raw(self.file_for(target)).unwrap_or_default();
+        let raw = self
+            .check_target_path(target)
+            .ok()
+            .and_then(|()| read_memory_raw(self.file_for(target)).ok())
+            .unwrap_or_default();
         let (header, entries) = parse_entries(&raw);
         // 与写入路径一致：以序列化后的全文（含 header）为占用口径。
         let header = normalize_header(header, target);
@@ -202,15 +208,51 @@ impl MemoryStore {
     /// 整体覆盖写长期记忆（工具 edit 写回后调用）。使用原子写。
     pub fn write_long_term(&self, content: &str) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_target_path(MemoryTarget::Memory)?;
         crate::fs::atomic_write(&self.layout.memory_file, content.as_bytes())
+    }
+
+    /// 记忆面板与重置操作的前置路径校验：所有会读写的路径都不能是链接，
+    /// 且已存在的类型必须正确（目录/普通文件）。
+    pub fn check_paths(&self) -> Result<()> {
+        check_memory_path_kind(&self.layout.config_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
+        check_memory_path_kind(&self.layout.session_summary_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_file, false)?;
+        check_memory_path_kind(&self.layout.user_file, false)?;
+        Ok(())
+    }
+
+    /// 只校验笔记读写（MEMORY/USER/daily）会触及的路径；重置笔记不要求摘要目录可用。
+    fn check_note_paths(&self) -> Result<()> {
+        check_memory_path_kind(&self.layout.config_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
+        check_memory_path_kind(&self.layout.memory_file, false)?;
+        check_memory_path_kind(&self.layout.user_file, false)?;
+        Ok(())
+    }
+
+    fn check_target_path(&self, target: MemoryTarget) -> Result<()> {
+        let path = self.file_for(target);
+        if let Some(parent) = path.parent() {
+            check_memory_path_kind(parent, true)?;
+        }
+        check_memory_path_kind(path, false)
+    }
+
+    /// 单个会话摘要文件的前置校验（允许尚未生成）。
+    pub fn check_session_summary_path(&self, channel: &str, chat_id: &str) -> Result<()> {
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
+        check_memory_path_kind(&self.layout.session_summary_dir, true)?;
+        check_memory_path_kind(&self.session_summary_path(channel, chat_id), false)
     }
 
     /// 面板需要未截断的原文，包括首条记录前的标题和手写说明。
     pub fn read_document(&self, target: MemoryTarget) -> Result<String> {
-        let path = self.file_for(target);
-        check_memory_path(path.parent().unwrap())?;
-        check_memory_path(path)?;
-        read_memory_raw(path)
+        self.check_target_path(target)?;
+        read_memory_raw(self.file_for(target))
     }
 
     /// 与自动复盘、同步共用写锁。只允许覆盖用户开始编辑时看到的版本。
@@ -262,6 +304,7 @@ impl MemoryStore {
         // 原子整文件替换」，本函数若在其读与写之间以 append 模式落了一条 bullet，
         // 随后的整文件 rename 会把这条刚写入的记忆静默抹掉（lost update，双方都返回 Ok）。
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_target_path(MemoryTarget::Memory)?;
         append_unique_markdown_bullet(
             &self.layout.memory_file,
             "# Memory\n",
@@ -277,6 +320,7 @@ impl MemoryStore {
 
     /// 列出某目标的全部条目（供模型 read-before-write，避免盲改）。
     pub fn list_entries(&self, target: MemoryTarget) -> Result<Vec<String>> {
+        self.check_target_path(target)?;
         let raw = read_memory_raw(self.file_for(target))?;
         Ok(parse_entries(&raw).1)
     }
@@ -284,6 +328,7 @@ impl MemoryStore {
     /// 追加一条 bullet（add）。命中等价条目则幂等跳过。
     pub fn add_entry(&self, target: MemoryTarget, content: &str) -> Result<MemOpResult> {
         let _g = self.lock.lock().expect("memory lock not poisoned");
+        self.check_target_path(target)?;
         let path = self.file_for(target);
         let limit = self.limit_for(target);
         let raw = read_memory_raw(path)?;
@@ -393,6 +438,7 @@ impl MemoryStore {
 
         // Pass 2：持锁读-改-写。漂移检测 → 顺序应用 → 最终预算校验 → 原子落盘。
         let _g = self.lock.lock().expect("memory lock not poisoned");
+        self.check_target_path(target)?;
         let path = self.file_for(target);
         let limit = self.limit_for(target);
         let raw = read_memory_raw(path)?;
@@ -508,6 +554,7 @@ impl MemoryStore {
         F: FnOnce(&mut Vec<String>, usize) -> Result<()>,
     {
         let _g = self.lock.lock().expect("memory lock not poisoned");
+        self.check_target_path(target)?;
         let path = self.file_for(target);
         let limit = self.limit_for(target);
         let raw = read_memory_raw(path)?;
@@ -523,6 +570,7 @@ impl MemoryStore {
         }
         let (header, mut entries) = parse_entries(&raw);
         let header = normalize_header(header, target);
+        let before_len = serialize_entries(&header, &entries).chars().count();
         let hits: Vec<usize> = entries
             .iter()
             .enumerate()
@@ -570,8 +618,9 @@ impl MemoryStore {
         let idx = hits[0];
         f(&mut entries, idx)?;
         let serialized = serialize_entries(&header, &entries);
-        // 多端合并可能已超限，面板仍应允许逐条删减。
-        if !exact || serialized.chars().count() >= raw.chars().count() {
+        // 多端合并可能已超限，面板仍应允许逐条删减；以规范化后的旧内容长度为基准，
+        // 避免 CRLF/多余空白让原始字节数虚高而绕过上限检查。
+        if !exact || serialized.chars().count() >= before_len {
             check_size(&serialized, limit, &entries)?;
         }
         crate::fs::atomic_write(path, serialized.as_bytes())?;
@@ -585,6 +634,7 @@ impl MemoryStore {
 
     /// 保存某个会话的最新压缩摘要。
     pub fn write_session_summary(&self, channel: &str, chat_id: &str, summary: &str) -> Result<()> {
+        self.check_session_summary_path(channel, chat_id)?;
         let path = self.session_summary_path(channel, chat_id);
         let content = format!(
             "# Session Summary\n\n- channel: `{}`\n- chat_id: `{}`\n- updated_at: `{}`\n\n{}\n",
@@ -598,6 +648,7 @@ impl MemoryStore {
 
     /// 读取某个会话的最新压缩摘要。
     pub fn read_session_summary(&self, channel: &str, chat_id: &str) -> Result<String> {
+        self.check_session_summary_path(channel, chat_id)?;
         let path = self.session_summary_path(channel, chat_id);
         match fs::read_to_string(path) {
             Ok(content) => Ok(content),
@@ -608,8 +659,7 @@ impl MemoryStore {
 
     /// 仅清理指定会话的压缩副本，不遍历其他会话或群聊。
     pub fn remove_session_summary(&self, channel: &str, chat_id: &str) -> Result<()> {
-        check_memory_path(&self.layout.memory_dir)?;
-        check_memory_path(&self.layout.session_summary_dir)?;
+        self.check_session_summary_path(channel, chat_id)?;
         match fs::remove_file(self.session_summary_path(channel, chat_id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -624,6 +674,8 @@ impl MemoryStore {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let today = today_str();
         let path = self.daily_path(&today);
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
+        check_memory_path_kind(&path, false)?;
         ensure_parent_dir(&path)?;
         ensure_file_with_room(&path, &note, AUTO_DAILY_CHAR_LIMIT, false)?;
 
@@ -647,11 +699,16 @@ impl MemoryStore {
     ///   这与 `read_long_term` 不同：长期记忆是单文件，错误应传播；
     ///   recent notes 是多文件拼接，部分失败不应阻止其余内容进入上下文。
     pub fn read_recent(&self, days: u32) -> Result<String> {
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
         let mut out = String::new();
         // i=0 → today, i=1 → yesterday, ... (负偏移 = 回溯)
         for i in 0..days {
             let date = offset_date_str(-(i as i64));
             let path = self.daily_path(&date);
+            if let Err(error) = check_memory_path_kind(&path, false) {
+                tracing::warn!("跳过不安全的 daily note {}: {error}", path.display());
+                continue;
+            }
             match fs::read_to_string(&path) {
                 Ok(content) => {
                     if !out.is_empty() {
@@ -678,6 +735,7 @@ impl MemoryStore {
     /// 该目标文件是否处于漂移状态（条目之后出现了非条目行）。漂移的文件结构化写入会
     /// 拒绝，多端同步也暂停它，等用户修复。
     pub fn is_drifted(&self, target: MemoryTarget) -> Result<bool> {
+        self.check_target_path(target)?;
         Ok(detect_drift(&read_memory_raw(self.file_for(target))?))
     }
 
@@ -694,6 +752,7 @@ impl MemoryStore {
         dels: &[String],
     ) -> Result<SyncApplied> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_target_path(target)?;
         let path = self.file_for(target);
         let raw = read_memory_raw(path)?;
         if detect_drift(&raw) {
@@ -738,6 +797,7 @@ impl MemoryStore {
 
     /// 有哪些每日笔记文件（按日期升序）。目录不存在返回空。
     pub fn daily_files(&self) -> Result<Vec<DailyFile>> {
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
         let entries = match fs::read_dir(&self.layout.memory_daily_dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -749,12 +809,16 @@ impl MemoryStore {
             let Some(date) = name.strip_suffix(".md").filter(|date| is_daily_date(date)) else {
                 continue;
             };
+            // 不用 entry.metadata()（会跟随符号链接）：链接条目既不算笔记也不展示。
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
             let mtime_ms = meta
                 .modified()
                 .ok()
@@ -775,10 +839,9 @@ impl MemoryStore {
         if !is_daily_date(date) {
             return Err(StoreError::InvalidPath(format!("非法日期: {date}")));
         }
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
         let path = self.daily_path(date);
-        if path.is_symlink() {
-            return Err(StoreError::InvalidPath("每日笔记不能是符号链接".into()));
-        }
+        check_memory_path_kind(&path, false)?;
         match fs::read_to_string(path) {
             Ok(content) => Ok(Some(content)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -798,16 +861,23 @@ impl MemoryStore {
             return Err(StoreError::Other("该日期的笔记已变化，请刷新后重试".into()));
         }
         let path = self.daily_path(date);
+        check_memory_path_kind(&path, false)?;
         if let Some(text) = replacement {
             let (clean, blocked) = sync_check_daily_block(text);
-            if blocked > 0 || clean.is_empty() || clean.chars().count() > AUTO_DAILY_CHAR_LIMIT {
+            let content = format!("{clean}\n");
+            if blocked > 0 || clean.is_empty() || content.chars().count() > AUTO_DAILY_CHAR_LIMIT {
                 return Err(StoreError::Other(format!(
                     "每日笔记不能为空、包含不安全指令或超过 {AUTO_DAILY_CHAR_LIMIT} 字"
                 )));
             }
-            crate::fs::atomic_write(path, format!("{clean}\n").as_bytes())?;
+            crate::fs::atomic_write(path, content.as_bytes())?;
         } else {
-            fs::remove_file(path)?;
+            // 并发删除：读-比较之后文件已不在，按已删除幂等成功。
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
         }
         Ok(())
     }
@@ -815,6 +885,7 @@ impl MemoryStore {
     /// 重置个人记忆，保留会话摘要和其他非笔记文件。
     pub fn reset_notes(&self) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_note_paths()?;
         let daily = self.daily_files()?;
         let paths = [&self.layout.memory_file, &self.layout.user_file];
         for path in paths
@@ -846,6 +917,8 @@ impl MemoryStore {
         }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let path = self.daily_path(date);
+        check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
+        check_memory_path_kind(&path, false)?;
         let current = match fs::metadata(&path) {
             Ok(meta) => Some(meta.len()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -972,6 +1045,46 @@ pub(crate) fn check_memory_path(path: &Path) -> Result<()> {
     let linked = meta.is_symlink();
     if linked {
         return Err(StoreError::InvalidPath("记忆路径包含链接".into()));
+    }
+    Ok(())
+}
+
+/// 在链接检查之外再校验已存在路径的类型（目录/普通文件）；不存在可接受。
+pub(crate) fn check_memory_path_kind(path: &Path, want_dir: bool) -> Result<()> {
+    check_memory_path(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    if want_dir && !meta.is_dir() {
+        return Err(StoreError::InvalidPath(format!(
+            "记忆路径类型不正确（应为目录）: {}",
+            path.display()
+        )));
+    }
+    if !want_dir && !meta.is_file() {
+        return Err(StoreError::InvalidPath(format!(
+            "记忆路径类型不正确（应为普通文件）: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 递归确认目录树下没有任何符号链接/Windows 目录联接（删除重建前防止越界）。
+pub(crate) fn check_tree_no_links(path: &Path) -> Result<()> {
+    check_memory_path(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(StoreError::Io)? {
+            let entry = entry.map_err(StoreError::Io)?;
+            check_tree_no_links(&entry.path())?;
+        }
     }
     Ok(())
 }

@@ -293,7 +293,8 @@ html.theme-light #root {
 /* 占位文字：Preflight 的 ::placeholder（#9ca3af）在浅灰底上只剩 2.28:1
    （codex 评审 P2）——ask 自由输入框的占位提示含「勿输入凭据/密钥」安全
    提示，必须可读。#4b5563 达 6.80:1，仅限定在这批输入框、不动全局。 */
-.theme-light input.bg-\[\#10141c\]::placeholder {
+.theme-light input.bg-\[\#10141c\]::placeholder,
+.theme-light textarea.bg-\[\#10141c\]::placeholder {
   color: #4b5563;
 }
 .theme-light .bg-\[\#161a22\] {

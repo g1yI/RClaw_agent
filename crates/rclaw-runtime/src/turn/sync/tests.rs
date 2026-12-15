@@ -659,3 +659,70 @@ async fn the_engine_hears_when_a_history_turn_ends() {
     idle(&rig.mgr).await;
     assert_eq!(*sync.changed.lock().unwrap(), [true]);
 }
+
+#[tokio::test]
+async fn deferred_free_revive_opens_unbound_gate_after_cleanup_release() {
+    let rig = rig();
+    let mgr = rig.mgr.clone();
+    let guard = mgr.begin_cleanup("desktop", "bot-x").unwrap();
+    mgr.mark_session_deleted("desktop", "bot-x", Some(7), true);
+    assert!(mgr.deleted_blocks("desktop", "bot-x", None));
+    // 占位中：只登记延迟无条件开门，不立即开。
+    assert!(!mgr.revive_session_or_defer("desktop", "bot-x"));
+    assert!(mgr.deleted_blocks("desktop", "bot-x", None));
+    drop(guard);
+    // 占位释放后自动开门；旧行墓碑保留，新行/未绑定放行。
+    assert!(!mgr.deleted_blocks("desktop", "bot-x", None));
+    assert!(mgr.deleted_blocks("desktop", "bot-x", Some(7)));
+    assert!(!mgr.deleted_blocks("desktop", "bot-x", Some(8)));
+}
+
+#[tokio::test]
+async fn undoable_mark_restores_deferred_free_revive_on_rollback() {
+    let rig = rig();
+    let mgr = rig.mgr.clone();
+    let guard = mgr.begin_cleanup("desktop", "bot-x").unwrap();
+    mgr.mark_session_deleted("desktop", "bot-x", Some(7), true);
+    assert!(!mgr.revive_session_or_defer("desktop", "bot-x"));
+    // 可撤销的删除预登记会移除该延迟申请，失败回滚必须把它恢复。
+    let (marked, revoked_deferred, revoked_free) =
+        mgr.mark_session_deleted_undoable("desktop", "bot-x", Some(8), true);
+    assert!(revoked_free);
+    assert!(!revoked_deferred);
+    assert!(mgr.restore_deleted_mark_with_deferred(
+        "desktop",
+        "bot-x",
+        marked,
+        revoked_deferred,
+        revoked_free
+    ));
+    drop(guard);
+    assert!(!mgr.deleted_blocks("desktop", "bot-x", None));
+}
+
+#[tokio::test]
+async fn rollback_skips_deferred_free_revive_when_mark_version_advanced() {
+    let rig = rig();
+    let mgr = rig.mgr.clone();
+    let guard = mgr.begin_cleanup("desktop", "bot-x").unwrap();
+    mgr.mark_session_deleted("desktop", "bot-x", Some(7), true);
+    assert!(!mgr.revive_session_or_defer("desktop", "bot-x"));
+    let (marked, revoked_deferred, revoked_free) =
+        mgr.mark_session_deleted_undoable("desktop", "bot-x", Some(8), true);
+    assert!(revoked_free);
+    // 回滚前并发的删除登记推进了版本：旧快照的回滚必须整体放弃（含延迟开门申请）。
+    mgr.mark_session_deleted("desktop", "bot-x", Some(9), true);
+    assert!(!mgr.restore_deleted_mark_with_deferred(
+        "desktop",
+        "bot-x",
+        marked,
+        revoked_deferred,
+        revoked_free
+    ));
+    drop(guard);
+    assert!(mgr.deleted_blocks("desktop", "bot-x", Some(9)));
+    assert!(
+        mgr.deleted_blocks("desktop", "bot-x", None),
+        "被拒绝的回滚不得借旧申请重新打开未绑定门"
+    );
+}

@@ -54,6 +54,24 @@ function MemoryDocument({ target, text, refresh }: {
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
 
+  async function startEdit() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      // 重新读取最新全文作为 original：自动复盘/同步可能已改过原文，拿旧 text
+      // 进入编辑会让保存阶段永远冲突。
+      const latest = await api.evolutionInfo();
+      const value = (target === "memory" ? latest.memory_md : latest.user_md) ?? null;
+      if (value === null) throw new Error("读取失败，请稍后重试");
+      setDraft({ original: value, content: value });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function save() {
     if (!draft || busy) return;
     setBusy(true);
@@ -77,8 +95,9 @@ function MemoryDocument({ target, text, refresh }: {
           {target === "memory" ? "MEMORY.md" : "USER.md"}（{label}）
         </h2>
         {!draft && text !== null && (
-          <button className="rounded-lg border border-[#363e50] px-3 py-1 text-xs text-indigo-300 hover:bg-indigo-500/10"
-            onClick={() => setDraft({ original: text, content: text })}>编辑</button>
+          <button disabled={busy}
+            className="rounded-lg border border-[#363e50] px-3 py-1 text-xs text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50"
+            onClick={() => void startEdit()}>编辑</button>
         )}
       </div>
       {draft ? (
@@ -92,7 +111,8 @@ function MemoryDocument({ target, text, refresh }: {
           </p>
           {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
           <div className="mt-3 flex justify-end gap-2 text-xs">
-            <button disabled={busy} onClick={() => { setDraft(null); setError(""); }}
+            <button disabled={busy}
+              onClick={() => { setDraft(null); setError(""); void refresh(); }}
               className="rounded-lg border border-[#363e50] px-3 py-1.5 text-gray-300">取消</button>
             <button disabled={busy || draft.content === draft.original}
               onClick={() => draft.content.trim() ? void save() : setConfirmClear(true)}
@@ -102,9 +122,12 @@ function MemoryDocument({ target, text, refresh }: {
           </div>
         </>
       ) : (
-        <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-400">
-          {text === null ? "读取失败，请检查文件权限和路径后刷新。" : text || "（空）"}
-        </pre>
+        <>
+          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-400">
+            {text === null ? "读取失败，请检查文件权限和路径后刷新。" : text || "（空）"}
+          </pre>
+          {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
+        </>
       )}
       {confirmClear && (
         <SyncConfirm title={`清空主控的${label}？`} confirmText="确认清空" danger busy={busy}

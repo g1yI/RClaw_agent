@@ -2361,6 +2361,8 @@ export const api = {
   botsList: () => invoke<BotEntry[]>("bots_list"),
 
   botTemplates: () => invoke<Record<string, string>>("bot_templates"),
+  botOrphans: () => invoke<Record<string, string>>("bot_orphans"),
+  botCleanupOrphan: (name: string) => invoke<void>("bot_cleanup_orphan", { name }),
   botRestore: (name: string, recreate: boolean) =>
     invoke<void>("bot_restore", { name, recreate }),
   botFactoryReset: (name: string, expectedRecordId?: number) =>

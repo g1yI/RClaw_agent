@@ -177,6 +177,12 @@ impl SessionLifecycle {
         self.turn_mgr.revive_session(channel, chat_id)
     }
 
+    /// 同 [`Self::revive_session`]，清理占位中时登记延迟重开（不要求行存活；
+    /// 出厂重置删掉私聊行后允许新交接开启空白私聊）。
+    pub fn revive_session_or_defer(&self, channel: &str, chat_id: &str) -> bool {
+        self.turn_mgr.revive_session_or_defer(channel, chat_id)
+    }
+
     /// 桌面 revive（三段式行身份核验，见
     /// [`TurnManager::revive_session_desktop`]）。
     pub async fn revive_session_desktop(
@@ -225,14 +231,14 @@ impl SessionLifecycle {
 
     /// 单删预登记的失败可撤销变体（见
     /// [`TurnManager::mark_session_deleted_undoable`]）：返回
-    /// (mark 原子返回值, 本次是否作废过延迟申请)。
+    /// (mark 原子返回值, 本次是否作废过延迟申请, 本次是否移除了无条件延迟开门申请)。
     pub fn mark_session_deleted_undoable(
         &self,
         channel: &str,
         chat_id: &str,
         deleted_row: Option<i64>,
         block_unbound: bool,
-    ) -> ((Option<Option<i64>>, bool, u64), bool) {
+    ) -> ((Option<Option<i64>>, bool, u64), bool, bool) {
         self.turn_mgr
             .mark_session_deleted_undoable(channel, chat_id, deleted_row, block_unbound)
     }
@@ -245,12 +251,14 @@ impl SessionLifecycle {
         chat_id: &str,
         snapshot: (Option<Option<i64>>, bool, u64),
         revoked_deferred: bool,
+        revoked_deferred_free: bool,
     ) -> bool {
         self.turn_mgr.restore_deleted_mark_with_deferred(
             channel,
             chat_id,
             snapshot,
             revoked_deferred,
+            revoked_deferred_free,
         )
     }
 

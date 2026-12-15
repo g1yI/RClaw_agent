@@ -7219,12 +7219,20 @@ ${event.payload.command}
                   if (isBusyTrue(busyByChatRef.current, id)) throw new Error("请先停止该智能体的私聊任务");
                   try {
                     await api.botFactoryReset(name, row);
-                    localChatIds.current.delete(id);
-                    forgetChat(id, false);
-                    showNotice(`@${name} 已恢复出厂设置，独立记忆和本机私聊已清空`);
-                  } finally {
-                    await refreshChats();
+                  } catch (e) {
+                    // 后端删掉私聊后可能在重置配置/记忆时失败：刷新后若私聊行确实已消失，
+                    // 仍要清掉本机内存里的转录/激活视图（错误照常向上提示）。
+                    const list = await refreshChats().catch(() => chatsRef.current);
+                    if (!list.some((c) => c.chat_id === id)) {
+                      localChatIds.current.delete(id);
+                      forgetChat(id, false);
+                    }
+                    throw e;
                   }
+                  localChatIds.current.delete(id);
+                  forgetChat(id, false);
+                  showNotice(`@${name} 已恢复出厂设置，独立记忆和本机私聊已清空`);
+                  await refreshChats();
                 }}
                 onOpenChat={openChatChecked}
                 onOpenRoom={(id) =>

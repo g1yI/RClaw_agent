@@ -604,6 +604,173 @@ fn daily_sync_helpers_append_only_when_unchanged() {
 }
 
 #[test]
+fn document_editor_rejects_wrong_path_types_and_daily_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+
+    // USER.md 路径被目录占住：读取/编辑都拒绝。
+    fs::remove_file(&store.layout.user_file).unwrap();
+    fs::create_dir_all(&store.layout.user_file).unwrap();
+    assert!(store.read_document(MemoryTarget::User).is_err());
+    assert!(store.edit_document(MemoryTarget::User, "", "- x").is_err());
+    fs::remove_dir(&store.layout.user_file).unwrap();
+
+    // daily 目录被普通文件占住：列表/读取/编辑都拒绝。
+    fs::remove_dir_all(&store.layout.memory_daily_dir).unwrap();
+    fs::write(&store.layout.memory_daily_dir, "x").unwrap();
+    assert!(store.daily_files().is_err());
+    assert!(store.edit_daily("2026-01-01", None, Some("笔记")).is_err());
+    fs::remove_file(&store.layout.memory_daily_dir).unwrap();
+
+    // session_summaries 目录被普通文件占住：check_paths 与移除摘要都拒绝。
+    fs::remove_dir(&store.layout.session_summary_dir).unwrap();
+    fs::write(&store.layout.session_summary_dir, "x").unwrap();
+    assert!(store.check_paths().is_err());
+    assert!(store.remove_session_summary("desktop", "bot-x").is_err());
+    fs::remove_file(&store.layout.session_summary_dir).unwrap();
+    fs::create_dir_all(&store.layout.session_summary_dir).unwrap();
+    assert!(store.check_paths().is_ok());
+
+    // 每日笔记：写入长度按最终落盘文本（含尾随换行）计算；删除不存在按幂等成功。
+    let date = "2026-01-02";
+    let at_limit = "a".repeat(AUTO_DAILY_CHAR_LIMIT - 1);
+    assert!(store.edit_daily(date, None, Some(&at_limit)).is_ok());
+    assert_eq!(
+        store.read_daily(date).unwrap().unwrap().chars().count(),
+        AUTO_DAILY_CHAR_LIMIT
+    );
+    let over_limit = format!("{at_limit}b");
+    assert!(store
+        .edit_daily(date, Some(&format!("{at_limit}\n")), Some(&over_limit))
+        .is_err());
+    assert!(store
+        .edit_daily(date, Some(&format!("{at_limit}\n")), None)
+        .is_ok());
+    assert!(store.edit_daily(date, None, None).is_ok());
+}
+
+#[test]
+fn exact_edits_shrink_over_limit_entries_but_never_grow() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path()).with_char_limits(300, 300);
+    let a = "a".repeat(200);
+    let b = "b".repeat(200);
+    let c = "c".repeat(200);
+    let big = format!("# Memory\n- {a}\n- {b}\n- {c}\n");
+    store.write_long_term(&big).unwrap();
+    // 先删一条：序列化结果严格变小，即使仍超上限也允许。
+    store.edit_exact(MemoryTarget::Memory, &a, None).unwrap();
+    let after_remove = store.read_document(MemoryTarget::Memory).unwrap();
+    assert!(after_remove.chars().count() > 300);
+    // 替换变长（且仍超限）：拒绝。
+    assert!(store
+        .edit_exact(MemoryTarget::Memory, &b, Some(&format!("{b}x")))
+        .is_err());
+    // 替换变短：允许。
+    store
+        .edit_exact(MemoryTarget::Memory, &b, Some("短条目"))
+        .unwrap();
+    assert_eq!(
+        store.list_entries(MemoryTarget::Memory).unwrap(),
+        vec!["短条目".to_string(), c]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_paths_reject_symlinks_everywhere() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let outside = tempfile::tempdir().unwrap();
+
+    let target = outside.path().join("secret.md");
+    fs::write(&target, "# Memory\n- 外部记忆\n").unwrap();
+    let backup = fs::read_to_string(&store.layout.memory_file).unwrap();
+    fs::remove_file(&store.layout.memory_file).unwrap();
+    symlink(&target, &store.layout.memory_file).unwrap();
+    assert!(store.read_document(MemoryTarget::Memory).is_err());
+    assert!(store.add_entry(MemoryTarget::Memory, "新条目").is_err());
+    assert!(store.write_long_term("# Memory\n- 覆盖").is_err());
+    assert!(store.append_long_term_entry("自动追加").is_err());
+    assert!(store
+        .edit_document(
+            MemoryTarget::Memory,
+            "# Memory\n- 外部记忆",
+            "# Memory\n- 改"
+        )
+        .is_err());
+    assert!(store.reset_notes().is_err());
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "# Memory\n- 外部记忆\n"
+    );
+
+    let outside_daily = outside.path().join("2026-01-01.md");
+    fs::write(&outside_daily, "# 2026-01-01\n外部").unwrap();
+    let daily_link = store.layout.memory_daily_dir.join("2026-01-01.md");
+    symlink(&outside_daily, &daily_link).unwrap();
+    assert!(store.daily_files().unwrap().is_empty());
+    assert!(store.read_daily("2026-01-01").is_err());
+    assert!(store
+        .sync_append_daily("2026-01-01", None, "追加\n")
+        .is_err());
+    assert!(store
+        .edit_daily("2026-01-01", Some("# 2026-01-01\n外部"), Some("改"))
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(&outside_daily).unwrap(),
+        "# 2026-01-01\n外部"
+    );
+    let _ = backup;
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_write_paths_reject_symlinked_summaries() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir(&store.layout.session_summary_dir).unwrap();
+    symlink(outside.path(), &store.layout.session_summary_dir).unwrap();
+    assert!(store
+        .write_session_summary("desktop", "bot-x", "摘要")
+        .is_err());
+    assert!(store.remove_session_summary("desktop", "bot-x").is_err());
+    assert!(store.check_paths().is_err());
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_memory_paths_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let outside = tempfile::tempdir().unwrap();
+    let daily = store.layout.memory_daily_dir.clone();
+    fs::remove_dir(&daily).unwrap();
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&daily)
+        .arg(outside.path())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!(
+            "SKIP windows_junction_memory_paths_are_rejected: 当前环境无法用 mklink /J 创建目录联接"
+        );
+        return;
+    }
+    assert!(store.check_paths().is_err());
+    assert!(store.daily_files().is_err());
+    assert!(store.append_today("笔记").is_err());
+    assert!(store.edit_daily("2026-01-01", None, Some("笔记")).is_err());
+    let _ = fs::remove_dir(&daily);
+}
+
+#[test]
 fn stores_for_the_same_directory_share_one_lock() {
     let dir = tempfile::tempdir().unwrap();
     let a = memory_store_in(dir.path());

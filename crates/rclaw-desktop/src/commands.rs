@@ -4611,7 +4611,8 @@ pub async fn chat_delete(
     .await
 }
 
-/// 出厂重置也要先独占会话，再动配置与记忆，避免正在运行的回复写回旧内容。
+/// 出厂重置先删私聊，再动配置与记忆：会话删除是带行身份校验的原子事务，
+/// 失败时不会重置任何配置/记忆；重置在清理守卫仍持有期间执行，避免新 turn 写回。
 async fn delete_desktop_chat(
     state: &AppState,
     chat_id: String,
@@ -4625,7 +4626,9 @@ async fn delete_desktop_chat(
     let engine = state.sync().ok_or("agent 尚未启动")?;
     let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
     let cascade_chat_id = chat_id.clone();
-    run_blocking("删除会话", move || {
+    let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deleted_in = deleted.clone();
+    let result = run_blocking("删除会话", move || {
         // 正在跑的会话不删：turn 收尾会把消息 / 检查点写回刚清空的 chat，变成一个只有
         // 半截历史的「幽灵会话」。后端兜底，不依赖前端是否按运行态禁用了删除按钮。
         // 残余窗口：判定只看 active map，一条已入 inbound 队列、尚未 spawn 成 turn 的消息
@@ -4639,9 +4642,6 @@ async fn delete_desktop_chat(
             return Err("该会话还有正在进行的回复或等待重投的消息，请先停止再删除".into());
         };
         let factory_reset = reset_bot.is_some();
-        if let Some(reset) = reset_bot {
-            reset()?;
-        }
         // 行域登记先于删除：删除意图已确认，并发到达的绑定旧行/未绑定消息被
         // 准入拦下（守卫持有期间 spawn 全拦，登记先落定无窗口）。mark 原子返回
         // 【登记后的完整状态】（行值, 门, 新版本）——失败回滚用整个返回值恢复，
@@ -4652,12 +4652,8 @@ async fn delete_desktop_chat(
         // 开门申请——事务失败回滚时按撤销信息恢复申请（版本守卫保护并发
         // 的新申请）。缓存清理与 mark 拆开两步，语义与 forget_session_deleted
         // 的组合等价。
-        let (marked, revoked_deferred) = lifecycle.mark_session_deleted_undoable(
-            CHANNEL_DESKTOP,
-            &chat_id,
-            expected_record_id,
-            true,
-        );
+        let (marked, revoked_deferred, revoked_deferred_free) = lifecycle
+            .mark_session_deleted_undoable(CHANNEL_DESKTOP, &chat_id, expected_record_id, true);
         // 经同步引擎删。守卫已由本调用持有：走 bulk-checked 的 caller-holds
         // 变体，引擎不再重复申请同键占用（否则自等两秒必报忙）。记录级前置
         // 条件在删除事务内核对：确认框打开后同 chat_id 可能已重建（同步恢复/
@@ -4684,40 +4680,62 @@ async fn delete_desktop_chat(
                 rclaw_store::session::BulkOutcome::Missing => Ok(()),
                 other => Err(format!("删除会话失败: {other:?}")),
             });
-        if outcome.is_err() {
+        if let Err(error) = outcome {
             lifecycle.restore_deleted_mark_with_deferred(
                 CHANNEL_DESKTOP,
                 &chat_id,
                 marked,
                 revoked_deferred,
+                revoked_deferred_free,
             );
+            drop(guard);
+            return Err(error);
+        }
+        deleted_in.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(reset) = reset_bot {
+            if let Err(error) = reset() {
+                drop(guard);
+                if factory_reset {
+                    // 私聊已经清空：即使配置/记忆重置失败也把未绑定发送门打开，
+                    // 否则后续队友交接/新私聊会被永久拦住直到手动重开会话。
+                    if !lifecycle.revive_session_or_defer(CHANNEL_DESKTOP, &chat_id) {
+                        tracing::debug!("出厂重置失败后的私聊门已登记延迟重开: {chat_id}");
+                    }
+                }
+                return Err(format!(
+                    "私聊已清空，但配置或记忆重置未完成，请重试。{error}"
+                ));
+            }
         }
         drop(guard);
         if factory_reset {
-            outcome.map_err(|e| format!("配置和记忆已重置，私聊未能清空，请重试。{e}"))?;
-            // 角色仍在花名册中，允许新的交接消息开启空白私聊。
-            lifecycle.revive_session(CHANNEL_DESKTOP, &chat_id);
-            return Ok(());
+            // 角色仍在花名册中，允许新的交接消息开启空白私聊；若释放守卫的同一瞬
+            // 又被别的清理占位，登记占位释放后自动开门（不要求私聊行仍存在）。
+            if !lifecycle.revive_session_or_defer(CHANNEL_DESKTOP, &chat_id) {
+                tracing::debug!("出厂重置后的私聊门已登记延迟重开: {chat_id}");
+            }
         }
-        outcome
+        Ok(())
     })
-    .await?;
-    // 模型级联只清缓存（与批量口径一致）：删除事务已把模型 KV 随会话删掉；
-    // 无条件的按键 kv_delete 会误删同键重建记录刚写入的模型选择。
-    if let Some(slash) = state.slash() {
-        slash.forget_session_model_cached_only(CHANNEL_DESKTOP, &cascade_chat_id);
-    }
-    // 级联清掉源自该会话的后台执行记录（仅终态；活任务保留，完成后可被「清除历史」清走）。
-    // agent 未启动时不存在执行记录，跳过。
-    if let Some(runtime) = state.agent_runtime() {
-        let removed = runtime
-            .forget_session_executions(CHANNEL_DESKTOP, &cascade_chat_id)
-            .await;
-        if removed > 0 {
-            tracing::info!("已删除会话 {cascade_chat_id}，级联清除 {removed} 条后台执行记录");
+    .await;
+    if deleted.load(std::sync::atomic::Ordering::SeqCst) {
+        // 模型级联只清缓存（与批量口径一致）：删除事务已把模型 KV 随会话删掉；
+        // 无条件的按键 kv_delete 会误删同键重建记录刚写入的模型选择。
+        if let Some(slash) = state.slash() {
+            slash.forget_session_model_cached_only(CHANNEL_DESKTOP, &cascade_chat_id);
+        }
+        // 级联清掉源自该会话的后台执行记录（仅终态；活任务保留，完成后可被「清除历史」清走）。
+        // agent 未启动时不存在执行记录，跳过。
+        if let Some(runtime) = state.agent_runtime() {
+            let removed = runtime
+                .forget_session_executions(CHANNEL_DESKTOP, &cascade_chat_id)
+                .await;
+            if removed > 0 {
+                tracing::info!("已删除会话 {cascade_chat_id}，级联清除 {removed} 条后台执行记录");
+            }
         }
     }
-    Ok(())
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -7375,9 +7393,19 @@ mod tests {
             main.write_session_summary(channel, id, "摘要").unwrap();
         }
         session.set_archived(channel, &inbox, true).unwrap();
+        target
+            .memory
+            .write_session_summary(channel, &inbox, "bot摘要")
+            .unwrap();
+        target
+            .memory
+            .write_session_summary(channel, &group, "群摘要")
+            .unwrap();
         let row = session.session_row_id(channel, &inbox).unwrap().unwrap();
-        let reset =
-            |name: &str, id| super::reset_builtin_files(&session, &registry, None, name, id);
+        let reset = |name: &str, id| -> Result<(), String> {
+            let _activity = super::prepare_factory_reset(&session, &registry, name, id)?;
+            super::reset_builtin_files(&session, &registry, None, name)
+        };
         assert!(reset("demo", session.session_row_id(channel, "bot-demo").unwrap()).is_err());
         assert!(reset("buffett", None).is_err());
         assert!(reset("buffett", Some(row + 1)).is_err());
@@ -7401,6 +7429,16 @@ mod tests {
             .read_session_summary(channel, &inbox)
             .unwrap()
             .is_empty());
+        assert!(target
+            .memory
+            .read_session_summary(channel, &inbox)
+            .unwrap()
+            .is_empty());
+        assert!(target
+            .memory
+            .read_session_summary(channel, &group)
+            .unwrap()
+            .contains("群摘要"));
         assert!(session.session_row_id(channel, &inbox).unwrap().is_none());
         for id in [group.as_str(), "bot-demo", "main"] {
             assert!(session.session_row_id(channel, id).unwrap().is_some());
@@ -7410,6 +7448,71 @@ mod tests {
                 .contains("摘要"));
         }
         reset("buffett", None).unwrap();
+    }
+
+    #[test]
+    fn factory_reset_preflight_rejects_bad_paths_before_touching_anything() {
+        use rclaw_store::{BotStore, MemoryTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path());
+        let layout = session.layout();
+        let store = BotStore::new(&layout.base);
+        store.seed_berkshire_bots().unwrap();
+        let mut def = store.get("buffett").unwrap();
+        def.title = "自定义名字".into();
+        store.save("buffett", def).unwrap();
+        let registry = rclaw_runtime::BotRegistry::new(
+            layout,
+            std::sync::Arc::new(|_| None),
+            None,
+            2200,
+            1375,
+        );
+        let target = registry.get("buffett").unwrap();
+        target
+            .memory
+            .add_entry(MemoryTarget::Memory, "原有记忆")
+            .unwrap();
+        // 主控摘要目录被普通文件占住：预检必须在任何写/删前失败。
+        if layout.session_summary_dir.is_dir() {
+            std::fs::remove_dir(&layout.session_summary_dir).unwrap();
+        }
+        std::fs::create_dir_all(layout.session_summary_dir.parent().unwrap()).unwrap();
+        std::fs::write(&layout.session_summary_dir, "坏").unwrap();
+        let err = super::prepare_factory_reset(&session, &registry, "buffett", None).unwrap_err();
+        assert!(err.contains("类型不正确"), "{err}");
+        assert_eq!(store.get("buffett").unwrap().title, "自定义名字");
+        assert_eq!(
+            target.memory.list_entries(MemoryTarget::Memory).unwrap(),
+            ["原有记忆"]
+        );
+        // 恢复正常目录后预检通过。
+        std::fs::remove_file(&layout.session_summary_dir).unwrap();
+        std::fs::create_dir_all(&layout.session_summary_dir).unwrap();
+        let guard = super::prepare_factory_reset(&session, &registry, "buffett", None).unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn bot_memory_change_matches_frontend_json() {
+        let cases = [
+            r#"{"action":"add","target":"memory","content":"喜欢中文"}"#,
+            r#"{"action":"replace","target":"user","original":"旧","content":"新"}"#,
+            r#"{"action":"remove","target":"memory","original":"旧"}"#,
+            r#"{"action":"save_daily","date":"2026-12-15","original":null,"content":"今天"}"#,
+            r#"{"action":"save_daily","date":"2026-12-15","original":"旧\n","content":"新"}"#,
+            r#"{"action":"remove_daily","date":"2026-12-15","original":"旧\n"}"#,
+            r#"{"action":"reset"}"#,
+        ];
+        for raw in cases {
+            let change: super::BotMemoryChange =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            let _ = change;
+        }
+        assert!(serde_json::from_str::<super::BotMemoryChange>(
+            r#"{"action":"add","target":"daily","content":"x"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -9209,6 +9312,27 @@ pub async fn bot_templates(
 }
 
 #[tauri::command]
+pub async fn bot_orphans(
+    state: State<'_, AppState>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    rclaw_store::BotStore::new(layout.base)
+        .orphan_custom_builtins()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn bot_cleanup_orphan(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let (registry, _) = bot_components(&state)?;
+    let layout = state.layout().ok_or("agent 尚未启动")?;
+    rclaw_store::BotStore::new(layout.base)
+        .cleanup_orphan_custom(&name)
+        .map_err(|e| e.to_string())?;
+    registry.reload(state.web_search().as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn bot_restore(
     state: State<'_, AppState>,
     name: String,
@@ -9223,17 +9347,19 @@ pub async fn bot_restore(
     Ok(())
 }
 
-fn reset_builtin_files(
+/// 出厂重置的只读预检 + 独占 bot 活动写锁：任何写/删之前确认角色、行身份与
+/// 全部记忆路径可用；持写锁期间该 bot 的 turn/review 无法写回旧记忆。失败时未做修改。
+fn prepare_factory_reset(
     session: &rclaw_store::session::SessionStore,
     registry: &rclaw_runtime::BotRegistry,
-    search: Option<&rclaw_tools::WebSearchControl>,
     name: &str,
     expected_record_id: Option<i64>,
-) -> Result<(), String> {
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, String> {
     let bot = registry.get(name).ok_or("智能体不存在，请刷新")?;
-    let _activity = bot
+    let activity = bot
         .memory_activity
-        .try_write()
+        .clone()
+        .try_write_owned()
         .map_err(|_| "此智能体正在对话或后台复盘，请等待任务结束后再恢复出厂设置")?;
     let chat_id = rclaw_runtime::bot_inbox_chat_id(name);
     let row = session
@@ -9247,18 +9373,69 @@ fn reset_builtin_files(
     store.check_memory_paths(name).map_err(|e| e.to_string())?;
     // restore_builtin 核对内置来源标记，同名的自建角色也不能清空。
     store
-        .restore_builtin(name, false)
+        .check_restore_builtin(name)
         .map_err(|e| e.to_string())?;
-    registry.reload(search);
+    let main_memory = rclaw_store::MemoryStore::new(layout.clone());
+    main_memory.check_paths().map_err(|e| e.to_string())?;
+    bot.memory.check_paths().map_err(|e| e.to_string())?;
+    bot.memory
+        .check_session_summary_path(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| e.to_string())?;
+    main_memory
+        .check_session_summary_path(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| e.to_string())?;
+    Ok(activity)
+}
+
+/// 调用方必须已通过 [`prepare_factory_reset`] 持有活动写锁并完成预检。
+fn reset_builtin_files(
+    session: &rclaw_store::session::SessionStore,
+    registry: &rclaw_runtime::BotRegistry,
+    search: Option<&rclaw_tools::WebSearchControl>,
+    name: &str,
+) -> Result<(), String> {
+    let bot = registry
+        .get(name)
+        .ok_or("重置前校验失败，请重试。智能体不存在，请刷新")?;
+    let chat_id = rclaw_runtime::bot_inbox_chat_id(name);
+    let layout = session.layout();
+    let store = rclaw_store::BotStore::new(&layout.base);
+    store
+        .check_memory_paths(name)
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
+    store
+        .check_restore_builtin(name)
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
+    let main_memory = rclaw_store::MemoryStore::new(layout.clone());
+    main_memory
+        .check_paths()
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
+    bot.memory
+        .check_paths()
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
+    bot.memory
+        .check_session_summary_path(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
+    main_memory
+        .check_session_summary_path(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| format!("重置前校验失败，请重试。{e}"))?;
     // 压缩器可能把私聊摘要写在主控的摘要目录。只删精确的收件箱键，保留 grp- 会话。
+    // 先清摘要、再清笔记、最后恢复配置：任何一步失败时配置仍保持原样，不会与 UI
+    // 草稿错位；重试会从剩余步骤继续。
+    bot.memory
+        .remove_session_summary(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| format!("私聊摘要清理失败，请重试。{e}"))?;
+    main_memory
+        .remove_session_summary(CHANNEL_DESKTOP, &chat_id)
+        .map_err(|e| format!("私聊摘要清理失败，请重试。{e}"))?;
     bot.memory
         .reset_notes()
-        .and_then(|_| bot.memory.remove_session_summary(CHANNEL_DESKTOP, &chat_id))
-        .and_then(|_| {
-            rclaw_store::MemoryStore::new(layout.clone())
-                .remove_session_summary(CHANNEL_DESKTOP, &chat_id)
-        })
-        .map_err(|e| format!("配置已恢复，记忆或私聊摘要清理未完成，请重试。{e}"))
+        .map_err(|e| format!("记忆清空未完成，请重试。{e}"))?;
+    store
+        .restore_builtin(name, false)
+        .map_err(|e| format!("配置恢复失败，请重试。{e}"))?;
+    registry.reload(search);
+    Ok(())
 }
 
 #[tauri::command]
@@ -9270,19 +9447,15 @@ pub async fn bot_factory_reset(
     let (registry, _) = bot_components(&state)?;
     let session = state.session().ok_or("agent 尚未启动")?;
     let search = state.web_search();
+    let activity = prepare_factory_reset(&session, &registry, &name, expected_record_id)?;
     delete_desktop_chat(
         &state,
         rclaw_runtime::bot_inbox_chat_id(&name),
         true,
         expected_record_id,
         Some(Box::new(move || {
-            reset_builtin_files(
-                &session,
-                &registry,
-                search.as_deref(),
-                &name,
-                expected_record_id,
-            )
+            let _activity = activity;
+            reset_builtin_files(&session, &registry, search.as_deref(), &name)
         })),
     )
     .await
@@ -9341,6 +9514,12 @@ fn bot_memory_owner(
 pub async fn bot_memory(state: State<'_, AppState>, name: String) -> Result<BotMemoryDto, String> {
     use rclaw_store::MemoryTarget;
     let bot = bot_memory_owner(&state, &name)?;
+    // 读取/列表不对活动锁排队：与 turn/review 的共享读锁可并发，仅在重置写锁
+    // 持有期间快速返回“请稍后再试”，避免 UI 请求无超时等待。
+    let _activity = bot
+        .memory_activity
+        .try_read()
+        .map_err(|_| "此智能体正在重置操作中，请稍后再试")?;
     let store = &bot.memory;
     Ok(BotMemoryDto {
         memory: store
@@ -9365,8 +9544,12 @@ pub async fn bot_daily_read(
     name: String,
     date: String,
 ) -> Result<String, String> {
-    bot_memory_owner(&state, &name)?
-        .memory
+    let bot = bot_memory_owner(&state, &name)?;
+    let _activity = bot
+        .memory_activity
+        .try_read()
+        .map_err(|_| "此智能体正在重置操作中，请稍后再试")?;
+    bot.memory
         .read_daily(&date)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "笔记已删除，请刷新".into())
@@ -9382,30 +9565,43 @@ pub async fn bot_memory_update(
     let store = &bot.memory;
     use BotMemoryChange::*;
     match change {
-        Add { target, content } => store.add_entry(target, &content).map(|_| ()),
-        Replace {
-            target,
-            original,
-            content,
-        } => store
-            .edit_exact(target, &original, Some(&content))
-            .map(|_| ()),
-        Remove { target, original } => store.edit_exact(target, &original, None).map(|_| ()),
-        SaveDaily {
-            date,
-            original,
-            content,
-        } => store.edit_daily(&date, original.as_deref(), Some(&content)),
-        RemoveDaily { date, original } => store.edit_daily(&date, Some(&original), None),
         Reset => {
             let _activity = bot
                 .memory_activity
                 .try_write()
                 .map_err(|_| "此智能体正在对话或后台复盘，请等待任务结束后再重置记忆")?;
-            store.reset_notes()
+            store.reset_notes().map_err(|e| e.to_string())
+        }
+        other => {
+            // 逐条编辑与对话/复盘共享读锁；重置持写锁期间快速失败提示稍后重试，
+            // 不让 UI 请求无超时等待。
+            let _activity = bot
+                .memory_activity
+                .try_read()
+                .map_err(|_| "此智能体正在重置操作中，请稍后再试")?;
+            match other {
+                Add { target, content } => store.add_entry(target, &content).map(|_| ()),
+                Replace {
+                    target,
+                    original,
+                    content,
+                } => store
+                    .edit_exact(target, &original, Some(&content))
+                    .map(|_| ()),
+                Remove { target, original } => {
+                    store.edit_exact(target, &original, None).map(|_| ())
+                }
+                SaveDaily {
+                    date,
+                    original,
+                    content,
+                } => store.edit_daily(&date, original.as_deref(), Some(&content)),
+                RemoveDaily { date, original } => store.edit_daily(&date, Some(&original), None),
+                Reset => unreachable!("reset 分支已单独处理"),
+            }
+            .map_err(|e| e.to_string())
         }
     }
-    .map_err(|e| e.to_string())
 }
 
 /// 可选 provider 名列表（bot 编辑器「固定模型」下拉）。
@@ -9449,11 +9645,14 @@ pub async fn bot_delete(state: State<'_, AppState>, name: String) -> Result<(), 
     let (registry, _) = bot_components(&state)?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let store = rclaw_store::BotStore::new(&layout.base);
-    if !store.delete(&name).map_err(|e| e.to_string())? {
-        return Err(format!("bot 不存在: {name}"));
-    }
+    let deleted = store.delete(&name);
+    // 即使数据目录清理失败、定义已删，也要先把注册表里已删除的 persona 摘掉。
     registry.reload(state.web_search().as_deref());
-    Ok(())
+    match deleted {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("bot 不存在: {name}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// 群聊列表（轻量：不含日志与活动流）。

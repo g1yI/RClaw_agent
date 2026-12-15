@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type BotEntry, type BotMemory, type BotMemoryChange } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
+import { useFocusTrap } from "../lib/focusTrap";
 import { SYNC_BTN as BTN, SYNC_BTN_PRIMARY as PRIMARY, SYNC_INPUT as INPUT } from "../lib/syncUi";
 import { SyncConfirm } from "./SyncBits";
 
@@ -14,6 +15,9 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
   const [draft, setDraft] = useState<Draft | null>(null);
   const [pending, setPending] = useState<Deletion | null>(null);
   const [busy, setBusy] = useState(false);
+  // 变更请求（保存/删除/重置）进行中：不能取消草稿或关闭面板，失败时保留草稿与结果。
+  // 只读请求（刷新/列表/打开编辑）仍允许关闭，卸载后由 React 丢弃在途结果。
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const daily = target === "daily";
   const adding = draft?.original === null;
@@ -21,15 +25,21 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
   const total = data ? data.memory.length + data.user.length + data.daily.length : 0;
 
   function back() {
-    if (busy) return;
+    if (saving) return;
     if (!draft) return onClose();
     setDraft(null);
     setError("");
   }
   useBackClose(true, back);
+  // 弹窗内的 Tab 焦点循环；确认框打开时焦点在它的 trap 里（不属于本层 dialog），
+  // 本层 trap 见焦点不在根内会直接让位。
+  const trapRef = useFocusTrap<HTMLDivElement>(
+    `${target}:${draft ? (adding ? "add" : "edit") : "list"}`,
+  );
 
   async function load(change?: BotMemoryChange) {
     setBusy(true);
+    if (change) setSaving(true);
     setError("");
     try {
       if (change) {
@@ -42,6 +52,7 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
     } finally {
       setPending(null);
       setBusy(false);
+      if (change) setSaving(false);
     }
   }
   useEffect(() => { void load(); }, [bot.name]);
@@ -76,12 +87,12 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3">
-      <div role="dialog" aria-modal="true" aria-label="记忆管理"
+      <div ref={trapRef} role="dialog" aria-modal="true" aria-label="记忆管理" tabIndex={-1}
         className="flex h-[80vh] max-h-[42rem] w-full max-w-xl flex-col rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4 text-xs text-gray-300 shadow-2xl">
         <div className="flex items-center gap-2">
           <h2 className="mr-auto min-w-0 truncate text-sm font-medium text-gray-100">记忆管理 · @{bot.name}</h2>
           {!draft && <button className={BTN} disabled={busy} onClick={() => void load()}>刷新</button>}
-          <button className={BTN} disabled={busy} onClick={back}>{draft ? "取消" : "关闭"}</button>
+          <button className={BTN} disabled={saving} onClick={back}>{draft ? "取消" : "关闭"}</button>
         </div>
         {draft ? (
           <div className="mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
@@ -95,7 +106,7 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
               className={`${INPUT} min-h-28 flex-1 resize-none p-3 text-sm leading-relaxed`}
               onChange={(e) => setDraft({ ...draft, content: e.target.value })} />
             <div className="flex items-center justify-between gap-2">
-              <span className="text-gray-400">{daily ? "一天一份笔记" : "每次编辑一条，换行会合并为空格"}</span>
+              <span className="text-gray-400">{daily ? "一天一份笔记，保存时会隐藏密钥并整理首尾空白" : "每次编辑一条，换行会合并为空格"}</span>
               <button className={PRIMARY} disabled={busy || !draft.content.trim() || (daily && !draft.date) || dateTaken}
                 onClick={() => void save()}>保存</button>
             </div>

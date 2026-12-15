@@ -4693,13 +4693,60 @@ impl TurnManager {
     ) {
         let key = TurnKey::from_msg(&msg);
 
-        // Bot Mode：bot 会话（bot-<name> / grp-<gid>-<member>）解析 persona；
-        // 未命中（含全部普通会话）走主 persona，零行为差异。
-        let persona = self.bots.persona_for_chat(&msg.channel, &msg.chat_id);
-        // 群成员轮也会使用同一份 bot 记忆。出厂重置时仅该成员需等待。
-        let _memory_activity = match &persona {
-            Some(p) => Some(p.memory_activity.clone().read_owned().await),
-            None => None,
+        // Bot Mode：bot 会话（bot-<name> / grp-<gid>-<member>）解析 persona 并持有
+        // 活动读锁；取锁后重读一次定义，避免等锁期间完成的恢复出厂设置/reload 让
+        // 本 turn 继续使用旧 persona（同 bot 的恢复会复用同一把锁）。
+        let bot_scoped = msg.channel == crate::bots::BOT_CHANNEL
+            && (msg.chat_id.starts_with("bot-") || msg.chat_id.starts_with("grp-"));
+        let mut attempts = 0;
+        let mut unstable = false;
+        let (persona, _memory_activity) = loop {
+            let Some(p) = self.bots.persona_for_chat(&msg.channel, &msg.chat_id) else {
+                break (None, None);
+            };
+            let guard = p.memory_activity.clone().read_owned().await;
+            match self.bots.persona_for_chat(&msg.channel, &msg.chat_id) {
+                Some(latest) if Arc::ptr_eq(&latest.memory_activity, &p.memory_activity) => {
+                    break (Some(latest), Some(guard));
+                }
+                // bot 在等锁期间被删除：放弃解析（下面按 bot 缺失拒绝本轮，不降级主 persona）。
+                None => {
+                    drop(guard);
+                    break (None, None);
+                }
+                // 等锁期间注册表重新加载：丢弃旧锁，按最新注册表重读（有限次；
+                // 耗尽则拒绝本轮，绝不持旧锁/旧 persona 运行，也不降级主 persona）。
+                Some(_) => {
+                    attempts += 1;
+                    if attempts >= 4 {
+                        tracing::warn!(
+                            channel = %msg.channel,
+                            chat_id = %msg.chat_id,
+                            "bot persona 在取活动锁期间连续变更，拒绝本轮"
+                        );
+                        drop(guard);
+                        unstable = true;
+                        break (None, None);
+                    }
+                    drop(guard);
+                }
+            }
+        };
+        let bot_reject_reason = if bot_scoped {
+            if unstable {
+                Some("该智能体配置正在变更，请稍后重试。".to_string())
+            } else if persona.is_none() {
+                tracing::warn!(
+                    channel = %msg.channel,
+                    chat_id = %msg.chat_id,
+                    "bot 会话找不到对应智能体，拒绝按主 persona 运行"
+                );
+                Some("该智能体不存在或已被删除，消息未处理。".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let bot_ctx = crate::bots::BotTurnCtx {
             bot_name: persona.as_ref().map(|p| p.name.clone()),
@@ -4815,6 +4862,34 @@ impl TurnManager {
             }
         };
         let inner: JoinHandle<Vec<BusMessage>> = tokio::spawn(async move {
+            let mut event_rx = event_rx;
+            if let Some(reason) = bot_reject_reason {
+                // bot / 群成员会话找不到 persona 或配置持续抖动：不落到主 persona
+                //（会绕过角色提示、独立记忆与 denied_tools），明确回执并结束本轮。
+                mgr.reject_pending_web_ticket(&msg);
+                if cancel.is_cancelled() {
+                    return drain_leftovers(&mut event_rx);
+                }
+                let body = if msg.is_cron_task() {
+                    cron_report(&msg, &reason, false)
+                } else {
+                    reason.clone()
+                };
+                mgr.observe_terminal(&msg, &body);
+                let _ = mgr
+                    .outbound_tx
+                    .send(final_reply_msg(&msg, body.clone()))
+                    .await;
+                if let Some(router) = &mgr.bot_router {
+                    router.notify(
+                        &msg.channel,
+                        &msg.chat_id,
+                        msg.handoff_id(),
+                        crate::bots::HandoffOutcome::Failed(reason),
+                    );
+                }
+                return drain_leftovers(&mut event_rx);
+            }
             // ask_user 代次绑定（R11-P2-01）：本轮登记的问题记下会话行身份——
             // 会话同键换代后，新会话（新 record_id）不得看到/应答旧代提问。
             let turn_record_id = msg.expected_record_id();

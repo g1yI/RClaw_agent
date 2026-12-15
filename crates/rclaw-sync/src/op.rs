@@ -211,6 +211,15 @@ pub enum Op {
         hash: String,
         /// bot 定义文件原文（TOML）。
         def: String,
+        /// 来源：true = 内置角色（含用户编辑），false = 自定义；旧版本发送方无此字段。
+        ///
+        /// 兼容策略：旧版本反序列化会忽略本字段，新版本收到旧 op 得 `None` 时沿用
+        /// 「模板内容匹配/保留现有标记」的旧行为（显式自定义的本地 `.custom` 标记
+        /// 也不会被 None 覆盖）。`.custom` 是本地派生来源标记，不随 op 同步；混合版本
+        /// 空间里旧设备不会传播来源（编辑内置的旧设备可能仍丢失标记、显式自定义的
+        /// 旧覆盖可能保留标记），需要两端都升级到携带本字段的版本后来源才完全一致。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        builtin: Option<bool>,
     },
     #[serde(rename = "bot.del")]
     BotDel { name: String, hash: String },
@@ -436,6 +445,37 @@ mod tests {
         let line = bare.to_line(HLC).unwrap();
         assert!(!line.contains("chain"));
         assert_eq!(OpLine::parse(&line).unwrap().decode().unwrap(), bare);
+    }
+
+    #[test]
+    fn bot_put_builtin_field_is_backward_compatible() {
+        // 旧版本发送方没有 builtin 字段：新端解码为 None。
+        let legacy = format!(
+            r#"{{"t":"bot.put","hlc":"{HLC}","name":"researcher","hash":"h","def":"title = \"x\""}}"#
+        );
+        match OpLine::parse(&legacy).unwrap().decode().unwrap() {
+            Op::BotPut { builtin, .. } => assert_eq!(builtin, None),
+            other => panic!("expected bot.put, got {other:?}"),
+        }
+        // 新端 Some(false) 会写出字段；None 不写（旧端可忽略未知字段）。
+        let custom = Op::BotPut {
+            name: "researcher".into(),
+            hash: "h".into(),
+            def: "x".into(),
+            builtin: Some(false),
+        };
+        let line = custom.to_line(HLC).unwrap();
+        assert!(line.contains(r#""builtin":false"#));
+        assert_eq!(OpLine::parse(&line).unwrap().decode().unwrap(), custom);
+        let unset = Op::BotPut {
+            name: "researcher".into(),
+            hash: "h".into(),
+            def: "x".into(),
+            builtin: None,
+        };
+        let line = unset.to_line(HLC).unwrap();
+        assert!(!line.contains("builtin"));
+        assert_eq!(OpLine::parse(&line).unwrap().decode().unwrap(), unset);
     }
 
     #[test]

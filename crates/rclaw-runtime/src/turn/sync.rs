@@ -127,6 +127,10 @@ pub(super) struct MergeState {
     /// 撞占位 / 期间登记状态推进 → 保留条目等下一次占位释放（r57 P1-3：
     /// 取出不再即删，瞬时错误不丢申请）。
     deferred_revives: HashSet<(String, String)>,
+    /// 占位释放后无条件开门的延迟申请（出厂重置删掉私聊行后正需要这种：不要求
+    /// 该键仍有存活行，只把被删除关上的未绑定首发门重新打开）。占位释放时自动消费；
+    /// 新删除登记会作废它（避免旧申请把新删除的门重新打开）。
+    deferred_free_revives: HashSet<(String, String)>,
     /// 每键未绑定门的「代」（r57 P1-4）：门从关变开时递增。Parked 记录入队
     /// 时的代；重投比对不符的无绑定条目是【旧一代】输入，按源拒绝，不跨代
     /// 投递（布尔快照会漏「门开时入队 → 门关再开」的条目）。
@@ -219,6 +223,7 @@ impl Drop for ClearCleanupGuard {
         // 最后一个占位注销：处理该键的延迟开门申请（r55 P1-2）。
         if freed {
             self.manager.process_deferred_revive(&chat);
+            self.manager.process_deferred_free_revive(&chat);
         }
     }
 }
@@ -245,6 +250,9 @@ fn mark_in_state(
     if deleted_row.is_none() {
         merges.deferred_revives.remove(chat);
     }
+    // 新的删除/换代登记作废「无条件重新开门」的旧申请：旧申请不能把新删除关上的
+    // 未绑定门重新打开。
+    merges.deferred_free_revives.remove(chat);
     let op = merges
         .deleted_mark_ops
         .entry(chat.clone())
@@ -304,6 +312,7 @@ impl Drop for CleanupGuard {
             // 最后一个占位注销：处理该键的延迟开门申请（r55 P1-2）。
             if freed {
                 self.manager.process_deferred_revive(&self.chat);
+                self.manager.process_deferred_free_revive(&self.chat);
             }
         }
         self.manager.gate.end_turn();
@@ -619,20 +628,25 @@ impl TurnManager {
     /// 单删预登记的失败可撤销变体（r60 P1-1）：`deleted_row=None`（未知
     /// 行，拦一切）会作废该键待重试的开门申请——预登记若因删除事务
     /// 失败而回滚，作废也要随之撤销。返回 (mark 原子返回值, 本次是否
-    /// 作废过申请)；回滚用 [`Self::restore_deleted_mark_with_deferred`]
-    /// （沿用版本守卫保护并发的新申请）。
+    /// 作废过延迟重试申请, 本次是否移除了无条件延迟开门申请)；回滚用
+    /// [`Self::restore_deleted_mark_with_deferred`]（沿用版本守卫保护并发的新申请）。
     pub fn mark_session_deleted_undoable(
         &self,
         channel: &str,
         chat_id: &str,
         deleted_row: Option<i64>,
         block_unbound: bool,
-    ) -> ((Option<Option<i64>>, bool, u64), bool) {
+    ) -> ((Option<Option<i64>>, bool, u64), bool, bool) {
         let chat = (channel.to_string(), chat_id.to_string());
         let mut merges = self.merges();
         let had_deferred = merges.deferred_revives.contains(&chat);
+        let had_deferred_free = merges.deferred_free_revives.contains(&chat);
         let marked = mark_in_state(&mut merges, &chat, deleted_row, block_unbound);
-        (marked, had_deferred && deleted_row.is_none())
+        (
+            marked,
+            had_deferred && deleted_row.is_none(),
+            had_deferred_free,
+        )
     }
 
     /// 确证同键换代（旧行已删、读到新存活行）后推进该键无绑定门代
@@ -665,6 +679,32 @@ impl TurnManager {
         }
         revive_mutations(&mut merges, &chat);
         true
+    }
+
+    /// 同 [`Self::revive_session`]，但清理占位中时登记延迟重开（占位释放后无条件
+    /// 打开未绑定首发门，不要求该键仍有存活行）。出厂重置删掉私聊行后用它允许
+    /// 新的队友交接消息开启空白私聊。
+    pub fn revive_session_or_defer(&self, channel: &str, chat_id: &str) -> bool {
+        let chat = (channel.to_string(), chat_id.to_string());
+        let mut merges = self.merges();
+        if !merges.cleanups.is_empty() && merges.cleanups.contains_key(&chat) {
+            tracing::debug!("会话 {channel}/{chat_id} 清理占位中，revive 延迟重开");
+            merges.deferred_free_revives.insert(chat);
+            return false;
+        }
+        revive_mutations(&mut merges, &chat);
+        true
+    }
+
+    /// 占位全部释放后处理无条件延迟开门申请（行不要求存活）。
+    pub(super) fn process_deferred_free_revive(&self, chat: &(String, String)) {
+        let mut merges = self.merges();
+        if !merges.cleanups.is_empty() && merges.cleanups.contains_key(chat) {
+            return;
+        }
+        if merges.deferred_free_revives.remove(chat) {
+            revive_mutations(&mut merges, chat);
+        }
     }
 
     /// 桌面 revive 入口（r47 P1-3/P1-5）：占位检查、开门与行身份核验对清空
@@ -899,6 +939,7 @@ impl TurnManager {
         chat_id: &str,
         snapshot: (Option<Option<i64>>, bool, u64),
         revoked_deferred: bool,
+        revoked_deferred_free: bool,
     ) -> bool {
         let mut merges = self.merges();
         let key = (channel.to_string(), chat_id.to_string());
@@ -920,7 +961,10 @@ impl TurnManager {
             merges.unbound_blocked.remove(&key);
         }
         if revoked_deferred {
-            merges.deferred_revives.insert(key);
+            merges.deferred_revives.insert(key.clone());
+        }
+        if revoked_deferred_free {
+            merges.deferred_free_revives.insert(key);
         }
         true
     }

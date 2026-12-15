@@ -18,8 +18,8 @@ use rclaw_store::{is_valid_bot_name, BotDef, BotStore};
 use rusqlite::Connection;
 
 use super::{
-    keep_copy, mark, memory, mtime_ms, publish, put_remote, rows, stamp_now, Cache, FilesReport,
-    Row, Stamp, AWAITING, HANDLED, REJECTED,
+    file_stamp, keep_copy, mark, memory, mtime_ms, publish, put_remote, rows, stamp_now, Cache,
+    FilesReport, Row, Stamp, AWAITING, HANDLED, REJECTED,
 };
 use crate::crypto::sha256_hex;
 use crate::db::{self, scope};
@@ -32,6 +32,9 @@ use crate::{Ctx, Reload};
 pub(crate) const KIND: &str = "bot";
 /// 上次同步后本机定义的摘要：键是 bot 名。
 const SCOPE_BASE: &str = "bot-base";
+/// 上次同步后本机定义的来源（"1" = 内置角色，"0" = 自定义）：键是 bot 名。
+/// 与 [`SCOPE_BASE`] 一起决定本机是否有未发布的改动（仅来源变化也要发布）。
+const SCOPE_BASE_SOURCE: &str = "bot-base-src";
 /// 用户拒绝过的远端版本：键是 bot 名，值是那一版的摘要。
 const SCOPE_REJ: &str = "bot-rej";
 /// 被别的设备删掉的 bot 在本机原来禁用的工具：键是 bot 名，值是工具名的 JSON 数组。这个
@@ -178,7 +181,7 @@ enum Step<'a> {
     /// 远端的版本落到本机；`None` = 删除。本机原来的那份留一个副本。
     Apply {
         row: &'a Row,
-        remote: Option<(BotDef, String)>,
+        remote: Option<RemoteBot>,
     },
     /// 远端的版本放宽了工具限制：等用户确认。`recreated` = 比的是这个 bot 被别的设备删掉
     /// 之前的限制（本机现在没有它）。
@@ -199,6 +202,20 @@ fn set_base(conn: &Connection, name: &str, base: &Option<String>) -> Result<()> 
     }
 }
 
+fn set_base_source(conn: &Connection, name: &str, source: Option<bool>) -> Result<()> {
+    match source {
+        Some(flag) => db::state_put(
+            conn,
+            SCOPE_BASE_SOURCE,
+            name,
+            db::HLC_ZERO,
+            None,
+            Some(if flag { "1" } else { "0" }),
+        ),
+        None => db::state_del(conn, SCOPE_BASE_SOURCE, name),
+    }
+}
+
 /// 把本机的一份定义留个副本。
 fn keep_def(ctx: &Ctx, name: &str, def: &BotDef) {
     if let Ok(text) = def_text(def) {
@@ -211,29 +228,50 @@ fn keep_def(ctx: &Ctx, name: &str, def: &BotDef) {
     }
 }
 
-/// 把远端的版本落到本机，本机原来的那份（`local`）留一个副本。失败的原因给用户看。
+/// 远端一份 bot 定义：定义、摘要、来源（`Some(true)` = 内置角色（含用户编辑），
+/// `Some(false)` = 自定义，`None` = 旧版本发送方未携带来源）。
+type RemoteBot = (BotDef, String, Option<bool>);
+
+/// 远端定义落地的失败分类：I/O 等瞬态失败保留下轮重试，不把远端行永久标 REJECTED。
+#[derive(Debug)]
+enum ApplyError {
+    Retryable(String),
+    Rejected(String),
+}
+
+/// 落地远端定义失败时按错误性质分类：定义内容问题永久拒绝，本地环境/IO 问题下一轮重试。
+fn classify_store_error(error: rclaw_store::StoreError) -> ApplyError {
+    use rclaw_store::StoreError;
+    match error {
+        // 定义校验/序列化失败（标题/人设为空、超长等）是远端内容本身的问题，重试也不会好。
+        StoreError::Definition(message) => ApplyError::Rejected(message),
+        // I/O、链接/目标类型、JSON/SQLite 等本地环境问题保留未应用，下轮重试。
+        other => ApplyError::Retryable(other.to_string()),
+    }
+}
+
 fn apply(
     ctx: &Ctx,
     name: &str,
     local: Option<&BotDef>,
-    remote: &Option<(BotDef, String)>,
-) -> std::result::Result<(), String> {
+    remote: &Option<RemoteBot>,
+) -> std::result::Result<(), ApplyError> {
     let store = BotStore::new(&ctx.layout.base);
     match remote {
-        Some((def, _)) => {
+        Some((def, _, builtin)) => {
+            store
+                .save_synced(name, def.clone(), *builtin)
+                .map_err(classify_store_error)?;
             // 被换掉的那份留个副本：两台设备各自改了同一个 bot 时，后同步的那一份胜出，
-            // 输掉的那份不能就这么没了。
+            // 输掉的那份不能就这么没了。成功落地后才写副本，重试失败不会重复堆积。
             if let Some(local) = local.filter(|local| def_hash(local) != def_hash(def)) {
                 keep_def(ctx, name, local);
             }
-            store.save(name, def.clone()).map_err(|e| e.to_string())
+            Ok(())
         }
         None => {
-            // 别的设备删了这个 bot：定义和它的数据目录（记忆）挪进冲突副本，后悔了还能
-            // 取回。挪不动（不在同一个盘上等）就随定义一起删。
-            if let Some(local) = local {
-                keep_def(ctx, name, local);
-            }
+            // 别的设备删了这个 bot：数据目录（记忆）挪进冲突副本，后悔了还能取回。
+            // 挪不动（不在同一个盘上等）就随定义一起删。
             let data = bots_dir(ctx).join(name);
             if data.is_dir() {
                 let kept = ctx.paths.conflicts.join("bots");
@@ -244,7 +282,15 @@ fn apply(
                     tracing::warn!("保留 bot「{name}」的数据目录失败: {error}");
                 }
             }
-            store.delete(name).map(|_| ()).map_err(|e| e.to_string())
+            store
+                .delete(name)
+                .map(|_| ())
+                .map_err(|e| ApplyError::Retryable(e.to_string()))?;
+            // 定义副本在删除成功后写：删除失败重试不会每轮堆积副本。
+            if let Some(local) = local {
+                keep_def(ctx, name, local);
+            }
+            Ok(())
         }
     }
 }
@@ -256,17 +302,29 @@ pub(crate) fn reconcile(
     report: &mut FilesReport,
 ) -> Result<()> {
     let files = def_files(ctx)?;
-    let stamp: Stamp = files
+    let mut stamp: Stamp = files
         .iter()
         .map(|(name, _, len, mtime)| (name.clone(), *len, *mtime))
         .collect();
-    let (register, bases, rejected, gone) = db::read(ctx.db(), |conn| {
+    // 来源标记（.builtin/.custom）只改 marker 不改 .toml：纳入指纹，避免热缓存漏掉来源变化。
+    for (name, _, _, _) in &files {
+        let dir = bots_dir(ctx).join(name);
+        for suffix in [".builtin", ".custom"] {
+            let (len, mtime) = file_stamp(&dir.join(suffix));
+            stamp.push((format!("{name}{suffix}"), len, mtime));
+        }
+    }
+    let (register, bases, base_sources, rejected, gone) = db::read(ctx.db(), |conn| {
         let values = |scope: &str| -> Result<BTreeMap<String, String>> {
             Ok(db::state_scan(conn, scope, "")?
                 .into_iter()
                 .filter_map(|(key, row)| Some((key, row.value?)))
                 .collect())
         };
+        let base_sources: BTreeMap<String, bool> = values(SCOPE_BASE_SOURCE)?
+            .into_iter()
+            .map(|(key, value)| (key, value == "1"))
+            .collect();
         let gone: BTreeMap<String, Vec<String>> = db::state_scan(conn, SCOPE_GONE, "")?
             .into_iter()
             .filter_map(|(key, row)| Some((key, row.json()?)))
@@ -274,6 +332,7 @@ pub(crate) fn reconcile(
         Ok((
             rows(conn, scope::BOT, "")?,
             values(SCOPE_BASE)?,
+            base_sources,
             values(SCOPE_REJ)?,
             gone,
         ))
@@ -295,6 +354,8 @@ pub(crate) fn reconcile(
         .collect();
 
     let mut steps: Vec<(&str, Step)> = Vec::new();
+    let bot_store = BotStore::new(&ctx.layout.base);
+    let builtin_of = |name: &str| local.contains_key(name) && bot_store.is_builtin_role(name);
     for name in names {
         let def = match local.get(name) {
             Some(None) => continue,
@@ -303,7 +364,15 @@ pub(crate) fn reconcile(
         };
         let local_hash = def.map(def_hash);
         let base = bases.get(name);
-        let changed = local_hash.as_ref() != base;
+        let local_builtin = builtin_of(name);
+        let base_source = base_sources.get(name).copied();
+        // 内容变化与来源变化分开：local_newer 只由内容变化驱动，避免首次升级缺少
+        // base_source 时把远端的内容更新/删除误判成本机更新而覆盖。
+        let content_changed = local_hash.as_ref() != base;
+        // 缺少来源记录（首次升级）按“来源待发布”处理：无远端行时发布一次当前来源收敛，
+        // 但 local_newer 仍只看 content_changed，不会覆盖远端内容或删除。
+        let source_changed = base.is_some() && base_source != Some(local_builtin);
+        let changed = content_changed || source_changed;
         // 本机的版本：有定义就发定义；没有了，而且以前同步过，发删除。
         let local_op = || -> Result<Option<Op>> {
             Ok(match (def, base) {
@@ -311,6 +380,7 @@ pub(crate) fn reconcile(
                     name: name.to_string(),
                     hash: local_hash.clone().unwrap_or_default(),
                     def: def_text(def)?,
+                    builtin: Some(local_builtin),
                 }),
                 (None, Some(base)) => Some(Op::BotDel {
                     name: name.to_string(),
@@ -334,10 +404,10 @@ pub(crate) fn reconcile(
             continue;
         };
         let remote = match &row.op {
-            Op::BotPut { def, .. } => match parse(def) {
+            Op::BotPut { def, builtin, .. } => match parse(def) {
                 Ok(def) => {
                     let hash = def_hash(&def);
-                    Some((def, hash))
+                    Some((def, hash, *builtin))
                 }
                 Err(reason) => {
                     if row.is_new() {
@@ -348,21 +418,31 @@ pub(crate) fn reconcile(
             },
             _ => None,
         };
-        let remote_hash = remote.as_ref().map(|(_, hash)| hash);
+        let remote_hash = remote.as_ref().map(|(_, hash, _)| hash);
         let local_newer = match base {
-            // 上次同步之后本机也改过：本机的更新。
-            Some(_) => changed,
+            // 上次同步之后本机内容也改过：本机的更新（仅来源变化不算，远端内容/删除优先）。
+            Some(_) => content_changed,
             // 从没同步过的本机 bot 遇上一条早先的删除记录：那条删除说的不是它。
             None => remote.is_none() && def.is_some(),
         };
         if remote_hash == local_hash.as_ref() {
-            steps.push((
-                name,
-                Step::Settle {
-                    row,
-                    base: Some(local_hash),
-                },
-            ));
+            // 内容相同但来源标记不同（例如对端丢了内置来源、或显式改为自定义）：
+            // 以远端来源为准落地，避免“内容一致”的 Settle 漏掉来源修复。
+            let source_diff = matches!(
+                remote.as_ref(),
+                Some((_, _, Some(flag))) if *flag != local_builtin
+            );
+            if source_diff {
+                steps.push((name, Step::Apply { row, remote }));
+            } else {
+                steps.push((
+                    name,
+                    Step::Settle {
+                        row,
+                        base: Some(local_hash),
+                    },
+                ));
+            }
         } else if local_newer {
             if let Some(op) = local_op()? {
                 steps.push((
@@ -378,9 +458,11 @@ pub(crate) fn reconcile(
             steps.push((name, Step::Settle { row, base }));
         } else {
             let (relaxed, recreated) = match (def, &remote) {
-                (Some(local), Some((remote, _))) => (relaxed(&local.denied_tools, remote), false),
+                (Some(local), Some((remote, _, _))) => {
+                    (relaxed(&local.denied_tools, remote), false)
+                }
                 // 本机没有这个 bot、而它是被别的设备删掉的：拿它被删之前禁用的工具来比。
-                (None, Some((remote, _))) => match gone.get(name) {
+                (None, Some((remote, _, _))) => match gone.get(name) {
                     Some(denied) => (relaxed(denied, remote), true),
                     None => (Vec::new(), false),
                 },
@@ -416,7 +498,7 @@ pub(crate) fn reconcile(
 
     // 文件操作在库锁之外做完，再一次记账。
     let mut touched = false;
-    let mut failures: Vec<Option<String>> = Vec::new();
+    let mut failures: Vec<Option<ApplyError>> = Vec::new();
     for (name, step) in &steps {
         failures.push(match step {
             Step::Apply { remote, .. } => {
@@ -424,7 +506,7 @@ pub(crate) fn reconcile(
                 touched = true;
                 apply(ctx, name, def, remote).err()
             }
-            Step::Reject { reason, .. } => Some(reason.clone()),
+            Step::Reject { reason, .. } => Some(ApplyError::Rejected(reason.clone())),
             _ => None,
         });
     }
@@ -440,20 +522,30 @@ pub(crate) fn reconcile(
             match step {
                 Step::Settle { row, base } => {
                     mark(tx, scope::BOT, &row.key, &row.hlc, HANDLED)?;
+                    // base 外层 None = 不动基线；外层 Some 才更新 base 与来源
+                    // （内层 None = 删除 base，同时清来源）。
                     if let Some(base) = base {
                         set_base(tx, name, base)?;
+                        set_base_source(tx, name, base.as_ref().map(|_| builtin_of(name)))?;
                     }
                 }
                 Step::Publish { op, base } => {
                     publish(tx, s, scope::BOT, name, op)?;
                     set_base(tx, name, base)?;
+                    set_base_source(tx, name, base.as_ref().map(|_| builtin_of(name)))?;
                     if matches!(op, Op::BotDel { .. }) {
                         memory::retire_bot(tx, s, name)?;
                     }
                 }
                 Step::Apply { row, remote, .. } if failure.is_none() => {
                     mark(tx, scope::BOT, &row.key, &row.hlc, HANDLED)?;
-                    set_base(tx, name, &remote.as_ref().map(|(_, hash)| hash.clone()))?;
+                    set_base(tx, name, &remote.as_ref().map(|(_, hash, _)| hash.clone()))?;
+                    let source = match remote {
+                        Some((_, _, Some(flag))) => Some(*flag),
+                        Some((_, _, None)) => Some(bot_store.is_builtin_role(name)),
+                        None => None,
+                    };
+                    set_base_source(tx, name, source)?;
                     db::state_del(tx, SCOPE_REJ, name)?;
                     match remote {
                         // 这个名字在本机又有定义了。
@@ -474,6 +566,8 @@ pub(crate) fn reconcile(
                         }
                     }
                 }
+                // 瞬态 I/O 失败：保留远端行未应用，下一轮重试；不消费 label。
+                Step::Apply { .. } if matches!(failure, Some(ApplyError::Retryable(_))) => {}
                 Step::Apply { row, .. } | Step::Reject { row, .. } => {
                     mark(tx, scope::BOT, &row.key, &row.hlc, REJECTED)?;
                     labels.push(db::device_label(tx, &row.origin)?);
@@ -539,7 +633,13 @@ pub(crate) fn reconcile(
                 status::put(&ctx.paths, &item)?;
                 report.status_changed = true;
             }
+            (Step::Apply { .. }, Some(ApplyError::Retryable(reason))) => {
+                tracing::warn!("同步落地 bot「{name}」暂时失败，下一轮重试: {reason}");
+            }
             (Step::Apply { row, .. } | Step::Reject { row, .. }, Some(reason)) => {
+                let reason = match reason {
+                    ApplyError::Retryable(message) | ApplyError::Rejected(message) => message,
+                };
                 let label = labels.next().unwrap_or_default();
                 status::notice(
                     &ctx.paths,
@@ -584,7 +684,10 @@ pub(crate) fn reconcile(
 
 /// 待处理事项对应的寄存器行和它里面的定义；事项已经过期（来了更新的远端版本，或已经
 /// 处理过）时把它清掉并报错，界面刷新后会看到最新的。
-fn pending_row(ctx: &Ctx, item: &PendingItem) -> Result<(String, Row, BotDef, String)> {
+fn pending_row(
+    ctx: &Ctx,
+    item: &PendingItem,
+) -> Result<(String, Row, BotDef, String, Option<bool>)> {
     let name = item.payload["name"]
         .as_str()
         .unwrap_or_default()
@@ -592,10 +695,11 @@ fn pending_row(ctx: &Ctx, item: &PendingItem) -> Result<(String, Row, BotDef, St
     let found = db::read(ctx.db(), |conn| super::row(conn, scope::BOT, &name))?;
     if let Some(row) = found {
         if row.is_unapplied() && Some(row.hlc.as_str()) == item.payload["hlc"].as_str() {
-            if let Op::BotPut { def, .. } = &row.op {
+            if let Op::BotPut { def, builtin, .. } = &row.op {
                 if let Ok(def) = parse(def) {
+                    let builtin = *builtin;
                     let hash = def_hash(&def);
-                    return Ok((name, row, def, hash));
+                    return Ok((name, row, def, hash, builtin));
                 }
             }
         }
@@ -610,7 +714,7 @@ fn local_def(ctx: &Ctx, name: &str) -> Option<BotDef> {
 
 /// 差异对比用的两份定义（TOML 文本）。
 pub(crate) fn detail(ctx: &Ctx, item: &PendingItem) -> Result<serde_json::Value> {
-    let (name, _, remote, _) = pending_row(ctx, item)?;
+    let (name, _, remote, _, _) = pending_row(ctx, item)?;
     let local = match local_def(ctx, &name) {
         Some(def) => Some(def_text(&def)?),
         None => None,
@@ -631,16 +735,28 @@ pub(crate) fn decide(
     item: &PendingItem,
     accept: bool,
 ) -> Result<Option<Reload>> {
-    let (name, row, remote, hash) = pending_row(ctx, item)?;
+    let (name, row, remote, hash, builtin) = pending_row(ctx, item)?;
     let local = local_def(ctx, &name);
+    let store = BotStore::new(&ctx.layout.base);
+    let local_builtin = store.is_builtin_role(&name);
     if accept {
-        apply(ctx, &name, local.as_ref(), &Some((remote, hash.clone())))
-            .map_err(SyncError::other)?;
+        apply(
+            ctx,
+            &name,
+            local.as_ref(),
+            &Some((remote, hash.clone(), builtin)),
+        )
+        .map_err(|error| match error {
+            ApplyError::Rejected(message) => SyncError::invalid(message),
+            ApplyError::Retryable(message) => SyncError::other(message),
+        })?;
     }
+    let applied_source = accept.then(|| builtin.unwrap_or_else(|| store.is_builtin_role(&name)));
     db::write(ctx.db(), |tx| {
         mark(tx, scope::BOT, &row.key, &row.hlc, HANDLED)?;
         if accept {
             set_base(tx, &name, &Some(hash.clone()))?;
+            set_base_source(tx, &name, applied_source)?;
             db::state_del(tx, SCOPE_GONE, &name)?;
             db::state_del(tx, SCOPE_REJ, &name)
         } else {
@@ -649,6 +765,9 @@ pub(crate) fn decide(
             // 别的设备。之后本机再改，照常发布。
             if db::state_get(tx, SCOPE_BASE, &name)?.is_none() {
                 set_base(tx, &name, &local.as_ref().map(def_hash))?;
+                set_base_source(tx, &name, Some(local_builtin))?;
+            } else if db::state_get(tx, SCOPE_BASE_SOURCE, &name)?.is_none() {
+                set_base_source(tx, &name, Some(local_builtin))?;
             }
             Ok(())
         }
@@ -995,5 +1114,380 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(again.is_new());
+    }
+
+    #[test]
+    fn a_failed_bot_delete_is_retried_instead_of_rejected() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a)
+            .save("researcher", bot("你是研究员。", &[]))
+            .unwrap();
+        exchange(&a, &b);
+        // 让 b 的同步缓存先有这一轮的指纹，验证失败轮会 forget、同一 Cache 下轮仍重试。
+        let mut cache = Cache::default();
+        files::reconcile(&b.ctx, &b.settings, &b.keys, &mut cache, false);
+        // 数据目录位置是普通文件（坏布局）：rename 跳过，BotStore::delete 拒绝并返回 Err。
+        let data = b.ctx.layout.base.join("bots").join("researcher");
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::write(&data, "not a dir").unwrap();
+
+        store(&a).delete("researcher").unwrap();
+        sync_files(&a);
+        testing::seal_all(&a);
+        testing::ship(&a, &b);
+        b.merge();
+        files::reconcile(&b.ctx, &b.settings, &b.keys, &mut cache, false);
+        // 删除失败：定义保留、行保持未应用、无冲突副本堆积、不产生永久拒绝提示。
+        assert!(store(&b).get("researcher").is_ok(), "瞬态失败不应删掉定义");
+        assert_eq!(conflicts(&b), 0, "失败重试不应写冲突副本");
+        let notices = status::list(&b.ctx.paths);
+        assert!(
+            notices.iter().all(|item| item.kind != "bot-rejected"),
+            "瞬态删除失败不应被标为永久拒绝: {notices:?}"
+        );
+        assert!(pending(&b).is_empty(), "{:?}", pending(&b));
+
+        // 修复坏数据路径后同一 Cache 下一轮重试并完成删除（成功后保留一份定义副本）。
+        std::fs::remove_file(&data).unwrap();
+        files::reconcile(&b.ctx, &b.settings, &b.keys, &mut cache, false);
+        assert!(store(&b).get("researcher").is_err());
+        assert!(!data.exists());
+        assert_eq!(conflicts(&b), 1);
+        assert!(status::list(&b.ctx.paths).is_empty());
+    }
+
+    #[test]
+    fn store_error_classification_separates_content_and_io() {
+        use rclaw_store::StoreError;
+        assert!(matches!(
+            classify_store_error(StoreError::Definition("bot 显示名不能为空".into())),
+            ApplyError::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_store_error(StoreError::Other("运行时路径错误".into())),
+            ApplyError::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_store_error(StoreError::Io(std::io::Error::other("disk"))),
+            ApplyError::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_store_error(StoreError::InvalidPath("链接".into())),
+            ApplyError::Retryable(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_bot_save_failure_is_retried_instead_of_rejected() {
+        use std::os::unix::fs::symlink;
+        let a = Device::new();
+        let b = Device::new();
+        store(&a).save("researcher", bot("旧人设", &[])).unwrap();
+        exchange(&a, &b);
+        // b 的 bot 数据目录变成链接（本地路径不安全）：同步新定义应可重试，不落定义也不拒绝。
+        let data = b.ctx.layout.base.join("bots").join("researcher");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        symlink(outside.path(), &data).unwrap();
+        store(&a).save("researcher", bot("新人设", &[])).unwrap();
+        exchange(&a, &b);
+        assert_eq!(store(&b).get("researcher").unwrap().persona, "旧人设");
+        assert_eq!(conflicts(&b), 0, "失败重试不应写冲突副本");
+        assert!(status::list(&b.ctx.paths)
+            .iter()
+            .all(|item| item.kind != "bot-rejected"));
+        assert!(pending(&b).is_empty());
+        // 修复本地路径后下一轮重试成功。
+        std::fs::remove_file(&data).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        sync_files(&b);
+        assert_eq!(store(&b).get("researcher").unwrap().persona, "新人设");
+        assert_eq!(conflicts(&b), 1);
+    }
+
+    #[test]
+    fn same_content_source_change_is_applied() {
+        let a = Device::new();
+        let b = Device::new();
+        let template = {
+            let seed = store(&a);
+            seed.seed_berkshire_bots().unwrap();
+            seed.get("buffett").unwrap()
+        };
+        // a：模板内容 + 内置来源；b：相同模板内容但显式自定义（无 marker）。
+        store(&a)
+            .save_synced("buffett", template.clone(), Some(true))
+            .unwrap();
+        store(&b)
+            .save_synced("buffett", template, Some(false))
+            .unwrap();
+        assert!(!store(&b).is_builtin_role("buffett"));
+        exchange(&a, &b);
+        assert!(store(&b).is_builtin_role("buffett"));
+    }
+
+    #[test]
+    fn local_source_only_change_publishes_and_converges() {
+        let a = Device::new();
+        let b = Device::new();
+        let template = {
+            let seed = store(&a);
+            seed.seed_berkshire_bots().unwrap();
+            seed.get("buffett").unwrap()
+        };
+        store(&a)
+            .save_synced("buffett", template.clone(), Some(true))
+            .unwrap();
+        store(&b)
+            .save_synced("buffett", template.clone(), Some(true))
+            .unwrap();
+        exchange(&a, &b);
+        assert!(store(&a).is_builtin_role("buffett"));
+        assert!(store(&b).is_builtin_role("buffett"));
+        // b 本地只改来源（内容/hash 不变）：仍应发布 BotPut(builtin=false) 到对端。
+        store(&b)
+            .save_synced("buffett", template, Some(false))
+            .unwrap();
+        assert!(!store(&b).is_builtin_role("buffett"));
+        exchange(&b, &a);
+        assert!(!store(&a).is_builtin_role("buffett"));
+        // 再同步一次不应因来源来回震荡。
+        exchange(&a, &b);
+        assert!(!store(&a).is_builtin_role("buffett"));
+        assert!(!store(&b).is_builtin_role("buffett"));
+    }
+
+    #[test]
+    fn concurrent_source_publish_converges() {
+        let a = Device::new();
+        let b = Device::new();
+        let template = {
+            let seed = store(&a);
+            seed.seed_berkshire_bots().unwrap();
+            seed.get("buffett").unwrap()
+        };
+        // 两端都从显式自定义模板同步建立起 base_source=false，再从分歧状态同时发布。
+        store(&a)
+            .save_synced("buffett", template.clone(), Some(false))
+            .unwrap();
+        store(&b)
+            .save_synced("buffett", template.clone(), Some(false))
+            .unwrap();
+        exchange(&a, &b);
+        store(&a)
+            .save_synced("buffett", template.clone(), Some(true))
+            .unwrap();
+        // 让 b 也有“仅来源变化”：本地仍 custom，但基线来源记为 true。
+        db::write(b.ctx.db(), |tx| set_base_source(tx, "buffett", Some(true))).unwrap();
+        // 双方在收到对方之前各自发布。
+        sync_files(&a);
+        sync_files(&b);
+        assert!(testing::outbox(&a)
+            .iter()
+            .any(|op| op["t"] == "bot.put" && op["builtin"] == true));
+        assert!(testing::outbox(&b)
+            .iter()
+            .any(|op| op["t"] == "bot.put" && op["builtin"] == false));
+        testing::seal_all(&a);
+        testing::seal_all(&b);
+        testing::ship(&a, &b);
+        testing::ship(&b, &a);
+        a.merge();
+        b.merge();
+        sync_files(&a);
+        sync_files(&b);
+        let sa = store(&a).is_builtin_role("buffett");
+        let sb = store(&b).is_builtin_role("buffett");
+        assert_eq!(sa, sb, "并发来源发布后两端必须收敛到同一来源");
+        let out_a = testing::outbox(&a).len();
+        let out_b = testing::outbox(&b).len();
+        sync_files(&a);
+        sync_files(&b);
+        assert_eq!(testing::outbox(&a).len(), out_a, "收敛后不得再发布");
+        assert_eq!(testing::outbox(&b).len(), out_b, "收敛后不得再发布");
+    }
+
+    #[test]
+    fn upgrade_without_base_source_still_applies_remote_delete() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a).save("researcher", bot("旧内容", &[])).unwrap();
+        exchange(&a, &b);
+        // 模拟首次升级：b 有 base 但没有 base_source 记录。
+        db::write(b.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        store(&a).delete("researcher").unwrap();
+        sync_files(&a);
+        testing::seal_all(&a);
+        testing::ship(&a, &b);
+        b.merge();
+        sync_files(&b);
+        assert!(
+            store(&b).get("researcher").is_err(),
+            "升级后缺少 base_source 时远端删除必须落地，不得被本地旧定义覆盖"
+        );
+    }
+
+    #[test]
+    fn upgrade_without_base_source_still_applies_remote_update() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a).save("researcher", bot("旧内容", &[])).unwrap();
+        exchange(&a, &b);
+        db::write(b.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        store(&a).save("researcher", bot("新内容", &[])).unwrap();
+        exchange(&a, &b);
+        assert_eq!(store(&b).get("researcher").unwrap().persona, "新内容");
+    }
+
+    #[test]
+    fn missing_base_source_publishes_current_source_once() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a).save("researcher", bot("旧内容", &[])).unwrap();
+        exchange(&a, &b);
+        db::write(b.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        let before = testing::outbox(&b).len();
+        sync_files(&b);
+        let outbox = testing::outbox(&b);
+        assert_eq!(outbox.len(), before + 1, "升级缺来源时应发布一次当前来源");
+        assert_eq!(outbox.last().unwrap()["t"], "bot.put");
+        assert_eq!(outbox.last().unwrap()["builtin"], false);
+        let source = db::read(b.ctx.db(), |conn| {
+            db::state_get(conn, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap()
+        .and_then(|row| row.value);
+        assert_eq!(source.as_deref(), Some("0"));
+        // 再同步不应重复发布。
+        sync_files(&b);
+        assert_eq!(testing::outbox(&b).len(), before + 1);
+    }
+
+    #[test]
+    fn marker_only_source_change_is_seen_with_warm_cache() {
+        let a = Device::new();
+        let b = Device::new();
+        let template = {
+            let seed = store(&a);
+            seed.seed_berkshire_bots().unwrap();
+            seed.get("buffett").unwrap()
+        };
+        store(&a)
+            .save_synced("buffett", template.clone(), Some(true))
+            .unwrap();
+        store(&b)
+            .save_synced("buffett", template, Some(true))
+            .unwrap();
+        exchange(&a, &b);
+        let mut cache = Cache::default();
+        let before = testing::outbox(&b).len();
+        files::reconcile(&b.ctx, &b.settings, &b.keys, &mut cache, false);
+        // 只改 marker（不改 .toml）：热缓存下也必须发现来源变化。
+        let bot_dir = b.ctx.layout.base.join("bots").join("buffett");
+        std::fs::remove_file(bot_dir.join(".builtin")).unwrap();
+        std::fs::write(bot_dir.join(".custom"), b"").unwrap();
+        files::reconcile(&b.ctx, &b.settings, &b.keys, &mut cache, false);
+        let outbox = testing::outbox(&b);
+        assert_eq!(
+            outbox.len(),
+            before + 1,
+            "仅 marker 变化的来源改动在热缓存下也必须发布"
+        );
+        assert_eq!(outbox.last().unwrap()["builtin"], false);
+    }
+
+    #[test]
+    fn rejected_settle_and_decide_keep_or_fill_base_source() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a)
+            .save("researcher", bot("研究员", &["shell"]))
+            .unwrap();
+        exchange(&a, &b);
+        store(&a).save("researcher", bot("研究员", &[])).unwrap();
+        exchange(&a, &b);
+        let items = pending(&b);
+        assert_eq!(items.len(), 1, "放宽工具限制应产生待确认事项");
+        // 模拟升级后缺 base_source：用户拒绝时按本机当前来源补齐。
+        db::write(b.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        files::decide(
+            &b.ctx,
+            &b.settings,
+            &items[0].id,
+            "reject",
+            items[0].version(),
+        )
+        .unwrap();
+        let source = || {
+            db::read(b.ctx.db(), |conn| {
+                db::state_get(conn, SCOPE_BASE_SOURCE, "researcher")
+            })
+            .unwrap()
+            .and_then(|row| row.value)
+        };
+        assert_eq!(source().as_deref(), Some("0"));
+        // 对端再次发来用户拒绝过的同一版：Settle(base=None) 不得删掉仍有效的来源。
+        db::write(a.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE, "researcher")?;
+            db::state_del(tx, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        exchange(&a, &b);
+        assert_eq!(source().as_deref(), Some("0"));
+        let base = db::read(b.ctx.db(), |conn| {
+            db::state_get(conn, SCOPE_BASE, "researcher")
+        })
+        .unwrap();
+        assert!(base.is_some(), "拒绝后的基线与来源都应保留");
+    }
+
+    #[test]
+    fn settle_without_base_clears_base_source() {
+        let a = Device::new();
+        let b = Device::new();
+        store(&a).save("researcher", bot("研究", &[])).unwrap();
+        exchange(&a, &b);
+        // b 没有本机定义也没有基线，但数据库中残留一条来源记录。
+        std::fs::remove_file(b.ctx.layout.base.join("bots").join("researcher.toml")).unwrap();
+        db::write(b.ctx.db(), |tx| {
+            db::state_del(tx, SCOPE_BASE, "researcher")?;
+            db::state_put(
+                tx,
+                SCOPE_BASE_SOURCE,
+                "researcher",
+                db::HLC_ZERO,
+                None,
+                Some("0"),
+            )
+        })
+        .unwrap();
+        store(&a).delete("researcher").unwrap();
+        sync_files(&a);
+        testing::seal_all(&a);
+        testing::ship(&a, &b);
+        b.merge();
+        sync_files(&b);
+        let source = db::read(b.ctx.db(), |conn| {
+            db::state_get(conn, SCOPE_BASE_SOURCE, "researcher")
+        })
+        .unwrap();
+        assert!(
+            source.is_none(),
+            "base 被删除（Settle Some(None)）时来源记录也必须清掉"
+        );
     }
 }

@@ -221,6 +221,9 @@ pub struct BotPersona {
     pub provider: Option<Arc<dyn Provider>>,
 }
 
+/// 每 bot 共享的记忆槽：MemoryStore + 对话/重置共用的活动锁。
+type BotMemorySlot = (MemoryStore, Arc<RwLock<()>>);
+
 /// bot 注册表：名字 → 运行期形态；支持热重载。
 pub struct BotRegistry {
     store: BotStore,
@@ -228,7 +231,7 @@ pub struct BotRegistry {
     inner: Mutex<HashMap<String, Arc<BotPersona>>>,
     /// 每 bot 的 MemoryStore 在重载间保持同一实例：不同实例对同一 MEMORY.md
     /// 各持一把互斥锁做读改写，热重载恰逢在途 bot turn 时会丢一次写入。
-    memories: Mutex<HashMap<String, (MemoryStore, Arc<RwLock<()>>)>>,
+    memories: Mutex<HashMap<String, BotMemorySlot>>,
     provider_factory: ProviderFactory,
     memory_char_limit: usize,
     user_char_limit: usize,
@@ -333,11 +336,9 @@ impl BotRegistry {
             );
         }
         tracing::info!("Bot 注册表已加载（{} 个 bot）", map.len());
-        // 清理已删除 bot 的记忆实例（随旧 persona 一并释放）。
-        self.memories
-            .lock()
-            .expect("BotRegistry.memories 锁未被毒化")
-            .retain(|name, _| map.contains_key(name));
+        // 不清理 memories 中已不在花名册的条目：这个映射是 bot 记忆目录与活动锁的
+        // 稳定身份表。删除/重建同名 bot 时，旧 persona（在途 turn）与新 persona 必须
+        // 共用同一把锁，否则并发写回会绕过互斥；条目本身很小，保留无害。
         *self.inner.lock().expect("BotRegistry 锁未被毒化") = map;
     }
 

@@ -81,20 +81,93 @@ impl BotStore {
     }
 
     /// 每个数据目录只安装一次四大师。保留已有同名定义，后续启动尊重用户的编辑和删除。
+    ///
+    /// 首次运行（无 `.ai-berkshire-seeded`）先给全部内置角色写 pending 标记、再写全局 seeded
+    /// 标记，然后逐个处理并清 pending；后续启动只重试仍有 pending 的角色（例如因 `.custom`
+    /// 残留被跳过的角色），不会重建用户删除的其他内置角色。中途失败的角色保留 pending 待重试。
     pub fn seed_berkshire_bots(&self) -> Result<()> {
+        self.cleanup_stale_orphan_dirs();
         let marker = self.bots_dir.join(".ai-berkshire-seeded");
-        if marker.try_exists()? {
-            return Ok(());
+        let seeded = marker.try_exists()?;
+        if !seeded {
+            ensure_dir(&self.bots_dir)?;
+            for (name, _) in BUILTIN_BOTS {
+                let pending = self.seed_pending_marker(name);
+                if !pending.try_exists()? {
+                    atomic_write(&pending, b"")?;
+                }
+            }
+            atomic_write(&marker, b"")?;
         }
+        let mut errors: Vec<String> = Vec::new();
         for (name, _) in BUILTIN_BOTS {
-            let path = self.def_path(name)?;
-            if path.try_exists()? || path.is_symlink() {
+            let pending = self.seed_pending_marker(name);
+            if !pending.try_exists()? {
                 continue;
             }
-            self.restore_builtin(name, true)?;
+            let path = self.def_path(name)?;
+            if Self::is_real_def_file(&path) {
+                // 已存在的同名可用定义：内容与当前模板一致且没有显式自定义来源时补上来源标记。
+                if !self.builtin_marker(name).is_file()
+                    && !self.custom_marker(name).is_file()
+                    && self.def_matches_builtin(name)
+                {
+                    ensure_dir(self.bots_dir.join(name))?;
+                    atomic_write(self.builtin_marker(name), b"")?;
+                }
+                if let Err(error) = remove_file_if_exists(&pending) {
+                    tracing::warn!("内置角色 {name} 清理待重试标记失败: {error}");
+                    errors.push(format!("{name}: 清理待重试标记失败: {error}"));
+                }
+                continue;
+            }
+            if self.custom_marker(name).is_file() {
+                tracing::warn!(
+                    "内置角色 {name} 存在显式自定义数据残留，跳过自动创建（清理后下次启动会重试）"
+                );
+                continue;
+            }
+            match self.restore_builtin(name, true) {
+                Ok(()) => {
+                    if let Err(error) = remove_file_if_exists(&pending) {
+                        tracing::warn!("内置角色 {name} 清理待重试标记失败: {error}");
+                        errors.push(format!("{name}: 清理待重试标记失败: {error}"));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("内置角色 {name} 自动创建失败，保留待重试: {error}");
+                    errors.push(format!("{name}: {error}"));
+                }
+            }
         }
-        // 全部成功后再写标记，中断后下次启动只补尚未创建的定义。
-        atomic_write(marker, b"")
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(StoreError::Other(format!(
+                "部分内置角色初始化失败: {}",
+                errors.join("；")
+            )))
+        }
+    }
+
+    fn is_real_def_file(path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Some(raw) = std::fs::read_to_string(path).ok() else {
+            return false;
+        };
+        let Ok(def) = toml::from_str::<BotDef>(&raw) else {
+            return false;
+        };
+        def_fields_valid(&def)
+    }
+
+    fn seed_pending_marker(&self, name: &str) -> PathBuf {
+        self.bots_dir.join(format!(".ai-berkshire-pending-{name}"))
     }
 
     // 来源标记跟随 bot 数据目录一起删除，避免把同名自建 bot 当作内置角色。
@@ -102,30 +175,200 @@ impl BotStore {
         self.bots_dir.join(name).join(".builtin")
     }
 
+    /// 显式“自定义来源”标记：只在同步收到 `Some(false)` 的内置同名定义时写入，
+    /// 用来区分“用户明确改成自定义（即使内容恰好等于模板）”与“旧数据丢了 `.builtin`”。
+    fn custom_marker(&self, name: &str) -> PathBuf {
+        self.bots_dir.join(name).join(".custom")
+    }
+
+    fn is_builtin_name(name: &str) -> bool {
+        BUILTIN_BOTS.iter().any(|(id, _)| *id == name)
+    }
+
+    /// 缺失/不可用定义但显式自定义（`.custom`）数据仍在的内置同名孤儿（供 UI 清理入口）。
+    pub fn orphan_custom_builtins(&self) -> Result<BTreeMap<String, String>> {
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
+        let mut out = BTreeMap::new();
+        for (name, source) in BUILTIN_BOTS {
+            if !self.custom_marker(name).is_file() {
+                continue;
+            }
+            let path = self.def_path(name)?;
+            if Self::is_real_def_file(&path) {
+                continue;
+            }
+            let title = toml::from_str::<BotDef>(source)
+                .map(|def| def.title)
+                .unwrap_or_else(|_| name.to_string());
+            out.insert(name.to_string(), title);
+        }
+        Ok(out)
+    }
+
+    /// 清理缺失/不可用定义的内置同名显式自定义孤儿数据目录（需用户确认）。
+    /// 只删除数据目录（含 `.custom`），不触碰定义路径也不改写 pending 标记（下次启动 seed 仍会补装）；
+    /// 若定义路径是空目录则一并移除，非空目录报错要求手动处理。
+    pub fn cleanup_orphan_custom(&self, name: &str) -> Result<bool> {
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
+        if !Self::is_builtin_name(name) || !self.custom_marker(name).is_file() {
+            return Err(StoreError::Other("没有可清理的自定义残留".into()));
+        }
+        let path = self.def_path(name)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if Self::is_real_def_file(&path) {
+                    return Err(StoreError::Other(
+                        "该智能体定义仍存在，不是可清理的孤儿残留".into(),
+                    ));
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                let empty = std::fs::read_dir(&path)
+                    .map_err(StoreError::Io)?
+                    .next()
+                    .is_none();
+                if !empty {
+                    return Err(StoreError::Other(format!(
+                        "bot 定义路径是目录且非空，请手动清理: {}",
+                        path.display()
+                    )));
+                }
+                std::fs::remove_dir(&path).map_err(StoreError::Io)?;
+            }
+            Ok(_) => {
+                if Self::is_real_def_file(&path) {
+                    return Err(StoreError::Other(
+                        "该智能体定义仍存在，不是可清理的孤儿残留".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        // 先移除不可用的链接/特殊定义条目（失败时数据与 .custom 仍在，可重试清理）。
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                remove_def_entry(&path)?;
+            } else if !meta.is_dir() && !meta.is_file() {
+                remove_file_if_exists(&path)?;
+            }
+        }
+        let data_dir = self.bots_dir.join(name);
+        match std::fs::symlink_metadata(&data_dir) {
+            Ok(meta) if meta.is_dir() && crate::memory::check_memory_path(&data_dir).is_ok() => {
+                crate::memory::check_tree_no_links(&data_dir)?;
+                // 先原子挪开数据目录，再复核定义仍不存在；并发新建定义则挪回且不删除数据。
+                let mut trash = self.unique_sidecar(name, ".rclaw-orphan-");
+                let mut free = false;
+                for _ in 0..16 {
+                    if std::fs::symlink_metadata(&trash).is_err() {
+                        free = true;
+                        break;
+                    }
+                    trash = self.unique_sidecar(name, ".rclaw-orphan-");
+                }
+                if !free {
+                    return Err(StoreError::Other(format!(
+                        "无法为 bot「{name}」生成唯一清理临时名"
+                    )));
+                }
+                std::fs::rename(&data_dir, &trash).map_err(StoreError::Io)?;
+                if Self::is_real_def_file(&path) {
+                    if let Err(error) = std::fs::rename(&trash, &data_dir) {
+                        let (kept, protected) = self.keep_manual_backup(name, &trash);
+                        let warn = if protected {
+                            ""
+                        } else {
+                            "；警告：无法写入保留标记，启动清理可能稍后删除该临时目录，请立即手动恢复"
+                        };
+                        return Err(StoreError::Other(format!(
+                            "定义已存在，恢复数据目录失败（{}）: {error}；旧数据保留在 {}，请手动恢复{warn}",
+                            data_dir.display(),
+                            kept.display()
+                        )));
+                    }
+                    return Err(StoreError::Other(
+                        "定义已在清理期间创建，已取消清理并保留数据".into(),
+                    ));
+                }
+                if let Err(error) = std::fs::remove_dir_all(&trash) {
+                    // 尽量挪回原位置；失败则挪到不自动清理的 recover 名并给出路径。
+                    match std::fs::rename(&trash, &data_dir) {
+                        Ok(()) => Err(StoreError::Other(format!(
+                            "清理自定义残留数据目录失败（已恢复原状，{}）: {error}",
+                            data_dir.display()
+                        ))),
+                        Err(restore) => {
+                            let (kept, protected) = self.keep_manual_backup(name, &trash);
+                            let warn = if protected {
+                                ""
+                            } else {
+                                "；警告：无法写入保留标记，启动清理可能稍后删除该临时目录，请立即手动处理"
+                            };
+                            Err(StoreError::Other(format!(
+                                "清理自定义残留数据目录失败（{}）: {error}；恢复原位置也失败: {restore}，请在 {} 手动处理{warn}",
+                                data_dir.display(),
+                                kept.display()
+                            )))
+                        }
+                    }
+                } else {
+                    Ok(true)
+                }
+            }
+            Ok(_) => Err(StoreError::Other(format!(
+                "bot 数据路径不是普通目录，拒绝清理: {}",
+                data_dir.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    fn def_matches_builtin(&self, name: &str) -> bool {
+        let Ok(path) = self.def_path(name) else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(def) = toml::from_str::<BotDef>(&raw) else {
+            return false;
+        };
+        def_matches_builtin(name, &def)
+    }
+
     /// 记忆面板不能经链接读写另一位 bot 或主控的数据。允许尚未生成的目录和文件。
     pub fn check_memory_paths(&self, name: &str) -> Result<()> {
         self.def_path(name)?;
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
         let bot = self.bots_dir.join(name);
-        for path in [
-            self.bots_dir.clone(),
-            bot.clone(),
-            bot.join("config"),
-            bot.join("config/USER.md"),
-            bot.join("memory"),
-            bot.join("memory/MEMORY.md"),
-            bot.join("memory/daily"),
-        ] {
-            crate::memory::check_memory_path(&path)?;
-        }
-        Ok(())
+        crate::memory::check_memory_path_kind(&bot, true)?;
+        crate::memory::MemoryStore::new(crate::fs::Layout::new(bot.clone())).check_paths()
     }
 
     /// 仅列出可重置的内置角色和可重新添加的空位。
     pub fn builtin_templates(&self) -> Result<BTreeMap<String, String>> {
         let mut templates = BTreeMap::new();
         for (name, source) in BUILTIN_BOTS {
-            if self.def_path(name)?.try_exists()? && !self.builtin_marker(name).is_file() {
+            let path = self.def_path(name)?;
+            // 显式自定义来源（即使定义缺失/内容等于模板）不提供内置恢复入口。
+            if self.custom_marker(name).is_file() {
                 continue;
+            }
+            // 存在的路径只有在目标为普通文件时才提供恢复入口（目录/指向目录的链接不可恢复，
+            // 不给死按钮）；悬空 symlink 的 try_exists 为 false，保留修复入口。
+            if path.try_exists()? {
+                let file_target = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file());
+                if !file_target {
+                    continue;
+                }
+                if !self.builtin_marker(name).is_file()
+                    && !self.def_matches_builtin(name)
+                    && Self::is_real_def_file(&path)
+                {
+                    continue;
+                }
             }
             let def: BotDef =
                 toml::from_str(source).map_err(|e| StoreError::Other(e.to_string()))?;
@@ -134,7 +377,12 @@ impl BotStore {
         Ok(templates)
     }
 
-    /// 重建必须独占创建；重置只替换已安装的内置定义，不碰记忆和会话。
+    /// 重建/修复内置定义。
+    ///
+    /// - 定义文件已存在（损坏、链接、内置来源或与模板一致）：只重写定义与来源标记，
+    ///   **保留**现有数据目录/记忆（修复不应造成数据丢失）；
+    /// - 定义文件不存在（删除后重新添加）：安全清理残留数据目录（旧记忆/旧标记），
+    ///   再创建全新内置角色。
     pub fn restore_builtin(&self, name: &str, recreate: bool) -> Result<()> {
         let (_, source) = BUILTIN_BOTS
             .iter()
@@ -142,17 +390,122 @@ impl BotStore {
             .ok_or_else(|| StoreError::Other("没有对应的内置模板".into()))?;
         let path = self.def_path(name)?;
         let marker = self.builtin_marker(name);
-        if recreate {
-            self.check_memory_paths(name)?;
-            ensure_dir(self.bots_dir.join(name).join("memory"))?;
-            atomic_create_private(path, source.as_bytes())?;
-            atomic_write(marker, b"")
-        } else {
-            if !marker.is_file() || !path.is_file() {
-                return Err(StoreError::Other("只能恢复已安装的内置智能体".into()));
+        if !recreate {
+            self.check_restore_builtin(name)?;
+            // 先补来源标记再写定义：标记写入失败时配置仍保持原样。
+            if !marker.is_file() {
+                ensure_dir(self.bots_dir.join(name))?;
+                atomic_write(&marker, b"")?;
             }
-            atomic_write(path, source.as_bytes())
+            return atomic_write(&path, source.as_bytes());
         }
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
+        let bot_dir = self.bots_dir.join(name);
+        let path_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        if let Some(meta) = &path_meta {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(StoreError::Other("bot 定义路径是目录，无法重建".into()));
+            }
+            let is_link = crate::memory::check_memory_path(&path).is_err();
+            let is_valid_custom = if is_link || !Self::is_real_def_file(&path) {
+                false
+            } else {
+                match std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| toml::from_str::<BotDef>(&raw).ok())
+                {
+                    Some(def) => !def_matches_builtin(name, &def),
+                    None => false,
+                }
+            };
+            let explicit_custom = self.custom_marker(name).is_file();
+            if explicit_custom || (is_valid_custom && !marker.is_file()) {
+                return Err(StoreError::Other(format!(
+                    "同名自定义智能体已存在，不能覆盖: {name}"
+                )));
+            }
+            // 修复已有定义：不删除数据目录；只确认写入目标（数据目录/标记/定义）
+            // 安全可写。数据目录里的坏布局留给用户修复或记忆面板处理。
+            match std::fs::symlink_metadata(&bot_dir) {
+                Ok(meta) if meta.is_dir() && crate::memory::check_memory_path(&bot_dir).is_ok() => {
+                }
+                Ok(_) => {
+                    return Err(StoreError::Other(format!(
+                        "bot 数据路径不是普通目录，无法写入来源标记: {}",
+                        bot_dir.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_dir(&bot_dir)?;
+                }
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            crate::memory::check_memory_path_kind(&marker, false)?;
+            if is_link {
+                // 覆盖链接条目本身（不跟随目标），再写入模板。
+                remove_def_entry(&path)?;
+                atomic_create_private(&path, source.as_bytes())?;
+            } else {
+                atomic_write(&path, source.as_bytes())?;
+            }
+            atomic_write(&marker, b"")?;
+            remove_file_if_exists(&self.custom_marker(name))?;
+            return Ok(());
+        }
+        // 定义缺失但数据目录仍带显式自定义来源：不能静默清掉自定义重建内置。
+        if self.custom_marker(name).is_file() {
+            return Err(StoreError::Other(format!(
+                "同名显式自定义智能体的数据仍在，不能覆盖重建: {name}（如需重建请先删除目录 {}）",
+                bot_dir.display()
+            )));
+        }
+        // 定义缺失：清理残留数据目录。先递归确认树里没有链接/junction，防止
+        // remove_dir_all 越界；随后新建模板定义与标记。
+        crate::memory::check_tree_no_links(&bot_dir)?;
+        match std::fs::symlink_metadata(&bot_dir) {
+            Ok(meta) if meta.is_dir() => {
+                std::fs::remove_dir_all(&bot_dir).map_err(|e| {
+                    StoreError::Other(format!(
+                        "清理旧 bot 数据目录失败（{}）: {e}",
+                        bot_dir.display()
+                    ))
+                })?;
+            }
+            Ok(_) => {
+                return Err(StoreError::Other(format!(
+                    "bot 数据路径不是目录，无法重建: {}",
+                    bot_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        ensure_dir(bot_dir.join("memory"))?;
+        atomic_create_private(&path, source.as_bytes())?;
+        atomic_write(&marker, b"")?;
+        remove_file_if_exists(&self.custom_marker(name))?;
+        Ok(())
+    }
+
+    /// 恢复默认配置的前置校验（只读）：必须是已安装的内置角色且定义文件存在。
+    pub fn check_restore_builtin(&self, name: &str) -> Result<()> {
+        if !BUILTIN_BOTS.iter().any(|(id, _)| *id == name) {
+            return Err(StoreError::Other("没有对应的内置模板".into()));
+        }
+        let path = self.def_path(name)?;
+        let corrupt_file = path.is_file() && !Self::is_real_def_file(&path);
+        let is_builtin = !self.custom_marker(name).is_file()
+            && (self.builtin_marker(name).is_file()
+                || self.def_matches_builtin(name)
+                || corrupt_file);
+        if !is_builtin || !path.is_file() {
+            return Err(StoreError::Other("只能恢复已安装的内置智能体".into()));
+        }
+        Ok(())
     }
 
     fn def_path(&self, name: &str) -> Result<PathBuf> {
@@ -194,7 +547,8 @@ impl BotStore {
                 .and_then(|s| {
                     toml::from_str::<BotDef>(&s).map_err(|e| StoreError::Other(e.to_string()))
                 }) {
-                Ok(def) => out.push((stem.to_string(), def)),
+                Ok(def) if def_fields_valid(&def) => out.push((stem.to_string(), def)),
+                Ok(_) => tracing::warn!("跳过字段不合规的 bot 定义 {}", path.display()),
                 Err(e) => tracing::warn!("跳过无法解析的 bot 定义 {}: {e}", path.display()),
             }
         }
@@ -219,49 +573,607 @@ impl BotStore {
         def.description = def.description.trim().to_string();
         def.persona = def.persona.trim().to_string();
         if def.title.is_empty() {
-            return Err(StoreError::Other("bot 显示名不能为空".into()));
+            return Err(StoreError::Definition("bot 显示名不能为空".into()));
         }
         if def.title.chars().count() > 32 {
-            return Err(StoreError::Other("bot 显示名超过 32 字符".into()));
+            return Err(StoreError::Definition("bot 显示名超过 32 字符".into()));
         }
         if def.description.chars().count() > 120 {
-            return Err(StoreError::Other("bot 职责描述超过 120 字符".into()));
+            return Err(StoreError::Definition("bot 职责描述超过 120 字符".into()));
         }
         if def.persona.is_empty() {
-            return Err(StoreError::Other("bot persona 不能为空".into()));
+            return Err(StoreError::Definition("bot persona 不能为空".into()));
         }
         def.denied_tools.sort();
         def.denied_tools.dedup();
-
-        let path = self.def_path(name)?;
-        ensure_dir(&self.bots_dir)?;
-        ensure_dir(self.bots_dir.join(name).join("memory"))?;
         // 校验 provider 名非空字符串（存在性由装配层对配置校验）。
         if let Some(p) = def.provider.as_deref() {
             if p.trim().is_empty() {
                 def.provider = None;
             }
         }
+
+        let path = self.def_path(name)?;
+        // 已有定义路径必须是普通文件或不存在（链接/目录拒绝），并完整快照原字节供失败回滚。
+        crate::memory::check_memory_path_kind(&path, false)?;
+        let prev_def = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Some(std::fs::read(&path)?),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        let had_valid_def = prev_def
+            .as_ref()
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .and_then(|raw| toml::from_str::<BotDef>(raw).ok())
+            .is_some();
+        let matches = def_matches_builtin(name, &def);
+        let custom = self.custom_marker(name).is_file();
+        let marker = self.builtin_marker(name);
+        // 序列化与标记可写性预检都放到任何目录/文件写入之前。
         let body = toml::to_string_pretty(&def)
-            .map_err(|e| StoreError::Other(format!("bot 定义序列化失败: {e}")))?;
-        atomic_write(&path, body.as_bytes())
+            .map_err(|e| StoreError::Definition(format!("bot 定义序列化失败: {e}")))?;
+        let had_marker = marker.is_file();
+        let mut removed_marker = false;
+        if matches {
+            if custom {
+                remove_file_if_exists(&marker)?;
+                removed_marker = had_marker;
+            } else {
+                // 不依赖 is_file：marker 为 symlink/目录等类型也要在写定义前拒绝。
+                crate::memory::check_memory_path_kind(&marker, false)?;
+            }
+        } else if !had_valid_def {
+            remove_file_if_exists(&marker)?;
+            removed_marker = had_marker;
+        }
+        let write_result = (|| -> Result<()> {
+            ensure_dir(&self.bots_dir)?;
+            ensure_dir(self.bots_dir.join(name).join("memory"))?;
+            atomic_write(&path, body.as_bytes())?;
+            // 内置来源标记：内容与内置模板一致（例如同步落地）时补记；显式自定义来源
+            // 保持自定义，新建同名自定义 bot 时已在写定义前清掉残留旧标记。
+            if matches && !custom && !marker.is_file() {
+                if let Err(error) = atomic_write(&marker, b"") {
+                    // 定义已写、marker 写失败：回滚定义到写入前状态。
+                    match &prev_def {
+                        Some(bytes) => {
+                            if let Err(rollback) = atomic_write(&path, bytes) {
+                                tracing::warn!("本地保存回滚定义失败: {rollback}");
+                            }
+                        }
+                        None => {
+                            if let Err(rollback) = remove_file_if_exists(&path) {
+                                tracing::warn!("本地保存清理新定义失败: {rollback}");
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            if removed_marker {
+                if let Err(rollback) = restore_marker(&self.bots_dir.join(name), &marker, true) {
+                    tracing::warn!("本地保存 bot 失败后恢复来源标记也失败: {rollback}");
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// 删除 bot 定义与其数据目录。返回是否真的删除了（不存在 = false）。
-    pub fn delete(&self, name: &str) -> Result<bool> {
-        let path = self.def_path(name)?;
-        if !path.exists() {
-            return Ok(false);
+    /// 当前 bot 是否带内置来源。同步发布时作为来源信息。
+    ///
+    /// 优先级：显式自定义来源（`.custom`）→ 自定义；内置来源（`.builtin`）→ 内置；
+    /// 两者都没有（旧数据）才回退到模板内容匹配。
+    pub fn is_builtin_role(&self, name: &str) -> bool {
+        if self.custom_marker(name).is_file() {
+            return false;
         }
-        std::fs::remove_file(&path).map_err(StoreError::Io)?;
+        self.builtin_marker(name).is_file() || self.def_matches_builtin(name)
+    }
+
+    /// 多端同步落地远端定义（[`crate::BotStore::save`] 的同步变体）。
+    ///
+    /// `builtin` 是远端携带的来源：`Some(true)` 保留/补记内置来源（含用户编辑过的
+    /// 内置角色）；`Some(false)` 明确的自定义覆盖清掉旧标记并记显式自定义来源；
+    /// `None`（旧版本发送方无来源字段）沿用内容匹配/现有标记的兼容行为。
+    ///
+    /// 先校验目录/标记路径无链接；定义写成功后若标记写入/删除失败，会回滚定义与
+    /// 标记到改动前状态再返回错误，避免本地来源状态与已落盘定义不一致。
+    /// 已有链接定义路径不会被覆盖（按路径非法在本地修复后重试）。
+    pub fn save_synced(&self, name: &str, def: BotDef, builtin: Option<bool>) -> Result<()> {
+        let path = self.def_path(name)?;
+        let bot_dir = self.bots_dir.join(name);
+        let marker = self.builtin_marker(name);
+        let custom_marker = self.custom_marker(name);
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
+        crate::memory::check_memory_path_kind(&bot_dir, true)?;
+        crate::memory::check_memory_path_kind(&bot_dir.join("memory"), true)?;
+        crate::memory::check_memory_path_kind(&path, false)?;
+        // 标记路径只拒绝链接；若是目录等类型，留给写/删步骤失败后统一回滚。
+        crate::memory::check_memory_path(&marker)?;
+        crate::memory::check_memory_path(&custom_marker)?;
+        let prev_def = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Some(std::fs::read(&path)?),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        let prev_marker = marker.is_file();
+        let prev_custom = custom_marker.is_file();
+        let matches = def_matches_builtin(name, &def);
+        if let Err(error) = self.save(name, def) {
+            // Definition 是保存前校验/序列化失败，尚未写任何文件：不回滚（避免无谓重写）。
+            if !matches!(error, StoreError::Definition(_)) {
+                if let Err(rollback) = self.rollback_bot_files(
+                    &path,
+                    &bot_dir,
+                    &marker,
+                    &custom_marker,
+                    prev_def.as_deref(),
+                    prev_marker,
+                    prev_custom,
+                ) {
+                    tracing::warn!("同步保存 bot「{name}」失败后回滚也失败: {rollback}");
+                }
+            }
+            return Err(error);
+        }
+        let want_marker = match builtin {
+            Some(flag) => flag,
+            // 旧版本 None：模板匹配时补内置来源，但不覆盖显式自定义来源。
+            None => matches && !custom_marker.is_file(),
+        };
+        let marker_result = (|| -> Result<()> {
+            if want_marker {
+                if !marker.is_file() {
+                    atomic_write(&marker, b"")?;
+                }
+                remove_file_if_exists(&custom_marker)?;
+            } else if builtin == Some(false) {
+                remove_file_if_exists(&marker)?;
+                if Self::is_builtin_name(name) && !custom_marker.is_file() {
+                    atomic_write(&custom_marker, b"")?;
+                }
+            } else if custom_marker.is_file() {
+                // 旧端 None 遇到显式自定义：保留自定义来源，顺手清掉残留的 .builtin。
+                remove_file_if_exists(&marker)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = marker_result {
+            if let Err(rollback) = self.rollback_bot_files(
+                &path,
+                &bot_dir,
+                &marker,
+                &custom_marker,
+                prev_def.as_deref(),
+                prev_marker,
+                prev_custom,
+            ) {
+                tracing::warn!("同步保存 bot「{name}」标记失败后回滚也失败: {rollback}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_bot_files(
+        &self,
+        path: &Path,
+        bot_dir: &Path,
+        marker: &Path,
+        custom_marker: &Path,
+        prev_def: Option<&[u8]>,
+        prev_marker: bool,
+        prev_custom: bool,
+    ) -> Result<()> {
+        match prev_def {
+            Some(bytes) => atomic_write(path, bytes)?,
+            None => match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            },
+        }
+        restore_marker(bot_dir, marker, prev_marker)?;
+        restore_marker(bot_dir, custom_marker, prev_custom)
+    }
+
+    /// 删除 bot 定义与其数据目录。返回是否真的删除了（定义与数据目录都不存在 = false）。
+    ///
+    /// 定义先原子挪到同目录 `.rclaw-deleting-<name>.*` 临时名（可删除性预检 + 可回滚），
+    /// 再删数据目录；数据目录清理失败时把定义挪回原位并报错，避免“数据已删、定义仍在”
+    /// 的半删除状态。清理历史遗留 trash 在下次对同名调用 delete 时进行。
+    pub fn delete(&self, name: &str) -> Result<bool> {
+        crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
+        let path = self.def_path(name)?;
+        let def_exists = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(StoreError::Other(format!(
+                        "bot 定义路径是目录，拒绝删除: {}",
+                        path.display()
+                    )));
+                }
+                if meta.file_type().is_symlink()
+                    && std::fs::metadata(&path).is_ok_and(|target| target.is_dir())
+                {
+                    return Err(StoreError::Other(format!(
+                        "bot 定义路径是指向目录的链接，拒绝删除: {}",
+                        path.display()
+                    )));
+                }
+                #[cfg(windows)]
+                if meta.permissions().readonly() {
+                    return Err(StoreError::Other(format!(
+                        "bot 定义文件只读，无法删除: {}",
+                        path.display()
+                    )));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
         let data_dir = self.bots_dir.join(name);
-        if data_dir.is_dir() {
-            if let Err(e) = std::fs::remove_dir_all(&data_dir) {
-                tracing::warn!("删除 bot 数据目录失败（定义已删除）: {e}");
+        let data_exists = match std::fs::symlink_metadata(&data_dir) {
+            Ok(meta) if meta.is_dir() && crate::memory::check_memory_path(&data_dir).is_ok() => {
+                // 删除前递归确认目录树内没有符号链接/Windows 目录联接，防止 remove_dir_all
+                // 越出 bot 自己的数据目录。
+                crate::memory::check_tree_no_links(&data_dir)?;
+                true
+            }
+            Ok(_) => {
+                return Err(StoreError::Other(format!(
+                    "bot 数据路径不是普通目录，拒绝删除: {}",
+                    data_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        if !def_exists && !data_exists {
+            let cleaned = self.cleanup_stale_trash(name)?;
+            return Ok(cleaned);
+        }
+        let trash = if def_exists {
+            // 定义原子挪开：既探测目录可写/定义可删，也保留数据删除失败时的回滚能力。
+            let mut trash = self.trash_path(name);
+            let mut free = false;
+            for _ in 0..16 {
+                if std::fs::symlink_metadata(&trash).is_err() {
+                    free = true;
+                    break;
+                }
+                trash = self.trash_path(name);
+            }
+            if !free {
+                return Err(StoreError::Other(format!(
+                    "无法为 bot「{name}」生成唯一删除临时名"
+                )));
+            }
+            std::fs::rename(&path, &trash).map_err(|e| {
+                StoreError::Other(format!("无法删除 bot 定义（{}）: {e}", path.display()))
+            })?;
+            Some(trash)
+        } else {
+            None
+        };
+        if data_exists {
+            if let Err(error) = std::fs::remove_dir_all(&data_dir) {
+                if let Some(trash) = &trash {
+                    if let Err(restore) = std::fs::rename(trash, &path) {
+                        // 恢复失败：把唯一定义备份挪到不自动清理的 recover 名，避免后续清理误删。
+                        let mut recover = self.recover_path(name);
+                        for _ in 0..16 {
+                            if std::fs::symlink_metadata(&recover).is_err() {
+                                break;
+                            }
+                            recover = self.recover_path(name);
+                        }
+                        let kept = if std::fs::symlink_metadata(&recover).is_err()
+                            && std::fs::rename(trash, &recover).is_ok()
+                        {
+                            recover
+                        } else {
+                            trash.clone()
+                        };
+                        return Err(StoreError::Other(format!(
+                            "删除 bot 数据目录失败（{}）: {error}（数据目录可能已部分清理）；\
+                             恢复定义也失败: {restore}；原定义保留在 {}，请手动恢复",
+                            data_dir.display(),
+                            kept.display()
+                        )));
+                    }
+                }
+                return Err(StoreError::Other(format!(
+                    "删除 bot 数据目录失败（{}）: {error}（数据目录可能已部分清理）",
+                    data_dir.display()
+                )));
+            }
+            if !def_exists {
+                let _ = self.cleanup_stale_trash(name)?;
+            }
+        }
+        if let Some(trash) = trash {
+            if let Err(error) = std::fs::remove_file(&trash) {
+                return Err(StoreError::Other(format!(
+                    "bot 已删除，但清理定义临时文件失败（{}）: {error}；重试删除会自动清理",
+                    trash.display()
+                )));
             }
         }
         Ok(true)
     }
+
+    fn trash_path(&self, name: &str) -> PathBuf {
+        self.unique_sidecar(name, ".rclaw-deleting-")
+    }
+
+    fn recover_path(&self, name: &str) -> PathBuf {
+        self.unique_sidecar(name, ".rclaw-recover-")
+    }
+
+    /// 失败时保留唯一数据备份：优先改名为不自动清理的 `.rclaw-recover-*`；
+    /// 改名失败则写 `.rclaw-keep-<name>` 让启动清理跳过该 `.rclaw-orphan-*`。
+    fn keep_manual_backup(&self, name: &str, trash: &Path) -> (PathBuf, bool) {
+        let mut recover = self.recover_path(name);
+        for _ in 0..16 {
+            if std::fs::symlink_metadata(&recover).is_err() {
+                break;
+            }
+            recover = self.recover_path(name);
+        }
+        if std::fs::symlink_metadata(&recover).is_err() && std::fs::rename(trash, &recover).is_ok()
+        {
+            return (recover, true);
+        }
+        let keep = self.keep_marker_path(trash);
+        let saved = ensure_dir(&self.bots_dir)
+            .and_then(|()| atomic_write(&keep, b""))
+            .is_ok();
+        (trash.to_path_buf(), saved)
+    }
+
+    fn keep_marker_path(&self, trash: &Path) -> PathBuf {
+        let fname = trash
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.bots_dir.join(format!(".rclaw-keep-{fname}"))
+    }
+
+    fn unique_sidecar(&self, name: &str, kind: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // bot 名不允许 '.'，用 '.' 分隔名字与后缀避免 "a" 清理前缀误命中 "a-b"。
+        self.bots_dir.join(format!(
+            "{kind}{name}.{}.{}.{seq}",
+            std::process::id(),
+            crate::db::now_ms()
+        ))
+    }
+
+    /// 清理该名字历史删除残留的 trash（仅 `!def_exists && !data_exists` 时调用）：
+    /// 只匹配 `.<name>.` 边界，避免误删更长名字的 bot；返回是否清理了任意文件。
+    fn cleanup_stale_trash(&self, name: &str) -> Result<bool> {
+        let prefix = format!(".rclaw-deleting-{name}.");
+        let entries = match std::fs::read_dir(&self.bots_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        let mut cleaned = false;
+        for entry in entries {
+            let entry = entry.map_err(StoreError::Io)?;
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::Io(e)),
+            };
+            if meta.is_file() || meta.file_type().is_symlink() {
+                remove_file_if_exists(&entry.path())?;
+                cleaned = true;
+            }
+        }
+        Ok(cleaned)
+    }
+
+    /// 启动时清理进程崩溃/失败遗留的 `.rclaw-orphan-*` 临时数据目录。
+    fn cleanup_stale_orphan_dirs(&self) {
+        if crate::memory::check_memory_path_kind(&self.bots_dir, true).is_err() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.bots_dir) else {
+            return;
+        };
+        let stale_after = std::time::Duration::from_secs(300);
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rclaw-orphan-")
+            {
+                continue;
+            }
+            let keep_marker = self.keep_marker_path(&entry.path());
+            match keep_marker.try_exists() {
+                Ok(true) => {
+                    tracing::warn!(
+                        "{} 标记为手动恢复备份，跳过启动清理",
+                        entry.path().display()
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "无法检查保留标记（{}），保守跳过启动清理: {error}",
+                        keep_marker.display()
+                    );
+                    continue;
+                }
+            }
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            // 只清理足够旧的残留，避免误删另一进程正在进行的清理临时目录。
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= stale_after);
+            if !stale {
+                continue;
+            }
+            let result = if meta.is_dir() {
+                if crate::memory::check_memory_path(&path).is_err()
+                    || crate::memory::check_tree_no_links(&path).is_err()
+                {
+                    tracing::warn!(
+                        "遗留孤儿临时目录含链接/异常布局，跳过自动清理: {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                std::fs::remove_dir_all(&path)
+            } else if meta.is_file() || meta.file_type().is_symlink() {
+                remove_file_if_exists(&path).map_err(|e| std::io::Error::other(e.to_string()))
+            } else {
+                tracing::warn!("遗留孤儿临时路径类型异常，跳过自动清理: {}", path.display());
+                continue;
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    "清理遗留孤儿数据临时目录失败（{}）: {error}",
+                    path.display()
+                );
+            }
+        }
+        // 清理已无对应临时备份的旧保留标记（用户手动恢复/删除备份后的生命周期收口）。
+        if let Ok(entries) = std::fs::read_dir(&self.bots_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let mask = fname.to_string_lossy().to_string();
+                let Some(orphan_name) = mask.strip_prefix(".rclaw-keep-") else {
+                    continue;
+                };
+                if !orphan_name.starts_with(".rclaw-orphan-") {
+                    continue;
+                }
+                let orphan = self.bots_dir.join(orphan_name);
+                match orphan.try_exists() {
+                    Ok(false) => {
+                        let _ = remove_file_if_exists(&entry.path());
+                    }
+                    Ok(true) => {}
+                    Err(error) => tracing::warn!(
+                        "检查保留标记对应的临时备份失败（{}）: {error}",
+                        orphan.display()
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn def_fields_valid(def: &BotDef) -> bool {
+    let title = def.title.trim();
+    let description = def.description.trim();
+    let persona = def.persona.trim();
+    !title.is_empty()
+        && title.chars().count() <= 32
+        && description.chars().count() <= 120
+        && !persona.is_empty()
+}
+
+fn remove_def_entry(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        #[cfg(windows)]
+        if meta.file_type().is_symlink()
+            && std::fs::metadata(path).is_ok_and(|target| target.is_dir())
+        {
+            return std::fs::remove_dir(path).map_err(StoreError::Io);
+        }
+        let first = std::fs::remove_file(path);
+        if first.is_err() && meta.file_type().is_symlink() {
+            // Windows 上悬空目录 symlink 的 metadata 可能失败，回退按目录链接删除。
+            if std::fs::remove_dir(path).is_ok() {
+                return Ok(());
+            }
+        }
+        return first.map_err(StoreError::Io);
+    }
+    if !meta.is_dir() {
+        return remove_file_if_exists(path);
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn restore_marker(bot_dir: &Path, marker: &Path, existed: bool) -> Result<()> {
+    if existed {
+        if !marker.is_file() {
+            ensure_dir(bot_dir)?;
+            atomic_write(marker, b"")?;
+        }
+    } else if marker.is_file() {
+        remove_file_if_exists(marker)?;
+    }
+    Ok(())
+}
+
+fn builtin_template_def(name: &str) -> Option<BotDef> {
+    let (_, source) = BUILTIN_BOTS.iter().find(|(id, _)| *id == name)?;
+    toml::from_str(source).ok()
+}
+
+fn normalized_def(mut def: BotDef) -> BotDef {
+    def.title = def.title.trim().to_string();
+    def.description = def.description.trim().to_string();
+    def.persona = def.persona.trim().to_string();
+    def.denied_tools.sort();
+    def.denied_tools.dedup();
+    if def.provider.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        def.provider = None;
+    }
+    def
+}
+
+fn def_matches_builtin(name: &str, def: &BotDef) -> bool {
+    let Some(template) = builtin_template_def(name) else {
+        return false;
+    };
+    let a = normalized_def(def.clone());
+    let b = normalized_def(template);
+    a.title == b.title
+        && a.description == b.description
+        && a.persona == b.persona
+        && a.provider == b.provider
+        && a.denied_tools == b.denied_tools
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +1760,764 @@ mod tests {
         store.delete("buffett").unwrap();
         store.save("buffett", def()).unwrap();
         assert!(store.restore_builtin("buffett", false).is_err());
+    }
+
+    #[test]
+    fn builtin_markers_heal_for_synced_templates_and_clear_for_custom_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+        // 模拟另一台设备同步来内置定义，但本机没有 .builtin（升级/删除重加后）。
+        let template_def = store.get("buffett").unwrap();
+        std::fs::remove_dir_all(store.bots_dir.join("buffett")).unwrap();
+        std::fs::write(
+            store.bots_dir.join("buffett.toml"),
+            toml::to_string_pretty(&template_def).unwrap(),
+        )
+        .unwrap();
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.restore_builtin("buffett", false).unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+
+        // 新建同名自定义 bot（定义文件不存在、仅残留旧 .builtin）清掉旧标记。
+        std::fs::remove_file(store.bots_dir.join("buffett.toml")).unwrap();
+        store.save("buffett", def()).unwrap();
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert!(!store.builtin_templates().unwrap().contains_key("buffett"));
+        assert!(store.restore_builtin("buffett", false).is_err());
+
+        // 保存与模板一致的定义时补记内置来源（同步落地路径）。
+        let template = builtin_template_def("buffett").unwrap();
+        store.save("buffett", template).unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+    }
+
+    #[test]
+    fn restore_builtin_recreate_repairs_corrupt_definition_and_clears_residual_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+        // 损坏定义（仍有 .builtin 标记）：列为可恢复；修复保留记忆，不删数据目录。
+        let kept_note = store.bots_dir.join("buffett/memory/MEMORY.md");
+        std::fs::write(&kept_note, "# Memory\n- 修复时保留\n").unwrap();
+        std::fs::write(store.bots_dir.join("buffett.toml"), "not = [toml").unwrap();
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+        assert_eq!(
+            std::fs::read_to_string(&kept_note).unwrap(),
+            "# Memory\n- 修复时保留\n"
+        );
+
+        // 定义缺失（删除后重新添加）时残留数据目录与旧记忆一并清理。
+        let old_note = store.bots_dir.join("duan/memory/MEMORY.md");
+        std::fs::write(&old_note, "# Memory\n- 旧记忆\n").unwrap();
+        std::fs::remove_file(store.bots_dir.join("duan.toml")).unwrap();
+        store.restore_builtin("duan", true).unwrap();
+        assert!(!old_note.exists());
+        assert!(store.bots_dir.join("duan/memory").is_dir());
+        assert!(store.builtin_marker("duan").is_file());
+
+        // 残留目录本身是坏布局（memory 成了普通文件）也能被重建清理。
+        std::fs::remove_file(store.bots_dir.join("lilu.toml")).unwrap();
+        std::fs::remove_dir_all(store.bots_dir.join("lilu/memory")).unwrap();
+        std::fs::write(store.bots_dir.join("lilu/memory"), "坏").unwrap();
+        store.restore_builtin("lilu", true).unwrap();
+        assert!(store.bots_dir.join("lilu/memory").is_dir());
+        assert_eq!(store.get("lilu").unwrap().title, "李录");
+    }
+
+    #[test]
+    fn save_synced_clears_marker_for_custom_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+        // 远端自定义定义覆盖本机内置角色：清内置来源标记，按自定义处理。
+        store.save_synced("buffett", def(), Some(false)).unwrap();
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert_eq!(store.get("buffett").unwrap().title, "研究员");
+        assert!(!store.builtin_templates().unwrap().contains_key("buffett"));
+        // 显式自定义后旧端 None 模板同步回来：保留显式自定义来源，不翻成内置。
+        let template = builtin_template_def("buffett").unwrap();
+        store
+            .save_synced("buffett", template.clone(), None)
+            .unwrap();
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert!(store.custom_marker("buffett").is_file());
+        assert!(!store.is_builtin_role("buffett"));
+        // 用户编辑过的内置定义带显式来源同步回来：即使内容不再等于模板也保留来源标记。
+        let mut edited = template;
+        edited.title = "巴菲特（改）".into();
+        store.save_synced("buffett", edited, Some(true)).unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+        assert!(store.is_builtin_role("buffett"));
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特（改）");
+        store.restore_builtin("buffett", false).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+        // 远端把它当自定义角色同步（Some(false)）：明确清掉来源标记。
+        store.save_synced("buffett", def(), Some(false)).unwrap();
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert!(!store.is_builtin_role("buffett"));
+        // 显式自定义定义即使内容恰好等于模板，也按来源优先保持自定义。
+        let template = builtin_template_def("buffett").unwrap();
+        store.save_synced("buffett", template, Some(false)).unwrap();
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert!(store.custom_marker("buffett").is_file());
+        assert!(!store.is_builtin_role("buffett"));
+        assert!(!store.builtin_templates().unwrap().contains_key("buffett"));
+        assert!(store.check_restore_builtin("buffett").is_err());
+        assert!(store.restore_builtin("buffett", false).is_err());
+    }
+
+    #[test]
+    fn save_synced_none_keeps_legacy_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        // 旧发送方（无来源字段）：自定义定义不补标记。
+        store.save_synced("researcher", def(), None).unwrap();
+        assert!(!store.builtin_marker("researcher").is_file());
+        assert!(!store.is_builtin_role("researcher"));
+        // 旧发送方的模板定义：补记来源标记。
+        let template = builtin_template_def("buffett").unwrap();
+        store
+            .save_synced("buffett", template.clone(), None)
+            .unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+        // 旧发送方的非模板定义不会清掉本机已有来源标记（旧版兼容行为）。
+        let mut edited = template;
+        edited.persona = "旧端改过的内容".into();
+        store.save_synced("buffett", edited, None).unwrap();
+        assert!(store.builtin_marker("buffett").is_file());
+    }
+
+    #[test]
+    fn save_synced_rolls_back_definition_when_marker_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let marker = store.builtin_marker("researcher");
+        // .builtin 路径被目录占住：定义先写成功，随后写 marker 失败并触发回滚。
+        std::fs::create_dir_all(&marker).unwrap();
+        let mut updated = def();
+        updated.persona = "新版本人设".into();
+        let result = store.save_synced("researcher", updated, Some(true));
+        assert!(result.is_err(), "marker 路径是目录时写 marker 应失败");
+        assert_eq!(
+            store.get("researcher").unwrap().persona,
+            "你是一名严谨的研究员。",
+            "失败后定义必须回滚到旧内容"
+        );
+        std::fs::remove_dir(&marker).unwrap();
+    }
+
+    #[test]
+    fn save_synced_rolls_back_definition_when_marker_remove_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        // .builtin 路径是目录：Some(false) 的 remove_file 失败（定义已先写入），必须回滚。
+        let marker = store.builtin_marker("researcher");
+        std::fs::create_dir_all(&marker).unwrap();
+        let mut updated = def();
+        updated.persona = "新版本人设".into();
+        let result = store.save_synced("researcher", updated, Some(false));
+        assert!(result.is_err(), "marker 路径是目录时删除 marker 应失败");
+        assert_eq!(
+            store.get("researcher").unwrap().persona,
+            "你是一名严谨的研究员。",
+            "失败后定义必须回滚到旧内容"
+        );
+        std::fs::remove_dir(&marker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_synced_validation_failure_does_not_rewrite_definition() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let path = store.bots_dir.join("researcher.toml");
+        let before = std::fs::metadata(&path).unwrap();
+        let mut invalid = def();
+        invalid.title = "   ".into();
+        let error = store
+            .save_synced("researcher", invalid, Some(false))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "其它: bot 显示名不能为空");
+        assert!(matches!(error, StoreError::Definition(_)));
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.ino(), after.ino(), "校验失败不得重写定义文件");
+        assert_eq!(
+            store.get("researcher").unwrap().persona,
+            "你是一名严谨的研究员。"
+        );
+    }
+
+    #[test]
+    fn save_synced_none_does_not_flip_explicit_custom_or_restore_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        let template = builtin_template_def("buffett").unwrap();
+        store
+            .save_synced("buffett", template.clone(), Some(false))
+            .unwrap();
+        assert!(store.custom_marker("buffett").is_file());
+        // 假想残留 .builtin：旧端模板定义（None）同步回来时应保留显式自定义并清掉残留标记。
+        std::fs::write(store.builtin_marker("buffett"), "").unwrap();
+        store
+            .save_synced("buffett", template.clone(), None)
+            .unwrap();
+        assert!(store.custom_marker("buffett").is_file());
+        assert!(!store.builtin_marker("buffett").is_file());
+        assert!(!store.is_builtin_role("buffett"));
+        assert!(!store.builtin_templates().unwrap().contains_key("buffett"));
+
+        // 显式自定义 + 残留 .builtin：restore_builtin(true) 仍拒绝覆盖。
+        std::fs::write(store.builtin_marker("buffett"), "").unwrap();
+        assert!(store.restore_builtin("buffett", true).is_err());
+        assert!(store.custom_marker("buffett").is_file());
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+
+        // 定义缺失但显式自定义数据仍在：重建也必须拒绝（不能清掉自定义残留）。
+        std::fs::remove_file(store.bots_dir.join("buffett.toml")).unwrap();
+        assert!(store.restore_builtin("buffett", true).is_err());
+        assert!(store.custom_marker("buffett").is_file());
+        assert!(
+            !store.builtin_templates().unwrap().contains_key("buffett"),
+            "显式自定义残留不提供恢复入口"
+        );
+    }
+
+    #[test]
+    fn seed_skips_explicit_custom_residual_without_aborting_other_builtins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett")).unwrap();
+        std::fs::write(store.custom_marker("buffett"), "").unwrap();
+        store.seed_berkshire_bots().unwrap();
+        assert!(store.get("duan").is_ok());
+        assert!(store.get("munger").is_ok());
+        assert!(store.get("lilu").is_ok());
+        assert!(
+            store.get("buffett").is_err(),
+            "显式自定义残留不被自动重建覆盖"
+        );
+        assert!(store.custom_marker("buffett").is_file());
+        assert!(!store.builtin_templates().unwrap().contains_key("buffett"));
+        assert!(store.bots_dir.join(".ai-berkshire-seeded").exists());
+        assert!(store.seed_pending_marker("buffett").exists());
+        // 用户删掉 duan 后，存在待重试角色也不得复活已删除的其他内置角色。
+        std::fs::remove_file(store.bots_dir.join("duan.toml")).unwrap();
+        store.seed_berkshire_bots().unwrap();
+        assert!(store.get("duan").is_err(), "不得重建用户删除的其他内置角色");
+        assert!(store.seed_pending_marker("buffett").exists());
+        // 残留展示为可清理孤儿，清理后下次 seed 补装 buffett。
+        assert!(store
+            .orphan_custom_builtins()
+            .unwrap()
+            .contains_key("buffett"));
+        assert!(store.cleanup_orphan_custom("buffett").unwrap());
+        assert!(!store.custom_marker("buffett").is_file());
+        assert!(
+            store.seed_pending_marker("buffett").exists(),
+            "清理孤儿保留 pending，下次 seed 才补装"
+        );
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.seed_berkshire_bots().unwrap();
+        assert!(store.get("buffett").is_ok(), "清理残留后下次 seed 应补装");
+        assert!(!store.seed_pending_marker("buffett").exists());
+        assert!(store.get("duan").is_err(), "已删除角色仍不被重建");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_cleanup_handles_dangling_definition_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett")).unwrap();
+        std::fs::write(store.custom_marker("buffett"), "").unwrap();
+        symlink(
+            dir.path().join("missing.toml"),
+            store.bots_dir.join("buffett.toml"),
+        )
+        .unwrap();
+        assert!(store
+            .orphan_custom_builtins()
+            .unwrap()
+            .contains_key("buffett"));
+        assert!(store.cleanup_orphan_custom("buffett").unwrap());
+        assert!(!store.custom_marker("buffett").is_file());
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_cleanup_handles_directory_symlink_definition() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett")).unwrap();
+        std::fs::write(store.custom_marker("buffett"), "").unwrap();
+        symlink(outside.path(), store.bots_dir.join("buffett.toml")).unwrap();
+        assert!(store
+            .orphan_custom_builtins()
+            .unwrap()
+            .contains_key("buffett"));
+        assert!(store.cleanup_orphan_custom("buffett").unwrap());
+        assert!(!store.custom_marker("buffett").is_file());
+        assert!(outside.path().exists(), "不得触碰链接目标目录");
+        assert!(
+            std::fs::symlink_metadata(store.bots_dir.join("buffett.toml")).is_err(),
+            "清理后移除不可用定义链接，恢复入口立即可用"
+        );
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+        assert!(outside.path().exists());
+    }
+
+    #[test]
+    fn restore_recreate_repairs_invalid_field_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett/memory")).unwrap();
+        std::fs::write(store.bots_dir.join("buffett/memory/MEMORY.md"), "keep").unwrap();
+        // 可解析但 title/persona 为空的无效定义：视为可修复而非有效自定义。
+        std::fs::write(
+            store.bots_dir.join("buffett.toml"),
+            "title = \"\"
+description = \"\"
+persona = \"\"
+denied_tools = []
+",
+        )
+        .unwrap();
+        assert!(store.list().is_empty(), "字段不合规定义不进花名册");
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        assert!(store.check_restore_builtin("buffett").is_ok());
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+        assert_eq!(
+            std::fs::read_to_string(store.bots_dir.join("buffett/memory/MEMORY.md")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_cleanup_refuses_symlinked_bots_dir() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("buffett")).unwrap();
+        std::fs::write(outside.path().join("buffett/.custom"), "").unwrap();
+        std::fs::write(outside.path().join("buffett.toml"), "keep").unwrap();
+        symlink(outside.path(), root.path().join("bots")).unwrap();
+        let store = BotStore::new(root.path());
+        assert!(store.cleanup_orphan_custom("buffett").is_err());
+        assert!(outside.path().join("buffett/.custom").is_file());
+        assert!(outside.path().join("buffett.toml").is_file());
+    }
+
+    #[test]
+    fn orphan_cleanup_keeps_corrupt_definition_restorable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett")).unwrap();
+        std::fs::write(store.custom_marker("buffett"), "").unwrap();
+        std::fs::write(store.bots_dir.join("buffett.toml"), "not = [toml").unwrap();
+        assert!(store
+            .orphan_custom_builtins()
+            .unwrap()
+            .contains_key("buffett"));
+        assert!(store.cleanup_orphan_custom("buffett").unwrap());
+        assert!(!store.custom_marker("buffett").is_file());
+        assert!(
+            store.builtin_templates().unwrap().contains_key("buffett"),
+            "损坏定义保留修复入口"
+        );
+        store.restore_builtin("buffett", false).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+    }
+
+    #[test]
+    fn seed_cleans_stale_orphan_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(&store.bots_dir).unwrap();
+        let stale = store.bots_dir.join(".rclaw-orphan-buffett.1.2.3");
+        std::fs::write(&stale, "old").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // 新近的临时路径不得在启动时被清理。
+        let fresh = store.bots_dir.join(".rclaw-orphan-munger.1.2.4");
+        std::fs::write(&fresh, "new").unwrap();
+        std::fs::write(store.bots_dir.join(".ai-berkshire-seeded"), "").unwrap();
+        store.seed_berkshire_bots().unwrap();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_cleans_stale_orphan_temp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        let orphan = store.bots_dir.join(".rclaw-orphan-buffett.1.2.3");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("file"), "old").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(&orphan)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::write(store.bots_dir.join(".ai-berkshire-seeded"), "").unwrap();
+        store.seed_berkshire_bots().unwrap();
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn seed_continues_other_pending_roles_when_one_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(&store.bots_dir).unwrap();
+        std::fs::write(store.bots_dir.join(".ai-berkshire-seeded"), "").unwrap();
+        std::fs::write(store.seed_pending_marker("munger"), "").unwrap();
+        std::fs::write(store.seed_pending_marker("lilu"), "").unwrap();
+        // munger 的 bot 数据路径是普通文件（坏布局）：该角色失败但不得阻断 lilu。
+        std::fs::write(store.bots_dir.join("munger"), "bad").unwrap();
+        let result = store.seed_berkshire_bots();
+        assert!(result.is_err());
+        assert!(store.get("lilu").is_ok(), "其他 pending 角色必须继续处理");
+        assert!(!store.seed_pending_marker("lilu").exists());
+        assert!(store.get("munger").is_err());
+        assert!(store.seed_pending_marker("munger").exists());
+        assert!(store.get("duan").is_err(), "无 pending 的已删角色不被重建");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rolls_back_definition_when_marker_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP save_rolls_back_definition_when_marker_write_fails: root 忽略目录权限");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("buffett", def()).unwrap();
+        let template = builtin_template_def("buffett").unwrap();
+        let bot_dir = store.bots_dir.join("buffett");
+        std::fs::set_permissions(&bot_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = store.save("buffett", template);
+        std::fs::set_permissions(&bot_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "目录只读时写 .builtin 应失败");
+        assert_eq!(
+            store.get("buffett").unwrap().title,
+            "研究员",
+            "marker 写失败必须回滚定义"
+        );
+        assert!(!store.builtin_marker("buffett").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_symlinked_builtin_marker() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("marker.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(store.bots_dir.join("buffett")).unwrap();
+        symlink(&target, store.builtin_marker("buffett")).unwrap();
+        let template = builtin_template_def("buffett").unwrap();
+        assert!(store.save("buffett", template).is_err());
+        assert!(store.get("buffett").is_err(), "失败时不得写入定义");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn save_new_custom_marker_cleanup_failure_leaves_definition_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        // 新同名自定义：陈旧的 .builtin 路径是目录，清标记失败必须在写定义之前返回错误。
+        let marker = store.builtin_marker("researcher");
+        std::fs::create_dir_all(&marker).unwrap();
+        assert!(store.save("researcher", def()).is_err());
+        assert!(store.get("researcher").is_err(), "失败时不得写入定义");
+        std::fs::remove_dir(&marker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_builtin_definition_is_repairable() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+        std::fs::remove_file(store.bots_dir.join("buffett.toml")).unwrap();
+        symlink(
+            dir.path().join("missing-target.toml"),
+            store.bots_dir.join("buffett.toml"),
+        )
+        .unwrap();
+        assert!(store.builtin_templates().unwrap().contains_key("buffett"));
+        store.restore_builtin("buffett", true).unwrap();
+        assert_eq!(store.get("buffett").unwrap().title, "巴菲特");
+        assert!(!store.bots_dir.join("buffett.toml").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_linked_data_tree_and_keeps_definition() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let data = store.bots_dir.join("researcher");
+        symlink(outside.path(), data.join("link")).unwrap();
+        assert!(store.delete("researcher").is_err());
+        assert!(store.get("researcher").is_ok(), "失败时定义必须保留");
+        assert!(
+            outside.path().join("keep.txt").exists(),
+            "不得越界删除链接目标"
+        );
+        std::fs::remove_file(data.join("link")).unwrap();
+        assert!(store.delete("researcher").unwrap());
+        assert!(!data.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_cleans_dangling_definition_symlink_and_orphan_data() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let def_path = store.bots_dir.join("researcher.toml");
+        let data = store.bots_dir.join("researcher");
+        std::fs::remove_file(&def_path).unwrap();
+        symlink(dir.path().join("missing.toml"), &def_path).unwrap();
+        assert!(store.delete("researcher").unwrap());
+        assert!(std::fs::symlink_metadata(&def_path).is_err());
+        assert!(!data.exists());
+        // 只剩孤儿数据目录（定义已手工删掉）也能清理。
+        store.save("orphanbot", def()).unwrap();
+        std::fs::remove_file(store.bots_dir.join("orphanbot.toml")).unwrap();
+        assert!(store.delete("orphanbot").unwrap());
+        assert!(!store.bots_dir.join("orphanbot").exists());
+        assert!(!store.delete("orphanbot").unwrap());
+    }
+
+    #[test]
+    fn delete_cleanup_respects_name_boundary_and_reports_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(&store.bots_dir).unwrap();
+        let other = store.bots_dir.join(".rclaw-deleting-a-b.1.2.3");
+        let own = store.bots_dir.join(".rclaw-deleting-a.1.2.3");
+        std::fs::write(&other, "other-bot-def").unwrap();
+        std::fs::write(&own, "own-bot-def").unwrap();
+        assert!(store.delete("a").unwrap(), "清理残留 trash 应视为已删除");
+        assert!(other.exists(), "不得误删名字更长的 bot 的备份");
+        assert!(!own.exists());
+        assert!(!store.delete("a").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_cleanup_removes_symlink_trash_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("definition.toml");
+        std::fs::write(&target, "keep").unwrap();
+        let store = BotStore::new(dir.path());
+        std::fs::create_dir_all(&store.bots_dir).unwrap();
+        let stale = store.bots_dir.join(".rclaw-deleting-a.1.2.3");
+        symlink(&target, &stale).unwrap();
+        assert!(store.delete("a").unwrap());
+        assert!(std::fs::symlink_metadata(&stale).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_symlinked_bots_dir_and_directory_symlink_definition() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("researcher.toml"), "x").unwrap();
+        std::fs::create_dir_all(target.path().join("researcher/memory")).unwrap();
+        symlink(target.path(), root.path().join("bots")).unwrap();
+        let store = BotStore::new(root.path());
+        assert!(store.delete("researcher").is_err());
+        assert!(
+            target.path().join("researcher.toml").exists(),
+            "bots_dir 是链接时不得触碰目标目录"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let def_path = store.bots_dir.join("researcher.toml");
+        let data = store.bots_dir.join("researcher");
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::remove_file(&def_path).unwrap();
+        symlink(target_dir.path(), &def_path).unwrap();
+        assert!(store.delete("researcher").is_err());
+        assert!(data.join("memory").is_dir(), "拒绝删除前不得清掉数据目录");
+        assert!(target_dir.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_definition_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("external.toml");
+        std::fs::write(&target, "external").unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let def_path = store.bots_dir.join("researcher.toml");
+        std::fs::remove_file(&def_path).unwrap();
+        symlink(&target, &def_path).unwrap();
+        assert!(store.delete("researcher").unwrap());
+        assert!(std::fs::symlink_metadata(&def_path).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "external");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_restores_definition_when_data_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP delete_restores_definition_when_data_removal_fails: root 忽略目录权限");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let memory = store.bots_dir.join("researcher/memory");
+        std::fs::write(memory.join("locked.txt"), "x").unwrap();
+        std::fs::set_permissions(&memory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = store.delete("researcher");
+        std::fs::set_permissions(&memory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "数据目录不可删时应报错");
+        assert!(
+            store.get("researcher").is_ok(),
+            "数据删除失败后定义必须恢复"
+        );
+        assert!(
+            !std::fs::read_dir(&store.bots_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".rclaw-deleting-")),
+            "回滚后不得残留定义临时文件"
+        );
+        assert!(store.delete("researcher").unwrap());
+        assert!(store.get("researcher").is_err());
+    }
+
+    #[test]
+    fn delete_rejects_directory_definition_and_bad_data_without_partial_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let def_path = store.bots_dir.join("researcher.toml");
+        let data = store.bots_dir.join("researcher");
+        std::fs::remove_file(&def_path).unwrap();
+        std::fs::create_dir(&def_path).unwrap();
+        assert!(store.delete("researcher").is_err());
+        assert!(data.join("memory").is_dir(), "拒绝删除前不得清掉数据目录");
+        std::fs::remove_dir(&def_path).unwrap();
+        assert!(store.delete("researcher").unwrap());
+
+        // 数据路径是普通文件（坏布局）：拒绝并保留定义，修复后可删除。
+        store.save("bad", def()).unwrap();
+        let bad_data = store.bots_dir.join("bad");
+        std::fs::remove_dir_all(&bad_data).unwrap();
+        std::fs::write(&bad_data, "x").unwrap();
+        assert!(store.delete("bad").is_err());
+        assert!(store.get("bad").is_ok());
+        std::fs::remove_file(&bad_data).unwrap();
+        assert!(store.delete("bad").unwrap());
+        assert!(store.get("bad").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_refuses_junction_data_tree_and_keeps_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        let store = BotStore::new(dir.path());
+        store.save("researcher", def()).unwrap();
+        let data = store.bots_dir.join("researcher");
+        let link = data.join("link");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!(
+                "SKIP delete_refuses_junction_data_tree_and_keeps_definition: 当前环境无法用 mklink /J 创建目录联接"
+            );
+            return;
+        }
+        assert!(store.delete("researcher").is_err());
+        assert!(store.get("researcher").is_ok(), "失败时定义必须保留");
+        assert!(
+            outside.path().join("keep.txt").exists(),
+            "不得越界删除联接目标"
+        );
+        let _ = std::fs::remove_dir(&link);
+        assert!(store.delete("researcher").unwrap());
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn check_memory_paths_rejects_bad_memory_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        store.seed_berkshire_bots().unwrap();
+        let memory_dir = store.bots_dir.join("duan/memory");
+        std::fs::remove_dir_all(&memory_dir).unwrap();
+        std::fs::write(&memory_dir, "x").unwrap();
+        assert!(store.check_memory_paths("duan").is_err());
+        std::fs::remove_file(&memory_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        assert!(store.check_memory_paths("duan").is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path(), store.bots_dir.join("duan/memory/daily")).unwrap();
+            assert!(store.check_memory_paths("duan").is_err());
+        }
     }
 
     #[test]

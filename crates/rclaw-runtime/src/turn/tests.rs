@@ -10301,6 +10301,144 @@ async fn fork_rejects_bot_sessions() {
     assert!(!report.contains("✅"), "{report}");
 }
 
+#[tokio::test]
+async fn bot_missing_reject_drains_leftovers_and_reports_cron() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+    let mgr = Arc::new(TurnManager::new(
+        Arc::new(ScriptedProvider {
+            reply: "unused".into(),
+        }),
+        None,
+        SessionStore::new(layout.clone()),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+
+    // 模拟该 bot 会话正在运行（占一个 turn 槽位并登记 active），期间排入一条插队消息。
+    let msg = BusMessage::new("desktop", "bot-alpha", "第一句");
+    let key = TurnKey::from_msg(&msg);
+    assert!(mgr.gate.try_begin_turn());
+    let cancel = CancellationToken::new();
+    let (event_tx, event_rx) = mpsc::channel(4);
+    event_tx
+        .try_send(Interjection::AppendMessage(BusMessage::new(
+            "desktop",
+            "bot-alpha",
+            "第二句",
+        )))
+        .unwrap();
+    mgr.active.lock().unwrap().insert(
+        key,
+        ActiveTurn {
+            cancel: cancel.clone(),
+            event_tx: event_tx.clone(),
+            touches_history: true,
+            final_delivered: false,
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
+            started: std::time::Instant::now(),
+        },
+    );
+    mgr.clone().run_turn(msg, cancel, event_rx, event_tx).await;
+
+    // 第一条被拒绝，排队的第二条被 drain 并重新路由（不静默丢失）。
+    let first = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for reply in [&first, &second] {
+        assert_eq!(reply.chat_id, "bot-alpha");
+        assert!(
+            reply.content.contains("该智能体不存在或已被删除"),
+            "{}",
+            reply.content
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), mgr.gate.wait_turns_idle())
+        .await
+        .unwrap();
+    assert!(mgr.active.lock().unwrap().is_empty());
+
+    // 缺失 bot 的 cron 轮走 cron_report 失败格式。
+    let cron_msg = BusMessage::new_cron_job("desktop", "bot-beta", "job-1", "晨报", "跑一下");
+    let cron_key = TurnKey::from_msg(&cron_msg);
+    assert!(mgr.gate.try_begin_turn());
+    let cancel = CancellationToken::new();
+    let (event_tx, event_rx) = mpsc::channel(4);
+    mgr.active.lock().unwrap().insert(
+        cron_key,
+        ActiveTurn {
+            cancel: cancel.clone(),
+            event_tx: event_tx.clone(),
+            touches_history: false,
+            final_delivered: false,
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
+            started: std::time::Instant::now(),
+        },
+    );
+    mgr.clone()
+        .run_turn(cron_msg, cancel, event_rx, event_tx)
+        .await;
+    let cron_reply = tokio::time::timeout(Duration::from_secs(5), outbound_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cron_reply.content,
+        "⚠️【定时任务：晨报】\n该智能体不存在或已被删除，消息未处理。"
+    );
+    tokio::time::timeout(Duration::from_secs(5), mgr.gate.wait_turns_idle())
+        .await
+        .unwrap();
+    assert!(mgr.active.lock().unwrap().is_empty());
+
+    // 已取消的缺失 bot 轮：不发送拒绝回执，但 active/gate 仍正确清理。
+    let cancel_msg = BusMessage::new("desktop", "bot-cancelled", "被取消");
+    let cancel_key = TurnKey::from_msg(&cancel_msg);
+    assert!(mgr.gate.try_begin_turn());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let (event_tx, event_rx) = mpsc::channel(4);
+    mgr.active.lock().unwrap().insert(
+        cancel_key,
+        ActiveTurn {
+            cancel: cancel.clone(),
+            event_tx: event_tx.clone(),
+            touches_history: true,
+            final_delivered: false,
+            handoff_id: None,
+            commit: Arc::new(Mutex::new(())),
+            started: std::time::Instant::now(),
+        },
+    );
+    mgr.clone()
+        .run_turn(cancel_msg, cancel, event_rx, event_tx)
+        .await;
+    assert!(outbound_rx.try_recv().is_err(), "取消轮不得发送拒绝回执");
+    tokio::time::timeout(Duration::from_secs(5), mgr.gate.wait_turns_idle())
+        .await
+        .unwrap();
+    assert!(mgr.active.lock().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // /goal：会话长期目标（ZCode /goal 同款，第十二轮）
 // ---------------------------------------------------------------------------

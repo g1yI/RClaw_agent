@@ -23,7 +23,7 @@ const INPUT =
   "w-full rounded-lg border border-[#2a2f3a] bg-[#141821] px-3 py-1.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/60";
 
 type BotConfirmation =
-  | { name: string; action: "reset" | "delete" }
+  | { name: string; action: "reset" | "delete" | "recreate" | "orphan" }
   | { name: string; action: "factory"; reset: (name: string) => Promise<void> };
 
 /** bot 编辑器草稿。 */
@@ -87,6 +87,7 @@ export default function BotsPanel({
   const [providers, setProviders] = useState<string[]>([]);
   const [draft, setDraft] = useState<BotDraft | null>(null);
   const [templates, setTemplates] = useState(new Map<string, string>());
+  const [orphans, setOrphans] = useState(new Map<string, string>());
   const [memoryBot, setMemoryBot] = useState<BotEntry | null>(null);
   const [pending, setPending] = useState<BotConfirmation | null>(null);
   const [busy, setBusy] = useState(false);
@@ -99,12 +100,31 @@ export default function BotsPanel({
   const [creatingSeq, setCreatingSeq] = useState(0);
   const creatingSeqRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [orphanError, setOrphanError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    const [list, defaults] = await Promise.all([api.botsList(), api.botTemplates()]);
-    setBots(list);
-    setTemplates(new Map(Object.entries(defaults)));
-    return list;
+    // 各来源独立结算：模板/孤儿读取失败不能连带阻断原有花名册刷新。
+    const [listRes, templatesRes, orphansRes] = await Promise.allSettled([
+      api.botsList(),
+      api.botTemplates(),
+      api.botOrphans(),
+    ]);
+    if (templatesRes.status === "fulfilled") {
+      setTemplates(new Map(Object.entries(templatesRes.value)));
+      setTemplateError(null);
+    } else {
+      setTemplateError(`读取内置模板失败：${String(templatesRes.reason)}`);
+    }
+    if (orphansRes.status === "fulfilled") {
+      setOrphans(new Map(Object.entries(orphansRes.value)));
+      setOrphanError(null);
+    } else {
+      setOrphanError(`读取残留自定义数据失败：${String(orphansRes.reason)}`);
+    }
+    if (listRes.status === "rejected") throw listRes.reason;
+    setBots(listRes.value);
+    return listRes.value;
   }, []);
 
   useEffect(() => {
@@ -141,7 +161,7 @@ export default function BotsPanel({
     }
   }, [draft, busy, duplicate, refresh]);
 
-  async function changeBot(change: BotConfirmation | { name: string; action: "recreate" }) {
+  async function changeBot(change: BotConfirmation) {
     if (busy) return;
     const { name, action } = change;
     setBusy(true);
@@ -150,6 +170,8 @@ export default function BotsPanel({
       if (action === "delete") {
         await api.botDelete(name);
         setDraft((current) => current?.name === name ? null : current);
+      } else if (action === "orphan") {
+        await api.botCleanupOrphan(name);
       } else if (action === "factory") {
         await change.reset(name);
       } else {
@@ -160,7 +182,8 @@ export default function BotsPanel({
       if ((action === "reset" || action === "factory") && restored) setDraft(draftOf(restored));
     } catch (e) {
       setError(String(e));
-      if (action === "factory") await refresh().catch(() => {});
+      // 失败后可能只完成了部分清理（如数据目录已删/定义已删），刷新花名册与磁盘对齐。
+      await refresh().catch(() => {});
     } finally {
       setPending(null);
       setBusy(false);
@@ -181,9 +204,11 @@ export default function BotsPanel({
       {pending && (
         <SyncConfirm
           title={pending.action === "delete" ? `删除 @${pending.name}？`
+            : pending.action === "orphan" ? `清理 @${pending.name} 的自定义残留数据？`
             : pending.action === "factory" ? `将 @${pending.name} 恢复出厂设置？`
+            : pending.action === "recreate" ? `恢复 @${pending.name} 的内置智能体？`
             : `恢复 @${pending.name} 的默认配置？`}
-          confirmText={pending.action === "delete" ? "确认删除" : pending.action === "factory" ? "确认恢复并清空" : "确认恢复"}
+          confirmText={pending.action === "delete" ? "确认删除" : pending.action === "orphan" ? "确认清理" : pending.action === "factory" ? "确认恢复并清空" : pending.action === "recreate" ? "确认恢复" : "确认恢复"}
           danger
           busy={busy}
           onCancel={() => setPending(null)}
@@ -191,14 +216,18 @@ export default function BotsPanel({
         >
           {pending.action === "delete"
             ? "删除此智能体的配置和全部独立记忆。聊天记录会保留，重新添加也无法找回已删除的记忆。"
-            : pending.action === "factory" ? (
+            : pending.action === "orphan"
+              ? `该名字没有智能体定义，但残留了显式自定义标识的数据目录（含独立记忆）。清理后无法恢复，之后可重新恢复为内置智能体。不影响其他智能体。`
+              : pending.action === "factory" ? (
               <>
                 <p>恢复「{templates.get(pending.name)}」的默认配置，放弃未保存的修改，清空长期记忆、用户画像和所有每日笔记。</p>
                 <p>彻底删除该智能体的私聊记录（含队友交接）和私聊摘要。保留群聊上下文、公共记录和其他智能体的数据。</p>
                 <p className="text-red-300">只清除本机私聊，不进回收站，无法撤销。配置、长期记忆和用户画像的变化可能同步到其他设备。</p>
               </>
             )
-            : `将覆盖当前配置和未保存的修改，恢复「${templates.get(pending.name)}」的显示名、职责、角色设定、模型和工具权限。记忆与聊天记录会保留。`}
+            : pending.action === "recreate"
+              ? `恢复「${templates.get(pending.name)}」的默认角色。若该名字下仍残留旧数据目录，其独立记忆会被清空且无法恢复；已存在的可用角色定义不会被覆盖。`
+              : `将覆盖当前配置和未保存的修改，恢复「${templates.get(pending.name)}」的显示名、职责、角色设定、模型和工具权限。记忆与聊天记录会保留。`}
         </SyncConfirm>
       )}
       {creatingGroup && (
@@ -225,19 +254,37 @@ export default function BotsPanel({
         <div className={`${PANEL} max-md:h-72`}>
           <div className="flex items-center justify-between border-b border-[#2a2f3a] px-3 py-2">
             <span className="text-xs font-medium text-gray-200">🤖 智能体（{bots.length}）</span>
-            <button
-              className={BTN}
-              disabled={busy}
-              onClick={() => {
-                setDraft({ ...EMPTY_DRAFT });
-                setError(null);
-              }}
-            >
-              新建
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                className={BTN}
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  void refresh().catch((e) => setError(String(e)));
+                }}
+              >
+                刷新
+              </button>
+              <button
+                className={BTN}
+                disabled={busy}
+                onClick={() => {
+                  setDraft({ ...EMPTY_DRAFT });
+                  setError(null);
+                }}
+              >
+                新建
+              </button>
+            </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
             {!draft && error && <div role="alert" className="p-2 text-xs text-red-400">{error}</div>}
+            {!draft && templateError && (
+              <div role="alert" className="p-2 text-xs text-red-400">{templateError}</div>
+            )}
+            {!draft && orphanError && (
+              <div role="alert" className="p-2 text-xs text-red-400">{orphanError}</div>
+            )}
             {bots.length === 0 && (
               <div className="px-2 py-4 text-xs leading-relaxed text-gray-600">
                 还没有 bot。新建一个研究员 / 审查员 / 编辑，或组建一个群聊让它们协作。
@@ -290,7 +337,18 @@ export default function BotsPanel({
                 <div className="flex flex-wrap gap-2">
                   {missing.map(([name, title]) => (
                     <button key={name} className={BTN} disabled={busy}
-                      onClick={() => void changeBot({ name, action: "recreate" })}>恢复{title}</button>
+                      onClick={() => setPending({ name, action: "recreate" })}>恢复{title}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {orphans.size > 0 && (
+              <div className="mt-2 border-t border-[#2a2f3a] px-2 pt-3">
+                <div className="mb-2 text-[11px] text-gray-400">清理残留的自定义智能体数据</div>
+                <div className="flex flex-wrap gap-2">
+                  {[...orphans].map(([name, title]) => (
+                    <button key={name} className={BTN} disabled={busy}
+                      onClick={() => setPending({ name, action: "orphan" })}>清理{title}残留</button>
                   ))}
                 </div>
               </div>

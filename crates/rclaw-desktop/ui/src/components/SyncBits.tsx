@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { SyncSessionMark } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
+import { useFocusTrap } from "../lib/focusTrap";
 import { SYNC_BTN, SYNC_BTN_PRIMARY, SYNC_HINT } from "../lib/syncUi";
 
 /** 应用内确认框。Android WebView 里 window.confirm 不可靠，所以同步相关的确认都走这个。 */
@@ -24,6 +25,7 @@ export function SyncConfirm({
   useBackClose(true, () => {
     if (!busy) onCancel();
   });
+  const trapRef = useFocusTrap<HTMLDivElement>();
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
@@ -32,6 +34,11 @@ export function SyncConfirm({
       }}
     >
       <div
+        ref={trapRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
         className="mx-4 max-h-[85vh] w-[26rem] overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
         onClick={(e) => e.stopPropagation()}
       >

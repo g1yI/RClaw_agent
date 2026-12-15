@@ -86,6 +86,11 @@ pub enum StoreError {
     #[error("路径非法: {0}")]
     InvalidPath(String),
 
+    /// 用户/同步内容本身不合规（bot 显示名/人设为空、序列化失败等），不是本地 I/O 问题。
+    /// Display 保留旧 `Other` 的「其它: 」前缀，避免桌面错误文案变化。
+    #[error("其它: {0}")]
+    Definition(String),
+
     #[error("SQLite 错误: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
