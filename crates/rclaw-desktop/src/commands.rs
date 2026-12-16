@@ -4065,9 +4065,7 @@ fn history_entries_from(
                     .content
                     .iter()
                     .filter_map(|b| match b {
-                        rclaw_core::ContentBlock::AttachmentRef { name, .. } => {
-                            Some(name.as_str())
-                        }
+                        rclaw_core::ContentBlock::AttachmentRef { name, .. } => Some(name.as_str()),
                         _ => None,
                     })
                     .collect();
@@ -4090,8 +4088,7 @@ fn history_entries_from(
                     // 每个附件一行 `[附件] name`（AttachmentRef.name 与 sendTo 用的
                     // probe name 同源）。纯附件轮由此产出可定位的 user 行（空白正文
                     // 无附件仍跳过），前端可直接按内容对位盖章（dsh r11 P2）。
-                    let mut lines: Vec<String> =
-                        Vec::with_capacity(attachment_names.len() + 1);
+                    let mut lines: Vec<String> = Vec::with_capacity(attachment_names.len() + 1);
                     if !text.is_empty() {
                         lines.push(text);
                     }
@@ -5317,31 +5314,32 @@ pub async fn agent_execution_history_since(
         return Err(format!("非法游标: {after}"));
     }
     let session = state.session().ok_or("agent 尚未启动")?;
-    let (delta, metas, models, prior) = run_blocking("读取子 agent 活动记录增量", move || {
-        let delta = session
-            .load_chat_delta(rclaw_runtime::SUBAGENT_CHANNEL, &agent_id, after, 200)
-            .map_err(|e| e.to_string())?;
-        let metas = load_tool_call_metas(
-            &session,
-            rclaw_runtime::SUBAGENT_CHANNEL,
-            &agent_id,
-            &delta.messages,
-        );
-        let models = load_model_metas(
-            &session,
-            rclaw_runtime::SUBAGENT_CHANNEL,
-            &agent_id,
-            &delta.messages,
-        );
-        let prior = owner_user_before(
-            &session,
-            rclaw_runtime::SUBAGENT_CHANNEL,
-            &agent_id,
-            &delta.messages,
-        );
-        Ok((delta, metas, models, prior))
-    })
-    .await?;
+    let (delta, metas, models, prior) =
+        run_blocking("读取子 agent 活动记录增量", move || {
+            let delta = session
+                .load_chat_delta(rclaw_runtime::SUBAGENT_CHANNEL, &agent_id, after, 200)
+                .map_err(|e| e.to_string())?;
+            let metas = load_tool_call_metas(
+                &session,
+                rclaw_runtime::SUBAGENT_CHANNEL,
+                &agent_id,
+                &delta.messages,
+            );
+            let models = load_model_metas(
+                &session,
+                rclaw_runtime::SUBAGENT_CHANNEL,
+                &agent_id,
+                &delta.messages,
+            );
+            let prior = owner_user_before(
+                &session,
+                rclaw_runtime::SUBAGENT_CHANNEL,
+                &agent_id,
+                &delta.messages,
+            );
+            Ok((delta, metas, models, prior))
+        })
+        .await?;
     Ok(ChatHistoryDelta {
         entries: history_entries_from(&delta.messages, &metas, &models, prior),
         cursor: delta.cursor,
@@ -7173,7 +7171,11 @@ mod tests {
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
         // 与 chat_export_full 同参：导出不消费工具调用侧表（空表）。
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
+        let entries = super::history_entries(
+            &msgs,
+            &super::ToolCallMetas::new(),
+            &super::ModelMetas::new(),
+        );
         let roles: Vec<&str> = entries.iter().map(|e| e.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "thinking", "assistant", "status"]);
         // status 行文案不依赖 metas。
@@ -7249,7 +7251,11 @@ mod tests {
         let msgs = session
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
+        let entries = super::history_entries(
+            &msgs,
+            &super::ToolCallMetas::new(),
+            &super::ModelMetas::new(),
+        );
         let messages: Vec<crate::export::ExportMessage> = entries
             .iter()
             .map(|e| crate::export::ExportMessage {
@@ -7342,19 +7348,22 @@ mod tests {
         let msgs = session
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
-        let mut messages: Vec<crate::export::ExportMessage> =
-            super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new())
-                .into_iter()
-                .map(|e| crate::export::ExportMessage {
-                    role: e.role,
-                    content: e.content,
-                    ts: e.ts,
-                    seg_complete: true,
-                    msg_id: e.id,
-                    tools: Vec::new(),
-                    tool_detail_error: None,
-                })
-                .collect();
+        let mut messages: Vec<crate::export::ExportMessage> = super::history_entries(
+            &msgs,
+            &super::ToolCallMetas::new(),
+            &super::ModelMetas::new(),
+        )
+        .into_iter()
+        .map(|e| crate::export::ExportMessage {
+            role: e.role,
+            content: e.content,
+            ts: e.ts,
+            seg_complete: true,
+            msg_id: e.id,
+            tools: Vec::new(),
+            tool_detail_error: None,
+        })
+        .collect();
         let agent_root = dir.path().join("agent");
         std::fs::create_dir_all(&agent_root).unwrap();
         // 两个调用、预算充足：都完整装载。
@@ -7481,7 +7490,11 @@ mod tests {
         let msgs = session
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
+        let entries = super::history_entries(
+            &msgs,
+            &super::ToolCallMetas::new(),
+            &super::ModelMetas::new(),
+        );
         assert_eq!(entries.len(), 210);
         let messages: Vec<crate::export::ExportMessage> = entries
             .iter()
@@ -8939,7 +8952,10 @@ mod tests {
         // 启动迁移会补默认 provider 种子（deepseek/zhipu 已存在不重复）：种子条目
         // 插入内联 providers 数组的闭合 `]` 之前，因此不能按整段原文前缀比对——
         // 解析后断言原有条目字段保留且种子条目存在（2026-12-16 dsh r4 P2）。
-        assert!(imported.contains("providers = ["), "保持内联形态: {imported}");
+        assert!(
+            imported.contains("providers = ["),
+            "保持内联形态: {imported}"
+        );
         let parsed = rclaw_cli::config::Config::from_toml(&imported).unwrap();
         let provider = |name: &str| {
             parsed
@@ -15117,7 +15133,10 @@ mod history_entries_tests {
         ];
         let entries = history_entries(&msgs, &no_metas(), &ModelMetas::new());
         assert_eq!(
-            entries.iter().map(|e| (e.id, e.role.as_str())).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|e| (e.id, e.role.as_str()))
+                .collect::<Vec<_>>(),
             vec![
                 (1, "user"),
                 (2, "assistant"),

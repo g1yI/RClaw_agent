@@ -109,10 +109,7 @@ enum Step<'a> {
         local_path: String,
     },
     /// 本机的版本发布出去。
-    Publish {
-        op: Box<Op>,
-        base: Option<String>,
-    },
+    Publish { op: Box<Op>, base: Option<String> },
     /// 远端版本等用户确认。
     Ask {
         row: &'a Row,

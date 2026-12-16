@@ -1273,7 +1273,10 @@ fn kimi_k3_sends_reasoning_effort_only() {
         .unwrap();
     assert_eq!(body["reasoning_effort"], "high");
     assert!(body.get("thinking").is_none());
-    assert!(body.get("max_tokens").is_none(), "Kimi 用 max_completion_tokens");
+    assert!(
+        body.get("max_tokens").is_none(),
+        "Kimi 用 max_completion_tokens"
+    );
     assert!(body["max_completion_tokens"].as_i64().is_some());
 }
 
@@ -1291,7 +1294,10 @@ fn kimi_k2_sends_thinking_object_only() {
         .build_request_body(&cfg, &plain_request(), true)
         .unwrap();
     assert_eq!(body["thinking"]["type"], "disabled");
-    assert!(body.get("reasoning_effort").is_none(), "K2.x 不透传档位: {body}");
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "K2.x 不透传档位: {body}"
+    );
 }
 
 /// 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding）不认 thinking 对象：wire
@@ -1307,7 +1313,10 @@ fn kimi_old_models_do_not_get_thinking_object() {
         let body = OpenAiCompat::new()
             .build_request_body(&cfg, &plain_request(), true)
             .unwrap();
-        assert!(body.get("thinking").is_none(), "{old} 不应注入 thinking: {body}");
+        assert!(
+            body.get("thinking").is_none(),
+            "{old} 不应注入 thinking: {body}"
+        );
         assert!(body.get("reasoning_effort").is_none(), "{old}: {body}");
     }
 }

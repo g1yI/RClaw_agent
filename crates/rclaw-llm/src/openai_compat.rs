@@ -389,8 +389,7 @@ fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) 
             // 组合发出去（2026-12-16 codex r1——UI 显示关闭、请求却带 enabled）。
             let disabled = thinking == Some(false) || effort == Some("none");
             if thinking.is_some() || effort == Some("none") {
-                body["thinking"] =
-                    json!({ "type": if disabled { "disabled" } else { "enabled" } });
+                body["thinking"] = json!({ "type": if disabled { "disabled" } else { "enabled" } });
                 body["enable_thinking"] = json!(!disabled);
                 // 只有带档位的混元模型（hy4）才收 reasoning_effort；开关型模型（hy3
                 // 等）关闭思考只发 thinking / enable_thinking，不注入它不认的字段

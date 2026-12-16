@@ -66,9 +66,7 @@ pub fn model_supports_multimodal(model: &str) -> bool {
     }
     // 腾讯混元：hy4（含 preview）支持视觉理解；hy3 是纯文本；经典端点的
     // hunyuan-*-vision 系列支持图像。
-    if lower.starts_with("hy4")
-        || (lower.starts_with("hunyuan") && lower.contains("vision"))
-    {
+    if lower.starts_with("hy4") || (lower.starts_with("hunyuan") && lower.contains("vision")) {
         return true;
     }
     false
@@ -194,9 +192,7 @@ pub enum ProviderFlavor {
 pub fn official_flavor_host(flavor: ProviderFlavor, host: &str) -> bool {
     let host = host.trim().to_ascii_lowercase();
     match flavor {
-        ProviderFlavor::DeepSeek => {
-            host == "api.deepseek.com" || host.ends_with(".deepseek.com")
-        }
+        ProviderFlavor::DeepSeek => host == "api.deepseek.com" || host.ends_with(".deepseek.com"),
         ProviderFlavor::Zhipu => host == "bigmodel.cn" || host.ends_with(".bigmodel.cn"),
         // DashScope 兼容模式（中国 dashscope.aliyuncs.com / 国际
         // dashscope-intl.aliyuncs.com / 工作区专属 *.maas.aliyuncs.com 域名族）。
@@ -483,9 +479,7 @@ pub fn validate_provider_config(cfg: &ProviderConfig) -> Result<(), LlmError> {
         )));
     }
     // Kimi K3 系列思考常开：不提供关闭开关（K2.x 才有 thinking 对象开关）。
-    if thinking == Some(false)
-        && cfg.flavor == ProviderFlavor::Moonshot
-        && is_kimi_k3_model(&model)
+    if thinking == Some(false) && cfg.flavor == ProviderFlavor::Moonshot && is_kimi_k3_model(&model)
     {
         return Err(LlmError::Config(format!(
             "provider '{}' 的 {} 官方思考常开，不能关闭",

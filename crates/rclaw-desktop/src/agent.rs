@@ -1432,7 +1432,9 @@ pub fn write_slogan_prefs(
 
 /// 读取界面主题；未配置 / 非法值回退 `dark`。
 /// 界面主题全集（与 UI 的 THEMES 一致；base 分浅深两系由前端决定）。
-pub const THEMES: [&str; 7] = ["dark", "light", "starry", "forest", "sakura", "cream", "salt"];
+pub const THEMES: [&str; 7] = [
+    "dark", "light", "starry", "forest", "sakura", "cream", "salt",
+];
 
 pub fn read_theme(home: &std::path::Path) -> String {
     read_prefs(home)

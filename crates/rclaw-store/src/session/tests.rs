@@ -1999,9 +1999,7 @@ fn fork_and_raw_prefix_preserve_model_meta_with_new_row_ids() {
         .find(|m| m.role == Role::Assistant)
         .unwrap()
         .id;
-    let forked = s
-        .load_model_metas("cli", "c-fork", 0, i64::MAX)
-        .unwrap();
+    let forked = s.load_model_metas("cli", "c-fork", 0, i64::MAX).unwrap();
     assert_eq!(forked.len(), 1);
     assert_eq!(forked.get(&fork_answer), Some(&meta));
 
@@ -2022,9 +2020,7 @@ fn fork_and_raw_prefix_preserve_model_meta_with_new_row_ids() {
         .find(|(src, _)| *src == answer)
         .map(|(_, new_id)| *new_id)
         .expect("应复制 assistant 行");
-    let copied = s
-        .load_model_metas("cli", "c-copy", 0, i64::MAX)
-        .unwrap();
+    let copied = s.load_model_metas("cli", "c-copy", 0, i64::MAX).unwrap();
     assert_eq!(copied.len(), 1);
     assert_eq!(copied.get(&copied_answer), Some(&meta));
     // 源会话元数据原样。

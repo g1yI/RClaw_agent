@@ -12229,7 +12229,6 @@ fn workspace_hint_rejects_non_utf8_physical_dir() {
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
-
 #[test]
 fn executed_web_search_uses_compression_updated_turn_start() {
     // 轮内压缩按 compressed_head ++ 本轮尾区重建 messages 并更新 turn_start；旧实现
@@ -12283,7 +12282,6 @@ fn executed_web_search_uses_compression_updated_turn_start() {
         "压缩后的新 messages 上旧固定下标会从尾区末尾切起，漏掉本轮 web_search"
     );
 }
-
 
 #[test]
 fn executed_web_search_excludes_loop_circuit_and_aborted_results() {

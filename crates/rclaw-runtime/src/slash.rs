@@ -2852,10 +2852,9 @@ impl SlashRegistry {
             max_tokens_key: profile.max_tokens_key,
             max_tokens: profile.max_tokens,
         };
-        let pcfg =
-            factory(&target_provider, &snapshot, Some(&profile_override)).map_err(|e| {
-                format!("切换模型失败（未改动）：provider「{target_provider}」不可用：{e}")
-            })?;
+        let pcfg = factory(&target_provider, &snapshot, Some(&profile_override)).map_err(|e| {
+            format!("切换模型失败（未改动）：provider「{target_provider}」不可用：{e}")
+        })?;
         // 目标条目自己的端点必须是该 profile 的官方多区域端点之一（含国际站）；
         // 否则它的 key 会被发到另一个来源。代理用户应新建指向官方端点的条目，
         // 或手改 rclaw.toml。命中即沿用条目 URL（key 与区域绑定），不再强制回

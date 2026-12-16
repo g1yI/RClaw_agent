@@ -1110,10 +1110,8 @@ mod v2_migration_tests {
             })
             .unwrap();
             db.with(|conn| {
-                conn.execute_batch(
-                    "DROP TABLE message_model_meta; PRAGMA user_version=16;",
-                )
-                .map_err(crate::StoreError::from)
+                conn.execute_batch("DROP TABLE message_model_meta; PRAGMA user_version=16;")
+                    .map_err(crate::StoreError::from)
             })
             .unwrap();
         }

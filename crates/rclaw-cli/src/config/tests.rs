@@ -1939,7 +1939,10 @@ fn default_providers_migration_seeds_all_four_and_is_idempotent() {
         .iter()
         .find(|p| p.name == "qwen")
         .expect("迁移后应有 qwen 条目");
-    assert_eq!(qwen.base_url, "https://dashscope.aliyuncs.com/compatible-mode/v1");
+    assert_eq!(
+        qwen.base_url,
+        "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    );
     assert_eq!(qwen.model.as_deref(), Some("qwen4-max"));
     assert_eq!(qwen.flavor.as_deref(), Some("qwen"));
     let kimi = cfg
@@ -1975,14 +1978,16 @@ fn default_providers_migration_keeps_existing_entries_and_switchable_models() {
                 api_key = \"sk-user\"\n";
     let (next, keys) = ensure_default_providers_config(text).unwrap();
     assert!(keys.contains(&"llm.providers.kimi"), "{keys:?}");
-    assert!(!keys.contains(&"llm.providers.qwen"), "已有 qwen 条目不补: {keys:?}");
+    assert!(
+        !keys.contains(&"llm.providers.qwen"),
+        "已有 qwen 条目不补: {keys:?}"
+    );
     assert!(
         next.contains("https://qwen.example.com/v1") && next.contains("my-qwen"),
         "用户自定义条目必须原样保留:\n{next}"
     );
     parse_config_text(&next).unwrap();
 }
-
 
 #[test]
 fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
@@ -2026,10 +2031,7 @@ fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
     let cfg = Config::from_toml(hunyuan).unwrap();
     let err = cfg.build_provider_config().unwrap_err().to_string();
     assert!(err.contains("超出模型"), "{err}");
-    let ok = hunyuan.replace(
-        "reasoning_effort = \"max\"",
-        "reasoning_effort = \"high\"",
-    );
+    let ok = hunyuan.replace("reasoning_effort = \"max\"", "reasoning_effort = \"high\"");
     let cfg = Config::from_toml(&ok).unwrap();
     assert_eq!(
         cfg.build_provider_config()

@@ -957,8 +957,8 @@ fn apply_dotted(
     // `reasoning_effort` 留空 = 「服务端默认」：面板关闭思考时联动清空 / 用户把
     // 档位清空，落盘应删键而不是留下空串（与 set_provider_params /
     // provider_field_values 同一口径，dsh r9 P2）。
-    let remove_empty_effort =
-        key == "reasoning_effort" && matches!(value, EditValue::Str(text) if text.trim().is_empty());
+    let remove_empty_effort = key == "reasoning_effort"
+        && matches!(value, EditValue::Str(text) if text.trim().is_empty());
     match descend_edit_container(doc, &segments)? {
         EditContainer::Table(table) => {
             if remove_empty_effort {
@@ -1289,11 +1289,16 @@ mod tests {
             !entry_text.contains("reasoning_effort"),
             "空 effort 不得写键:\n{entry_text}"
         );
-        assert!(entry_text.contains("thinking = \"enabled\""), "{entry_text}");
+        assert!(
+            entry_text.contains("thinking = \"enabled\""),
+            "{entry_text}"
+        );
 
         // 内联数组形态同口径。
         let inline = "llm = { provider = \"zhipu\", providers = [{ name = \"zhipu\", model = \"glm-5.3\", base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\", api_key = \"k\" }] }\n";
-        let out = ensure_provider_entry_in_text(inline, &entry, "# 种子\n").unwrap().unwrap();
+        let out = ensure_provider_entry_in_text(inline, &entry, "# 种子\n")
+            .unwrap()
+            .unwrap();
         assert!(
             !out.contains("reasoning_effort = \"\""),
             "内联形态同样不落空档位:\n{out}"
