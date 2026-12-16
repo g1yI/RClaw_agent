@@ -566,12 +566,17 @@ pub(super) fn build_assistant_message(
     })
 }
 
+/// 循环熔断合成结果的正文前缀（工具调用因重复指纹被整批拦下、并未真正执行；
+/// `slice_executed_web_search` 据此排除熔断结果，不能把它误判成已执行联网搜索）。
+pub(crate) const LOOP_CIRCUIT_OPEN_PREFIX: &str = "LOOP_CIRCUIT_OPEN:";
+
 pub(crate) fn build_loop_circuit_result(
     outcome: &rclaw_core::ChatOutcome,
     fingerprints: &[String],
 ) -> Message {
     let detail = format!(
-        "LOOP_CIRCUIT_OPEN: 同一规范化工具调用已重复达到 {} 次（{}）。本轮未执行工具。停止原样重试，改用不同参数或策略；若缺少必要信息，请明确请求。",
+        "{} 同一规范化工具调用已重复达到 {} 次（{}）。本轮未执行工具。停止原样重试，改用不同参数或策略；若缺少必要信息，请明确请求。",
+        LOOP_CIRCUIT_OPEN_PREFIX,
         REPEATED_TOOL_CALL_LIMIT,
         fingerprints.join(", ")
     );

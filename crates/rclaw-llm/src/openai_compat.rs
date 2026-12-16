@@ -20,7 +20,9 @@ use rclaw_core::{
 };
 
 use crate::config::{
-    AuthScheme, Dialect, MaxTokensKey, MediaWire, ProviderConfig, ProviderFlavor, ReasoningField,
+    is_hunyuan_effort_model, is_kimi_k2_model, is_kimi_k3_model, is_qwen_effort_model,
+    qwen_supports_enable_thinking, AuthScheme, Dialect, MaxTokensKey, MediaWire, ProviderConfig,
+    ProviderFlavor, ReasoningField,
 };
 use crate::error::{LlmError, Result};
 use crate::protocol::{ChatProtocol, StreamDelta, StreamParser};
@@ -121,7 +123,8 @@ impl ChatProtocol for OpenAiCompat {
         }
 
         // glm-5.3-flash 官方推荐参数（采样 + 思考），流式/非流式都生效。
-        apply_reasoning_params(cfg, &mut body);
+        // `stream` 随行传入：千问的 enable_thinking 在非流式调用上只接受 false。
+        apply_reasoning_params(cfg, &mut body, stream);
         Ok(body)
     }
 
@@ -308,30 +311,122 @@ fn supports_zhipu_tool_stream(cfg: &ProviderConfig) -> bool {
 ///
 /// `clear_thinking` 是智谱专有字段：只有 `ProviderFlavor::Zhipu` 才注入，避免发给
 /// DeepSeek 等其它 OpenAI 兼容端点。
-fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value) {
-    // 1) 显式配置优先。
-    if let Some(enabled) = cfg.reasoning.thinking {
-        if enabled {
-            if is_zhipu_provider(cfg) {
-                body["thinking"] = json!({ "type": "enabled", "clear_thinking": false });
-            } else {
-                body["thinking"] = json!({ "type": "enabled" });
+///
+/// 能力族分支（各家「差不多但不一样」的思考参数）：
+/// - 千问（DashScope）：qwen4 / qwen3.8 系列走 `reasoning_effort` 档位直传
+///   （low/medium/xhigh；关闭思考显式发 `enable_thinking:false`——这两代默认开启
+///   思考，且不支持 thinking_budget 与 reasoning_effort 同设，本库不发 thinking_budget）；
+///   支持 `enable_thinking` 的 qwen3 系列走布尔开关（判定见
+///   [`qwen_supports_enable_thinking`]）。**非流式调用 `enable_thinking`
+///   只接受 false**（"enable_thinking only support stream call"），`stream=false`
+///   时对支持该参数的模型（qwen4/3.8、qwen3 系列）强制 false；旧千问模型
+///   （qwen-vl / qwen-plus 等）不认该参数——配置层已拒绝显式 thinking，wire 层也
+///   不注入未知的 `enable_thinking` 字段。
+/// - Kimi：K3 系列思考常开，档位走 `reasoning_effort`（low/high/max，不发 thinking
+///   对象）；K2.x 系列走 `thinking:{"type":enabled|disabled}` 开关、不发档位。
+/// - 腾讯混元（TokenHub）：统一口径 `thinking:{"type":…}` + `enable_thinking` 并发
+///   （平台按模型各自取用；TokenHub 文档两者等价、推荐 thinking.type），档位
+///   `reasoning_effort` 直传（hy4 三档 高/低/无）。
+fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) {
+    let thinking = cfg.reasoning.thinking;
+    let effort = cfg
+        .reasoning
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model = cfg.default_model.trim().to_ascii_lowercase();
+
+    // 1) 显式配置优先；千问 / Kimi / 混元走各自的方言分支。
+    match cfg.flavor {
+        ProviderFlavor::Qwen => {
+            if is_qwen_effort_model(&model) {
+                if thinking == Some(false) {
+                    // 关闭思考：显式 enable_thinking:false（档位字段不发）。
+                    body["enable_thinking"] = json!(false);
+                } else if let Some(effort) = effort {
+                    body["reasoning_effort"] = json!(effort);
+                }
+                // thinking=Some(true) 且无档位：不发任何参数，跟随服务端默认
+                //（这两代默认开启思考）。
+            } else if qwen_supports_enable_thinking(&model) {
+                if let Some(enabled) = thinking {
+                    body["enable_thinking"] = json!(enabled);
+                }
             }
-        } else {
-            body["thinking"] = json!({ "type": "disabled" });
+            // DashScope 硬约束：思考只支持流式调用（"enable_thinking only support
+            // stream call"）。非流式对支持该参数的模型【显式】关闭思考并移除冲突
+            // 档位——qwen4 / qwen3.8 服务端默认开启思考，只写档位、不发开关的请求
+            // 在非流式下同样会 400（2026-12-16 codex r1）。旧千问模型（qwen-vl /
+            // qwen-plus 等非 qwen3+ 系）不认 enable_thinking：配置层已拒绝显式
+            // thinking，wire 层也不注入未知字段（2026-12-16 dsh r3 P2）。
+            if !stream && qwen_supports_enable_thinking(&model) {
+                body["enable_thinking"] = json!(false);
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                }
+            }
         }
-    }
-    if let Some(effort) = cfg.reasoning.effort.as_deref().filter(|s| !s.is_empty()) {
-        body["reasoning_effort"] = json!(effort);
+        ProviderFlavor::Moonshot => {
+            if is_kimi_k3_model(&model) {
+                // K3：思考常开，只发档位。
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            } else if is_kimi_k2_model(&model) {
+                // K2.x：thinking 对象开关。
+                if let Some(enabled) = thinking {
+                    body["thinking"] =
+                        json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                }
+            }
+            // 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding 等非 K3/K2.x）
+            // 不认 thinking 字段：不透传（dsh r9 P2）。
+        }
+        ProviderFlavor::Hunyuan => {
+            // effort="none" 与 thinking=disabled 同义（hy4 三档的「无」）：统一
+            // 归一化成关闭三件套，不让「thinking enabled + effort none」的矛盾
+            // 组合发出去（2026-12-16 codex r1——UI 显示关闭、请求却带 enabled）。
+            let disabled = thinking == Some(false) || effort == Some("none");
+            if thinking.is_some() || effort == Some("none") {
+                body["thinking"] =
+                    json!({ "type": if disabled { "disabled" } else { "enabled" } });
+                body["enable_thinking"] = json!(!disabled);
+                // 只有带档位的混元模型（hy4）才收 reasoning_effort；开关型模型（hy3
+                // 等）关闭思考只发 thinking / enable_thinking，不注入它不认的字段
+                //（2026-12-16 dsh r2 P1）。
+                if disabled && is_hunyuan_effort_model(&model) {
+                    body["reasoning_effort"] = json!("none");
+                }
+            }
+            // 有效档位直传（none 已在上面归一化，不再重复发）；开关型模型
+            //（hy3 等）不收档位，配置层已拦，这里按模型再挡一道。
+            if is_hunyuan_effort_model(&model) {
+                if let Some(effort) = effort.filter(|value| *value != "none") {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+        }
+        _ => {
+            if let Some(enabled) = thinking {
+                if enabled {
+                    if is_zhipu_provider(cfg) {
+                        body["thinking"] = json!({ "type": "enabled", "clear_thinking": false });
+                    } else {
+                        body["thinking"] = json!({ "type": "enabled" });
+                    }
+                } else {
+                    body["thinking"] = json!({ "type": "disabled" });
+                }
+            }
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
     }
 
     // 2) glm-5.3-flash 官方推荐默认：只补齐【未显式配置】的字段。
-    if is_zhipu_provider(cfg)
-        && cfg
-            .default_model
-            .trim()
-            .eq_ignore_ascii_case("glm-5.3-flash")
-    {
+    if is_zhipu_provider(cfg) && model == "glm-5.3-flash" {
         let Some(obj) = body.as_object_mut() else {
             return;
         };

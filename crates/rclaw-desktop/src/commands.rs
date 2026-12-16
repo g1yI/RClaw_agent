@@ -3104,7 +3104,7 @@ pub async fn chat_export_full(
         }
         // 与多选导出同一映射（两处导出口径一致）；导出不消费工具调用侧表
         // （metas 只充实 tool_calls 字段，status 行文案不依赖它），传空表。
-        let entries = history_entries(&msgs, &ToolCallMetas::new());
+        let entries = history_entries(&msgs, &ToolCallMetas::new(), &ModelMetas::new());
         if entries.is_empty() {
             return Err("会话没有可导出的内容".to_string());
         }
@@ -3802,6 +3802,30 @@ pub struct HistoryMsgDto {
     /// （skill / 耗时 / 成败）。前端据此渲染可展开的工具行；展开全文走 `chat_tool_detail`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallDto>>,
+    /// assistant 条目的模型信息（`message_model_meta` 侧表）：这条回复由哪个模型
+    /// （provider/模型/思考档位/是否联网）产出。旧行 / 侧表缺失 = None，前端不渲染。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_info: Option<ModelInfoDto>,
+    /// 本轮 owner user 行 id（thinking / assistant / status 条目）：派生自哪条
+    /// user 消息落库的行。前端按它把本轮直播条目定位到对应 user 锚点（快照尾窗 /
+    /// 增量批次可能未先产出该 user 行时仍可定位；2026-12-16 dsh r7 P1）。
+    /// user 条目自身不携带（行 id 即 owner）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<i64>,
+}
+
+/// assistant 条目的模型信息（与 `message_model_meta` 侧表同构）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelInfoDto {
+    /// provider 配置名（付费，如 `deepseek`）或厂商 id（免费网页模型）。
+    pub provider: String,
+    /// 模型名（付费 = provider 默认模型；免费网页 = 目录展示名）。
+    pub model: String,
+    /// 思考档位；None = 服务端默认（未显式配置）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// 本轮是否执行过联网搜索。
+    pub web_search: bool,
 }
 
 /// 列表级工具调用条目（快照 / 增量 / 直播同形：入参按运行时 `brief_input` 裁剪）。
@@ -3893,6 +3917,48 @@ pub struct ChatHistoryDelta {
 /// 工具调用侧表：行 id → 该行各 tool_use 的执行期事实。
 type ToolCallMetas = std::collections::HashMap<i64, Vec<rclaw_store::ToolCallMetaRecord>>;
 
+/// 模型元数据侧表：行 id → 该回复的模型信息（`message_model_meta`）。
+type ModelMetas = std::collections::HashMap<i64, rclaw_store::ModelMetaRecord>;
+
+/// 读取该批消息的模型元数据（侧表批量读；与工具侧表同口径，读失败只降级）。
+fn load_model_metas(
+    session: &rclaw_store::SessionStore,
+    channel: &str,
+    chat_id: &str,
+    msgs: &[rclaw_core::Message],
+) -> ModelMetas {
+    let Some(min_id) = msgs.iter().map(|m| m.id).min() else {
+        return ModelMetas::new();
+    };
+    let max_id = msgs.iter().map(|m| m.id).max().unwrap_or(min_id);
+    match session.load_model_metas(channel, chat_id, min_id, max_id) {
+        Ok(metas) => metas,
+        Err(e) => {
+            tracing::warn!("读取模型元数据侧表失败（面板退化为不显示模型信息）: {e}");
+            ModelMetas::new()
+        }
+    }
+}
+
+/// 给 `history_entries_from` 的批次起始 owner：本批首条消息之前最后一条回放用户
+/// 行 id（增量批次落在某轮中间 / 快照尾窗截掉 user 行时仍能定位本轮锚点）。
+/// 查询失败只降级为 None（批内 user 行照常更新 owner）。
+fn owner_user_before(
+    session: &rclaw_store::SessionStore,
+    channel: &str,
+    chat_id: &str,
+    msgs: &[rclaw_core::Message],
+) -> Option<i64> {
+    let first_id = msgs.first()?.id;
+    match session.last_user_row_before(channel, chat_id, first_id) {
+        Ok(owner) => owner,
+        Err(error) => {
+            tracing::warn!("读取批次前 owner user 行失败（窗口归属退化为批内扫描）: {error}");
+            None
+        }
+    }
+}
+
 /// 该批消息里 assistant(tool_calls) 行的 id 区间（侧表批量读取用）；无工具行为 None。
 fn tool_call_row_range(msgs: &[rclaw_core::Message]) -> Option<(i64, i64)> {
     msgs.iter()
@@ -3962,8 +4028,25 @@ fn tool_call_dtos(
 /// 里的工具行由运行时 `tool_calls` 事件产生、文案同为「🔧 调用工具: …」，增量批按
 /// (文案, 角色) 对位盖章而不是双份；结束事件已盖章的行按 (行 id, 角色) 去重。重载后
 /// 的快照没有直播行，它就是工具轮本身。
-fn history_entries(msgs: &[rclaw_core::Message], metas: &ToolCallMetas) -> Vec<HistoryMsgDto> {
+fn history_entries(
+    msgs: &[rclaw_core::Message],
+    metas: &ToolCallMetas,
+    models: &ModelMetas,
+) -> Vec<HistoryMsgDto> {
+    history_entries_from(msgs, metas, models, None)
+}
+
+/// [`history_entries`] 带「批次首条之前的 owner user 行」：快照尾窗 / 行级增量可能
+/// 从一轮中间开始（user 行不在本批 msgs 里），派生条目仍需带上本轮 owner user
+/// 行 id，前端窗口匹配才不依赖批次边界（2026-12-16 dsh r7 P1）。
+fn history_entries_from(
+    msgs: &[rclaw_core::Message],
+    metas: &ToolCallMetas,
+    models: &ModelMetas,
+    prior_user_id: Option<i64>,
+) -> Vec<HistoryMsgDto> {
     let mut out = Vec::new();
+    let mut owner_user_id = prior_user_id;
     for msg in msgs {
         if msg.is_tool_result_carrier() {
             continue;
@@ -3977,15 +4060,54 @@ fn history_entries(msgs: &[rclaw_core::Message], metas: &ToolCallMetas) -> Vec<H
                     .collect::<Vec<_>>()
                     .join("");
                 let t = text.trim();
-                if t.is_empty() || t.starts_with("[CONTEXT COMPACTION") {
+                let is_summary = t.starts_with("[CONTEXT COMPACTION");
+                let attachment_names: Vec<&str> = msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        rclaw_core::ContentBlock::AttachmentRef { name, .. } => {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                // 只有会产出 user 条目的行才成为后续派生条目的 owner：摘要行（压缩
+                // 边界占位）与空白正文无附件的行跳过且不更新 owner（2026-12-16
+                // dsh r12 P2）。
+                if !is_summary && (!t.is_empty() || !attachment_names.is_empty()) {
+                    owner_user_id = Some(msg.id);
+                }
+                if is_summary {
                     continue;
                 }
+                let content = if attachment_names.is_empty() {
+                    if t.is_empty() {
+                        continue;
+                    }
+                    t.to_string()
+                } else {
+                    // 与前端 sendTo 的直播展示文案一致：原始正文（非空才保留）+
+                    // 每个附件一行 `[附件] name`（AttachmentRef.name 与 sendTo 用的
+                    // probe name 同源）。纯附件轮由此产出可定位的 user 行（空白正文
+                    // 无附件仍跳过），前端可直接按内容对位盖章（dsh r11 P2）。
+                    let mut lines: Vec<String> =
+                        Vec::with_capacity(attachment_names.len() + 1);
+                    if !text.is_empty() {
+                        lines.push(text);
+                    }
+                    for name in attachment_names {
+                        lines.push(format!("[附件] {name}"));
+                    }
+                    lines.join("\n")
+                };
                 out.push(HistoryMsgDto {
                     id: msg.id,
                     role: "user".into(),
-                    content: t.to_string(),
+                    content,
                     ts: msg.ts,
                     tool_calls: None,
+                    model_info: None,
+                    owner_user_id: None,
                 });
             }
             rclaw_core::Role::Assistant => {
@@ -4015,6 +4137,8 @@ fn history_entries(msgs: &[rclaw_core::Message], metas: &ToolCallMetas) -> Vec<H
                         content: reasoning,
                         ts: msg.ts,
                         tool_calls: None,
+                        model_info: None,
+                        owner_user_id,
                     });
                 }
                 // 同行顺序 thinking → 正文 → 工具行，与直播一致：工具轮随附的说明文字
@@ -4027,12 +4151,20 @@ fn history_entries(msgs: &[rclaw_core::Message], metas: &ToolCallMetas) -> Vec<H
                     .collect::<Vec<_>>()
                     .join("");
                 if !text.trim().is_empty() {
+                    let model_info = models.get(&msg.id).map(|meta| ModelInfoDto {
+                        provider: meta.provider.clone(),
+                        model: meta.model.clone(),
+                        effort: meta.effort.clone(),
+                        web_search: meta.web_search,
+                    });
                     out.push(HistoryMsgDto {
                         id: msg.id,
                         role: "assistant".into(),
                         content: text,
                         ts: msg.ts,
                         tool_calls: None,
+                        model_info,
+                        owner_user_id,
                     });
                 }
                 let tools: Vec<&str> = msg
@@ -4051,6 +4183,8 @@ fn history_entries(msgs: &[rclaw_core::Message], metas: &ToolCallMetas) -> Vec<H
                         content: tool_batch_label(&tools),
                         ts: msg.ts,
                         tool_calls: Some(tool_call_dtos(msg, row_metas)),
+                        model_info: None,
+                        owner_user_id,
                     });
                 }
             }
@@ -4422,15 +4556,17 @@ pub async fn chat_history(
     let session = state.session().ok_or("agent 尚未启动")?;
     // 只读，不改库（目标会话可能正有 turn 在追加：进程内共用一条连接、按互斥锁串行，
     // 这里只是排在写事务之后读到一致快照，不与之交错）。
-    let (snap, metas) = run_blocking("读取会话历史", move || {
+    let (snap, metas, models, prior) = run_blocking("读取会话历史", move || {
         let snap = session
             .load_chat_snapshot(CHANNEL_DESKTOP, &chat_id, 200, 4 * 1024 * 1024)
             .map_err(|e| e.to_string())?;
         let metas = load_tool_call_metas(&session, CHANNEL_DESKTOP, &chat_id, &snap.messages);
-        Ok((snap, metas))
+        let models = load_model_metas(&session, CHANNEL_DESKTOP, &chat_id, &snap.messages);
+        let prior = owner_user_before(&session, CHANNEL_DESKTOP, &chat_id, &snap.messages);
+        Ok((snap, metas, models, prior))
     })
     .await?;
-    let mut entries = history_entries(&snap.messages, &metas);
+    let mut entries = history_entries_from(&snap.messages, &metas, &models, prior);
     // 只保留最近 80 行，避免长会话首屏过载（游标不受影响：窗口外的旧行已消费）。
     let cut = retain_last_rows(&mut entries, 80);
     Ok(ChatHistorySnapshot {
@@ -4480,16 +4616,18 @@ pub async fn chat_history_since(
         return Err(format!("非法游标: {after}"));
     }
     let session = state.session().ok_or("agent 尚未启动")?;
-    let (delta, metas) = run_blocking("读取会话增量", move || {
+    let (delta, metas, models, prior) = run_blocking("读取会话增量", move || {
         let delta = session
             .load_chat_delta(CHANNEL_DESKTOP, &chat_id, after, 200)
             .map_err(|e| e.to_string())?;
         let metas = load_tool_call_metas(&session, CHANNEL_DESKTOP, &chat_id, &delta.messages);
-        Ok((delta, metas))
+        let models = load_model_metas(&session, CHANNEL_DESKTOP, &chat_id, &delta.messages);
+        let prior = owner_user_before(&session, CHANNEL_DESKTOP, &chat_id, &delta.messages);
+        Ok((delta, metas, models, prior))
     })
     .await?;
     Ok(ChatHistoryDelta {
-        entries: history_entries(&delta.messages, &metas),
+        entries: history_entries_from(&delta.messages, &metas, &models, prior),
         cursor: delta.cursor,
         more: delta.more,
     })
@@ -5123,7 +5261,7 @@ pub async fn agent_execution_history(
         return Err(format!("非法子 agent id: {agent_id}"));
     }
     let session = state.session().ok_or("agent 尚未启动")?;
-    let (snap, metas) = run_blocking("读取子 agent 活动记录", move || {
+    let (snap, metas, models, prior) = run_blocking("读取子 agent 活动记录", move || {
         let snap = session
             .load_chat_snapshot(
                 rclaw_runtime::SUBAGENT_CHANNEL,
@@ -5138,10 +5276,22 @@ pub async fn agent_execution_history(
             &agent_id,
             &snap.messages,
         );
-        Ok((snap, metas))
+        let models = load_model_metas(
+            &session,
+            rclaw_runtime::SUBAGENT_CHANNEL,
+            &agent_id,
+            &snap.messages,
+        );
+        let prior = owner_user_before(
+            &session,
+            rclaw_runtime::SUBAGENT_CHANNEL,
+            &agent_id,
+            &snap.messages,
+        );
+        Ok((snap, metas, models, prior))
     })
     .await?;
-    let mut entries = history_entries(&snap.messages, &metas);
+    let mut entries = history_entries_from(&snap.messages, &metas, &models, prior);
     // 子代理的记录以工具轮为主，首屏窗口比会话放宽（200 行）；更早的行只在游标之前，
     // 详情页不翻页——完整记录的事实源仍在库里。
     let cut = retain_last_rows(&mut entries, 200);
@@ -5167,7 +5317,7 @@ pub async fn agent_execution_history_since(
         return Err(format!("非法游标: {after}"));
     }
     let session = state.session().ok_or("agent 尚未启动")?;
-    let (delta, metas) = run_blocking("读取子 agent 活动记录增量", move || {
+    let (delta, metas, models, prior) = run_blocking("读取子 agent 活动记录增量", move || {
         let delta = session
             .load_chat_delta(rclaw_runtime::SUBAGENT_CHANNEL, &agent_id, after, 200)
             .map_err(|e| e.to_string())?;
@@ -5177,11 +5327,23 @@ pub async fn agent_execution_history_since(
             &agent_id,
             &delta.messages,
         );
-        Ok((delta, metas))
+        let models = load_model_metas(
+            &session,
+            rclaw_runtime::SUBAGENT_CHANNEL,
+            &agent_id,
+            &delta.messages,
+        );
+        let prior = owner_user_before(
+            &session,
+            rclaw_runtime::SUBAGENT_CHANNEL,
+            &agent_id,
+            &delta.messages,
+        );
+        Ok((delta, metas, models, prior))
     })
     .await?;
     Ok(ChatHistoryDelta {
-        entries: history_entries(&delta.messages, &metas),
+        entries: history_entries_from(&delta.messages, &metas, &models, prior),
         cursor: delta.cursor,
         more: delta.more,
     })
@@ -6076,8 +6238,19 @@ fn validate_edited_provider_thinking(
         }
     }
     if global_model_touched {
+        // `[llm].model` 只覆盖选中 provider；非选中条目仅在缺自身 model 时回退
+        // 全局 model（旧配置兼容）。编辑全局 model 不该因无关的、启动也不会构造
+        // 的备用条目（如旧千问带 thinking）整批保存被拒（2026-12-16 dsh r4 P2）。
+        touched.insert(cfg.effective_provider_name().trim());
         for entry in &cfg.llm.providers {
-            touched.insert(entry.name.trim());
+            let has_own_model = entry
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|model| !model.is_empty());
+            if !has_own_model {
+                touched.insert(entry.name.trim());
+            }
         }
     }
     // 本批编辑过相关字段的条目：复用构造期的同一组校验（值域、能力族、互斥），
@@ -7000,7 +7173,7 @@ mod tests {
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
         // 与 chat_export_full 同参：导出不消费工具调用侧表（空表）。
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new());
+        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
         let roles: Vec<&str> = entries.iter().map(|e| e.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "thinking", "assistant", "status"]);
         // status 行文案不依赖 metas。
@@ -7076,7 +7249,7 @@ mod tests {
         let msgs = session
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new());
+        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
         let messages: Vec<crate::export::ExportMessage> = entries
             .iter()
             .map(|e| crate::export::ExportMessage {
@@ -7170,7 +7343,7 @@ mod tests {
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
         let mut messages: Vec<crate::export::ExportMessage> =
-            super::history_entries(&msgs, &super::ToolCallMetas::new())
+            super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new())
                 .into_iter()
                 .map(|e| crate::export::ExportMessage {
                     role: e.role,
@@ -7308,7 +7481,7 @@ mod tests {
         let msgs = session
             .load_transcript(super::CHANNEL_DESKTOP, CHAT)
             .unwrap();
-        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new());
+        let entries = super::history_entries(&msgs, &super::ToolCallMetas::new(), &super::ModelMetas::new());
         assert_eq!(entries.len(), 210);
         let messages: Vec<crate::export::ExportMessage> = entries
             .iter()
@@ -8763,7 +8936,30 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         super::config_import_raw_for(dir2.path(), inline_provider_config()).unwrap();
         let imported = std::fs::read_to_string(dir2.path().join("rclaw.toml")).unwrap();
-        assert_eq!(imported, inline_provider_config());
+        // 启动迁移会补默认 provider 种子（deepseek/zhipu 已存在不重复）：种子条目
+        // 插入内联 providers 数组的闭合 `]` 之前，因此不能按整段原文前缀比对——
+        // 解析后断言原有条目字段保留且种子条目存在（2026-12-16 dsh r4 P2）。
+        assert!(imported.contains("providers = ["), "保持内联形态: {imported}");
+        let parsed = rclaw_cli::config::Config::from_toml(&imported).unwrap();
+        let provider = |name: &str| {
+            parsed
+                .llm
+                .providers
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("缺 provider {name}: {imported}"))
+        };
+        let zhipu = provider("zhipu");
+        assert_eq!(zhipu.base_url, "https://open.bigmodel.cn/api/paas/v4");
+        assert_eq!(zhipu.model.as_deref(), Some("glm-5.3"));
+        assert_eq!(zhipu.api_key.as_deref(), Some("sk-live"));
+        let deepseek = provider("deepseek");
+        assert_eq!(deepseek.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(deepseek.model.as_deref(), Some("deepseek-flash"));
+        assert_eq!(deepseek.api_key.as_deref(), Some("sk-ds"));
+        for name in ["qwen", "kimi", "hunyuan"] {
+            provider(name);
+        }
     }
 
     #[test]
@@ -8785,9 +8981,17 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
         assert!(text.contains("thinking = \"disabled\""), "{text}");
         assert!(
-            text.contains("reasoning_effort = \"\""),
-            "档位应被同一批清空: {text}"
+            !text.contains("reasoning_effort = \"\""),
+            "档位应被同一批清空（删键而非空串）: {text}"
         );
+        let parsed = rclaw_cli::config::Config::from_toml(&text).unwrap();
+        let deepseek = parsed
+            .llm
+            .providers
+            .iter()
+            .find(|p| p.name == "deepseek")
+            .expect("deepseek 条目");
+        assert_eq!(deepseek.reasoning_effort, None, "档位键应被删除: {text}");
         // 显式同批改档位 + 关闭思考：互斥，如实拒绝。
         let dir2 = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -8830,7 +9034,15 @@ mod tests {
         super::config_save_edits(dir.path(), &only_thinking).unwrap();
         let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
         assert!(text.contains("thinking = \"disabled\""), "{text}");
-        assert!(text.contains("reasoning_effort = \"\""), "{text}");
+        assert!(!text.contains("reasoning_effort = \"\""), "{text}");
+        let parsed = rclaw_cli::config::Config::from_toml(&text).unwrap();
+        let deepseek = parsed
+            .llm
+            .providers
+            .iter()
+            .find(|p| p.name == "deepseek")
+            .expect("deepseek 条目");
+        assert_eq!(deepseek.reasoning_effort, None, "{text}");
         // 同批显式写档位：互斥，拒绝（备用条目也要拦）。
         let contradictory = vec![
             super::ConfigEdit {
@@ -8903,6 +9115,49 @@ mod tests {
         ];
         let err = super::config_save_edits(dir3.path(), &rename_and_model).unwrap_err();
         assert!(err.contains("glm-5.3-flash"), "{err}");
+    }
+
+    #[test]
+    fn config_save_global_model_does_not_validate_unrelated_spare_provider() {
+        // [llm].model 只覆盖选中 provider；非选中且自带 model 的备用条目不受全局
+        // model 影响，编辑全局 model 不该因它的既有 thinking 问题整批保存被拒
+        //（2026-12-16 dsh r4 P2）。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rclaw.toml"),
+            "[llm]\nprovider = \"deepseek\"\nmodel = \"deepseek-flash\"\n\n\
+             [[llm.providers]]\nname = \"deepseek\"\nbase_url = \"https://api.deepseek.com/v1\"\n\
+             model = \"deepseek-flash\"\napi_key = \"sk\"\n\
+             context_length = 1048576\nmax_tokens = 128000\n\n\
+             [[llm.providers]]\nname = \"qwen\"\n\
+             base_url = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"\n\
+             model = \"qwen-vl-max\"\napi_key = \"sk-q\"\nthinking = \"disabled\"\n",
+        )
+        .unwrap();
+        // 先证该备用条目自身的 thinking 确实被保存校验拒绝（旧千问不支持开关）。
+        let err = super::config_save_edits(
+            dir.path(),
+            &[super::ConfigEdit {
+                path: "llm.providers.qwen.thinking".into(),
+                kind: "str".into(),
+                value: "enabled".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("enable_thinking"), "{err}");
+        // 只改全局 model：只校验选中 deepseek（及缺自身 model 的条目），备用 qwen
+        // 不参与，保存通过。
+        super::config_save_edits(
+            dir.path(),
+            &[super::ConfigEdit {
+                path: "llm.model".into(),
+                kind: "str".into(),
+                value: "deepseek-v4-flash".into(),
+            }],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        assert!(text.contains("model = \"deepseek-v4-flash\""), "{text}");
     }
 
     #[test]
@@ -14733,7 +14988,7 @@ mod history_entries_tests {
             reasoning_tool_use_msg(2, "想一想"),
             text_msg(3, Role::Assistant, "done"),
         ];
-        let mut entries = history_entries(&msgs, &no_metas());
+        let mut entries = history_entries(&msgs, &no_metas(), &ModelMetas::new());
         assert_eq!(
             entries
                 .iter()
@@ -14770,7 +15025,7 @@ mod history_entries_tests {
             tool_result_carrier(4),
             text_msg(5, Role::Assistant, "done"),
         ];
-        let entries = history_entries(&msgs, &no_metas());
+        let entries = history_entries(&msgs, &no_metas(), &ModelMetas::new());
         assert_eq!(
             entries,
             vec![
@@ -14780,6 +15035,8 @@ mod history_entries_tests {
                     content: "hello".into(),
                     ts: 1,
                     tool_calls: None,
+                    model_info: None,
+                    owner_user_id: None,
                 },
                 HistoryMsgDto {
                     id: 3,
@@ -14796,6 +15053,8 @@ mod history_entries_tests {
                         is_error: None,
                         aborted: false,
                     }]),
+                    model_info: None,
+                    owner_user_id: Some(1),
                 },
                 HistoryMsgDto {
                     id: 5,
@@ -14803,9 +15062,76 @@ mod history_entries_tests {
                     content: "done".into(),
                     ts: 5,
                     tool_calls: None,
+                    model_info: None,
+                    owner_user_id: Some(1),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn attachment_only_user_row_still_owns_following_entries() {
+        // 纯附件用户消息也要产出可定位的 user 行（展示文案与前端 sendTo 一致：
+        // `[附件] name`），后续 thinking / assistant 条目带 owner_user_id；前端直接
+        // 按内容对位盖章，不再靠按段猜锚点（2026-12-16 dsh r7 P1 / r11 P2）。
+        let attachment_user = Message {
+            id: 7,
+            role: Role::User,
+            content: vec![ContentBlock::AttachmentRef {
+                path: ".attachments/send/0/a.png".into(),
+                name: "a.png".into(),
+                mime: "image/png".into(),
+                size: 3,
+                sha256: "a".repeat(64),
+                send_id: "send".into(),
+                vendor: String::new(),
+            }],
+            tool_call_id: None,
+            ts: 7,
+        };
+        let text_and_attachment_user = Message {
+            id: 9,
+            role: Role::User,
+            content: vec![
+                ContentBlock::text("看图"),
+                ContentBlock::AttachmentRef {
+                    path: ".attachments/send/0/b.png".into(),
+                    name: "b.png".into(),
+                    mime: "image/png".into(),
+                    size: 3,
+                    sha256: "b".repeat(64),
+                    send_id: "send".into(),
+                    vendor: String::new(),
+                },
+            ],
+            tool_call_id: None,
+            ts: 9,
+        };
+        let msgs = vec![
+            text_msg(1, Role::User, "上一轮"),
+            text_msg(2, Role::Assistant, "上一答"),
+            attachment_user,
+            text_msg(8, Role::Assistant, "看图回答"),
+            text_and_attachment_user,
+            text_msg(10, Role::Assistant, "再答"),
+        ];
+        let entries = history_entries(&msgs, &no_metas(), &ModelMetas::new());
+        assert_eq!(
+            entries.iter().map(|e| (e.id, e.role.as_str())).collect::<Vec<_>>(),
+            vec![
+                (1, "user"),
+                (2, "assistant"),
+                (7, "user"),
+                (8, "assistant"),
+                (9, "user"),
+                (10, "assistant"),
+            ],
+        );
+        assert_eq!(entries[1].owner_user_id, Some(1));
+        assert_eq!(entries[2].content, "[附件] a.png");
+        assert_eq!(entries[3].owner_user_id, Some(7));
+        assert_eq!(entries[4].content, "看图\n[附件] b.png");
+        assert_eq!(entries[5].owner_user_id, Some(9));
     }
 
     #[test]
@@ -14822,7 +15148,7 @@ mod history_entries_tests {
                 aborted: false,
             }],
         );
-        let entries = history_entries(&[tool_use_msg(3)], &metas);
+        let entries = history_entries(&[tool_use_msg(3)], &metas, &ModelMetas::new());
         let calls = entries[0]
             .tool_calls
             .as_ref()
@@ -14841,7 +15167,7 @@ mod history_entries_tests {
         ];
         // thinking 在同行 status 之前；行 2 无 Text 块，不产出 assistant 条目。
         // 快照与增量同一映射（status 两条路径都产出，前端按文案对位盖章）。
-        let entries = history_entries(&msgs, &no_metas());
+        let entries = history_entries(&msgs, &no_metas(), &ModelMetas::new());
         assert_eq!(
             entries
                 .iter()
@@ -14866,7 +15192,7 @@ mod history_entries_tests {
                 reasoning_content: "".into(),
             },
         );
-        let entries = history_entries(std::slice::from_ref(&msg), &no_metas());
+        let entries = history_entries(std::slice::from_ref(&msg), &no_metas(), &ModelMetas::new());
         assert_eq!(
             entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
             vec!["status"],
@@ -14890,7 +15216,7 @@ mod history_entries_tests {
             tool_call_id: None,
             ts: 2,
         };
-        let entries = history_entries(&[msg], &no_metas());
+        let entries = history_entries(&[msg], &no_metas(), &ModelMetas::new());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].role, "thinking");
         assert_eq!(entries[0].content, "第一段\n\n第二段");
@@ -14917,7 +15243,7 @@ mod history_entries_tests {
             tool_call_id: None,
             ts: 2,
         };
-        let entries = history_entries(&[msg], &no_metas());
+        let entries = history_entries(&[msg], &no_metas(), &ModelMetas::new());
         assert_eq!(
             entries
                 .iter()

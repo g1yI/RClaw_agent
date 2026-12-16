@@ -305,6 +305,21 @@ pub fn check_wire_msg_with(msg: &WireMsg, artifact_inline_max: usize) -> Result<
     if let Some(meta) = &msg.meta {
         check_wire_meta(meta)?;
     }
+    if let Some(model) = &msg.model {
+        let clean = |text: &str, max: usize| {
+            !text.chars().any(char::is_control) && text.chars().count() <= max
+        };
+        let ok = !model.model.trim().is_empty()
+            && clean(&model.model, 200)
+            && clean(&model.provider, 200)
+            && model
+                .effort
+                .as_deref()
+                .is_none_or(|effort| clean(effort, 64));
+        if !ok {
+            return Err(SyncError::invalid("消息的模型信息不合规"));
+        }
+    }
     if msg.tools.len() > 256 || msg.refs.len() > 256 || msg.artifacts.len() > 256 {
         return Err(SyncError::invalid("消息的附带项过多"));
     }
@@ -457,6 +472,7 @@ mod tests {
             data: data.into(),
             meta: None,
             tools: Vec::new(),
+            model: None,
             refs: Vec::new(),
             artifacts: Vec::new(),
         }

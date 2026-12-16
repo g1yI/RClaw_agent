@@ -20,6 +20,8 @@ function shortEffort(value: string | null): string {
     case "off":
     case "none":
       return "关";
+    case "enabled":
+      return "开";
     case "low":
       return "低";
     case "medium":
@@ -47,6 +49,17 @@ function shortModelLabel(model: string): string {
       return "GLM-5.4";
     case "deepseek-flash":
       return "dp-flash";
+    case "qwen4-max":
+      return "Qwen4M";
+    case "qwen3.8-flash":
+      return "Qwen3.8F";
+    case "kimi-k3.1-pro":
+      return "k3.1pro";
+    case "kimi-k3":
+      return "k3";
+    case "hy4":
+    case "hy3":
+      return model;
     default:
       return model.startsWith("deepseek-")
         ? `dp-${model.slice("deepseek-".length)}`

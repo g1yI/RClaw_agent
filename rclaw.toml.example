@@ -141,7 +141,7 @@ max_tokens_key = "max_tokens"
 # thinking = "enabled"               # enabled / disabled / auto（glm-5.3-flash 禁止 disabled）
 # reasoning_effort = "max"           # glm-5.3-flash / glm-5.4：low / high / max
 # media_wire = "openai"              # 媒体 part 方言：openai / deepseek（缺省按 host 自动）
-# flavor = "zhipu"                   # 能力族覆盖：zhipu / deepseek / generic（代理端点必填）
+# flavor = "zhipu"                   # 能力族覆盖：zhipu / deepseek / qwen / moonshot / hunyuan / generic（代理端点必填）
 
 # DeepSeek：默认 provider。启动时会自动补齐这条（幂等，已有同名条目不覆盖）；
 # api_key 留空待填，填好后即可在会话页「🧠 模型」选择器切换 DeepSeek Flash。
@@ -159,6 +159,60 @@ media_wire = "deepseek"              # 媒体 part 方言
 reasoning_field = "reasoning_content"
 max_tokens_key = "max_tokens"
 flavor = "deepseek"                  # 官方域名会自动判定；代理端点必须显式写
+
+# 千问（阿里云百炼 DashScope OpenAI 兼容模式）：启动时自动补齐（幂等，与 kimi /
+# hunyuan 同为默认种子条目）。
+# qwen4-max = 最新旗舰（原生多模态，1M 上下文，思考默认开，档位 low/medium/xhigh）；
+# qwen3.8-flash = 最新快档（多模态）；qwen3.5-plus / qwen3-vl-plus 等其它模型可手改，
+# 它们只有 enable_thinking 开关、没有档位（启动迁移默认补齐 qwen / kimi / hunyuan）。
+# 国际站 key 把 base_url 换成 https://dashscope-intl.aliyuncs.com/compatible-mode/v1。
+[[llm.providers]]
+name = "qwen"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen4-max"
+api_key = ""
+context_length = 1000000             # qwen4-max 1M
+max_tokens = 128000
+thinking = "enabled"
+reasoning_effort = "xhigh"           # qwen4 / qwen3.8 系列：low / medium / xhigh
+media_wire = "openai"
+reasoning_field = "reasoning_content"
+max_tokens_key = "max_tokens"
+flavor = "qwen"
+
+# Kimi（Moonshot）：kimi-k3.1-pro = 最新旗舰（1M 上下文 / 128K 输出，多模态，
+# 思考常开不可关闭，档位 low/high/max）；kimi-k3 为标准版。
+# 国际站 key 把 base_url 换成 https://api.moonshot.ai/v1。
+[[llm.providers]]
+name = "kimi"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k3.1-pro"
+api_key = ""
+context_length = 1048576             # K3 系列 1M = 1,048,576
+max_tokens = 131072
+thinking = "enabled"                 # K3 思考常开（官方不提供关闭开关）
+reasoning_effort = "high"            # low / high / max
+media_wire = "openai"
+reasoning_field = "reasoning_content"
+max_tokens_key = "max_completion_tokens"  # Kimi 已弃用 max_tokens
+flavor = "moonshot"
+
+# 腾讯混元（TokenHub 统一网关，OpenAI 兼容）：hy4 = 最新旗舰（1M / 64K 输出，
+# 多模态视觉理解，推理三档 高/低/无）；hy3 = 上一代（纯文本，思考开关）。
+# 经典混元端点 api.hunyuan.cloud.tencent.com/v1 的 hunyuan-turbos 等模型名可手改。
+[[llm.providers]]
+name = "hunyuan"
+base_url = "https://tokenhub.tencentmaas.com/v1"
+model = "hy4"
+api_key = ""
+context_length = 1000000             # hy4 1M
+max_tokens = 65536                   # hy4 最大 64K 输出
+thinking = "enabled"
+reasoning_effort = "high"            # none / low / high
+media_wire = "openai"
+reasoning_field = "reasoning_content"
+max_tokens_key = "max_completion_tokens"  # TokenHub 平台优先使用
+flavor = "hunyuan"
 
 
 # ── web_search（可选）：多来源高可用搜索池 ────────────────────────────────────

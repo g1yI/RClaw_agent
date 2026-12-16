@@ -1971,6 +1971,68 @@ fn fork_copies_active_view_prefix_and_keeps_source_untouched() {
 }
 
 #[test]
+fn fork_and_raw_prefix_preserve_model_meta_with_new_row_ids() {
+    let (_g, s) = store();
+    let meta = ModelMetaRecord {
+        provider: "qwen".into(),
+        model: "qwen4-max".into(),
+        effort: Some("xhigh".into()),
+        web_search: true,
+    };
+    s.append("cli", "c", &Message::plain(Role::User, "看图"))
+        .unwrap();
+    let answer = s
+        .append_with_model(
+            "cli",
+            "c",
+            &Message::plain(Role::Assistant, "是猫"),
+            Some(&meta),
+        )
+        .unwrap();
+
+    // fork：消息行 id 重映射，侧表必须跟着新行 id，且外键 session_id 指向新会话
+    //（列序写反会触发 FOREIGN KEY constraint failed，整笔分叉失败）。
+    s.fork_session("cli", "c", answer, "c-fork").unwrap();
+    let fork_msgs = s.load_all("cli", "c-fork").unwrap();
+    let fork_answer = fork_msgs
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap()
+        .id;
+    let forked = s
+        .load_model_metas("cli", "c-fork", 0, i64::MAX)
+        .unwrap();
+    assert_eq!(forked.len(), 1);
+    assert_eq!(forked.get(&fork_answer), Some(&meta));
+
+    // raw 前缀复制（同步自动分支）用同一组列序，不能把 message_id/session_id 写反。
+    let (dst, pairs) = s
+        .db()
+        .transaction(|tx| {
+            let dst = super::raw::create_session(tx, "cli", "c-copy", 0)?;
+            let src_sid = super::session_id(tx, "cli", "c")?
+                .ok_or_else(|| StoreError::Other("源会话缺失".into()))?;
+            let pairs = super::raw::copy_raw_prefix(tx, src_sid, answer, dst, "", "")?;
+            Ok((dst, pairs))
+        })
+        .unwrap();
+    assert!(dst > 0);
+    let copied_answer = pairs
+        .iter()
+        .find(|(src, _)| *src == answer)
+        .map(|(_, new_id)| *new_id)
+        .expect("应复制 assistant 行");
+    let copied = s
+        .load_model_metas("cli", "c-copy", 0, i64::MAX)
+        .unwrap();
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied.get(&copied_answer), Some(&meta));
+    // 源会话元数据原样。
+    let source = s.load_model_metas("cli", "c", 0, i64::MAX).unwrap();
+    assert_eq!(source.get(&answer), Some(&meta));
+}
+
+#[test]
 fn fork_rejects_unknown_or_hidden_anchor_and_duplicate_target() {
     let (_g, s) = store();
     let ids = chat_sequence(&s, 8);

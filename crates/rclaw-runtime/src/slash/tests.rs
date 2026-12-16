@@ -142,7 +142,16 @@ fn model_state_lists_three_models_and_current() {
     assert!(state.supported);
     assert_eq!(state.model, "glm-5.3");
     assert_eq!(state.provider, "zhipu");
-    assert_eq!(state.models.len(), 3);
+    assert_eq!(state.models.len(), 9);
+    // 新增三家 provider 的候选模型 + 档位集（与 MODEL_PROFILES / thinking.rs 同口径）。
+    let efforts_of = |model: &str| -> Vec<String> {
+        let found = state
+            .models
+            .iter()
+            .find(|m| m.model == model)
+            .unwrap_or_else(|| panic!("候选应有 {model}"));
+        found.efforts.iter().map(|e| e.value.clone()).collect()
+    };
     assert!(state
         .models
         .iter()
@@ -164,6 +173,21 @@ fn model_state_lists_three_models_and_current() {
                 .efforts
                 .iter()
                 .any(|effort| effort.value == "disabled")));
+    // qwen4 / qwen3.8：档位直传 low/medium/xhigh，且支持显式关闭。
+    assert_eq!(
+        efforts_of("qwen4-max"),
+        vec!["disabled", "low", "medium", "xhigh"]
+    );
+    assert_eq!(
+        efforts_of("qwen3.8-flash"),
+        vec!["disabled", "low", "medium", "xhigh"]
+    );
+    // qwen3.5（不在选择器白名单，无候选）；kimi-k3 / k3.1-pro：low/high/max。
+    assert_eq!(efforts_of("kimi-k3.1-pro"), vec!["low", "high", "max"]);
+    assert_eq!(efforts_of("kimi-k3"), vec!["low", "high", "max"]);
+    // hy4 三档（disabled/low/high）；hy3 开关（disabled/enabled）。
+    assert_eq!(efforts_of("hy4"), vec!["disabled", "low", "high"]);
+    assert_eq!(efforts_of("hy3"), vec!["disabled", "enabled"]);
 }
 
 #[test]
@@ -497,6 +521,18 @@ fn deepseek_fixture() -> rclaw_llm::ProviderConfig {
     }
 }
 
+fn qwen_fixture() -> rclaw_llm::ProviderConfig {
+    let mut cfg = deepseek_fixture();
+    cfg.name = "qwen".into();
+    // 国际站端点：切换模型后必须原样保留（key 与区域绑定）。
+    cfg.base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into();
+    cfg.api_key = secrecy::SecretString::from(String::from("qwen-intl-secret"));
+    cfg.default_model = "qwen4-max".into();
+    cfg.flavor = rclaw_llm::ProviderFlavor::Qwen;
+    cfg.media_wire = rclaw_llm::MediaWire::OpenAiCompat;
+    cfg
+}
+
 #[test]
 fn llmodel_switches_across_provider_with_all_params() {
     let dir = tempfile::tempdir().unwrap();
@@ -559,6 +595,132 @@ context_length = 131072
     assert!(text.contains("reasoning_effort = \"high\""), "{text}");
     assert!(text.contains("api_key = \"deepseek-secret\""), "{text}");
     assert!(text.contains("api_key = \"zhipu-secret\""), "{text}");
+}
+
+/// 国际站条目的端点必须原样保留：`set_model` 不得把 base_url 强制改回 canonical
+/// 中国站——那会把国际站 key 发到中国站（必然 401）并静默覆盖用户配置（dsh r2 P0）。
+#[test]
+fn set_model_preserves_international_official_endpoint() {
+    const INTL: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rclaw.toml");
+    std::fs::write(
+        &path,
+        r#"[llm]
+provider = "qwen"
+
+[[llm.providers]]
+name = "qwen"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+model = "qwen4-max"
+api_key = "qwen-intl-secret"
+"#,
+    )
+    .unwrap();
+    let provider = Arc::new(SwappableProvider::new(qwen_fixture()).expect("build swappable"));
+    let factory: ProviderFactory = Arc::new(
+        |name: &str, _text: &str, over: Option<&ProviderProfileOverride<'_>>| match name {
+            "qwen" => Ok(apply_profile(qwen_fixture(), over)),
+            other => Err(format!("unknown provider {other}")),
+        },
+    );
+    let reg = SlashRegistry::new(provider.clone(), path.clone(), "qwen".into())
+        .with_provider_factory(factory);
+
+    let state = reg.set_model("qwen3.8-flash", None, None).unwrap();
+    assert_eq!(state.model.provider, "qwen");
+    assert_eq!(state.model.model, "qwen3.8-flash");
+
+    // 运行时与磁盘都保留国际站端点（不回到中国站 canonical）。
+    let cfg = provider.current_config().unwrap();
+    assert_eq!(cfg.base_url, INTL);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains(&format!("base_url = \"{INTL}\"")), "{text}");
+    assert!(
+        !text.contains("base_url = \"https://dashscope.aliyuncs.com/compatible-mode/v1\""),
+        "国际站条目写盘不得被改回中国站: {text}"
+    );
+    assert!(text.contains("model = \"qwen3.8-flash\""), "{text}");
+    assert!(text.contains("api_key = \"qwen-intl-secret\""), "{text}");
+}
+
+/// 官方域名 + 显式写错 flavor：profile 模型会按错误方言发请求（qwen4 发 thinking
+/// 对象而非 reasoning_effort），模型切换必须拒绝（dsh r7 P2）。
+#[test]
+fn profile_model_rejects_mismatched_explicit_flavor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rclaw.toml");
+    std::fs::write(
+        &path,
+        r#"[llm]
+provider = "qwen"
+
+[[llm.providers]]
+name = "qwen"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+model = "qwen4-max"
+api_key = "qwen-secret"
+flavor = "generic"
+"#,
+    )
+    .unwrap();
+    let mut generic_fixture = qwen_fixture();
+    generic_fixture.flavor = rclaw_llm::ProviderFlavor::Generic;
+    let provider = Arc::new(SwappableProvider::new(qwen_fixture()).expect("build swappable"));
+    let factory: ProviderFactory = Arc::new(
+        move |name: &str, _text: &str, over: Option<&ProviderProfileOverride<'_>>| match name {
+            "qwen" => Ok(apply_profile(generic_fixture.clone(), over)),
+            other => Err(format!("unknown provider {other}")),
+        },
+    );
+    let reg = SlashRegistry::new(provider, path, "qwen".into()).with_provider_factory(factory);
+    let error = reg.set_model("qwen3.8-flash", None, None).unwrap_err();
+    assert!(error.contains("能力族"), "{error}");
+}
+
+/// 官方端点域名族：与能力族判定（`ProviderFlavor::detect`）同源的区域/工作区端点
+/// 放行，非官方来源一律拒绝（dsh r2 P1）。
+#[test]
+fn official_profile_origins_cover_regional_and_workspace_endpoints() {
+    let qwen = resolve_model_spec("qwen4-max").unwrap();
+    for url in [
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "https://ws-12345.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    ] {
+        assert!(same_origin_official(url, qwen), "应放行 {url}");
+    }
+    assert!(!same_origin_official(
+        "https://dashscope-proxy.example.com/v1",
+        qwen
+    ));
+    assert!(!same_origin_official(
+        "http://dashscope.aliyuncs.com/compatible-mode/v1",
+        qwen
+    ));
+
+    let kimi = resolve_model_spec("kimi-k3.1-pro").unwrap();
+    for url in [
+        "https://api.moonshot.cn/v1",
+        "https://api.moonshot.ai/v1",
+        "https://api.kimi.com/coding/v1",
+        "https://api.kimi.ai/coding/v1",
+    ] {
+        assert!(same_origin_official(url, kimi), "应放行 {url}");
+    }
+
+    let hunyuan = resolve_model_spec("hy4").unwrap();
+    for url in [
+        "https://tokenhub.tencentmaas.com/v1",
+        "https://tokenhub-intl.tencentmaas.com/v1",
+        "https://api.hunyuan.cloud.tencent.com/v1",
+    ] {
+        assert!(same_origin_official(url, hunyuan), "应放行 {url}");
+    }
+    assert!(!same_origin_official(
+        "https://hunyuan-proxy.example.com/v1",
+        hunyuan
+    ));
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! 解析分两级（§9.4）：`t` 不认识 → 调用方停在该设备日志的那个位置并提示升级；
 //! `t` 认识但内容不合规 → 只隔离所属线程。
 
-use rclaw_store::ToolCallMetaRecord;
+use rclaw_store::{ModelMetaRecord, ToolCallMetaRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SyncError};
@@ -67,6 +67,11 @@ pub struct WireMsg {
     pub meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolCallMetaRecord>,
+    /// 这条消息的模型元数据（`message_model_meta` 侧表）：产出该回复的模型 /
+    /// 思考档位 / 是否联网。旧包缺字段 = None；跨端同步与整包导入随行携带
+    ///（2026-12-16 dsh r2）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelMetaRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<FileRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -376,6 +381,7 @@ mod tests {
                     .into(),
                 meta: None,
                 tools: Vec::new(),
+                model: None,
                 refs: Vec::new(),
                 artifacts: Vec::new(),
             },

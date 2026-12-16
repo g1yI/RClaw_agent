@@ -19,15 +19,59 @@ pub fn model_supports_multimodal(model: &str) -> bool {
     // glm-5.4：当前旗舰，原生多模态（视频/图像/文本/文件）。
     // deepseek-flash（DeepSeek-V4.1-Flash-1017）：支持图像输入；deepseek-v4-pro 是纯
     // 文本模型，绝不能加入白名单（否则会把图片发给不支持的端点导致 400）。
-    matches!(
-        model.trim().to_ascii_lowercase().as_str(),
+    let lower = model.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "glm-5.3-flash"
             | "glm-5.4"
             | "glm-5v-turbo"
             | "deepseek-flash"
             | "deepseek-v4-flash"
             | "deepseek-v4-flash-vision-exp"
-    )
+    ) {
+        return true;
+    }
+    // 千问（DashScope）：qwen4 / qwen3.8 / qwen3.6 / qwen3.5 系列为原生多模态
+    // （文本/图像/视频）；qwen3-vl 与历代 qwen-vl 视觉系列、omni 全模态系列同论。
+    // 纯文本模型绝不加入：qwen3.7-max / qwen3-max / qwen-plus / qwen-flash 都不匹配
+    // 这些前缀（qwen3.7 只有 plus/flash 两档多模态，单独列出）。
+    if lower.starts_with("qwen-vl")
+        || lower.starts_with("qvq")
+        || lower.starts_with("qwen2-vl")
+        || lower.starts_with("qwen2.5-vl")
+        || lower.starts_with("qwen2.5-omni")
+        || lower.starts_with("qwen3-vl")
+        || lower.starts_with("qwen3-omni")
+        || lower.starts_with("qwen3.5")
+        || lower.starts_with("qwen3.6")
+        || lower.starts_with("qwen3.8")
+        || lower.starts_with("qwen4")
+        || lower.starts_with("qwen3.7-plus")
+        || lower.starts_with("qwen3.7-flash")
+    {
+        return true;
+    }
+    // Kimi（Moonshot）：k3 系列原生多模态（图像/视频；含 Kimi Code 端点的
+    // k3 / k3.1-pro / k3-256k 短名）；k2.5-k2.7 支持图像/视频；旧
+    // moonshot-v1-*-vision-preview 系列支持图像；纯文本的 moonshot-v1-* 与
+    // kimi-for-coding 不匹配。
+    if lower.starts_with("kimi-k3")
+        || lower.starts_with("k3")
+        || lower.starts_with("kimi-k2.5")
+        || lower.starts_with("kimi-k2.6")
+        || lower.starts_with("kimi-k2.7")
+        || (lower.starts_with("moonshot-v1-") && lower.contains("vision"))
+    {
+        return true;
+    }
+    // 腾讯混元：hy4（含 preview）支持视觉理解；hy3 是纯文本；经典端点的
+    // hunyuan-*-vision 系列支持图像。
+    if lower.starts_with("hy4")
+        || (lower.starts_with("hunyuan") && lower.contains("vision"))
+    {
+        return true;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -135,29 +179,88 @@ pub enum MediaWire {
 pub enum ProviderFlavor {
     Zhipu,
     DeepSeek,
+    /// 阿里云百炼（DashScope compatible-mode）：千问家族。
+    Qwen,
+    /// Moonshot（Kimi）。
+    Moonshot,
+    /// 腾讯混元（TokenHub / 混元兼容端点）。
+    Hunyuan,
     Generic,
+}
+
+/// 该主机是否属于能力族的官方域名族。`ProviderFlavor::detect` 与运行时「条目
+/// 端点必须是官方端点」的校验共用同一份事实源：新增官方区域 / 工作区端点只改这里，
+/// 避免检测与放行名单漂移（2026-12-16 dsh r2）。
+pub fn official_flavor_host(flavor: ProviderFlavor, host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    match flavor {
+        ProviderFlavor::DeepSeek => {
+            host == "api.deepseek.com" || host.ends_with(".deepseek.com")
+        }
+        ProviderFlavor::Zhipu => host == "bigmodel.cn" || host.ends_with(".bigmodel.cn"),
+        // DashScope 兼容模式（中国 dashscope.aliyuncs.com / 国际
+        // dashscope-intl.aliyuncs.com / 工作区专属 *.maas.aliyuncs.com 域名族）。
+        ProviderFlavor::Qwen => {
+            host == "dashscope.aliyuncs.com"
+                || host.ends_with(".dashscope.aliyuncs.com")
+                || host == "dashscope-intl.aliyuncs.com"
+                || host.ends_with(".dashscope-intl.aliyuncs.com")
+                || host.ends_with(".maas.aliyuncs.com")
+        }
+        // Moonshot / Kimi：中国 api.moonshot.cn、国际 api.moonshot.ai、
+        // Kimi Code 端点 api.kimi.com / api.kimi.ai。
+        ProviderFlavor::Moonshot => {
+            host == "moonshot.cn"
+                || host.ends_with(".moonshot.cn")
+                || host == "moonshot.ai"
+                || host.ends_with(".moonshot.ai")
+                || host == "kimi.com"
+                || host.ends_with(".kimi.com")
+                || host == "kimi.ai"
+                || host.ends_with(".kimi.ai")
+        }
+        // 腾讯混元：经典兼容端点 api.hunyuan.cloud.tencent.com 与 TokenHub
+        // 统一网关 tokenhub.tencentmaas.com（含国际 tokenhub-intl）。
+        ProviderFlavor::Hunyuan => {
+            host == "hunyuan.cloud.tencent.com"
+                || host.ends_with(".hunyuan.cloud.tencent.com")
+                || host == "tencentmaas.com"
+                || host.ends_with(".tencentmaas.com")
+        }
+        ProviderFlavor::Generic => false,
+    }
 }
 
 impl ProviderFlavor {
     /// 按 base_url host 判定（只看官方域名；代理/自定义端点必须显式配置 flavor）。
     pub fn detect(base_url: &str) -> Self {
-        let host = reqwest::Url::parse(base_url)
+        let Some(host) = reqwest::Url::parse(base_url)
             .ok()
-            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()));
-        match host.as_deref() {
-            Some(host) if host == "api.deepseek.com" || host.ends_with(".deepseek.com") => {
-                Self::DeepSeek
-            }
-            Some(host) if host == "bigmodel.cn" || host.ends_with(".bigmodel.cn") => Self::Zhipu,
-            _ => Self::Generic,
-        }
+            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        else {
+            return Self::Generic;
+        };
+        [
+            Self::DeepSeek,
+            Self::Zhipu,
+            Self::Qwen,
+            Self::Moonshot,
+            Self::Hunyuan,
+        ]
+        .into_iter()
+        .find(|flavor| official_flavor_host(*flavor, &host))
+        .unwrap_or(Self::Generic)
     }
 
-    /// 解析配置里的显式能力族（`zhipu` / `deepseek` / `generic`）。
+    /// 解析配置里的显式能力族（`zhipu` / `deepseek` / `qwen` / `moonshot` / `hunyuan` /
+    /// `generic`）。
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "zhipu" => Some(Self::Zhipu),
             "deepseek" => Some(Self::DeepSeek),
+            "qwen" | "dashscope" => Some(Self::Qwen),
+            "moonshot" | "kimi" => Some(Self::Moonshot),
+            "hunyuan" | "tencent" => Some(Self::Hunyuan),
             "generic" => Some(Self::Generic),
             _ => None,
         }
@@ -167,9 +270,48 @@ impl ProviderFlavor {
     pub fn media_wire(self) -> MediaWire {
         match self {
             Self::DeepSeek => MediaWire::DeepSeek,
+            // 千问 / Kimi / 混元的兼容端点都收 OpenAI 形态的 image_url part
+            //（Kimi 另有 video_url，与智谱同构）。
             _ => MediaWire::OpenAiCompat,
         }
     }
+}
+
+/// 千问「档位直传」模型：qwen4 / qwen3.8 系列走 `reasoning_effort` 档位
+///（low/medium/xhigh）；其余千问模型只有 `enable_thinking` 开关。
+pub fn is_qwen_effort_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.contains("qwen4") || model.contains("qwen3.8")
+}
+
+/// 千问模型是否支持 `enable_thinking` 参数：qwen4 / qwen3.8（档位型也支持显式
+/// 关闭）与 qwen3 系列（qwen3 / qwen3.5 / qwen3-vl / qwen3-omni …）。旧千问模型
+///（qwen-vl / qwen2.5 / qwen-plus / qwen-turbo 等）不认该参数——选项、配置校验与
+/// wire 注入共用这一份判定，不能凭能力族（按域名）一刀切（2026-12-16 dsh r3 P2）。
+pub fn qwen_supports_enable_thinking(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    is_qwen_effort_model(&model) || model.starts_with("qwen3")
+}
+
+/// Kimi K3 系列：思考常开（不可关闭），档位走 `reasoning_effort`（low/high/max）。
+pub fn is_kimi_k3_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("kimi-k3") || model.starts_with("k3")
+}
+
+/// Kimi K2.x 系列：只有 `thinking` 对象开关（disabled/enabled），没有档位。
+/// 旧 `moonshot-v1-*` / `kimi-for-coding` 等模型不认 `thinking` 字段——选项、两层
+/// 校验与 wire 注入必须共用这一份判定，不能按能力族（按域名）一刀切（dsh r9 P2）。
+pub fn is_kimi_k2_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("kimi-k2")
+}
+
+/// 腾讯混元「档位直传」模型（hy4 系列，推理三档 高/低/无）；hy3 等其余混元模型
+/// 只有 thinking 开关、没有档位。
+pub fn is_hunyuan_effort_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("hy4")
 }
 
 /// provider 级显式思考参数。
@@ -340,12 +482,62 @@ pub fn validate_provider_config(cfg: &ProviderConfig) -> Result<(), LlmError> {
             cfg.name
         )));
     }
+    // Kimi K3 系列思考常开：不提供关闭开关（K2.x 才有 thinking 对象开关）。
+    if thinking == Some(false)
+        && cfg.flavor == ProviderFlavor::Moonshot
+        && is_kimi_k3_model(&model)
+    {
+        return Err(LlmError::Config(format!(
+            "provider '{}' 的 {} 官方思考常开，不能关闭",
+            cfg.name, cfg.default_model
+        )));
+    }
+    // 旧千问模型（qwen-vl / qwen-plus 等非 qwen3+/qwen4 系）不认 enable_thinking：
+    // 配置层拒绝显式 thinking，与选项 / wire 注入同一份模型判定（dsh r3 P2）。
+    if cfg.flavor == ProviderFlavor::Qwen
+        && !qwen_supports_enable_thinking(&model)
+        && thinking.is_some()
+    {
+        return Err(LlmError::Config(format!(
+            "provider '{}' 的 {} 不支持 enable_thinking 思考开关，不能设置 thinking",
+            cfg.name, cfg.default_model
+        )));
+    }
+    // 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding 等非 K3/K2.x）不认
+    // thinking 对象开关：配置层拒绝显式 thinking，与选项 / wire 门控一致（dsh r9 P2）。
+    if cfg.flavor == ProviderFlavor::Moonshot
+        && !is_kimi_k3_model(&model)
+        && !is_kimi_k2_model(&model)
+        && thinking.is_some()
+    {
+        return Err(LlmError::Config(format!(
+            "provider '{}' 的 {} 不支持 thinking 思考开关，不能设置 thinking",
+            cfg.name, cfg.default_model
+        )));
+    }
     if let Some(effort) = effort {
         let allowed = match cfg.flavor {
             ProviderFlavor::DeepSeek => matches!(effort, "none" | "low" | "high" | "max"),
             ProviderFlavor::Zhipu if model == "glm-5.3-flash" || model == "glm-5.4" => {
                 matches!(effort, "low" | "high" | "max")
             }
+            // 千问 qwen4 / qwen3.8：档位直传 reasoning_effort（low/medium/xhigh）。
+            // 它们不支持 thinking_budget 与 reasoning_effort 同设，本库不发 thinking_budget。
+            ProviderFlavor::Qwen if is_qwen_effort_model(&model) => {
+                matches!(effort, "low" | "medium" | "xhigh")
+            }
+            // 其余千问模型只有 enable_thinking 开关，没有档位。
+            ProviderFlavor::Qwen => false,
+            // Kimi K3：low/high/max；K2.x 只有开关、没有档位。
+            ProviderFlavor::Moonshot if is_kimi_k3_model(&model) => {
+                matches!(effort, "low" | "high" | "max")
+            }
+            ProviderFlavor::Moonshot => false,
+            // 腾讯混元 hy4：推理三档 高/低/无；hy3 等开关型模型没有档位。
+            ProviderFlavor::Hunyuan if is_hunyuan_effort_model(&model) => {
+                matches!(effort, "none" | "low" | "high")
+            }
+            ProviderFlavor::Hunyuan => false,
             _ => true,
         };
         if !allowed {
@@ -403,6 +595,87 @@ mod tests {
         // 纯文本模型绝不能误判为多模态。
         assert!(!model_supports_multimodal("glm-5.3"));
         assert!(!model_supports_multimodal("deepseek-v4-pro"));
+    }
+
+    /// 千问 / Kimi / 混元的档位值域与思考开关校验（三家方言各自不同）。
+    #[test]
+    fn validates_new_provider_flavor_effort_ranges() {
+        fn flavored(model: &str, flavor: ProviderFlavor) -> ProviderConfig {
+            let mut cfg = ProviderConfig::deepseek(SecretString::from(String::from("sk-test")));
+            cfg.name = "new".into();
+            cfg.default_model = model.into();
+            cfg.flavor = flavor;
+            cfg
+        }
+
+        // qwen4-max（档位直传）：low/medium/xhigh 合法；high 越界。
+        let mut cfg = flavored("qwen4-max", ProviderFlavor::Qwen);
+        cfg.reasoning.effort = Some("xhigh".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = Some("medium".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = Some("high".into());
+        assert!(validate_provider_config(&cfg).is_err());
+
+        // qwen3.5-plus（开关型）：不接受任何档位。
+        let mut cfg = flavored("qwen3.5-plus", ProviderFlavor::Qwen);
+        cfg.reasoning.effort = Some("low".into());
+        assert!(validate_provider_config(&cfg).is_err());
+        // 开关型关闭思考合法（enable_thinking:false）。
+        cfg.reasoning.effort = None;
+        cfg.reasoning.thinking = Some(false);
+        assert!(validate_provider_config(&cfg).is_ok());
+
+        // 旧千问模型（qwen-vl / qwen-plus 等）不认 enable_thinking：显式 thinking
+        // 被拒（与选项 / wire 注入同一模型判定，dsh r3 P2）。
+        let mut cfg = flavored("qwen-vl-max", ProviderFlavor::Qwen);
+        cfg.reasoning.thinking = Some(true);
+        assert!(validate_provider_config(&cfg).is_err());
+        cfg.reasoning.thinking = Some(false);
+        assert!(validate_provider_config(&cfg).is_err());
+        cfg.reasoning.thinking = None;
+        assert!(validate_provider_config(&cfg).is_ok());
+
+        // kimi-k3.1-pro：low/high/max 合法；关闭思考被拒（K3 思考常开）。
+        let mut cfg = flavored("kimi-k3.1-pro", ProviderFlavor::Moonshot);
+        cfg.reasoning.effort = Some("high".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = Some("max".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = None;
+        cfg.reasoning.thinking = Some(false);
+        assert!(validate_provider_config(&cfg).is_err());
+
+        // kimi-k2.6（开关型）：无档位；关闭思考合法。
+        let mut cfg = flavored("kimi-k2.6", ProviderFlavor::Moonshot);
+        cfg.reasoning.effort = Some("high".into());
+        assert!(validate_provider_config(&cfg).is_err());
+        cfg.reasoning.effort = None;
+        cfg.reasoning.thinking = Some(false);
+        assert!(validate_provider_config(&cfg).is_ok());
+
+        // 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding）不认 thinking 开关：
+        // 显式 thinking 被拒（与选项 / wire 门控同一模型判定，dsh r9 P2）。
+        for old in ["moonshot-v1-128k", "kimi-for-coding"] {
+            let mut cfg = flavored(old, ProviderFlavor::Moonshot);
+            cfg.reasoning.thinking = Some(true);
+            assert!(validate_provider_config(&cfg).is_err(), "{old}");
+            cfg.reasoning.thinking = Some(false);
+            assert!(validate_provider_config(&cfg).is_err(), "{old}");
+            cfg.reasoning.thinking = None;
+            assert!(validate_provider_config(&cfg).is_ok(), "{old}");
+        }
+
+        // hy4：none/low/high 合法；xhigh / max 越界。
+        let mut cfg = flavored("hy4", ProviderFlavor::Hunyuan);
+        cfg.reasoning.effort = Some("high".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = Some("none".into());
+        assert!(validate_provider_config(&cfg).is_ok());
+        cfg.reasoning.effort = Some("xhigh".into());
+        assert!(validate_provider_config(&cfg).is_err());
+        cfg.reasoning.effort = Some("max".into());
+        assert!(validate_provider_config(&cfg).is_err());
     }
 
     #[test]

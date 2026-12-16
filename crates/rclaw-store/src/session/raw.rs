@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    artifact_chat_key, fork_lineage_key, insert_tool_call_metas, parse_tool_call_meta,
-    remove_artifact_dir, session_goal_key, session_id, session_model_key, session_pin_key,
-    session_pin_pending_key, validate_compaction_anchors, CompactionMeta, SessionStore,
-    SessionSummary, ToolCallMetaRecord,
+    artifact_chat_key, fork_lineage_key, insert_model_meta, insert_tool_call_metas,
+    parse_tool_call_meta, remove_artifact_dir, session_goal_key, session_id, session_model_key,
+    session_pin_key, session_pin_pending_key, validate_compaction_anchors, CompactionMeta,
+    ModelMetaRecord, SessionStore, SessionSummary, ToolCallMetaRecord,
 };
 use crate::db::now_ms;
 use crate::{sync_db, Result, StoreError};
@@ -312,6 +312,40 @@ pub fn tool_call_metas(
     Ok(out)
 }
 
+/// 一条消息的模型元数据侧表记录（`message_model_meta`；无记录 = None）。
+/// 多端同步 / 会话包发布时随 [`tool_call_metas`] 一起读取。
+pub fn model_meta(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+) -> Result<Option<ModelMetaRecord>> {
+    Ok(conn
+        .query_row(
+            "SELECT provider, model, effort, web_search FROM message_model_meta \
+             WHERE session_id = ?1 AND message_id = ?2",
+            params![session_id, message_id],
+            |row| {
+                Ok(ModelMetaRecord {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    effort: row.get(2)?,
+                    web_search: row.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// 按新行 id 写入模型元数据（同步合入 / 会话包导入落地用）。
+pub fn insert_model_meta_for_message(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+    meta: &ModelMetaRecord,
+) -> Result<()> {
+    insert_model_meta(conn, session_id, message_id, meta)
+}
+
 /// 原始前缀复制：把 `src_session` 里 id ≤ `upto_message_id` 的行原样复制进 `dst_session`，
 /// 返回 `(源行 id, 新行 id)`（按源行 id 升序）。并发续写自动分支时用（§7.4）。
 ///
@@ -378,6 +412,15 @@ pub fn copy_raw_prefix(
         conn.execute(
             "INSERT OR REPLACE INTO tool_call_meta(session_id, message_id, tool_use_id, meta) \
              SELECT ?1, ?2, tool_use_id, meta FROM tool_call_meta \
+             WHERE session_id = ?3 AND message_id = ?4",
+            params![dst_session, new_id, src_session, row.id],
+        )?;
+        // 模型元数据随行复制（与 fork_session 同口径）：分叉历史段保留「这条回复
+        // 出自哪个模型」。列序 (message_id, session_id) 对应参数 [dst_session, new_id]
+        // → SELECT ?2, ?1（dsh r9 P0）。
+        conn.execute(
+            "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
+             SELECT ?2, ?1, provider, model, effort, web_search FROM message_model_meta \
              WHERE session_id = ?3 AND message_id = ?4",
             params![dst_session, new_id, src_session, row.id],
         )?;

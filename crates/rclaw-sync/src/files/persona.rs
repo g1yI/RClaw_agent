@@ -109,7 +109,10 @@ enum Step<'a> {
         local_path: String,
     },
     /// 本机的版本发布出去。
-    Publish { op: Op, base: Option<String> },
+    Publish {
+        op: Box<Op>,
+        base: Option<String>,
+    },
     /// 远端版本等用户确认。
     Ask {
         row: &'a Row,
@@ -231,7 +234,7 @@ pub(crate) fn reconcile(
                     steps.push((
                         path,
                         Step::Publish {
-                            op,
+                            op: Box::new(op),
                             base: local_hash,
                         },
                     ));
@@ -270,7 +273,7 @@ pub(crate) fn reconcile(
                 Some(op) => steps.push((
                     path,
                     Step::Publish {
-                        op,
+                        op: Box::new(op),
                         base: local_hash,
                     },
                 )),
@@ -296,7 +299,7 @@ pub(crate) fn reconcile(
                         }
                     }
                     Step::Publish { op, base } => {
-                        publish(tx, s, scope::FILE, path, op)?;
+                        publish(tx, s, scope::FILE, path, op.as_ref())?;
                         set_base(tx, path, base)?;
                     }
                     Step::Ask { row, .. } => {

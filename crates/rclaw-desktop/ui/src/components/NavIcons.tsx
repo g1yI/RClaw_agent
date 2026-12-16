@@ -205,9 +205,9 @@ export function SweepIcon() {
 
 export type IconRenderer = () => ReactNode;
 
-export function GlobeIcon() {
+export function GlobeIcon({ size = 16 }: { size?: number }) {
   return (
-    <svg {...base}>
+    <svg {...base} width={size} height={size}>
       <circle cx="8" cy="8" r="5.7" />
       <path d="M2.4 8h11.2M8 2.3c1.7 1.6 2.6 3.5 2.6 5.7S9.7 12.1 8 13.7C6.3 12.1 5.4 10.2 5.4 8S6.3 3.9 8 2.3z" />
     </svg>

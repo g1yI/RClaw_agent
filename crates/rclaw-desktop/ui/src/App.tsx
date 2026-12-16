@@ -45,6 +45,7 @@ import {
   toolBatchLabel,
   viewsFromBegun,
   viewsFromSummary,
+  type ToolCallView,
 } from "./lib/toolCalls";
 import { useAgentExecutionCounts } from "./lib/agentExecutions";
 import Wizard from "./components/Wizard";
@@ -153,12 +154,24 @@ function normalizeThinkingText(text: string): string {
   return text.replace(/^💭\s*思考中\.\.\.\n?/, "").trim();
 }
 
+/** user 行对位：直播文案可能带附件展示行（`[附件] name`），库内 user 正文可能
+ *  只有文本块（旧记录）；允许「库内正文 + 附件展示行」的直播条目匹配。快照装配与
+ *  增量盖章共用同一口径（2026-12-16 dsh r9 P2）。 */
+function userEntryMatches(liveContent: string, committedContent: string): boolean {
+  if (liveContent.trim() === committedContent.trim()) return true;
+  const base = committedContent.trim();
+  if (!base) return false;
+  const live = liveContent.trimStart();
+  if (!live.startsWith(base)) return false;
+  return /^\s*\[附件\] /.test(live.slice(base.length));
+}
+
 // ---------------------------------------------------------------------------
 // 多主题：dark/light 之外的背景风格。base 决定复用哪套文字调色板
 // （浅色系加挂 theme-light），聊天/侧边栏背景由 index.css 的 theme-* 层接管。
 // ---------------------------------------------------------------------------
 
-type ThemeId = "dark" | "light" | "starry" | "forest" | "sakura" | "cream";
+type ThemeId = "dark" | "light" | "starry" | "forest" | "sakura" | "cream" | "salt";
 
 const THEMES: Array<{
   id: ThemeId;
@@ -174,6 +187,9 @@ const THEMES: Array<{
   { id: "forest", name: "森林之夜", base: "dark", desc: "幽谷深绿", swatch: ["#0f1f18", "#0b1811"] },
   { id: "sakura", name: "樱花粉", base: "light", desc: "浅粉樱花", swatch: ["#fdf0f4", "#fff7fa"] },
   { id: "cream", name: "奶油暖阳", base: "light", desc: "暖阳奶油", swatch: ["#faf3e6", "#fffaf0"] },
+  // 盐青护眼（SiYuan「写味 Savor」主题 Salt 配色的背景色系：主底 #eaf2f2 /
+  // 面板 #dde6e5，青灰调、长时间阅读不刺眼）。
+  { id: "salt", name: "盐青护眼", base: "light", desc: "青灰盐色（SiYuan Salt）", swatch: ["#eaf2f2", "#dde6e5"] },
 ];
 
 // 会话文字大小（百分比）：界面偏好，存 localStorage。桌面 Ctrl+滚轮、安卓在会话里
@@ -1153,8 +1169,8 @@ ${event.payload.command}
     void api.setWindowTitle(sloganTitle).catch(() => {});
   }, [sloganTitle]);
 
-  // 界面主题：dark/light 之外新增四套带背景的风格（星空/森林 = 暗色系，
-  // 樱花/奶油 = 浅色系，复用 theme-light 的文字覆盖）。存界面偏好；localStorage
+  // 界面主题：dark/light 之外新增五套带背景的风格（星空/森林 = 暗色系，
+  // 樱花/奶油/盐青 = 浅色系，复用 theme-light 的文字覆盖）。存界面偏好；localStorage
   // 同步缓存，避免非默认主题用户每次启动先闪一屏深色。类名挂在 html 根。
   const [theme, setTheme] = useState<ThemeId>(() => {
     const saved = localStorage.getItem("rclaw_theme") as ThemeId | null;
@@ -1927,6 +1943,45 @@ ${event.payload.command}
     [],
   );
 
+  // bus 上报的【正式】助手回复（非 intermediate）：turn_ended 的补充同步可能先把
+  // 已落库的助手行并入视图，此时不能再追加无行 id 的直播副本——否则同一回复出现
+  // 两条（直播副本还拿不到 msgId / modelInfo）。只与本轮「最新一条已盖章的最终
+  // 助手」比同文：同轮先入账的过程文案（工具迭代行的随附说明，与 status 条目
+  // 共享行 id）不是最终回复，不能把新的最终回复误吞；跨轮同文（如「好的」）也
+  // 只认最后一条 user 之后的条目（2026-12-16 dsh r5 P1 / r6 P2 / r7 P2）。
+  const appendBusFinalReply = useCallback((chatId: string, content: string) => {
+    setEntriesByChat((prev) => {
+      const existing = prev.get(chatId) ?? [];
+      let lastUser = -1;
+      for (let i = existing.length - 1; i >= 0; i--) {
+        if (existing[i].role === "user") {
+          lastUser = i;
+          break;
+        }
+      }
+      const start = lastUser >= 0 ? lastUser + 1 : 0;
+      // 工具迭代行（同一行派生 status + assistant 两条）的随附说明不是最终回复。
+      const toolRowIds = new Set<number>();
+      for (const e of existing) {
+        if (e.role === "status" && e.msgId !== undefined) toolRowIds.add(e.msgId);
+      }
+      let latest: Entry | null = null;
+      for (let i = start; i < existing.length; i++) {
+        const e = existing[i];
+        if (e.role !== "assistant" || e.msgId === undefined || e.sendFailed) continue;
+        if (toolRowIds.has(e.msgId)) continue;
+        if (latest === null || e.msgId > (latest.msgId ?? -1)) latest = e;
+      }
+      if (latest && latest.content.trim() === content.trim()) {
+        return prev;
+      }
+      return new Map(prev).set(chatId, [
+        ...existing,
+        { id: next_entry_id++, ts: Date.now(), role: "assistant" as const, content },
+      ]);
+    });
+  }, []);
+
   // 已落库条目并入会话视图（行级增量的装配步），两阶段保证幂等与顺序：
   // 1) 按 (行 id, 角色) 去重（同一持久化行可产出 thinking/status/text 多个条目）；
   //    再把同角色同文的【未盖章】直播条目一对一原位盖上行 id——顺序与对象身份都
@@ -1964,15 +2019,22 @@ ${event.payload.command}
         }
         return null;
       };
+      // user 条目边界：已盖章 user 行行 id 已知、普通未盖章 user 条目是下一轮起点，
+      // 都是硬边界。「立即」插队追加的直播 user 条目是软边界——插队前的 turn 仍可能
+      // 在它之后追加直播条目（落库行 owner 仍是插队前 user 行 id），窗口不能在此截断；
+      // 插队条目即使发送失败也从未落库，旧 turn 仍可能在其后继续产生直播条目，仍按
+      // 软边界处理（2026-12-16 dsh r9 P1 / r10 P2）。
+      const isHardUserBoundary = (e: Entry) =>
+        e.role === "user" && (e.msgId !== undefined || !e.liveInterjection);
       const windowFor = (anchorId: number | null) => {
-        // 窗口 = [owner user 之后, 下一条 user 之前)：双边界把跨轮同文的孤儿块和
-        // 下一轮的直播块都排除在外。
+        // 窗口 = [owner user 之后, 下一条硬边界 user 之前)：双边界把跨轮同文的孤儿块
+        // 和下一轮的直播块都排除在外；插队直播 user 软边界可被穿越。
         if (anchorId === null) return { from: 0, to: next.length };
         const at = next.findIndex((e) => e.id === anchorId);
         if (at < 0) return { from: 0, to: next.length };
         let to = next.length;
         for (let i = at + 1; i < next.length; i++) {
-          if (next[i].role === "user") {
+          if (isHardUserBoundary(next[i])) {
             to = i;
             break;
           }
@@ -1981,8 +2043,8 @@ ${event.payload.command}
       };
       // 没有直播孪生的 user 行（运行时注入的收件箱 / 通知行：用户并未亲手输入，直播
       // 侧只有它引出的思考 / 工具 / 回复）：窗口从它将落位之处——最后一条行 id 更小
-      // 的已盖章条目之后——开到下一条 user 之前。该轮的直播条目全在这段里；思考块
-      // 盖上章后，阶段二才会把这条 user 行插到它们前面（否则每轮都重复一份思考）。
+      // 的已盖章条目之后——开到下一条硬边界 user 之前。该轮的直播条目全在这段里；
+      // 思考块盖上章后，阶段二才会把这条 user 行插到它们前面（否则每轮都重复一份思考）。
       const windowAfterRow = (rowId: number) => {
         let from = 0;
         for (let i = next.length - 1; i >= 0; i--) {
@@ -1994,23 +2056,112 @@ ${event.payload.command}
         }
         let to = next.length;
         for (let i = from; i < next.length; i++) {
-          if (next[i].role === "user") {
+          if (isHardUserBoundary(next[i])) {
             to = i;
             break;
           }
         }
         return { from, to };
       };
-      // 阶段一：身份对位（盖章）。批内遇到 user 条目即以其为窗口锚（盖章→其后到
-      // 下一条 user；无孪生→落位处到下一条 user）；批内还没遇到 user 时按行 id 回溯
-      // 最近一条已盖章 user（思考行必然晚于其 user 行落库），回溯不到则不盖章。
+      // 阶段一：身份对位（盖章）。每个派生条目按自己的 owner_user_id 归到本轮
+      // user 行窗口：本批/往批已有 user 锚点直接用；user 行未对位到直播条目
+      //（运行时注入的收件箱 / 通知轮无直播 user 条目）退回「owner 行落位处之后
+      // 到下一条硬边界 user」。空白正文的纯附件轮由后端产出 `[附件] name` user
+      // 行（与直播展示文案同源），不再需要按段猜锚点；不再用「最后一条 user」
+      // 全列表兜底（2026-12-16 dsh r7 P1 / r11 P2）。
       let anchorWindow: { from: number; to: number } | null = null;
       const windowOfOwner = (rowId: number) => {
         const anchor = ownerUserOf(rowId);
         return anchor === null ? { from: 0, to: 0 } : windowFor(anchor);
       };
+      const ownerWindows = new Map<number, { from: number; to: number }>();
+      // 行级匹配谓词（与旧实现同一口径）：thinking 按归一化文本；status 先按调用
+      // id 序列（同名工具连续两批也不会错盖）再退回文案；assistant 去空白同文。
+      const findTwinInWindow = (
+        m: HistoryMsg,
+        committedTools: ToolCallView[] | null,
+        from: number,
+        to: number,
+      ): number => {
+        if (from >= to) return -1;
+        if (m.role === "thinking") {
+          const target = normalizeThinkingText(m.content);
+          return next.findIndex(
+            (e, i) =>
+              i >= from &&
+              i < to &&
+              e.msgId === undefined &&
+              !e.sendFailed &&
+              e.role === "thinking" &&
+              normalizeThinkingText(e.content) === target,
+          );
+        }
+        if (committedTools) {
+          const candidate = (e: Entry, i: number) =>
+            i >= from &&
+            i < to &&
+            e.msgId === undefined &&
+            e.role === "status" &&
+            !!e.tools?.some((t) => isUnsettled(t.status));
+          let idx = next.findIndex(
+            (e, i) => candidate(e, i) && sameToolBatch(e.tools, committedTools),
+          );
+          if (idx < 0) {
+            idx = next.findIndex(
+              (e, i) => candidate(e, i) && e.content.trim() === m.content.trim(),
+            );
+          }
+          return idx;
+        }
+        if (m.role === "assistant") {
+          return next.findIndex(
+            (e, i) =>
+              i >= from &&
+              i < to &&
+              e.msgId === undefined &&
+              !e.sendFailed &&
+              e.role === "assistant" &&
+              e.content.trim() === m.content.trim(),
+          );
+        }
+        return next.findIndex(
+          (e, i) =>
+            i >= from &&
+            i < to &&
+            e.msgId === undefined &&
+            !e.sendFailed &&
+            e.role === m.role &&
+            e.content.trim() === m.content.trim(),
+        );
+      };
+      const ownerWindow = (
+        m: HistoryMsg,
+        _committedTools: ToolCallView[] | null,
+      ): { from: number; to: number } => {
+        const owner = m.owner_user_id;
+        if (owner === undefined) {
+          // 兼容不带 owner 的旧条目：沿用批内锚点 / 行 id 回溯。
+          return anchorWindow ?? windowOfOwner(m.id);
+        }
+        const cached = ownerWindows.get(owner);
+        if (cached) return cached;
+        // 已有该 owner user 行的条目（本批先对位的 user 行，或上一批已落位/盖章）。
+        const anchor = next.findIndex((e) => e.role === "user" && e.msgId === owner);
+        if (anchor >= 0) {
+          const win = windowFor(next[anchor].id);
+          ownerWindows.set(owner, win);
+          return win;
+        }
+        // owner user 行本批未对位到直播条目（运行时注入 / 无直播孪生，user 行
+        // 阶段二才插入）：用其落位处之后的窗口；不缓存失败结果，后续条目重新
+        // 计算（窗口只依赖已盖章行 id，结果一致）。
+        return windowAfterRow(owner);
+      };
+      const ordered = items
+        .slice()
+        .sort((a, b) => a.id - b.id || roleRank(a.role) - roleRank(b.role));
       const unmatched: Array<{ m: HistoryMsg; rank: number }> = [];
-      for (const m of items) {
+      for (const m of ordered) {
         const key = `${m.id}:${m.role}`;
         if (have.has(key)) {
           // 结束事件已当场盖章的工具行：库里的侧表事实（成败 / 耗时 / skill）仍并入，
@@ -2024,60 +2175,50 @@ ${event.payload.command}
               };
             }
           }
+          // 已盖章的助手行也补模型信息：直播条目先被某个增量批盖了行 id、而那次
+          // 增量批还没带 model_info（元数据与消息同事务，理论上不发生；防御旧
+          // 数据 / 部分失败），后续增量批带上了就并入。
+          if (m.role === "assistant" && m.model_info) {
+            const at = next.findIndex(
+              (e) => e.msgId === m.id && e.role === "assistant" && !e.modelInfo,
+            );
+            if (at >= 0) next[at] = { ...next[at], modelInfo: m.model_info };
+          }
           continue;
         }
         let idx = -1;
         const committedTools = m.role === "status" && m.tool_calls ? viewsFromSummary(m.tool_calls) : null;
-        if (m.role === "thinking") {
-          const { from, to } = anchorWindow ?? windowOfOwner(m.id);
-          if (from < to) {
-            idx = next.findIndex(
-              (e, i) =>
-                i >= from &&
-                i < to &&
-                e.msgId === undefined &&
-                !e.sendFailed &&
-                e.role === "thinking" &&
-                normalizeThinkingText(e.content) ===
-                  normalizeThinkingText(m.content),
-            );
-          }
-        } else if (committedTools) {
-          // 工具行：与思考行同一窗口内找（调用 id 跨批复用，别的轮留下的孤儿行——
-          // 持久化失败 / cron 轮的批次永远盖不上章——同 id 序列不能错盖），且只认还没
-          // 定局的：收到带行 id 的结束事件的条目已盖章，定局却未盖章的批次没有落库
-          // 行。先按调用 id 序列对位（同名工具连续两批也不会错盖），再退回文案对位。
-          const { from, to } = anchorWindow ?? windowOfOwner(m.id);
-          const candidate = (e: Entry, i: number) =>
-            i >= from &&
-            i < to &&
-            e.msgId === undefined &&
-            e.role === "status" &&
-            !!e.tools?.some((t) => isUnsettled(t.status));
-          idx = next.findIndex(
-            (e, i) => candidate(e, i) && sameToolBatch(e.tools, committedTools),
-          );
-          if (idx < 0) {
-            idx = next.findIndex(
-              (e, i) => candidate(e, i) && e.content.trim() === m.content.trim(),
-            );
-          }
-        } else {
+        if (m.role === "user") {
+          // user 行按正文对位（直播条目文案 = 用户输入 / 附件展示行）。
           idx = next.findIndex(
             (e) =>
               e.msgId === undefined &&
               !e.sendFailed &&
               e.role === m.role &&
-              e.content.trim() === m.content.trim(),
+              userEntryMatches(e.content, m.content),
           );
+        } else {
+          // 派生条目与思考 / 工具 / 最终回复同一窗口：窗口 = [owner user 之后,
+          // 下一条 user 之前)。
+          const win = ownerWindow(m, committedTools);
+          idx = findTwinInWindow(m, committedTools, win.from, win.to);
         }
         if (idx >= 0) {
           next[idx] = committedTools
             ? { ...next[idx], msgId: m.id, tools: mergeCommitted(next[idx].tools, committedTools) }
-            : { ...next[idx], msgId: m.id };
+            : {
+                ...next[idx],
+                msgId: m.id,
+                // 模型信息随行 id 盖章：直播条目在 turn 收尾的增量批里补上
+                // 「这条回复出自哪个模型」。
+                ...(m.model_info ? { modelInfo: m.model_info } : {}),
+              };
         }
         if (m.role === "user") {
           anchorWindow = idx >= 0 ? windowFor(next[idx].id) : windowAfterRow(m.id);
+          // 只缓存已对位到直播 user 条目的窗口；未对位（运行时注入行 / 附件消息
+          // 正文与直播展示不同）交给派生条目的 ownerWindow 再按直播段找锚点。
+          if (idx >= 0) ownerWindows.set(m.id, anchorWindow);
         }
         if (idx < 0) {
           unmatched.push({ m, rank: roleRank(m.role) });
@@ -2099,6 +2240,7 @@ ${event.payload.command}
           content: m.content,
           msgId: m.id,
           ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+          ...(m.model_info ? { modelInfo: m.model_info } : {}),
         };
         if (pos >= 0) next.splice(pos, 0, entry);
         else next.push(entry);
@@ -2459,12 +2601,18 @@ ${event.payload.command}
       }
       // 跨代回执过滤（P1-3）之后才写转录：占位结算 → 代次过滤 → 写转录。
       // busy 结算由 turn_begun/turn_ended 权威事件负责，文本终态只做展示。
-      appendEntries(payload.chat_id, [
-        {
-          role: statusEntry ? "status" : "assistant",
-          content: payload.content,
-        },
-      ]);
+      if (!statusEntry && !payload.intermediate) {
+        // 正式回复走带已落库去重的追加：turn_ended 的补充同步可能先把同文已落库
+        // 助手条目并入，不能再追加一条无行 id 的直播副本。
+        appendBusFinalReply(payload.chat_id, payload.content);
+      } else {
+        appendEntries(payload.chat_id, [
+          {
+            role: statusEntry ? "status" : "assistant",
+            content: payload.content,
+          },
+        ]);
+      }
       // 命令的唯一回执可能是 intermediate（运行中/cron 活跃时）：它就是该命令
       // 提交的终态。busy 归属匹配时结算（命令不启动 turn → 无 turn_ended 事件，
       // 回执是唯一收口点）。
@@ -2500,6 +2648,9 @@ ${event.payload.command}
       setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: false }));
       settleRunningTools(payload.chat_id);
       busyOwnerRef.current.delete(payload.chat_id);
+      // 取消确认行没有 bus 终态消息（/cancel 由路由层即时回执，不再重复 outbound）：
+      // turn_ended 里补一次增量同步，确认行及其模型信息才能落到面板上（codex r1）。
+      void resyncChat(payload.chat_id).catch(() => {});
       // 项目待归属的首发凭据（r4-1/r4-2）：turn_ended 权威事件 = 运行时确实在
       // 这个会话跑过 turn（拒票不开 turn，拿不到凭据）；client_ref 须仍属当前
       // 代（submissionEpochs 比对）。登记后立即触发一次刷新——让同一凭据窗口内
@@ -2672,7 +2823,7 @@ ${event.payload.command}
       }
       document.removeEventListener("visibilitychange", onAskVisible);
     };
-  }, [appendEntries, mergeThinking, refreshChats, applyStatus, resyncChat, handleToolCalls, settleRunningTools]);
+  }, [appendEntries, appendBusFinalReply, mergeThinking, refreshChats, applyStatus, resyncChat, handleToolCalls, settleRunningTools]);
 
   // 窗口重新可见（移动端切回 / 桌面最小化恢复）时给当前会话增量补一轮：隐藏期间
   // 收尾的 turn、后台会话的 outbound 事件可能被系统丢弃，按游标续读自愈。
@@ -2782,13 +2933,16 @@ ${event.payload.command}
             msgId: m.id,
             ts: historyEntryTs(m.ts),
             ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+            ...(m.model_info ? { modelInfo: m.model_info } : {}),
           }));
           // 事件可能先于快照返回：每条快照条目一对一消费一条同角色同文的直播孪生
           // （成员资格判断会误伤重复文本——快照之后新发的乐观「继续」、永远无法从
           // 库里恢复的发送失败条目都会被整批错杀）。两边都按时间序，用前进指针从
           // 上次消费位继续找：跨轮同文的思考块不会被更早的孤儿直播块顶替消费。
-          // 思考块比较走归一化（直播侧带「💭 思考中...」前缀/流式差异）。没被消费
-          // 的直播条目与思考块保留在尾部，等增量入账盖章。
+          // 思考块比较走归一化（直播侧带「💭 思考中...」前缀/流式差异）；user 行
+          // 允许带附件展示行的直播文案（与增量路径 userEntryMatches 同口径；纯附件
+          // 轮后端同样产出 `[附件] name` user 行，这里直接对位消费）。
+          // 没被消费的直播条目与思考块保留在尾部，等增量入账盖章。
           const live = [...(prev.get(chatId) ?? [])];
           let searchFrom = 0;
           for (const c of committed) {
@@ -2799,9 +2953,11 @@ ${event.payload.command}
                 e.role === c.role &&
                 (c.role === "thinking"
                   ? normalizeThinkingText(e.content) === normalizeThinkingText(c.content)
-                  : c.tools
-                    ? sameToolBatch(e.tools, c.tools) || e.content.trim() === c.content.trim()
-                    : e.content.trim() === c.content.trim()),
+                  : c.role === "user"
+                    ? userEntryMatches(e.content, c.content)
+                    : c.tools
+                      ? sameToolBatch(e.tools, c.tools) || e.content.trim() === c.content.trim()
+                      : e.content.trim() === c.content.trim()),
             );
             if (rel >= 0) {
               // 快照条目顶替直播孪生时沿用其条目 id（孪生随即移除，id 不会重复）：
@@ -3065,7 +3221,16 @@ ${event.payload.command}
             .filter(Boolean)
             .join("\n")
         : content;
-      const userEntry: Entry = { id: next_entry_id++, role: "user", content: display };
+      // 忙碌中发送（排队「立即」插队 / 运行中本地命令）的 user 条目会先插到正在
+      // 运行的 turn 中间：标记软边界，旧 turn 之后追加的直播条目（落库行 owner 仍是
+      // 插队前 user 行）仍能匹配（dsh r9 P1）。
+      const interjecting = isBusyTrue(busyByChatRef.current, chatId);
+      const userEntry: Entry = {
+        id: next_entry_id++,
+        role: "user",
+        content: display,
+        ...(interjecting ? { liveInterjection: true } : {}),
+      };
       appendEntries(chatId, [userEntry]);
       setBusyByChat((prev) => ({ ...prev, [chatId]: true }));
       // 首条消息发出时后端会话记录尚未落库，chat_list 扫不到：先本地补一个

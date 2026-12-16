@@ -7,6 +7,7 @@ import {
   type AgentExecution,
   type AgentExecutionDetail as DetailDto,
   type HistoryMsg,
+  type ModelInfo,
 } from "../lib/api";
 import {
   formatTokens,
@@ -27,6 +28,7 @@ import {
 import { isAndroidDevice } from "../lib/useIsMobile";
 import ToolBatchRows, { transferToolRowOpenState, type ToolDetailLoader } from "./ToolCallRow";
 import { ProgressBar, StateBadge, elapsedText } from "./ExecutionCard";
+import ModelInfoTag from "./ModelInfoTag";
 
 /**
  * 子 agent 执行详情页：实时头部（状态 / 阶段进度 / 运行时长 / token）、完整活动记录
@@ -51,6 +53,8 @@ interface TranscriptEntry {
   ts: number;
   msgId?: number;
   tools?: ToolCallView[];
+  /** assistant 回复的模型信息（`message_model_meta` 侧表）；旧行 / 侧表缺失 = undefined。 */
+  modelInfo?: ModelInfo;
 }
 
 /** 直播中的工具批（尚未落库）。 */
@@ -153,6 +157,7 @@ function entryFrom(m: HistoryMsg): TranscriptEntry {
     ts: m.ts > 0 ? m.ts * 1000 : 0,
     msgId: m.id,
     ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+    ...(m.model_info ? { modelInfo: m.model_info } : {}),
   };
 }
 
@@ -861,7 +866,14 @@ export default function AgentExecutionDetail({
             <div key={e.key} className="flex justify-start">
               <div className="flex w-full flex-col items-start">
                 <Markdown content={e.content} />
-                {e.ts > 0 && <span className="mt-1 px-1 text-[10px] text-gray-500">{formatClock(e.ts)}</span>}
+                {(e.ts > 0 || e.modelInfo) && (
+                  <div className="flex items-center gap-1">
+                    {e.ts > 0 && (
+                      <span className="mt-1 px-1 text-[10px] leading-none text-gray-500">{formatClock(e.ts)}</span>
+                    )}
+                    <ModelInfoTag info={e.modelInfo} />
+                  </div>
+                )}
               </div>
             </div>
           );

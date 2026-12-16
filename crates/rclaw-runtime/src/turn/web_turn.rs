@@ -1189,13 +1189,24 @@ impl TurnManager {
         if cancel.is_cancelled() {
             self.reject_ticket(Some(&ticket)).await;
             let confirm = Message::plain(Role::Assistant, "（已停止当前任务）");
-            // Web 轮内的取消确认：可证明的 Web 来源，走专用事务置 1 并推进版本。
-            let _ = self.session.append_web_internal_with_meta(
+            // Web 轮内的取消确认：可证明的 Web 来源，走专用事务置 1 并推进版本；
+            // 模型元数据与确认行**同一事务**落库（与付费路径同口径）。
+            let model_meta = rclaw_store::ModelMetaRecord {
+                provider: model.vendor().id().to_string(),
+                model: model.label.clone(),
+                effort: effort.clone(),
+                web_search: search,
+            };
+            let confirm_appended = self.session.append_web_internal_with_meta(
                 &msg.channel,
                 &msg.chat_id,
                 &confirm,
                 &MessageMeta::assistant_internal(),
+                Some(&model_meta),
             );
+            if let Err(e) = confirm_appended {
+                tracing::warn!("Web 取消确认持久化失败: {e}");
+            }
             return super::drain_leftovers(&mut event_rx);
         }
 
@@ -1238,6 +1249,14 @@ impl TurnManager {
                             fingerprint: authorization.fingerprint.as_str(),
                         })
                 });
+                // 模型元数据与答复**同一事务**落库：免费网页模型的档位/搜索是会话
+                // 选择的直接事实，display 用目录里的 label。
+                let model_meta = rclaw_store::ModelMetaRecord {
+                    provider: model.vendor().id().to_string(),
+                    model: model.label.clone(),
+                    effort: effort.clone(),
+                    web_search: search,
+                };
                 let committed = web.commit_with(model.vendor(), commit_lease.generation(), || {
                     // 锁序：vendor → 本次执行锁 → 存储；取消在置令牌前先取同一把锁。
                     let _gate = commit_gate.as_ref().and_then(|gate| gate.lock().ok());
@@ -1253,6 +1272,7 @@ impl TurnManager {
                         &MessageMeta::assistant_chat(),
                         &ticket.send_id,
                         establish.as_ref(),
+                        Some(&model_meta),
                     )
                 });
                 match committed {

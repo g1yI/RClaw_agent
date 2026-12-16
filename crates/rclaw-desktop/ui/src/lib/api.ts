@@ -191,6 +191,8 @@ export function effortLabel(value: string): string {
       return "关闭";
     case "none":
       return "关闭";
+    case "enabled":
+      return "开启";
     case "low":
       return "低";
     case "medium":
@@ -380,6 +382,26 @@ export interface HistoryMsg {
   ts: number;
   /** status 条目（工具调用轮）的结构化调用列表（名称 + 列表级入参 + 侧表事实）。 */
   tool_calls?: ToolCallSummary[];
+  /** assistant 条目的模型信息（`message_model_meta` 侧表）：这条回复由哪个模型
+   *  （provider/模型/思考档位/是否联网）产出。旧行 / 侧表缺失 = undefined。 */
+  model_info?: ModelInfo;
+  /** 本轮 owner user 行 id（thinking / assistant / status 条目）：派生自哪条 user
+   *  消息落库行。纯附件 / 正文+附件 user 行由后端按 sendTo 展示文案产出
+   *  （`[附件] name`）；旧记录正文仅有文本时前端按 `[附件]` 行前缀兼容对位
+   *（2026-12-16 dsh r7 P1）。 */
+  owner_user_id?: number;
+}
+
+/** assistant 消息的模型信息（与后端 `message_model_meta` 侧表同构）。 */
+export interface ModelInfo {
+  /** provider 配置名（付费，如 `deepseek`）或厂商 id（免费网页模型）。 */
+  provider: string;
+  /** 模型名（付费 = provider 默认模型；免费网页 = 目录展示名）。 */
+  model: string;
+  /** 思考档位；undefined = 服务端默认（未显式配置）。 */
+  effort?: string;
+  /** 本轮是否执行过联网搜索。 */
+  web_search: boolean;
 }
 
 /** 列表级工具调用（快照 / 增量 / 直播同形：入参按运行时规则裁剪，长字符串截断）。 */

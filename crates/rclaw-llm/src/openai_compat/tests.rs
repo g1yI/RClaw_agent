@@ -112,21 +112,21 @@ fn flash_recommended_params_only_for_flash_on_zhipu() {
     let mut zhipu53 = zhipu_cfg();
     zhipu53.default_model = "glm-5.3".into();
     let mut body = json!({});
-    apply_reasoning_params(&zhipu53, &mut body);
+    apply_reasoning_params(&zhipu53, &mut body, true);
     assert!(body.get("temperature").is_none());
 
     // 非智谱 provider（deepseek 名 + deepseek 域名）即便模型名叫 glm-5.3-flash 也不注入。
     let mut non_zhipu_flash = cfg();
     non_zhipu_flash.default_model = "glm-5.3-flash".into();
     let mut body = json!({});
-    apply_reasoning_params(&non_zhipu_flash, &mut body);
+    apply_reasoning_params(&non_zhipu_flash, &mut body, true);
     assert!(body.get("temperature").is_none());
 
     // 正对照：门开时确有注入（完整字段断言见 zhipu_flash_request_injects_recommended_params）。
     let mut zhipu_flash = zhipu_cfg();
     zhipu_flash.default_model = "glm-5.3-flash".into();
     let mut body = json!({});
-    apply_reasoning_params(&zhipu_flash, &mut body);
+    apply_reasoning_params(&zhipu_flash, &mut body, true);
     assert_eq!(body["temperature"], 1);
 }
 
@@ -1107,4 +1107,313 @@ fn redact_secrets_removes_keys_and_bearer_tokens() {
     assert!(!redacted.contains("sk-abc123DEF456"), "{redacted}");
     assert!(!redacted.contains("tok_987xyz"), "{redacted}");
     assert!(redacted.contains("<redacted>"), "{redacted}");
+}
+
+// ---------------------------------------------------------------------------
+// 千问 / Kimi / 腾讯混元方言：思考参数按能力族分支（2026-12 provider 扩展）
+// ---------------------------------------------------------------------------
+
+/// 千问夹具：base_url 用官方 DashScope 兼容模式域名（能力族按 host 自动判定一致）。
+fn qwen_cfg(model: &str) -> ProviderConfig {
+    let mut cfg = cfg();
+    cfg.name = "qwen".into();
+    cfg.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+    cfg.default_model = model.into();
+    cfg.flavor = ProviderFlavor::Qwen;
+    cfg.media_wire = MediaWire::OpenAiCompat;
+    cfg
+}
+
+fn kimi_cfg(model: &str) -> ProviderConfig {
+    let mut cfg = cfg();
+    cfg.name = "kimi".into();
+    cfg.base_url = "https://api.moonshot.cn/v1".into();
+    cfg.default_model = model.into();
+    cfg.flavor = ProviderFlavor::Moonshot;
+    cfg.media_wire = MediaWire::OpenAiCompat;
+    cfg
+}
+
+fn hunyuan_cfg(model: &str) -> ProviderConfig {
+    let mut cfg = cfg();
+    cfg.name = "hunyuan".into();
+    cfg.base_url = "https://tokenhub.tencentmaas.com/v1".into();
+    cfg.default_model = model.into();
+    cfg.flavor = ProviderFlavor::Hunyuan;
+    cfg.media_wire = MediaWire::OpenAiCompat;
+    cfg
+}
+
+fn plain_request() -> ChatRequest {
+    ChatRequest::new(None, vec![Message::plain(Role::User, "hi")])
+}
+
+/// qwen4-max：档位直传 reasoning_effort；不发 thinking 对象、不发 enable_thinking。
+#[test]
+fn qwen_effort_model_sends_reasoning_effort_only() {
+    let mut cfg = qwen_cfg("qwen4-max");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("xhigh".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], "xhigh");
+    assert!(body.get("enable_thinking").is_none());
+    assert!(body.get("thinking").is_none());
+}
+
+/// qwen4-max 关闭思考：显式 enable_thinking:false（官方默认开启思考，必须显式关）。
+#[test]
+fn qwen_effort_model_disable_sends_enable_thinking_false() {
+    let mut cfg = qwen_cfg("qwen4-max");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(false),
+        effort: None,
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["enable_thinking"], false);
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+/// qwen3.5-plus（开关型）：只发 enable_thinking 布尔；不发档位与 thinking 对象。
+#[test]
+fn qwen_toggle_model_sends_enable_thinking_only() {
+    let mut cfg = qwen_cfg("qwen3.5-plus");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(false),
+        effort: None,
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["enable_thinking"], false);
+    assert!(body.get("reasoning_effort").is_none());
+
+    cfg.reasoning.thinking = Some(true);
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["enable_thinking"], true);
+}
+
+/// DashScope 硬约束：思考只支持流式调用；非流式一律显式关闭并移除冲突档位。
+#[test]
+fn qwen_non_stream_forces_enable_thinking_false() {
+    // 开关型：enable_thinking=true 被强制 false。
+    let mut cfg = qwen_cfg("qwen3.5-plus");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: None,
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), false)
+        .unwrap();
+    assert_eq!(
+        body["enable_thinking"], false,
+        "非流式 + enable_thinking=true 会被 DashScope 400 拒绝"
+    );
+
+    // 档位型（qwen4/3.8）：服务端默认开启思考，非流式同样显式关闭 + 移除档位
+    //（codex r1 P1：只写档位的请求在非流式下同样 400）。
+    let mut cfg = qwen_cfg("qwen4-max");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("xhigh".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), false)
+        .unwrap();
+    assert_eq!(body["enable_thinking"], false);
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "非流式下档位必须随思考一起移除: {body}"
+    );
+
+    // 旧千问模型（qwen-vl / qwen-plus 等）不认 enable_thinking：无论是否显式配置
+    // 思考、是否流式，都不得注入该未知字段（dsh r2 P2 / dsh r3 P2）。
+    let mut cfg = qwen_cfg("qwen-vl-max");
+    cfg.reasoning = crate::config::ReasoningConfig::default();
+    for stream in [false, true] {
+        let body = OpenAiCompat::new()
+            .build_request_body(&cfg, &plain_request(), stream)
+            .unwrap();
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "旧千问模型 stream={stream} 不得注入 enable_thinking: {body}"
+        );
+        assert!(body.get("reasoning_effort").is_none());
+    }
+    cfg.reasoning.thinking = Some(true);
+    for stream in [false, true] {
+        let body = OpenAiCompat::new()
+            .build_request_body(&cfg, &plain_request(), stream)
+            .unwrap();
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "旧千问模型显式 thinking 也不得注入 enable_thinking（stream={stream}）: {body}"
+        );
+    }
+}
+
+/// Kimi K3：思考常开，档位走 reasoning_effort；不发 thinking 对象。
+#[test]
+fn kimi_k3_sends_reasoning_effort_only() {
+    let mut cfg = kimi_cfg("kimi-k3.1-pro");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("high".into()),
+    };
+    cfg.dialect.max_tokens_key = MaxTokensKey::MaxCompletionTokens;
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("max_tokens").is_none(), "Kimi 用 max_completion_tokens");
+    assert!(body["max_completion_tokens"].as_i64().is_some());
+}
+
+/// Kimi K2.x：thinking 对象开关；不发档位。
+#[test]
+fn kimi_k2_sends_thinking_object_only() {
+    let mut cfg = kimi_cfg("kimi-k2.6");
+    // K2.x 没有档位概念（配置层值域已拦）：wire 层即使错误地带了 effort 也只发
+    // thinking 对象，档位不透传。
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(false),
+        effort: Some("high".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body.get("reasoning_effort").is_none(), "K2.x 不透传档位: {body}");
+}
+
+/// 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding）不认 thinking 对象：wire
+/// 不透传（配置层已拒绝显式 thinking，这里再挡一道，防旁路构造）。
+#[test]
+fn kimi_old_models_do_not_get_thinking_object() {
+    for old in ["moonshot-v1-128k", "kimi-for-coding"] {
+        let mut cfg = kimi_cfg(old);
+        cfg.reasoning = crate::config::ReasoningConfig {
+            thinking: Some(true),
+            effort: None,
+        };
+        let body = OpenAiCompat::new()
+            .build_request_body(&cfg, &plain_request(), true)
+            .unwrap();
+        assert!(body.get("thinking").is_none(), "{old} 不应注入 thinking: {body}");
+        assert!(body.get("reasoning_effort").is_none(), "{old}: {body}");
+    }
+}
+
+/// 混元 hy3（开关型）：thinking.type + enable_thinking 并发，无档位时不发 effort。
+#[test]
+fn hunyuan_toggle_sends_thinking_and_enable_thinking() {
+    let mut cfg = hunyuan_cfg("hy3");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: None,
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["enable_thinking"], true);
+    assert!(body.get("reasoning_effort").is_none());
+
+    cfg.reasoning.thinking = Some(false);
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert_eq!(body["enable_thinking"], false);
+    // hy3 是开关型模型，不收 reasoning_effort（关闭思考也不注入该字段，避免 400）。
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "hy3 关闭思考不得带 reasoning_effort: {body}"
+    );
+}
+
+/// 混元 hy4（带档位）：thinking.type enabled + enable_thinking true + effort 直传。
+#[test]
+fn hunyuan_hy4_sends_thinking_enable_and_effort() {
+    let mut cfg = hunyuan_cfg("hy4");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("high".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["enable_thinking"], true);
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+/// 矛盾组合归一化：thinking=enabled + effort=none → 关闭三件套（codex r1 P1：
+/// UI 显示关闭、请求却带 enabled 会撕裂）。
+#[test]
+fn hunyuan_effort_none_normalizes_to_disabled() {
+    let mut cfg = hunyuan_cfg("hy4");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("none".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert_eq!(body["enable_thinking"], false);
+    assert_eq!(body["reasoning_effort"], "none");
+}
+
+/// 未配置（thinking=None、无档位）：混元不发任何思考参数，跟随服务端默认。
+#[test]
+fn hunyuan_unconfigured_sends_no_thinking_params() {
+    let cfg = hunyuan_cfg("hy3");
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("enable_thinking").is_none());
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+/// 多模态白名单：三家新 provider 的多模态 / 纯文本模型判定。
+#[test]
+fn new_provider_multimodal_whitelist() {
+    use crate::config::model_supports_multimodal as mm;
+    // 千问：qwen4 / qwen3.8 / qwen3.5 / vl 系列多模态；qwen3.7-max / qwen-plus 纯文本。
+    assert!(mm("qwen4-max"));
+    assert!(mm("qwen4-35b-a3b"));
+    assert!(mm("qwen3.8-max-0902"));
+    assert!(mm("qwen3.5-plus"));
+    assert!(mm("qwen3-vl-plus"));
+    assert!(mm("qwen-vl-max"));
+    assert!(!mm("qwen3.7-max"));
+    assert!(!mm("qwen-plus"));
+    assert!(!mm("qwen-flash"));
+    // Kimi：K3 / K2.x 多模态；moonshot vision 系列多模态；纯 moonshot-v1 / kimi-for-coding 纯文本。
+    assert!(mm("kimi-k3.1-pro"));
+    assert!(mm("kimi-k3"));
+    assert!(mm("kimi-k2.6"));
+    // Kimi Code 端点的 k3 短名系列同为多模态。
+    assert!(mm("k3"));
+    assert!(mm("k3-256k"));
+    assert!(mm("k3.1-pro"));
+    assert!(mm("moonshot-v1-8k-vision-preview"));
+    assert!(!mm("moonshot-v1-128k"));
+    assert!(!mm("kimi-for-coding"));
+    // 混元：hy4 多模态；hy3 纯文本；hunyuan vision 系列多模态。
+    assert!(mm("hy4"));
+    assert!(mm("hy4-preview"));
+    assert!(!mm("hy3"));
+    assert!(mm("hunyuan-turbos-vision"));
+    assert!(!mm("hunyuan-turbos-latest"));
 }

@@ -316,6 +316,25 @@ impl ToolCallMetaRecord {
     }
 }
 
+/// 消息的模型元数据：这条回复由哪个模型产出（`message_model_meta` 侧表）。
+///
+/// 轮收尾才知道的事实（provider 快照 + 思考档位 + 是否用过联网搜索），消息行与
+/// `Message` 本身不携带。写失败只降级（面板不显示模型信息），不影响消息本身。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelMetaRecord {
+    /// provider 配置名（如 `deepseek`）；免费网页模型 = 厂商 id。
+    #[serde(default)]
+    pub provider: String,
+    /// 模型名（付费 = provider 默认模型；免费网页 = 目录展示名）。
+    pub model: String,
+    /// 思考档位（`low` / `high` / `max`…）；None = 未显式配置（服务端默认）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// 本轮是否调用过联网搜索（付费 = `web_search` 工具被执行；免费 = 会话开关开着）。
+    #[serde(default)]
+    pub web_search: bool,
+}
+
 /// 单条工具结果（展开面板用；从 tool_result 载体行的 `ToolResult` 块投影）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultDetail {
@@ -1188,6 +1207,33 @@ impl SessionStore {
         })
     }
 
+    /// 某行之前的最后一条真实用户行 id（回放过滤同口径：排除 boundary 行与
+    /// tool_result 载体）。历史增量批次可能从一轮中间开始（游标落在 user 行之后 /
+    /// 快照尾窗截掉 user 行），派生条目的本轮 owner 仍需取到这条 user 行 id。
+    pub fn last_user_row_before(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        before_id: i64,
+    ) -> Result<Option<i64>> {
+        self.db.with(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(None);
+            };
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT id FROM message WHERE session_id = ?1 AND id < ?2 \
+                         AND role = 'user' AND {REPLAYABLE_FILTER_SQL} \
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![sid, before_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// 最早的若干条【真实】`role=user` 消息（桌面版抽标题）。
     ///
     /// 在 SQL 层就排除 compaction boundary 行（`meta IS NOT NULL`，正文是摘要）和
@@ -1411,6 +1457,15 @@ impl SessionStore {
                 tx.execute(
                     "INSERT OR REPLACE INTO tool_call_meta(session_id, message_id, tool_use_id, meta) \
                      SELECT ?1, ?2, tool_use_id, meta FROM tool_call_meta \
+                     WHERE session_id = ?3 AND message_id = ?4",
+                    params![new_sid, new_id, sid, id],
+                )?;
+                // 模型元数据随行复制：分叉出的历史段同样保留「这条回复出自哪个模型」。
+                // 列序是 (message_id, session_id)，而参数顺序是 [new_sid, new_id]：
+                // SELECT 必须写成 ?2, ?1，否则外键/message_id 全错位（dsh r9 P0）。
+                tx.execute(
+                    "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
+                     SELECT ?2, ?1, provider, model, effort, web_search FROM message_model_meta \
                      WHERE session_id = ?3 AND message_id = ?4",
                     params![new_sid, new_id, sid, id],
                 )?;
@@ -2049,6 +2104,52 @@ impl SessionStore {
         })
     }
 
+    /// 批量读取行区间内的模型元数据（行 id → 记录）。与 [`Self::load_tool_call_metas`]
+    /// 同口径：侧表读不到只降级，历史加载不失败。
+    pub fn load_model_metas(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        min_id: i64,
+        max_id: i64,
+    ) -> Result<HashMap<i64, ModelMetaRecord>> {
+        if min_id > max_id {
+            return Ok(HashMap::new());
+        }
+        self.db.with(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(HashMap::new());
+            };
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id, provider, model, effort, web_search FROM message_model_meta \
+                 WHERE session_id = ?1 AND message_id BETWEEN ?2 AND ?3",
+            )?;
+            let rows = stmt.query_map(params![sid, min_id, max_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut out: HashMap<i64, ModelMetaRecord> = HashMap::new();
+            for row in rows {
+                let (message_id, provider, model, effort, web_search) = row?;
+                out.insert(
+                    message_id,
+                    ModelMetaRecord {
+                        provider,
+                        model,
+                        effort,
+                        web_search: web_search != 0,
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
+
     /// 一条 assistant(tool_calls) 行的工具链详情（展开面板）：入参行 + 紧随其后的
     /// tool_result 载体 + 侧表 + 锚在载体上的文件 checkpoint。
     ///
@@ -2510,6 +2611,29 @@ pub(crate) fn record_attachment_owners(
             params![session_id, send_id, index, parts[3], sha256, *size as i64],
         )?;
     }
+    Ok(())
+}
+
+/// 事务内的模型元数据写入（`message_model_meta` 侧表）：web_store 的组合追加
+/// 方法（消息行 + 侧表同事务）共用。
+pub(crate) fn insert_model_meta(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+    meta: &ModelMetaRecord,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            message_id,
+            session_id,
+            meta.provider,
+            meta.model,
+            meta.effort,
+            meta.web_search as i64,
+        ],
+    )?;
     Ok(())
 }
 

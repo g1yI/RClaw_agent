@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -651,6 +651,23 @@ const SCHEMA_V16_MIGRATION: &str = r#"
 ALTER TABLE project ADD COLUMN dir TEXT;
 "#;
 
+/// v16 → v17：消息模型元数据侧表——这条回复由哪个模型（provider/模型名/思考档位/
+/// 是否用过联网搜索）产出。轮收尾才知道、而消息行与 `rclaw_core::Message` 本身不
+/// 携带的事实；会话面板在时间标签后据此渲染模型信息。侧表同 [`SCHEMA_V6`] 的
+/// `message_meta` 理由：`message.meta` 已被 compaction boundary 占用，非 NULL 会
+/// 隐藏 UI 回放。
+const SCHEMA_V17_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS message_model_meta (
+  message_id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+  session_id INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  provider   TEXT    NOT NULL DEFAULT '',
+  model      TEXT    NOT NULL,
+  effort     TEXT,
+  web_search INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS message_model_meta_session_idx ON message_model_meta(session_id, message_id);
+"#;
+
 const SCHEMA_V15_MIGRATION: &str = r#"
 CREATE TABLE project (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -809,6 +826,9 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 16 {
             conn.execute_batch(SCHEMA_V16_MIGRATION)?;
+        }
+        if version < 17 {
+            conn.execute_batch(SCHEMA_V17_MIGRATION)?;
         }
 
         // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
@@ -1066,6 +1086,61 @@ mod tests {
 #[cfg(test)]
 mod v2_migration_tests {
     use super::*;
+
+    #[test]
+    fn v16_to_v17_creates_message_model_meta_and_preserves_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        // 手造 v16 库：正常 open（v17 全量）→ 建一条消息行 → 删掉 v17 新表、版本
+        // 回退到 16。重开时迁移要把表原样建回来，且不丢既有消息行。
+        {
+            let db = Db::open(&path).unwrap();
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO session(channel, chat_id, created_at, updated_at)
+                     VALUES ('desktop','c1',1,1)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO message(session_id, role, ts, data)
+                     VALUES (1, 'assistant', 1, '{}')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            db.with(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE message_model_meta; PRAGMA user_version=16;",
+                )
+                .map_err(crate::StoreError::from)
+            })
+            .unwrap();
+        }
+        // 重新打开：迁移回 v17，message_model_meta 可写可读，旧消息行保留。
+        let db = Db::open(&path).unwrap();
+        db.with(|conn| {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(version, SCHEMA_VERSION);
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0))?;
+            assert_eq!(count, 1, "迁移不丢数据");
+            conn.execute(
+                "INSERT INTO message_model_meta(message_id, session_id, provider, model, effort, web_search)
+                 VALUES (1, 1, 'deepseek', 'deepseek-flash', 'high', 1)",
+                [],
+            )?;
+            let (provider, model, web_search): (String, String, i64) = conn.query_row(
+                "SELECT provider, model, web_search FROM message_model_meta WHERE message_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(provider, "deepseek");
+            assert_eq!(model, "deepseek-flash");
+            assert_eq!(web_search, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn v15_to_v16_adds_project_dir_and_preserves_rows() {

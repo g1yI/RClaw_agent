@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { api, type AttachmentInput, type LlmState, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
+import { api, type AttachmentInput, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
 import { getLastPointerDown, type PointerIdentity } from "../lib/recentPointer";
@@ -38,6 +38,7 @@ import ModelThinkingPicker from "./ModelThinkingPicker";
 import GlmPhoneLoginDialog from "./GlmPhoneLoginDialog";
 import WebLoginDialog from "./WebLoginDialog";
 import ContextUsageRing from "./ContextUsageRing";
+import ModelInfoTag from "./ModelInfoTag";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
 import { CheckIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
 
@@ -60,6 +61,12 @@ export interface Entry {
   tools?: ToolCallView[];
   /** 该批的 ReAct 迭代号（直播 begun / finished 事件配对用）。 */
   toolIter?: number;
+  /** assistant 条目的模型信息（`message_model_meta` 侧表随行 id 盖章）：这条回复
+   *  由哪个模型产出。直播条目在 turn 收尾的增量批里补上；旧行没有 = 不显示。 */
+  modelInfo?: ModelInfo;
+  /** 「立即」插队发送时追加的直播 user 条目：旧 turn 仍可能在它之后追加直播
+   *  条目（落库行 owner 仍是插队前 user 行），窗口匹配把它当软边界（dsh r9 P1）。 */
+  liveInterjection?: boolean;
 }
 
 /** 待随消息发送的上传附件（已落入 agent 工作区 uploads/）。 */
@@ -2774,10 +2781,11 @@ export default function Chat({
                 }
                 onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
               />
-              {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
-                  窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
-                  分叉 → 时间）。上边距各自带，没有有效时间且无按钮的条目整行
-                  自然塌成 0 高度，不留空行。 */}
+              {/* 操作行：复制 / 引用 / 分叉图标 + 时间 + 模型信息（时间之后），
+                  单行排列；窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 →
+                  引用 → 分叉 → 时间 → 模型信息）。时间及前面按钮的位置因此固定，
+                  不随模型名长短 / 思考 / 联网漂移。上边距各自带，没有有效时间且
+                  无按钮的条目整行自然塌成 0 高度，不留空行。 */}
               <div className="flex items-center gap-1">
                 {!selectIds && (
                   <>
@@ -2795,6 +2803,7 @@ export default function Chat({
                   </>
                 )}
                 <TimeTag ts={e.ts} />
+                <ModelInfoTag info={e.modelInfo} />
               </div>
             </div>
           </div>

@@ -593,6 +593,17 @@ html.theme-light #root {
   background: #fffaf0;
 }
 
+/* ---- 盐青护眼：SiYuan「写味 Savor」主题 Salt 配色的背景色系（青灰调，
+        主底 #eaf2f2 / 面板 #dde6e5，低刺激、长时间阅读不刺眼） ---- */
+.theme-light.theme-salt .chat-bg {
+  background-image: linear-gradient(180deg, #eaf2f2 0%, #e6efee 60%, #e2ecec 100%);
+  background-attachment: fixed;
+}
+.theme-light.theme-salt .sidebar-bg,
+.theme-light.theme-salt .topbar-bg {
+  background: #dde6e5;
+}
+
 /* ---- 会话文字大小：消息正文按 --chat-font-scale 缩放（图片/视频卡不缩放） ---- */
 .chat-msg-list .chat-text {
   font-size: calc(0.875rem * var(--chat-font-scale, 1));

@@ -59,12 +59,18 @@ struct ModelProfile {
     max_tokens_key: &'static str,
 }
 
-/// 模型选择器开放切换的白名单（只认这三个）。
+/// 模型选择器开放切换的白名单（只认这些）。
 ///
 /// - `glm-5.3-flash`：智谱原生多模态，强制思考，effort 只收 max/high/low；
 /// - `glm-5.4`：智谱当前旗舰（多模态，1M/128K），effort low/high/max；
 /// - `deepseek-flash`：DeepSeek-V4.1-Flash-1017（1M/384K，支持图像），
-///   effort none/low/high/max，可关闭思考。
+///   effort none/low/high/max，可关闭思考；
+/// - `qwen4-max` / `qwen3.8-flash`：阿里云百炼最新一代（原生多模态，1M），
+///   档位直传 reasoning_effort（low/medium/xhigh）；
+/// - `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
+///   effort low/high/max；
+/// - `hy4` / `hy3`：腾讯混元 TokenHub（1M），hy4 多模态、推理三档（高/低/无），
+///   hy3 纯文本、思考开关。
 ///
 /// 其它模型（`glm-5.3` / `glm-5.2` / `glm-5v-turbo` / `deepseek-v4-pro` 等）不再映射；
 /// 需要时手改 `rclaw.toml` 后重启。
@@ -110,6 +116,97 @@ const MODEL_PROFILES: &[ModelProfile] = &[
         reasoning_field: "reasoning_content",
         max_tokens_key: "max_tokens",
     },
+    ModelProfile {
+        model: "qwen4-max",
+        label: "Qwen4-Max",
+        provider: "qwen",
+        // DashScope OpenAI 兼容模式（中国站；国际站把域名换成
+        // dashscope-intl.aliyuncs.com）。
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        // qwen4-max：原生多模态（文本/图像/视频），1M 上下文，思考模式输出上限 256K
+        //（本表沿用 128K 的全局输出约定）。
+        context_length: 1_000_000,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "xhigh",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_tokens",
+    },
+    ModelProfile {
+        model: "qwen3.8-flash",
+        label: "Qwen3.8-Flash",
+        provider: "qwen",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        context_length: 1_000_000,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "medium",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_tokens",
+    },
+    ModelProfile {
+        model: "kimi-k3.1-pro",
+        label: "Kimi K3.1-Pro",
+        provider: "kimi",
+        // Moonshot 中国站 OpenAI 兼容端点（国际站 api.moonshot.ai/v1；Kimi Code
+        // 端点 api.kimi.com/coding/v1，模型名为 k3.1-pro 等，按需手改）。
+        base_url: "https://api.moonshot.cn/v1",
+        // K3 系列：1M 上下文 / 128K 输出（Kimi 默认 131072），多模态，思考常开。
+        context_length: 1_048_576,
+        max_tokens: 131_072,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        // max_tokens 已被 Kimi 标记弃用：K3 用 max_completion_tokens。
+        max_tokens_key: "max_completion_tokens",
+    },
+    ModelProfile {
+        model: "kimi-k3",
+        label: "Kimi K3",
+        provider: "kimi",
+        base_url: "https://api.moonshot.cn/v1",
+        context_length: 1_048_576,
+        max_tokens: 131_072,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_completion_tokens",
+    },
+    ModelProfile {
+        model: "hy4",
+        label: "Hunyuan Hy4",
+        provider: "hunyuan",
+        // 腾讯 TokenHub 统一网关（OpenAI 兼容）。经典混元端点
+        // api.hunyuan.cloud.tencent.com/v1 的 hunyuan-turbos 等模型名按需手改。
+        base_url: "https://tokenhub.tencentmaas.com/v1",
+        // hy4：1M 上下文 / 64K 输出，多模态（视觉理解），推理三档 高/低/无。
+        context_length: 1_000_000,
+        max_tokens: 65_536,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        // TokenHub 平台优先使用 max_completion_tokens。
+        max_tokens_key: "max_completion_tokens",
+    },
+    ModelProfile {
+        model: "hy3",
+        label: "Hunyuan Hy3",
+        provider: "hunyuan",
+        base_url: "https://tokenhub.tencentmaas.com/v1",
+        // hy3：1M 上下文，纯文本，思考开关（enabled/disabled）。
+        context_length: 1_000_000,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_completion_tokens",
+    },
 ];
 
 fn resolve_model_spec(input: &str) -> Option<&'static ModelProfile> {
@@ -123,7 +220,35 @@ fn profile_flavor(profile: &ModelProfile) -> ProviderFlavor {
     match profile.provider {
         "zhipu" => ProviderFlavor::Zhipu,
         "deepseek" => ProviderFlavor::DeepSeek,
+        "qwen" => ProviderFlavor::Qwen,
+        "kimi" => ProviderFlavor::Moonshot,
+        "hunyuan" => ProviderFlavor::Hunyuan,
         _ => ProviderFlavor::Generic,
+    }
+}
+
+/// 该 profile 的官方多区域/域名族允许集合：条目 base_url 命中其中之一时沿用条目
+/// URL——API key 与区域绑定（国际站 key 打到中国站必然 401）。域名族与
+/// `ProviderFlavor::detect` 的官方域名判定同源（千问 DashScope 中国/国际站与工作区
+/// `*.maas.aliyuncs.com`、Kimi Moonshot 中国/国际站与 Kimi Code、混元 TokenHub
+/// 中国/国际站与经典混元端点），其余一律强制 profile 的官方端点，防凭据外发非官方
+/// 域（2026-12-16 codex r1 / dsh r1：同源检查只对 canonical URL 会误杀用户改成国际站
+/// 或官方域名族端点的条目）。
+fn same_origin_official(actual: &str, profile: &ModelProfile) -> bool {
+    let Ok(url) = url::Url::parse(actual.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|host| host.to_ascii_lowercase()) else {
+        return false;
+    };
+    match profile.provider {
+        "qwen" | "kimi" | "hunyuan" => {
+            rclaw_llm::official_flavor_host(profile_flavor(profile), &host)
+        }
+        _ => same_origin(actual, profile.base_url),
     }
 }
 
@@ -2181,6 +2306,10 @@ impl SlashRegistry {
             }
             let (thinking, reasoning_effort) = match effort {
                 Some("disabled") => ("disabled", ""),
+                // 开关型模型的「开启」：只翻 thinking 开关、不带档位——「enabled」
+                // 不是任何厂商接受的档位值，写成 reasoning_effort 会被构造期值域
+                // 校验拒绝（千问 3.5/3.7、Kimi K2.x、混元 hy3 走这条路）。
+                Some("enabled") => ("enabled", ""),
                 Some(effort) => ("enabled", effort),
                 None => (profile.thinking, profile.reasoning_effort),
             };
@@ -2205,7 +2334,20 @@ impl SlashRegistry {
         };
         // 恢复时以当前条目为凭据来源，保存的端点必须与当前条目同源，否则拒绝
         // （避免把迁移后的新凭据发到旧地址）。旧版 KV 没有端点时，profile 模型
-        // 仍要求官方同源 + Bearer，并回到 profile 官方 URL。
+        // 仍要求官方多区域端点同源 + Bearer，并沿用条目自己的官方 URL。
+        // profile 覆盖路径还要求条目能力族与模型一致：官方域名 + 显式写错 flavor
+        //（如 generic）会让运行期按错误方言发请求（qwen4 发 thinking 对象而非
+        // reasoning_effort），恢复时必须拒绝（2026-12-16 dsh r7 P2）。
+        if profile_params {
+            if let Some(profile) = resolve_model_spec(model) {
+                if config.flavor != profile_flavor(profile) {
+                    return Err(format!(
+                        "会话模型已失效：provider「{provider_name}」的能力族与模型「{}」不匹配",
+                        profile.model
+                    ));
+                }
+            }
+        }
         if let Some(base_url) = base_url {
             if !same_origin(&config.base_url, base_url) {
                 return Err(format!(
@@ -2214,14 +2356,16 @@ impl SlashRegistry {
             }
             config.base_url = base_url.to_string();
         } else if let Some(profile) = resolve_model_spec(model) {
-            if !same_origin(&config.base_url, profile.base_url)
+            // 官方多区域端点（含国际站）都算满足约束：满足时沿用条目自己的 URL
+            //（key 与区域绑定），不再强制回 canonical（dsh r1）。
+            if !same_origin_official(&config.base_url, profile)
+                || config.flavor != profile_flavor(profile)
                 || !matches!(config.auth, rclaw_llm::AuthScheme::Bearer)
             {
                 return Err(format!(
                     "会话模型已失效：provider「{provider_name}」当前条目不再满足官方 profile 约束"
                 ));
             }
-            config.base_url = profile.base_url.to_string();
         }
         let built: Arc<dyn rclaw_llm::Provider> = Arc::from(
             rclaw_llm::build_provider(config.clone())
@@ -2265,7 +2409,7 @@ impl SlashRegistry {
         let matches = |cfg: &ProviderConfig| {
             target_flavor != ProviderFlavor::Generic
                 && cfg.flavor == target_flavor
-                && same_origin(&cfg.base_url, profile.base_url)
+                && same_origin_official(&cfg.base_url, profile)
         };
         let mut target_provider = preferred
             .filter(|cfg| matches(cfg))
@@ -2302,6 +2446,9 @@ impl SlashRegistry {
             let flavor = match profile_flavor(profile) {
                 ProviderFlavor::Zhipu => Some("zhipu"),
                 ProviderFlavor::DeepSeek => Some("deepseek"),
+                ProviderFlavor::Qwen => Some("qwen"),
+                ProviderFlavor::Moonshot => Some("moonshot"),
+                ProviderFlavor::Hunyuan => Some("hunyuan"),
                 ProviderFlavor::Generic => None,
             };
             // CAS 冲突分支已经读到的最新文本直接作为后续 key 检查/构造的快照，
@@ -2395,6 +2542,9 @@ impl SlashRegistry {
             .ok_or_else(|| "配置事务未启用，无法切换会话模型".to_string())?;
         let (thinking, reasoning_effort) = match effort {
             Some("disabled") => ("disabled", ""),
+            // 开关型模型的「开启」：只翻 thinking 开关、不带档位（同
+            // build_session_from_saved_provider 的口径）。
+            Some("enabled") => ("enabled", ""),
             Some(effort) => ("enabled", effort),
             None => (profile.thinking, profile.reasoning_effort),
         };
@@ -2407,11 +2557,21 @@ impl SlashRegistry {
             max_tokens_key: profile.max_tokens_key,
             max_tokens: profile.max_tokens,
         };
-        let mut pcfg = factory(&target_provider, &snapshot, Some(&over))
+        let pcfg = factory(&target_provider, &snapshot, Some(&over))
             .map_err(|error| format!("会话模型不可用（provider「{target_provider}」）：{error}"))?;
-        if !same_origin(&pcfg.base_url, profile.base_url) {
+        // 条目端点必须是该 profile 的官方多区域端点之一（含国际站）；命中即沿用
+        // 条目 URL（key 与区域绑定），非官方来源一律拒绝。
+        if !same_origin_official(&pcfg.base_url, profile) {
             return Err(format!(
                 "会话模型不可用：provider「{target_provider}」端点与官方端点不同源"
+            ));
+        }
+        // 条目显式 flavor 与 profile 能力族不一致时拒绝：官方域名 + wrong flavor
+        // 会按错误方言发请求（2026-12-16 dsh r7 P2）。
+        if pcfg.flavor != target_flavor {
+            return Err(format!(
+                "会话模型不可用：provider「{target_provider}」的能力族与模型「{}」不匹配",
+                profile.model
             ));
         }
         if !matches!(pcfg.auth, rclaw_llm::AuthScheme::Bearer) {
@@ -2419,7 +2579,6 @@ impl SlashRegistry {
                 "会话模型不可用：provider「{target_provider}」使用自定义鉴权头"
             ));
         }
-        pcfg.base_url = profile.base_url.to_string();
         let built: Arc<dyn rclaw_llm::Provider> =
             Arc::from(rclaw_llm::build_provider(pcfg.clone()).map_err(|error| error.to_string())?);
         Ok((pcfg, built))
@@ -2520,10 +2679,12 @@ impl SlashRegistry {
             rclaw_llm::build_provider(config.clone())
                 .map_err(|error| format!("切换思考强度失败（未改动）：{error}"))?,
         );
-        let (thinking, effort) = if value == "disabled" {
-            ("disabled", None)
-        } else {
-            ("enabled", Some(value))
+        // 写盘用【规范化后】的 reasoning 配置而不是原始档位值：开关型模型的
+        // "enabled" 不是合法档位（构造期值域校验会拒绝），只翻 thinking 开关、
+        // 清掉 effort 键（2026-12-16 codex r1 P0）。
+        let (thinking, effort) = match config.reasoning.thinking {
+            Some(true) => ("enabled", config.reasoning.effort.as_deref()),
+            _ => ("disabled", None),
         };
         rclaw_store::toml_file::RclawToml::new(&self.config_path)
             .set_reasoning_fields(&config.name, thinking, effort, Some(&snapshot))
@@ -2671,7 +2832,7 @@ impl SlashRegistry {
         let target_flavor = profile_flavor(profile);
         let target_provider = if target_flavor != ProviderFlavor::Generic
             && current_cfg.flavor == target_flavor
-            && same_origin(&current_cfg.base_url, profile.base_url)
+            && same_origin_official(&current_cfg.base_url, profile)
         {
             current_cfg.name.clone()
         } else {
@@ -2691,15 +2852,25 @@ impl SlashRegistry {
             max_tokens_key: profile.max_tokens_key,
             max_tokens: profile.max_tokens,
         };
-        let mut pcfg =
+        let pcfg =
             factory(&target_provider, &snapshot, Some(&profile_override)).map_err(|e| {
                 format!("切换模型失败（未改动）：provider「{target_provider}」不可用：{e}")
             })?;
-        // 目标条目自己的端点必须与 profile 官方端点同源；否则它的 key 会被发到
-        // 另一个来源。代理用户应新建指向官方端点的条目，或手改 rclaw.toml。
-        if !same_origin(&pcfg.base_url, profile.base_url) {
+        // 目标条目自己的端点必须是该 profile 的官方多区域端点之一（含国际站）；
+        // 否则它的 key 会被发到另一个来源。代理用户应新建指向官方端点的条目，
+        // 或手改 rclaw.toml。命中即沿用条目 URL（key 与区域绑定），不再强制回
+        // canonical——国际站条目写盘也保留国际站端点（dsh r1）。
+        if !same_origin_official(&pcfg.base_url, profile) {
             return Err(format!(
                 "切换模型失败（未改动）：provider「{target_provider}」的端点与官方端点不同源，                 拒绝把该条目的 key 发往官方端点。请新建一个指向官方端点的 provider 条目。"
+            ));
+        }
+        // 条目显式 flavor 与 profile 能力族不一致时拒绝：官方域名 + wrong flavor
+        // 会按错误方言发请求（2026-12-16 dsh r7 P2）。
+        if pcfg.flavor != target_flavor {
+            return Err(format!(
+                "切换模型失败（未改动）：provider「{target_provider}」的能力族与模型「{}」不匹配，请在 rclaw.toml 修正或移除该条目的 flavor",
+                profile.model
             ));
         }
         // 官方 profile 只接受 Bearer；自定义头可能泄露给官方端点。
@@ -2712,10 +2883,9 @@ impl SlashRegistry {
         let select_provider = target_provider != current_cfg.name;
 
         // 工厂已按 profile 覆盖 model/media_wire/thinking/effort；这里补齐只影响
-        // live 请求与写盘的其余字段。flavor 保留工厂按显式覆盖/域名解析的结果：
-        // 不能按 host 重算，否则「官方域名 + 显式 generic/zhipu」会在热切换后与
-        // 重启结果不一致。
-        pcfg.base_url = profile.base_url.to_string();
+        // live 请求与写盘的其余字段。flavor 已在上方校验必须与 profile 能力族一致
+        //（官方域名 + 显式写错 flavor 不再放行）；base_url 保持条目自己的官方端点
+        //（见上）。
 
         // 先验证新配置可构造，再写盘；写盘成功后才发布 live。任何一步失败都保持原样，
         // 不出现「运行时已切换、重启却回退」的半套状态。
@@ -2723,9 +2893,10 @@ impl SlashRegistry {
             rclaw_llm::build_provider(pcfg.clone())
                 .map_err(|e| format!("切换模型失败（未改动）：{e}"))?,
         );
+        let chosen_base_url = pcfg.base_url.clone();
         let params = rclaw_store::toml_file::ProviderParamUpdate {
             model: profile.model,
-            base_url: profile.base_url,
+            base_url: &chosen_base_url,
             context_length: profile.context_length,
             max_tokens: profile.max_tokens,
             thinking: profile.thinking,
@@ -2783,7 +2954,7 @@ impl SlashRegistry {
         let target_flavor = profile_flavor(profile);
         let target_provider = if target_flavor != ProviderFlavor::Generic
             && current_cfg.flavor == target_flavor
-            && same_origin(&current_cfg.base_url, profile.base_url)
+            && same_origin_official(&current_cfg.base_url, profile)
         {
             current_cfg.name.clone()
         } else {
@@ -2801,11 +2972,19 @@ impl SlashRegistry {
             max_tokens_key: profile.max_tokens_key,
             max_tokens: profile.max_tokens,
         };
-        let mut pcfg = factory(&target_provider, &snapshot, Some(&profile_override))
+        let pcfg = factory(&target_provider, &snapshot, Some(&profile_override))
             .map_err(|error| format!("provider「{target_provider}」不可用：{error}"))?;
-        if !same_origin(&pcfg.base_url, profile.base_url) {
+        // 官方多区域端点之一即放行，并沿用条目 URL（key 与区域绑定）。
+        if !same_origin_official(&pcfg.base_url, profile) {
             return Err(format!(
                 "provider「{target_provider}」的端点与官方端点不同源，拒绝发送该模型的 key"
+            ));
+        }
+        // 条目显式 flavor 与 profile 能力族不一致时拒绝（2026-12-16 dsh r7 P2）。
+        if pcfg.flavor != target_flavor {
+            return Err(format!(
+                "provider「{target_provider}」的能力族与模型「{}」不匹配",
+                profile.model
             ));
         }
         if !matches!(pcfg.auth, rclaw_llm::AuthScheme::Bearer) {
@@ -2813,7 +2992,6 @@ impl SlashRegistry {
                 "provider「{target_provider}」使用自定义鉴权头，官方 profile 只接受 bearer"
             ));
         }
-        pcfg.base_url = profile.base_url.to_string();
         let built: Arc<dyn rclaw_llm::Provider> = Arc::from(
             rclaw_llm::build_provider(pcfg.clone())
                 .map_err(|error| format!("构造付费 provider 失败：{error}"))?,

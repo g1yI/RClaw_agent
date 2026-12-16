@@ -219,6 +219,71 @@ pub(crate) fn preflight_skill_manage_batch(
     rejected
 }
 
+/// 本轮实际执行过联网搜索：只看本轮区 `[turn_start..]`（本轮 user 消息 + 之后追加
+/// 的消息）。`turn_start` 由轮内压缩流程维护——压缩会按 `compressed_head ++ 本轮
+/// 尾区` 重建 `messages` 并缩短头区，固定下标（压缩前的 `messages.len()`）会越界
+/// panic 或切错范围（2026-12-16 dsh r3 P0）。
+fn turn_executed_web_search(messages: &[Message], turn_start: usize) -> bool {
+    slice_executed_web_search(&messages[turn_start.min(messages.len())..])
+}
+
+/// 给定消息切片里【实际执行过】联网搜索：`web_search` 的 `ToolUse` 必须有同 id
+/// 且非「已中断」占位 / 循环熔断合成结果的 `ToolResult` 才算数——请求了但被同批
+/// 取消、循环熔断（整批未执行）的调用不能算联网（2026-12-16 codex r1 / dsh r5：
+/// ToolUse 只证明模型请求了调用，不证明它执行了）。切片只含本轮消息；历史轮的
+/// 调用块不进来。
+pub(crate) fn slice_executed_web_search(messages: &[Message]) -> bool {
+    let mut requested: Vec<&str> = Vec::new();
+    for message in messages {
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block {
+                // 联网面 = 聚合入口 web_search + 各后端直连工具（zhipu_search /
+                // tavily_search / deepseek_search / doubao_*_search / tavily_extract，
+                // 复用 context 的权威映射，别处加直连工具这里自动跟上）。
+                if name == "web_search" || crate::context::search_tool_backend(name).is_some() {
+                    requested.push(id.as_str());
+                }
+            }
+        }
+    }
+    if requested.is_empty() {
+        return false;
+    }
+    requested.iter().any(|id| {
+        messages.iter().any(|message| {
+            message.content.iter().any(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => {
+                    tool_use_id == *id
+                        && !content
+                            .contains(rclaw_store::ABORTED_TOOL_RESULT_PLACEHOLDER)
+                        // 循环熔断的合成结果（整批未执行）同样不算执行过。
+                        && !content.starts_with(output::LOOP_CIRCUIT_OPEN_PREFIX)
+                }
+                _ => false,
+            })
+        })
+    })
+}
+
+/// 从冻结的 provider 快照取本轮模型元数据（provider 名 / 模型 / 思考档位 + 联网
+/// 标记），供最终回复 / 取消确认与 `message_model_meta` 侧表**同一事务**落库。
+/// 快照缺失（自定义 provider 未装配完整）时返回 None，侧表不写。
+///
+/// 档位直接复用选择器同一口径 [`crate::thinking::model_meta_for`]（内部走
+/// `current_for`）：关闭思考（含 effort=none）映射到该模型实际可选的档位；只有
+/// 开关型模型（选项含 `enabled`）显式开启才标 `enabled`；其余无档位（服务端默认）
+/// 保持 None——消息下方标签与底栏选择器永远显示同一状态（2026-12-16 dsh r2 P2）。
+fn turn_model_meta(
+    turn_provider: &Arc<dyn rclaw_llm::Provider>,
+    web_search: bool,
+) -> Option<rclaw_store::ModelMetaRecord> {
+    crate::thinking::model_meta_for(turn_provider.as_ref(), web_search)
+}
+
 fn render_skills(layout: &Layout) -> String {
     let mut skills = build_summaries(layout);
     skills.sort_by(|a, b| {
@@ -6502,8 +6567,18 @@ impl TurnManager {
             );
             if !is_cron {
                 // 写一条简短 assistant 确认，保证会话历史可回放、合法（user 之后有 assistant）。
+                // 模型元数据与确认行同一事务落库：面板时间后显示「这轮停在哪个模型」。
                 let confirm = Message::plain(Role::Assistant, "（已停止当前任务）");
-                let confirm_appended = self.session.append(&msg.channel, &msg.chat_id, &confirm);
+                let model_meta = turn_model_meta(
+                    &turn_provider,
+                    turn_executed_web_search(&messages, turn_start),
+                );
+                let confirm_appended = self.session.append_with_model(
+                    &msg.channel,
+                    &msg.chat_id,
+                    &confirm,
+                    model_meta.as_ref(),
+                );
                 if let Ok(id) = &confirm_appended {
                     own_writes.record(*id);
                 }
@@ -6555,12 +6630,27 @@ impl TurnManager {
                 };
                 let assistant_meta = (msg.source() == MessageSource::User)
                     .then(rclaw_store::web_store::MessageMeta::assistant_chat);
+                // 模型元数据（provider/模型/档位/是否联网）与最终回复**同一事务**
+                // 落侧表：会话面板在时间标签后渲染。分开写会被并发增量读取的游标
+                // 甩掉（行已消费、侧表晚到就永远补不回来）。
+                let model_meta = turn_model_meta(
+                    &turn_provider,
+                    turn_executed_web_search(&messages, turn_start),
+                );
                 let appended = match assistant_meta.as_ref() {
-                    Some(meta) => {
-                        self.session
-                            .append_with_meta(&msg.channel, &msg.chat_id, &final_msg, meta)
-                    }
-                    None => self.session.append(&msg.channel, &msg.chat_id, &final_msg),
+                    Some(meta) => self.session.append_with_meta_and_model(
+                        &msg.channel,
+                        &msg.chat_id,
+                        &final_msg,
+                        meta,
+                        model_meta.as_ref(),
+                    ),
+                    None => self.session.append_with_model(
+                        &msg.channel,
+                        &msg.chat_id,
+                        &final_msg,
+                        model_meta.as_ref(),
+                    ),
                 };
                 match appended {
                     Ok(id) => {

@@ -150,12 +150,14 @@ fn hold_cleanup_lock(layout: &Layout) -> Result<()> {
 /// 迁移结果文件格式版本（格式 2 起必填 `schema_version`/`state`/`base_dir`）。
 const MIGRATION_MARKER_FORMAT: i64 = 2;
 
-/// 已知的历史发布 schema：v2.8.53（最后一个正式发布版）是 v5。旧二进制打开更高
-/// schema 的库会明确拒绝（`supported_schema_version`），迁移本身在 `BEGIN IMMEDIATE`
-/// 内完成且迁移前已用 `VACUUM INTO` 落 `<db>.bak-v<old>` 快照，因此「已知历史
-/// schema + 本进程持有清扫锁」就是从旧安装直接升级的交接证明（R17 P0-02），不需要
-/// 用户设置任何环境变量。
-const KNOWN_RELEASED_SCHEMAS: &[i64] = &[5];
+/// 已知的历史发布 schema：v2.8.53 起的正式发布版依次携带 v5–v16（v2.8.73 是
+/// v16）。旧二进制打开更高 schema 的库会明确拒绝（`supported_schema_version`），
+/// 迁移本身在 `BEGIN IMMEDIATE` 内完成且迁移前已用 `VACUUM INTO` 落
+/// `<db>.bak-v<old>` 快照，因此「已知历史 schema + 本进程持有清扫锁」就是从旧
+/// 安装直接升级的交接证明（R17 P0-02），不需要用户设置任何环境变量。
+/// 新增 schema 迁移时必须把上一个发布版的版本号追加进来，否则手动升级会在
+/// 开库前的迁移见证门被拒（2026-12-16 codex r1 P0）。
+const KNOWN_RELEASED_SCHEMAS: &[i64] = &[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// 已解析的迁移 marker（仅新格式或可核的旧形态）。
 struct MarkerState {

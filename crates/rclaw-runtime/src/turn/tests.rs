@@ -12228,3 +12228,120 @@ fn workspace_hint_rejects_non_utf8_physical_dir() {
     let _ = std::fs::remove_dir_all(&layout_root);
     let _ = std::fs::remove_dir_all(&project_root);
 }
+
+
+#[test]
+fn executed_web_search_uses_compression_updated_turn_start() {
+    // 轮内压缩按 compressed_head ++ 本轮尾区重建 messages 并更新 turn_start；旧实现
+    // 用压缩前的固定下标切本轮消息，会越界 panic 或切错范围导致联网标记丢失/错判
+    //（2026-12-16 dsh r3 P0）。
+    let current_user = Message::plain(Role::User, "本轮");
+    let assistant = Message {
+        id: 0,
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "search-1".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({"query": "本周新闻"}),
+        }],
+        tool_call_id: None,
+        ts: 0,
+    };
+    let tool_result = Message {
+        id: 0,
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "search-1".into(),
+            content: "搜索结果".into(),
+            is_error: false,
+        }],
+        tool_call_id: None,
+        ts: 0,
+    };
+    // 压缩前：4 条历史 + 本轮 user（push 后 len=5，旧固定下标 = 5）+ 本轮工具链。
+    let mut messages = vec![
+        Message::plain(Role::User, "历史 1"),
+        Message::plain(Role::Assistant, "历史 2"),
+        Message::plain(Role::User, "历史 3"),
+        Message::plain(Role::Assistant, "历史 4"),
+        current_user,
+        assistant,
+        tool_result,
+    ];
+    let stale_start = 5usize;
+    // 模拟压缩重建：头区压成 [摘要, 保留行]，本轮尾区整段保留，turn_start 更新为头区长度。
+    let tail = messages.split_off(4);
+    messages = vec![
+        Message::plain(Role::User, "【摘要】"),
+        Message::plain(Role::User, "保留行"),
+    ];
+    let new_turn_start = messages.len();
+    messages.extend(tail);
+    assert!(turn_executed_web_search(&messages, new_turn_start));
+    assert!(
+        !slice_executed_web_search(&messages[stale_start..]),
+        "压缩后的新 messages 上旧固定下标会从尾区末尾切起，漏掉本轮 web_search"
+    );
+}
+
+
+#[test]
+fn executed_web_search_excludes_loop_circuit_and_aborted_results() {
+    let assistant = Message {
+        id: 0,
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "s1".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({"query": "x"}),
+        }],
+        tool_call_id: None,
+        ts: 0,
+    };
+    // 循环熔断：整批工具未执行，合成结果以 LOOP_CIRCUIT_OPEN 开头，不能算联网。
+    let outcome = rclaw_core::ChatOutcome {
+        text: String::new(),
+        reasoning: None,
+        tool_calls: vec![rclaw_core::ToolCall {
+            id: "s1".into(),
+            name: "web_search".into(),
+            input: "{}".into(),
+        }],
+        stop: None,
+        usage: None,
+    };
+    let circuit = super::output::build_loop_circuit_result(&outcome, &["web_search:{}".into()]);
+    assert!(
+        circuit.content.iter().any(|block| matches!(block, ContentBlock::ToolResult { content, .. } if content.starts_with(super::output::LOOP_CIRCUIT_OPEN_PREFIX))),
+        "熔断结果应带 LOOP_CIRCUIT_OPEN 前缀"
+    );
+    assert!(!slice_executed_web_search(&[assistant.clone(), circuit]));
+
+    // 同 id 的「已中断」占位结果同样不算执行。
+    let aborted = Message {
+        id: 0,
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "s1".into(),
+            content: rclaw_store::ABORTED_TOOL_RESULT_PLACEHOLDER.to_string(),
+            is_error: true,
+        }],
+        tool_call_id: None,
+        ts: 0,
+    };
+    assert!(!slice_executed_web_search(&[assistant.clone(), aborted]));
+
+    // 真正执行并拿到结果才算联网。
+    let executed = Message {
+        id: 0,
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "s1".into(),
+            content: "搜索结果".into(),
+            is_error: false,
+        }],
+        tool_call_id: None,
+        ts: 0,
+    };
+    assert!(slice_executed_web_search(&[assistant, executed]));
+}

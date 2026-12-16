@@ -336,13 +336,70 @@ impl SessionStore {
         })
     }
 
+    /// 追加一条消息并在**同一事务**写来源元数据 + 模型元数据（模型可选）。
+    ///
+    /// 消息行与 `message_model_meta` 侧表必须同事务：并发的增量读取按行 id 推进
+    /// 游标，分开写会让「先读走消息、后落侧表」的元数据永远补不回来（2026-12-16
+    /// codex r1）。turn 收尾的最终回复 / 取消确认都走这里。
+    pub fn append_with_meta_and_model(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        message: &Message,
+        meta: &MessageMeta,
+        model: Option<&crate::session::ModelMetaRecord>,
+    ) -> Result<i64> {
+        self.db().transaction(|tx| {
+            let sid = ensure_session(tx, channel, chat_id)?;
+            let id = insert_message(tx, sid, message, None)?;
+            crate::session::record_attachment_owners(tx, sid, message)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, summary_provenance) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    sid,
+                    meta.source.as_str(),
+                    meta.turn_kind.as_str(),
+                    meta.summary_provenance.map(|value| value.as_str())
+                ],
+            )?;
+            if let Some(model) = model {
+                crate::session::insert_model_meta(tx, sid, id, model)?;
+            }
+            Ok(id)
+        })
+    }
+
+    /// 追加一条消息并在**同一事务**写模型元数据（无来源元数据的路径：CLI / 插队
+    /// 等不走 `message_meta` 的 assistant 行）。
+    pub fn append_with_model(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        message: &Message,
+        model: Option<&crate::session::ModelMetaRecord>,
+    ) -> Result<i64> {
+        self.db().transaction(|tx| {
+            let sid = ensure_session(tx, channel, chat_id)?;
+            let id = insert_message(tx, sid, message, None)?;
+            crate::session::record_attachment_owners(tx, sid, message)?;
+            if let Some(model) = model {
+                crate::session::insert_model_meta(tx, sid, id, model)?;
+            }
+            Ok(id)
+        })
+    }
+
     /// Web 轮内的特殊行（如取消确认）：可证明来源为 Web，同一事务置 1 并推进版本。
+    /// `model` = 同事务写入的模型元数据（可选）。
     pub fn append_web_internal_with_meta(
         &self,
         channel: &str,
         chat_id: &str,
         message: &Message,
         meta: &MessageMeta,
+        model: Option<&crate::session::ModelMetaRecord>,
     ) -> Result<i64> {
         self.db().transaction(|tx| {
             let sid = ensure_session(tx, channel, chat_id)?;
@@ -363,6 +420,9 @@ impl SessionStore {
                     meta.summary_provenance.map(|value| value.as_str())
                 ],
             )?;
+            if let Some(model) = model {
+                crate::session::insert_model_meta(tx, sid, id, model)?;
+            }
             Ok(id)
         })
     }
@@ -905,7 +965,9 @@ impl SessionStore {
     }
 
     /// Web 答复提交：票据必须仍是 claimed，且原用户消息仍在当前会话里；
-    /// 答复落库与 `claimed → answered` 在同一事务。
+    /// 答复落库与 `claimed → answered` 在同一事务。`model` = 同事务写入的模型
+    /// 元数据（可选；与答复同事务避免增量读取游标把晚到的侧表行甩掉）。
+    #[allow(clippy::too_many_arguments)]
     pub fn append_web_answer(
         &self,
         channel: &str,
@@ -916,6 +978,7 @@ impl SessionStore {
         // 与「答复 + 票据成功」同事务条件置位的首次外发建立（A04）：答复真的
         // 落库了才建立，而不是等外发通知的结果。
         establish: Option<&EgressEstablish<'_>>,
+        model: Option<&crate::session::ModelMetaRecord>,
     ) -> Result<i64> {
         self.db().transaction(|tx| {
             let session_id = crate::session::ensure_session(tx, channel, chat_id)?;
@@ -955,6 +1018,9 @@ impl SessionStore {
                     meta.summary_provenance.map(|value| value.as_str())
                 ],
             )?;
+            if let Some(model) = model {
+                crate::session::insert_model_meta(tx, session_id, id, model)?;
+            }
             let changed = tx.execute(
                 "UPDATE pending_turns SET state = 'answered'                  WHERE send_id = ?1 AND state = 'claimed'",
                 params![send_id],
@@ -2196,6 +2262,7 @@ mod tests {
             &MessageMeta::assistant_chat(),
             "send-1",
             Some(&establish),
+            None,
         )
         .unwrap();
         let value = s
@@ -2226,6 +2293,7 @@ mod tests {
             &MessageMeta::assistant_chat(),
             "send-2",
             Some(&establish),
+            None,
         )
         .unwrap();
         let value = s

@@ -10,8 +10,9 @@ use serde::Deserialize;
 
 use rclaw_channels::{NapCatConfig, WeixinConfig, WxbotConfig};
 use rclaw_llm::{
-    AuthScheme, Dialect, MaxTokensKey, MediaWire, ProtocolKind, ProviderConfig, ProviderFlavor,
-    ReasoningConfig, ReasoningField,
+    is_hunyuan_effort_model, is_kimi_k2_model, is_kimi_k3_model, is_qwen_effort_model,
+    qwen_supports_enable_thinking, AuthScheme, Dialect, MaxTokensKey, MediaWire, ProtocolKind,
+    ProviderConfig, ProviderFlavor, ReasoningConfig, ReasoningField,
 };
 pub use rclaw_runtime::options::WorkflowActivation;
 
@@ -437,6 +438,10 @@ pub struct ProviderEntry {
     /// - DeepSeek：none / low / high / max
     /// - glm-5.3-flash：max / high / low
     /// - glm-5.4：low / high / max
+    /// - qwen4 / qwen3.8（DashScope）：low / medium / xhigh（其余千问模型没有档位，
+    ///   只有 enable_thinking 开关）
+    /// - Kimi K3 系列：low / high / max（思考常开；K2.x 没有档位）
+    /// - 腾讯混元 hy4：none / low / high
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// 媒体 content part 的 wire 方言：`openai` / `deepseek`；缺省按 base_url 自动判定。
@@ -444,7 +449,7 @@ pub struct ProviderEntry {
     /// 代理域名（非 api.deepseek.com）时显式写 `deepseek`，避免媒体 part 用错方言。
     #[serde(default)]
     pub media_wire: Option<String>,
-    /// 能力族覆盖：`zhipu` / `deepseek` / `generic`。
+    /// 能力族覆盖：`zhipu` / `deepseek` / `qwen` / `moonshot` / `hunyuan` / `generic`。
     ///
     /// 缺省只按官方域名判定；自定义代理端点必须显式写这里，才能获得对应的
     /// 媒体方言/工具链推理校验/结束原因分类。
@@ -1230,6 +1235,94 @@ const DEFAULT_DEEPSEEK_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> 
 const DEFAULT_DEEPSEEK_TABLE_PREFIX: &str =
     "# 启动时自动补齐的默认 DeepSeek 条目：填入 api_key 后即可在会话页选择 DeepSeek 模型\n";
 
+/// 启动迁移要补的默认千问（阿里云百炼 DashScope）条目：qwen4-max 档（1M / 128K /
+/// 思考默认开），`api_key` 留空待用户填写。条目已存在时迁移不动它。
+const DEFAULT_QWEN_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> =
+    rclaw_store::toml_file::NewProviderEntry {
+        name: "qwen",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen4-max",
+        context_length: 1_000_000,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "xhigh",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_tokens",
+        flavor: Some("qwen"),
+    };
+
+const DEFAULT_QWEN_TABLE_PREFIX: &str =
+    "# 启动时自动补齐的默认千问条目：填入 api_key 后即可在会话页选择 Qwen 模型\n";
+
+/// 启动迁移要补的默认 Kimi（Moonshot）条目：kimi-k3.1-pro 档（1M / 128K 输出 /
+/// 思考常开 effort=high）。国际站 key 把 base_url 换成 api.moonshot.ai/v1。
+const DEFAULT_KIMI_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> =
+    rclaw_store::toml_file::NewProviderEntry {
+        name: "kimi",
+        base_url: "https://api.moonshot.cn/v1",
+        model: "kimi-k3.1-pro",
+        context_length: 1_048_576,
+        max_tokens: 131_072,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_completion_tokens",
+        flavor: Some("moonshot"),
+    };
+
+const DEFAULT_KIMI_TABLE_PREFIX: &str =
+    "# 启动时自动补齐的默认 Kimi 条目：填入 api_key 后即可在会话页选择 Kimi 模型\n";
+
+/// 启动迁移要补的默认腾讯混元条目：hy4 档（TokenHub 网关，1M / 64K 输出 / 多模态 /
+/// 推理默认高档）。
+const DEFAULT_HUNYUAN_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> =
+    rclaw_store::toml_file::NewProviderEntry {
+        name: "hunyuan",
+        base_url: "https://tokenhub.tencentmaas.com/v1",
+        model: "hy4",
+        context_length: 1_000_000,
+        max_tokens: 65_536,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_completion_tokens",
+        flavor: Some("hunyuan"),
+    };
+
+const DEFAULT_HUNYUAN_TABLE_PREFIX: &str =
+    "# 启动时自动补齐的默认混元条目：填入 api_key 后即可在会话页选择混元模型\n";
+
+/// 启动迁移补齐的全部默认 provider 条目（条目 + 注释前缀 + 变更键名）。
+const DEFAULT_PROVIDER_SEEDS: [(
+    &rclaw_store::toml_file::NewProviderEntry<'static>,
+    &str,
+    &str,
+); 4] = [
+    (
+        &DEFAULT_DEEPSEEK_ENTRY,
+        DEFAULT_DEEPSEEK_TABLE_PREFIX,
+        "llm.providers.deepseek",
+    ),
+    (
+        &DEFAULT_QWEN_ENTRY,
+        DEFAULT_QWEN_TABLE_PREFIX,
+        "llm.providers.qwen",
+    ),
+    (
+        &DEFAULT_KIMI_ENTRY,
+        DEFAULT_KIMI_TABLE_PREFIX,
+        "llm.providers.kimi",
+    ),
+    (
+        &DEFAULT_HUNYUAN_ENTRY,
+        DEFAULT_HUNYUAN_TABLE_PREFIX,
+        "llm.providers.hunyuan",
+    ),
+];
+
 /// 按模型窗口派生安全的输出上限：窗口的一半（另一半留给含工具结果的提示词），封顶
 /// 128000；窗口 0（未声明）取 32768 的保守值。向导生成、启动修复、导入修复共用，
 /// 保证每条写路径的口径一致。
@@ -1448,7 +1541,7 @@ pub fn repair_legacy_provider_entries(text: &str) -> Option<String> {
 /// 启动时的配置文本改写（桌面 `load_from_dir*`、APK `from_toml_purging_legacy`、
 /// 整文件导入共用，保证三处迁移语义一致）：先归一化 Windows 路径字面量（`\U` 等
 /// 非法转义会让 toml_edit 解析失败，不归一化迁移就会静默跳过），再剥离已退役遗留
-/// 节、补默认 DeepSeek 配置、修复 provider 条目的隐式兜底。返回 `(改写后文本, 本次
+/// 节、补默认 provider 条目（DeepSeek/千问/Kimi/混元）、修复 provider 条目的隐式兜底。返回 `(改写后文本, 本次
 /// 改动的键)`；键列表为空表示无需写盘（磁盘字节保持不动，调用方按改写后文本解析）。
 ///
 /// 各步都经 toml_edit 渲染（统一 LF）：原文件是 CRLF 时在最后统一还原，不让一次
@@ -1461,7 +1554,7 @@ pub fn prepare_config_startup_writes(text: &str) -> (String, Vec<&'static str>) 
     // 单独记一个键，保证写回发生。
     let normalized_changed = normalized != text;
     let (stripped, removed) = strip_removed_legacy_sections(&normalized);
-    let (mut current, mut changed) = match ensure_default_deepseek_config(&stripped) {
+    let (mut current, mut changed) = match ensure_default_providers_config(&stripped) {
         Some((mutated, keys)) => {
             let mut changed = removed;
             changed.extend(keys);
@@ -1473,7 +1566,7 @@ pub fn prepare_config_startup_writes(text: &str) -> (String, Vec<&'static str>) 
         current = repaired;
         changed.push("llm.providers");
     }
-    if changed.is_empty() && normalized_changed && current != text {
+    if normalized_changed && current != text {
         changed.push("path-normalization");
     }
     if crlf && !current.contains('\r') {
@@ -1483,14 +1576,14 @@ pub fn prepare_config_startup_writes(text: &str) -> (String, Vec<&'static str>) 
 }
 
 /// 面板保存的第一步：只做「让编辑能寻址」的结构性迁移（路径字面量归一化、
-/// 剥离已退役节、补默认 DeepSeek 条目与搜索子表、换行风格保持），**不做**按旧值
+/// 剥离已退役节、补默认 provider 条目与搜索子表、换行风格保持），**不做**按旧值
 /// 派生的修复（旧版 model 兜底、条目输出上限）。派生修复必须在用户编辑之后再做：
 /// 否则会按旧全局值把条目级上限写死，把用户本批调低的全局上限盖掉。
 pub fn prepare_config_for_editing(text: &str) -> String {
     let crlf = text.contains("\r\n");
     let normalized = normalize_windows_path_basic_strings(text);
     let (stripped, _) = strip_removed_legacy_sections(&normalized);
-    let mut current = match ensure_default_deepseek_config(&stripped) {
+    let mut current = match ensure_default_providers_config(&stripped) {
         Some((mutated, _)) => mutated,
         None => stripped,
     };
@@ -1548,6 +1641,44 @@ pub fn ensure_default_deepseek_config(text: &str) -> Option<(String, Vec<&'stati
         // toml_edit 渲染统一用 LF；原文件是 CRLF 时把迁移输出还原为 CRLF，
         // 不让一次迁移把整份配置的换行风格改掉（防御性检查：输出若已含 CR
         // 说明渲染保留了原样，不再转换以免 \r\r\n）。
+        let out = if text.contains("\r\n") && !current.contains('\r') {
+            current.replace('\n', "\r\n")
+        } else {
+            current
+        };
+        Some((out, keys))
+    }
+}
+
+/// 启动迁移：把全部默认付费 provider 条目（DeepSeek / 千问 / Kimi / 混元）与
+/// `[web_search]` 的 deepseek 项补进配置文本。幂等（已有同名 provider 时不重复
+/// 写），注释与键序保真。返回 `(迁移后文本, 本次补齐的键)`；无需迁移时返回
+/// `None`；解析失败时原样返回 `None`（启动的严格解析随后给出明确报错）。
+///
+/// 与 [`ensure_default_deepseek_config`] 同语义，但覆盖全部内置 provider：用户
+/// 升级到带三家新 provider 的版本后，`rclaw.toml` 里会自动出现 api_key 留空的
+/// 条目，「配置」面板里填上 key 即可在会话页选择对应模型。
+pub fn ensure_default_providers_config(text: &str) -> Option<(String, Vec<&'static str>)> {
+    let mut keys: Vec<&'static str> = Vec::new();
+    let mut current = text.to_string();
+    for (entry, prefix, key) in DEFAULT_PROVIDER_SEEDS {
+        match rclaw_store::toml_file::ensure_provider_entry_in_text(&current, entry, prefix) {
+            Ok(Some(next)) => {
+                current = next;
+                keys.push(key);
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    if let Some(next) = ensure_web_search_deepseek_in_text(&current) {
+        keys.push("web_search.deepseek");
+        current = next;
+    }
+    if keys.is_empty() {
+        None
+    } else {
+        // CRLF 还原（同 ensure_default_deepseek_config 的防御性检查）。
         let out = if text.contains("\r\n") && !current.contains('\r') {
             current.replace('\n', "\r\n")
         } else {
@@ -2148,6 +2279,45 @@ fn check_thinking_effort(
             name
         );
     }
+    // Kimi K3 系列思考常开：不提供关闭开关（K2.x 才有 thinking 对象开关）。
+    // 放在这里（而不是仅在 entry_thinking_values）才能覆盖 profile 整组覆盖路径，
+    // 与 rclaw_llm::validate_provider_config 同口径（2026-12-16 dsh r4 P2）。
+    if thinking == Some(false)
+        && flavor == ProviderFlavor::Moonshot
+        && is_kimi_k3_model(default_model)
+    {
+        anyhow::bail!(
+            "provider '{}' 配置非法：{} 官方思考常开，不能设置 thinking=\"disabled\"",
+            name,
+            default_model
+        );
+    }
+    // 旧千问模型（qwen-vl / qwen-plus 等非 qwen3+/qwen4 系）不认 enable_thinking：
+    // 配置层拒绝显式 thinking，与选项 / wire 注入同一份模型判定（dsh r3 P2）。
+    if flavor == ProviderFlavor::Qwen
+        && !qwen_supports_enable_thinking(default_model)
+        && thinking.is_some()
+    {
+        anyhow::bail!(
+            "provider '{}' 配置非法：{} 不支持 enable_thinking 思考开关，不能设置 thinking",
+            name,
+            default_model
+        );
+    }
+    // 旧 Moonshot 模型（moonshot-v1-* / kimi-for-coding 等非 K3/K2.x）不认
+    // thinking 对象开关：配置层拒绝显式 thinking，与选项/wire 门控同一判定
+    //（dsh r9 P2）。
+    if flavor == ProviderFlavor::Moonshot
+        && !is_kimi_k3_model(default_model)
+        && !is_kimi_k2_model(default_model)
+        && thinking.is_some()
+    {
+        anyhow::bail!(
+            "provider '{}' 配置非法：{} 不支持 thinking 思考开关，不能设置 thinking",
+            name,
+            default_model
+        );
+    }
     if let Some(effort) = reasoning_effort {
         let allowed = match flavor {
             // DeepSeek 官方只确认 none/low/high/max 四项；minimal/medium/xhigh
@@ -2159,6 +2329,22 @@ fn check_thinking_effort(
             {
                 matches!(effort, "low" | "high" | "max")
             }
+            // 千问 qwen4 / qwen3.8：档位直传（low/medium/xhigh）。
+            ProviderFlavor::Qwen if is_qwen_effort_model(default_model) => {
+                matches!(effort, "low" | "medium" | "xhigh")
+            }
+            // 其余千问模型只有 enable_thinking 开关、没有档位。
+            ProviderFlavor::Qwen => false,
+            // Kimi K3：low/high/max；K2.x 只有开关、没有档位。
+            ProviderFlavor::Moonshot if is_kimi_k3_model(default_model) => {
+                matches!(effort, "low" | "high" | "max")
+            }
+            ProviderFlavor::Moonshot => false,
+            // 腾讯混元 hy4：推理三档 高/低/无（none = 无档）；hy3 等开关型没有档位。
+            ProviderFlavor::Hunyuan if is_hunyuan_effort_model(default_model) => {
+                matches!(effort, "none" | "low" | "high")
+            }
+            ProviderFlavor::Hunyuan => false,
             // 其它兼容端点：不代替远端做值域判断，透传。
             _ => true,
         };
@@ -2313,7 +2499,7 @@ impl Config {
                 return Err(anyhow::anyhow!("读取 {} 失败: {error}", path.display()));
             }
         };
-        // 遗留节清理 + 默认 DeepSeek 迁移都是「读取 → 改写 → 校验 → CAS 写回」：CAS
+        // 遗留节清理 + 默认 provider 条目迁移都是「读取 → 改写 → 校验 → CAS 写回」：CAS
         // 冲突说明文件在读取后被另一进程改过，必须重新读取再用最终快照构建运行态，
         // 不能拿旧配置启动。两项改写合并为一次写回，减少竞态窗口；改写规则与 APK
         // 宿主共用 `prepare_config_startup_writes`（归一化 → 剥离 → 迁移）。
@@ -2343,7 +2529,7 @@ impl Config {
                     Ok(()) => tracing::info!(
                         keys = %changed_keys.join(", "),
                         path = %path.display(),
-                        "已从 rclaw.toml 物理移除已退役配置节并/或补齐默认 DeepSeek 配置（含路径归一化写回）"
+                        "已从 rclaw.toml 物理移除已退役配置节并/或补齐默认 provider 条目（含路径归一化写回）"
                     ),
                     Err(error) if rclaw_store::toml_file::is_cas_conflict(&error) => {
                         tracing::warn!(
@@ -2555,29 +2741,35 @@ impl Config {
             return Ok(());
         };
         let name = entry.name.trim();
-        // 与 build_provider_config_inner 同一来源：空白全局 model 视同未设置。
+        // 与 build_provider_config_inner 同一来源：空白全局 model 视同未设置；
+        // [llm].model 覆盖【选中】provider 的默认模型（见 rclaw.toml.example）。
+        // 非选中条目先用自己的 model，条目缺 model 时才回退全局 model——旧配置
+        // 的 review/备用条目靠全局兜底启动，不能因收窄全局覆盖而报「缺少 model」
+        //（2026-12-16 dsh r2 P0）。
+        let own_model = entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
         let global_model = self
             .llm
             .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty());
-        let default_model = global_model
-            .or_else(|| {
-                entry
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
-            })
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if name == DEFAULT_PROVIDER_NAME {
-                    DEFAULT_DEEPSEEK_ENTRY.model.to_string()
-                } else {
-                    String::new()
-                }
-            });
+        let default_model = if name == self.effective_provider_name().trim() {
+            global_model.or(own_model)
+        } else {
+            own_model.or(global_model)
+        }
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if name == DEFAULT_PROVIDER_NAME {
+                DEFAULT_DEEPSEEK_ENTRY.model.to_string()
+            } else {
+                String::new()
+            }
+        });
         if default_model.is_empty() {
             return Ok(());
         }
@@ -2645,25 +2837,38 @@ impl Config {
             .filter(|model| !model.is_empty());
         let default_model = match over {
             Some(params) => params.model.trim().to_string(),
-            None => global_model
-                .or_else(|| {
-                    entry
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|model| !model.is_empty())
-                })
-                .map(str::to_string)
-                // 默认 DeepSeek 条目缺 model 时与注入/迁移/示例同一模型；其他
-                // provider（自定义端点/其他厂商）缺 model 不能猜测模型——猜错会
-                // 静默把请求发给不存在的模型，直接报错要求显式填写。
-                .unwrap_or_else(|| {
-                    if name == DEFAULT_PROVIDER_NAME {
-                        DEFAULT_DEEPSEEK_ENTRY.model.to_string()
-                    } else {
-                        String::new()
-                    }
-                }),
+            None => {
+                // [llm].model 的语义是「覆盖【选中】provider 的默认模型」（见
+                // rclaw.toml.example）：它只对选中 provider 优先。把它套到每个
+                // 条目上，会让备用条目以「别的厂商的模型 + 自己的能力族」去校验/构造
+                // ——三家新 provider 落地后（Qwen 条目 × 全局 deepseek 模型）必然
+                // 启动失败（2026-12-16 codex r1）。非选中条目先用自己的 model；
+                // 条目缺 model 时才回退全局 model，兼容旧配置靠全局兜底的 review/
+                // 备用条目（2026-12-16 dsh r2 P0）。空白全局 model 视同未设置。
+                let own_model = entry
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty());
+                let selected = self.effective_provider_name();
+                let chose_model = if name == selected.trim() {
+                    global_model.or(own_model)
+                } else {
+                    own_model.or(global_model)
+                };
+                chose_model
+                    .map(str::to_string)
+                    // 默认 DeepSeek 条目缺 model 时与注入/迁移/示例同一模型；其他
+                    // provider（自定义端点/其他厂商）缺 model 不能猜测模型——猜错会
+                    // 静默把请求发给不存在的模型，直接报错要求显式填写。
+                    .unwrap_or_else(|| {
+                        if name == DEFAULT_PROVIDER_NAME {
+                            DEFAULT_DEEPSEEK_ENTRY.model.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+            }
         };
         if default_model.is_empty() {
             anyhow::bail!("provider '{name}' 缺少 model（自定义 provider 必须显式填写模型名）");
@@ -2817,7 +3022,7 @@ impl Config {
             None | Some("") => ProviderFlavor::detect(&base_url),
             Some(value) => ProviderFlavor::parse(value).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "provider '{}' flavor 值 '{}' 不识别（支持 zhipu / deepseek / generic）",
+                    "provider '{}' flavor 值 '{}' 不识别（支持 zhipu / deepseek / qwen / moonshot / hunyuan / generic）",
                     name,
                     value
                 )

@@ -410,6 +410,7 @@ pub fn row_to_wire(
             data,
             meta: wire_meta,
             tools: raw::tool_call_metas(conn, row.session_id, row.id)?,
+            model: raw::model_meta(conn, row.session_id, row.id)?,
             refs: stored
                 .as_ref()
                 .map(|stored| stored.files.clone())
@@ -931,6 +932,9 @@ pub fn land_msg(
         meta.as_deref(),
         &msg.tools,
     )?;
+    if let Some(model) = &msg.model {
+        raw::insert_model_meta_for_message(conn, landing.session_id, message_id, model)?;
+    }
 
     let mut stored = StoredRefs {
         files: msg.refs.clone(),

@@ -701,6 +701,54 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_keeps_message_model_meta() {
+        // 模型元数据侧表随会话包/同步行携带：导入端按新行 id 写回，再导出仍带着
+        //（2026-12-16 dsh r2 P2）。
+        let (_ga, a) = store();
+        let (_gb, b) = store();
+        seed(&a, "c-model");
+        a.append_with_model(
+            "desktop",
+            "c-model",
+            &Message::plain(Role::Assistant, "由 qwen4-max 产出"),
+            Some(&rclaw_store::ModelMetaRecord {
+                provider: "qwen".into(),
+                model: "qwen4-max".into(),
+                effort: Some("xhigh".into()),
+                web_search: true,
+            }),
+        )
+        .unwrap();
+        let exported = export_session(&env(&a), "desktop", "c-model").unwrap();
+        import_session(&env(&b), &exported, &ImportOptions::default()).unwrap();
+        let rows = db::read(b.db(), |c| {
+            let session = raw::find_session(c, "desktop", "c-model")?.unwrap();
+            Ok(raw::raw_messages(c, session)?)
+        })
+        .unwrap();
+        let (lo, hi) = (rows.first().unwrap().id, rows.last().unwrap().id);
+        let metas = b.load_model_metas("desktop", "c-model", lo, hi).unwrap();
+        assert_eq!(metas.len(), 1, "导入后应保留一条模型元数据: {metas:?}");
+        let meta = metas.values().next().unwrap();
+        assert_eq!(meta.provider, "qwen");
+        assert_eq!(meta.model, "qwen4-max");
+        assert_eq!(meta.effort.as_deref(), Some("xhigh"));
+        assert!(meta.web_search);
+
+        // 再导出消息行仍带模型元数据（往返不丢）。
+        let again = export_session(&env(&b), "desktop", "c-model").unwrap();
+        let (_header, msgs) = parse_bundle(&again, BUNDLE_ARTIFACT_MAX).unwrap();
+        let carried = msgs
+            .iter()
+            .filter_map(|msg| msg.model.as_ref())
+            .find(|meta| meta.model == "qwen4-max")
+            .expect("再导出的消息行应携带模型元数据");
+        assert_eq!(carried.provider, "qwen");
+        assert_eq!(carried.effort.as_deref(), Some("xhigh"));
+        assert!(carried.web_search);
+    }
+
+    #[test]
     fn pinned_flag_round_trips_through_the_bundle() {
         // 会话包要把「置顶」一起带走：导出 header.pinned=true，导入端写回 pin kv；
         // 未置顶会话导出的 header.pinned=false（旧包缺字段也取 false）。

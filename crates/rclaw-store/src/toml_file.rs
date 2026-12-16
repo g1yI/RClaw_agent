@@ -207,11 +207,18 @@ impl RclawToml {
             toml_edit::value(i64::from(params.max_tokens)),
         );
         set_table_item_preserving_decor(table, "thinking", toml_edit::value(params.thinking));
-        set_table_item_preserving_decor(
-            table,
-            "reasoning_effort",
-            toml_edit::value(params.reasoning_effort),
-        );
+        // 空 effort = 「服务端默认」：删除既有键而不是落一个空串——与新增条目的
+        // provider_field_values 同一口径（开关型模型如 hy3 / qwen3.5 没有档位概念，
+        // 空串会被构造期值域校验拒绝）。
+        if params.reasoning_effort.trim().is_empty() {
+            table.remove("reasoning_effort");
+        } else {
+            set_table_item_preserving_decor(
+                table,
+                "reasoning_effort",
+                toml_edit::value(params.reasoning_effort),
+            );
+        }
         set_table_item_preserving_decor(table, "media_wire", toml_edit::value(params.media_wire));
         set_table_item_preserving_decor(
             table,
@@ -547,7 +554,8 @@ pub struct NewProviderEntry<'a> {
     pub media_wire: &'a str,
     pub reasoning_field: &'a str,
     pub max_tokens_key: &'a str,
-    /// 能力族（`zhipu` / `deepseek`）；`None` 表示按 base_url 自动判定。
+    /// 能力族（`zhipu` / `deepseek` / `qwen` / `moonshot` / `hunyuan`）；`None`
+    /// 表示按 base_url 自动判定。
     pub flavor: Option<&'a str>,
 }
 
@@ -745,10 +753,16 @@ fn provider_field_values(
         ("context_length", toml_edit::Value::from(context_length)),
         ("max_tokens", toml_edit::Value::from(max_tokens)),
         ("thinking", toml_edit::Value::from(entry.thinking)),
-        (
+    ];
+    // reasoning_effort 留空 = 「服务端默认」：不写这个键，而不是落一个空串
+    //（开关型模型如 hy3 / qwen3.5 没有档位概念）。
+    if !entry.reasoning_effort.trim().is_empty() {
+        fields.push((
             "reasoning_effort",
             toml_edit::Value::from(entry.reasoning_effort),
-        ),
+        ));
+    }
+    fields.extend([
         ("media_wire", toml_edit::Value::from(entry.media_wire)),
         (
             "reasoning_field",
@@ -758,7 +772,7 @@ fn provider_field_values(
             "max_tokens_key",
             toml_edit::Value::from(entry.max_tokens_key),
         ),
-    ];
+    ]);
     if let Some(flavor) = entry.flavor {
         fields.push(("flavor", toml_edit::Value::from(flavor)));
     }
@@ -940,12 +954,25 @@ fn apply_dotted(
     if segments.is_empty() || key.is_empty() || segments.iter().any(|seg| seg.is_empty()) {
         return Err(format!("配置路径至少要包含段名与键名: {path}"));
     }
+    // `reasoning_effort` 留空 = 「服务端默认」：面板关闭思考时联动清空 / 用户把
+    // 档位清空，落盘应删键而不是留下空串（与 set_provider_params /
+    // provider_field_values 同一口径，dsh r9 P2）。
+    let remove_empty_effort =
+        key == "reasoning_effort" && matches!(value, EditValue::Str(text) if text.trim().is_empty());
     match descend_edit_container(doc, &segments)? {
         EditContainer::Table(table) => {
-            set_table_item_preserving_decor(table, key, edit_value_to_item(value));
+            if remove_empty_effort {
+                let _ = table.remove(key);
+            } else {
+                set_table_item_preserving_decor(table, key, edit_value_to_item(value));
+            }
         }
         EditContainer::Inline(table) => {
-            table.insert(key, edit_value_to_value(value));
+            if remove_empty_effort {
+                let _ = table.remove(key);
+            } else {
+                table.insert(key, edit_value_to_value(value));
+            }
         }
     }
     Ok(())
@@ -1230,6 +1257,48 @@ mod tests {
         assert!(text.contains("[[llm.providers]]"), "{text}");
         assert!(text.contains("name = \"deepseek\""), "{text}");
         assert!(!text.contains("flavor ="), "{text}");
+    }
+
+    #[test]
+    fn ensure_provider_entry_empty_effort_writes_no_key() {
+        // 开关型模型（hy3 / qwen3.5 档）reasoning_effort 留空 = 服务端默认：新增条目
+        // 不落空串键——空串会被构造期值域校验拒绝（2026-12-16 codex r1 P2）。
+        // 数组表形态。
+        let dir = tempfile::tempdir().unwrap();
+        let toml = write_config(dir.path(), "[llm]\nprovider = \"zhipu\"\n");
+        let entry = NewProviderEntry {
+            name: "hunyuan",
+            base_url: "https://tokenhub.tencentmaas.com/v1",
+            model: "hy3",
+            context_length: 1_000_000,
+            max_tokens: 128_000,
+            thinking: "enabled",
+            reasoning_effort: "",
+            media_wire: "openai",
+            reasoning_field: "reasoning_content",
+            max_tokens_key: "max_completion_tokens",
+            flavor: Some("hunyuan"),
+        };
+        assert!(toml.ensure_provider_entry(&entry).unwrap());
+        let text = std::fs::read_to_string(dir.path().join("rclaw.toml")).unwrap();
+        let entry_start = text.find("name = \"hunyuan\"").unwrap();
+        let entry_text = &text[entry_start..];
+        let end = entry_text.find("\n\n").unwrap_or(entry_text.len());
+        let entry_text = &entry_text[..end];
+        assert!(
+            !entry_text.contains("reasoning_effort"),
+            "空 effort 不得写键:\n{entry_text}"
+        );
+        assert!(entry_text.contains("thinking = \"enabled\""), "{entry_text}");
+
+        // 内联数组形态同口径。
+        let inline = "llm = { provider = \"zhipu\", providers = [{ name = \"zhipu\", model = \"glm-5.3\", base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\", api_key = \"k\" }] }\n";
+        let out = ensure_provider_entry_in_text(inline, &entry, "# 种子\n").unwrap().unwrap();
+        assert!(
+            !out.contains("reasoning_effort = \"\""),
+            "内联形态同样不落空档位:\n{out}"
+        );
+        assert!(out.contains("name = \"hunyuan\""), "{out}");
     }
 
     #[test]

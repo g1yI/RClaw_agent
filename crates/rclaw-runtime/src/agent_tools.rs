@@ -987,6 +987,25 @@ impl AgentToolRuntime {
         }
     }
 
+    /// 子代理最终回复落 transcript：消息行与模型元数据侧表同事务写入——活动记录
+    /// 与主会话一样在时间标签后显示模型信息（2026-12-16 dsh r2 P2）。
+    fn persist_transcript_answer(
+        &self,
+        agent_id: &str,
+        message: &Message,
+        model: Option<&rclaw_store::ModelMetaRecord>,
+    ) {
+        match self
+            .transcript
+            .append_with_model(SUBAGENT_CHANNEL, agent_id, message, model)
+        {
+            Ok(id) => self.collaboration.publish_transcript(agent_id, id),
+            Err(error) => {
+                tracing::warn!(agent_id, %error, "子代理 transcript 落库失败（跳过该行）");
+            }
+        }
+    }
+
     /// 子代理一轮工具链（assistant(tool_calls) + 结果载体 + 侧表）落 transcript，与前台
     /// `append_tool_chain_full` 同形，宿主的工具行展开详情才能同一套读法。
     fn persist_transcript_tool_chain(
@@ -2340,7 +2359,15 @@ impl AgentToolRuntime {
                 // transcript：正文 + 思考块（无 tool_calls 时 build_assistant_message 不会失败）。
                 if let Some(control) = control {
                     if let Ok(reply) = build_assistant_message(&outcome) {
-                        self.persist_transcript_message(&control.agent_id, &reply);
+                        let model_meta = crate::thinking::model_meta_for(
+                            provider.as_ref(),
+                            crate::turn::slice_executed_web_search(&messages),
+                        );
+                        self.persist_transcript_answer(
+                            &control.agent_id,
+                            &reply,
+                            model_meta.as_ref(),
+                        );
                     }
                 }
                 // 用户插话后的首条纯文本回复按「对话回应」处理而不是最终结果：回复已经

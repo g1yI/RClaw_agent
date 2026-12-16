@@ -1046,7 +1046,17 @@ fn repair_only_migration_preserves_crlf() {
         legacy_wizard_custom_config().replace('\n', "\r\n")
     );
     let (next, keys) = prepare_config_startup_writes(&text);
-    assert_eq!(keys, vec!["llm.providers"]);
+    // 既有 DeepSeek 条目只触发输出上限修复；默认 provider 种子（qwen/kimi/hunyuan，
+    // deepseek 已存在不再补）同批写入，web_search 段缺失不补搜索项。
+    assert_eq!(
+        keys,
+        vec![
+            "llm.providers.qwen",
+            "llm.providers.kimi",
+            "llm.providers.hunyuan",
+            "llm.providers",
+        ]
+    );
     assert!(
         !next.replace("\r\n", "").contains('\n'),
         "迁移输出应保持 CRLF:\n{next:?}"
@@ -1293,6 +1303,55 @@ fn default_model_fallback_is_limited_to_default_provider() {
 }
 
 #[test]
+fn legacy_review_provider_without_model_falls_back_to_global_model() {
+    // 旧布局：[llm] model 兜底未写 model 的 review/备用条目（旧版语义）。收窄为
+    // 「只覆盖选中 provider」后仍须保留「条目缺 model 时回退全局 model」的兼容，
+    // 否则旧配置在启动装配 review provider 时直接报「缺少 model」（dsh r2 P0）。
+    let text = "[llm]\nprovider = \"deepseek\"\nmodel = \"deepseek-flash\"\n\
+                review_provider = \"review\"\n\n\
+                [[llm.providers]]\nname = \"deepseek\"\n\
+                base_url = \"https://api.deepseek.com/v1\"\n\
+                model = \"deepseek-v4-pro\"\napi_key = \"sk-main\"\n\n\
+                [[llm.providers]]\nname = \"review\"\n\
+                base_url = \"https://api.deepseek.com/v1\"\napi_key = \"sk-review\"\n";
+    let cfg = Config::from_toml(text).unwrap();
+    // 选中 provider：全局覆盖优先（既有语义）。
+    assert_eq!(
+        cfg.build_provider_config().unwrap().default_model,
+        "deepseek-flash"
+    );
+    // 非选中且缺 model：回退全局 model；构造与思考校验都不再报错。
+    assert_eq!(
+        cfg.build_provider_config_for("review")
+            .unwrap()
+            .default_model,
+        "deepseek-flash"
+    );
+    cfg.validate_provider_thinking("review").unwrap();
+
+    // 非选中条目自己写了 model：用自己的，不被全局 model 覆盖。
+    let with_own_model = text.replace(
+        "api_key = \"sk-review\"",
+        "model = \"deepseek-v4-pro\"\napi_key = \"sk-review\"",
+    );
+    let cfg = Config::from_toml(&with_own_model).unwrap();
+    assert_eq!(
+        cfg.build_provider_config_for("review")
+            .unwrap()
+            .default_model,
+        "deepseek-v4-pro"
+    );
+
+    // 无全局 model 时，非选中条目缺 model 仍报错（不猜测模型）。
+    let no_global = text.replace("model = \"deepseek-flash\"\n", "");
+    let err = Config::from_toml(&no_global)
+        .unwrap()
+        .build_provider_config_for("review")
+        .unwrap_err();
+    assert!(err.to_string().contains("缺少 model"), "{err:#}");
+}
+
+#[test]
 fn load_from_dir_readonly_preserves_file_and_skips_migration() {
     // 只读运行时入口：读到什么返回什么——不做启动迁移（不补 DeepSeek 条目 /
     // 不修顶满窗口的输出上限）、不改文件字节；空白 / 缺失按无配置返回默认。
@@ -1365,10 +1424,17 @@ fn load_from_dir_persists_path_normalization() {
                 [[llm.providers]]\nname = \"deepseek\"\nbase_url = \"https://api.deepseek.com/v1\"\n\
                 model = \"deepseek-flash\"\napi_key = \"sk\"\ncontext_length = 1048576\nmax_tokens = 128000\n";
     let (prepared, keys) = prepare_config_startup_writes(text);
+    // 配置里已含完整 DeepSeek 条目：默认 provider 种子补 qwen/kimi/hunyuan 三键 +
+    // 路径归一化一键（seed 键在前、归一化在后）。
     assert_eq!(
         keys,
-        vec!["path-normalization"],
-        "只有路径归一化一步改动（命中该键）"
+        vec![
+            "llm.providers.qwen",
+            "llm.providers.kimi",
+            "llm.providers.hunyuan",
+            "path-normalization",
+        ],
+        "种子三键 + 路径归一化"
     );
     assert!(
         prepared.contains("base_dir = \"C:\\\\Users\\\\demo\\\\agent\""),
@@ -1845,4 +1911,136 @@ need_content = true
     let deepseek = runtime.deepseek.expect("deepseek 子表应被构建");
     assert!(deepseek.need_content);
     assert_eq!(runtime.order, vec![rclaw_tools::BackendId::DeepSeek]);
+}
+
+// ── 启动迁移：全部默认付费 provider（DeepSeek/千问/Kimi/混元）─────────────────
+
+#[test]
+fn default_providers_migration_seeds_all_four_and_is_idempotent() {
+    let text = migration_fixture();
+    let (next, keys) = ensure_default_providers_config(&text).unwrap();
+    for key in [
+        "llm.providers.deepseek",
+        "llm.providers.qwen",
+        "llm.providers.kimi",
+        "llm.providers.hunyuan",
+        "web_search.deepseek",
+    ] {
+        assert!(keys.contains(&key), "缺键 {key}: {keys:?}");
+    }
+    // 迁移结果必须过**完整启动校验**（能力族/档位值域/搜索 order 覆盖——种子值
+    // 写错在这里暴露，而不是等用户启动失败）。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rclaw.toml"), &next).unwrap();
+    let cfg = Config::load_from_dir_for_startup(dir.path()).unwrap();
+    let qwen = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "qwen")
+        .expect("迁移后应有 qwen 条目");
+    assert_eq!(qwen.base_url, "https://dashscope.aliyuncs.com/compatible-mode/v1");
+    assert_eq!(qwen.model.as_deref(), Some("qwen4-max"));
+    assert_eq!(qwen.flavor.as_deref(), Some("qwen"));
+    let kimi = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "kimi")
+        .expect("迁移后应有 kimi 条目");
+    assert_eq!(kimi.model.as_deref(), Some("kimi-k3.1-pro"));
+    assert_eq!(kimi.max_tokens_key.as_str(), "max_completion_tokens");
+    let hunyuan = cfg
+        .llm
+        .providers
+        .iter()
+        .find(|p| p.name == "hunyuan")
+        .expect("迁移后应有 hunyuan 条目");
+    assert_eq!(hunyuan.base_url, "https://tokenhub.tencentmaas.com/v1");
+    assert_eq!(hunyuan.model.as_deref(), Some("hy4"));
+    // 开关型 hy3 不写档位；qwen4 / kimi / hy4 有档位（在 deepseek/qwen/kimi/hunyuan
+    // 四条默认条目里 hy3 不存在——默认条目是 hy4，档位 high）。
+    // 幂等：对迁移结果再跑一次不再有改动。
+    assert!(ensure_default_providers_config(&next).is_none());
+}
+
+#[test]
+fn default_providers_migration_keeps_existing_entries_and_switchable_models() {
+    // 用户已有同名条目（自定义端点）：迁移不覆盖。fixture 自带 zhipu 条目，
+    // llm.provider 引用自洽。
+    let text = "[llm]\nprovider = \"zhipu\"\n\n[[llm.providers]]\nname = \"zhipu\"\n\
+                base_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nmodel = \"glm-5.3\"\n\
+                api_key = \"sk-z\"\n\n[[llm.providers]]\nname = \"qwen\"\n\
+                base_url = \"https://qwen.example.com/v1\"\nmodel = \"my-qwen\"\n\
+                api_key = \"sk-user\"\n";
+    let (next, keys) = ensure_default_providers_config(text).unwrap();
+    assert!(keys.contains(&"llm.providers.kimi"), "{keys:?}");
+    assert!(!keys.contains(&"llm.providers.qwen"), "已有 qwen 条目不补: {keys:?}");
+    assert!(
+        next.contains("https://qwen.example.com/v1") && next.contains("my-qwen"),
+        "用户自定义条目必须原样保留:\n{next}"
+    );
+    parse_config_text(&next).unwrap();
+}
+
+
+#[test]
+fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
+    // Kimi K3 思考常开：条目直接写 thinking=disabled 被拒。
+    let kimi = "[llm]\nprovider = \"kimi\"\n\n[[llm.providers]]\nname = \"kimi\"\n\
+                base_url = \"https://api.moonshot.cn/v1\"\nmodel = \"kimi-k3.1-pro\"\n\
+                api_key = \"sk\"\nthinking = \"disabled\"\n";
+    let cfg = Config::from_toml(kimi).unwrap();
+    let err = cfg.build_provider_config().unwrap_err().to_string();
+    assert!(err.contains("思考常开"), "{err}");
+    // profile 整组覆盖路径（thinking=disabled）同样拒绝（不再只在 entry_thinking_values）。
+    let err = cfg
+        .build_provider_config_for_profile(
+            "kimi",
+            &crate::config::ProviderProfileParams {
+                model: "kimi-k3.1-pro",
+                media_wire: "openai",
+                thinking: "disabled",
+                reasoning_effort: "",
+                reasoning_field: "reasoning_content",
+                max_tokens_key: "max_completion_tokens",
+                max_tokens: 131_072,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("思考常开"), "{err}");
+
+    // 旧千问模型不认 enable_thinking：显式 thinking 被拒。
+    let qwen = "[llm]\nprovider = \"qwen\"\n\n[[llm.providers]]\nname = \"qwen\"\n\
+                base_url = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"\n\
+                model = \"qwen-vl-max\"\napi_key = \"sk\"\nthinking = \"disabled\"\n";
+    let cfg = Config::from_toml(qwen).unwrap();
+    let err = cfg.build_provider_config().unwrap_err().to_string();
+    assert!(err.contains("enable_thinking"), "{err}");
+
+    // 混元 hy4 档位值域：high 合法，max 越界；hy3 不接受档位。
+    let hunyuan = "[llm]\nprovider = \"hunyuan\"\n\n[[llm.providers]]\nname = \"hunyuan\"\n\
+                   base_url = \"https://tokenhub.tencentmaas.com/v1\"\nmodel = \"hy4\"\n\
+                   api_key = \"sk\"\nthinking = \"enabled\"\nreasoning_effort = \"max\"\n";
+    let cfg = Config::from_toml(hunyuan).unwrap();
+    let err = cfg.build_provider_config().unwrap_err().to_string();
+    assert!(err.contains("超出模型"), "{err}");
+    let ok = hunyuan.replace(
+        "reasoning_effort = \"max\"",
+        "reasoning_effort = \"high\"",
+    );
+    let cfg = Config::from_toml(&ok).unwrap();
+    assert_eq!(
+        cfg.build_provider_config()
+            .unwrap()
+            .reasoning
+            .effort
+            .as_deref(),
+        Some("high")
+    );
+    let hy3 = ok.replace("model = \"hy4\"", "model = \"hy3\"");
+    let cfg = Config::from_toml(&hy3).unwrap();
+    let err = cfg.build_provider_config().unwrap_err().to_string();
+    assert!(err.contains("超出模型"), "{err}");
 }
