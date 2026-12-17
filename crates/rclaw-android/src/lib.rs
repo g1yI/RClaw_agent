@@ -213,6 +213,27 @@ pub fn open_url(url: &str) -> Result<()> {
     }
 }
 
+/// Android 独立文档任务窗：拉起 `DocTaskActivity`（独立 task，最近任务可见、
+/// 可与 RClaw 主任务像两个 app 一样切换）。`payload` 为私有载荷文件绝对路径；
+/// `content_id` 为内容哈希标识（同文档同内容重开不重载）。
+pub fn start_doc_task(
+    display: &str,
+    path: &str,
+    payload: &str,
+    theme: &str,
+    content_id: &str,
+) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::start_doc_task(display, path, payload, theme, content_id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (display, path, payload, theme, content_id);
+        Err(anyhow!("start_doc_task 仅在 Android 宿主可用"))
+    }
+}
+
 /// 应用内更新：拉起系统安装器安装已下载的 APK。`apk_abs` 必须位于 FileProvider
 /// 暴露的 files/ 之下（file_paths.xml 的 `<files-path path="."/>`；下载命令落在
 /// files/update/）。Android 8+ 首次会先引导到「未知来源安装」授权页。
@@ -3983,6 +4004,53 @@ pub mod jni_bridge {
             return Err(anyhow!("系统未受理打开链接请求（无可用浏览器或链接非法）"));
         }
         Ok(())
+    }
+
+    /// 独立文档任务窗：调 NativeBridge.startDocTask（Java 静态方法，经 appContext
+    /// 以 NEW_TASK + NEW_DOCUMENT 拉起 DocTaskActivity）。Java 侧返回 "ok" 或
+    /// "error:..."；失败必须带回错误串，不能静默吞掉。
+    pub(super) fn start_doc_task(
+        display: &str,
+        path: &str,
+        payload: &str,
+        theme: &str,
+        content_id: &str,
+    ) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加文档任务线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jdisplay = env.new_string(display)?;
+        let jpath = env.new_string(path)?;
+        let jpayload = env.new_string(payload)?;
+        let jtheme = env.new_string(theme)?;
+        let jcontent = env.new_string(content_id)?;
+        let value = env
+            .call_static_method(
+                class,
+                "startDocTask",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&JObject::from(jdisplay)),
+                    JValue::Object(&JObject::from(jpath)),
+                    JValue::Object(&JObject::from(jpayload)),
+                    JValue::Object(&JObject::from(jtheme)),
+                    JValue::Object(&JObject::from(jcontent)),
+                ],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.startDocTask 失败: {error}")
+            })?;
+        let object = value.l()?;
+        let text = jstring_to_string(&mut env, object)?;
+        if text == "ok" {
+            Ok(())
+        } else {
+            Err(anyhow!("启动文档任务窗失败: {text}"))
+        }
     }
 
     /// 应用内更新：调 NativeBridge.installUpdate 拉起系统安装器（FileProvider

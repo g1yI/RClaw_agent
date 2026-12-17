@@ -11486,36 +11486,29 @@ fn doc_mime(path: &str) -> Result<&'static str, String> {
     })
 }
 
-/// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
-/// 解码。同步附件登记（`chat_id`+`blob`）先按对象核对再读，与 media_base64 同一
-/// 纪律；普通路径按 media_base64_blocking 同样的守卫读工作区文件。
-#[tauri::command]
-pub async fn media_doc_read(
-    state: State<'_, AppState>,
-    path: String,
-    chat_id: Option<String>,
-    blob: Option<String>,
-) -> Result<MediaPayload, String> {
+/// 读内置阅读器文档原始字节：同步附件登记（`chat_id`+`blob`）先按对象核对再读
+/// （与 media_base64 同一纪律）；普通路径按工作区守卫读文件。返回 (字节, verified)。
+async fn read_doc_bytes(
+    home: &std::path::Path,
+    sync: Option<rclaw_sync::SyncEngine>,
+    path: &str,
+    chat_id: Option<&str>,
+    blob: Option<&str>,
+) -> Result<(Vec<u8>, bool), String> {
     // 提前判一次扩展名：同步分支与本地分支都要拒绝不支持的类型。
-    doc_mime(&path)?;
-    // 同步附件：读到内存里、核对过的那份字节直接编码（同一次读里算的摘要）。
-    if let (Some(chat_id), Some(blob), Some(engine)) = (chat_id.clone(), blob.clone(), state.sync())
-    {
-        let source = path.clone();
+    doc_mime(path)?;
+    // 同步附件：读到内存里、核对过的那份字节直接用（同一次读里算的摘要）。
+    if let (Some(chat_id), Some(blob), Some(engine)) = (chat_id, blob, sync) {
+        let source = path.to_string();
+        let chat_id = chat_id.to_string();
+        let blob = blob.to_string();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             engine.read_attachment_bytes(CHANNEL_DESKTOP, &chat_id, &blob, &source, MEDIA_MAX_BYTES)
         })
         .await
         .map_err(|e| format!("读取文档任务失败: {e}"))?;
         match outcome {
-            rclaw_sync::AttachmentBytes::Bytes(bytes) => {
-                let mime = doc_mime(&path)?;
-                return Ok(MediaPayload {
-                    mime: mime.into(),
-                    base64: encode_base64(&bytes),
-                    verified: true,
-                });
-            }
+            rclaw_sync::AttachmentBytes::Bytes(bytes) => return Ok((bytes, true)),
             rclaw_sync::AttachmentBytes::TooLarge => {
                 return Err(format!(
                     "文档超过大小上限（{} MB）",
@@ -11532,17 +11525,48 @@ pub async fn media_doc_read(
             rclaw_sync::AttachmentBytes::Unverifiable => {}
         }
     }
-    let home = state.home.clone();
-    tauri::async_runtime::spawn_blocking(move || media_doc_read_blocking(&home, &path))
+    let home = home.to_path_buf();
+    let path = path.to_string();
+    let bytes = tauri::async_runtime::spawn_blocking(move || read_workspace_doc_bytes(&home, &path))
         .await
-        .map_err(|e| format!("读取文档任务失败: {e}"))?
+        .map_err(|e| format!("读取文档任务失败: {e}"))??;
+    Ok((bytes, false))
 }
 
-fn media_doc_read_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayload, String> {
+/// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
+/// 解码。同步附件登记（`chat_id`+`blob`）先按对象核对再读，与 media_base64 同一
+/// 纪律；普通路径按 media_base64_blocking 同样的守卫读工作区文件。
+#[tauri::command]
+pub async fn media_doc_read(
+    state: State<'_, AppState>,
+    path: String,
+    chat_id: Option<String>,
+    blob: Option<String>,
+) -> Result<MediaPayload, String> {
+    let home = state.home.clone();
+    let sync = state.sync();
+    let (bytes, verified) = read_doc_bytes(
+        &home,
+        sync,
+        &path,
+        chat_id.as_deref(),
+        blob.as_deref(),
+    )
+    .await?;
+    let mime = doc_mime(&path)?;
+    Ok(MediaPayload {
+        mime: mime.into(),
+        base64: encode_base64(&bytes),
+        verified,
+    })
+}
+
+/// 读工作区文档文件（路径守卫 + 大小上限），返回原始字节。
+fn read_workspace_doc_bytes(home: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
     if path.contains("..") || path.contains('\\') || path.starts_with('/') {
         return Err("非法文档路径".into());
     }
-    let mime = doc_mime(path)?;
+    doc_mime(path)?;
     let root = home.join("agent");
     let full = root.join(path);
     // 归一后必须在 agent/ 之内（防符号链接/相对段逃逸）。
@@ -11562,12 +11586,136 @@ fn media_doc_read_blocking(home: &std::path::Path, path: &str) -> Result<MediaPa
             MEDIA_MAX_BYTES / 1024 / 1024
         ));
     }
-    let bytes = std::fs::read(&full).map_err(|e| format!("读取文档失败: {e}"))?;
-    Ok(MediaPayload {
-        mime: mime.into(),
-        base64: encode_base64(&bytes),
-        verified: false,
-    })
+    std::fs::read(&full).map_err(|e| format!("读取文档失败: {e}"))
+}
+
+/// Android 独立文档任务窗打开结果（verified = 字节通过同步附件核对）。
+#[derive(Debug, Serialize)]
+pub struct DocTaskOpenResult {
+    pub verified: bool,
+}
+
+/// `doc_task_open` 的落盘/清理/拉起串行锁：载荷与 meta 的清理、写入、拉起
+/// DocTaskActivity 必须成一组，否则连续点两张文档卡会互相清掉文件或让
+/// meta/Intent 与载荷内容错配。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+static DOC_TASK_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Android 独立文档任务窗：读文档（与 media_doc_read 同一核对口径）写入私有载荷
+/// 文件 `doc_task/payload-<nonce>.<ext>`（原子 rename），并把最新元数据原子写入
+/// `doc_task/meta.json`（进程被回收后从最近任务冷重建时以 meta 为准），再拉起
+/// `DocTaskActivity`（独立 task，系统最近任务里单独一张卡，可与 RClaw 像两个 app
+/// 一样来回切换）。仅 Android APK 宿主可用；其它平台返回错误（桌面走应用内阅读器）。
+#[tauri::command]
+pub async fn doc_task_open(
+    state: State<'_, AppState>,
+    path: String,
+    display: String,
+    chat_id: Option<String>,
+    blob: Option<String>,
+    theme: Option<String>,
+) -> Result<DocTaskOpenResult, String> {
+    doc_mime(&path)?;
+    #[cfg(all(target_os = "android", feature = "apk-host"))]
+    {
+        let home = state.home.clone();
+        let sync = state.sync();
+        let (bytes, verified) = read_doc_bytes(
+            &home,
+            sync,
+            &path,
+            chat_id.as_deref(),
+            blob.as_deref(),
+        )
+        .await?;
+        let extension = path
+            .rsplit('.')
+            .next()
+            .unwrap_or("md")
+            .to_ascii_lowercase();
+        let theme = theme
+            .filter(|t| {
+                matches!(
+                    t.as_str(),
+                    "light" | "starry" | "forest" | "sakura" | "cream" | "salt"
+                )
+            })
+            .unwrap_or_else(|| "dark".to_string());
+        let display = display.chars().take(160).collect::<String>();
+
+        // 同步文件段：锁内不 await，不会把锁跨挂起点持有。
+        let _guard = DOC_TASK_OPEN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let payload_dir = home.join("doc_task");
+        std::fs::create_dir_all(&payload_dir)
+            .map_err(|e| format!("创建文档任务目录失败: {e}"))?;
+        // 逻辑内容标识 = 内容 SHA-256 前 12 字节 hex：Task 的 onNewIntent 凭它
+        // 判断「同文档同内容重开」（不重载、保留阅读位置/缩放）；物理载荷文件
+        // 仍每次打开唯一（内容标识 + 时间戳 + pid + 序号），实现任务独占：Activity
+        // 关闭只删自己的文件，不会误删新任务/同内容任务的载荷。
+        let content_id: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&bytes)
+                .iter()
+                .take(12)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let nonce = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let pid = std::process::id();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{nanos:x}-{pid:x}-{seq:x}")
+        };
+        let payload_path = payload_dir.join(format!("payload-{content_id}-{nonce}.{extension}"));
+        let tmp_path = payload_dir.join(format!("payload-{content_id}-{nonce}.{extension}.tmp"));
+        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入文档载荷失败: {e}"));
+        }
+        let payload = payload_path.to_string_lossy().to_string();
+        // meta.json 原子落盘：最近任务冷重建时 DocTaskActivity 优先读它（系统
+        // 可能只保留首次启动的 Intent extras，不保证带最新一次 onNewIntent）。
+        let meta_json = serde_json::json!({
+            "display": display.as_str(),
+            "path": path.as_str(),
+            "payload": payload.as_str(),
+            "theme": theme.as_str(),
+            "contentId": content_id.as_str(),
+        });
+        let meta_path = payload_dir.join("meta.json");
+        let meta_tmp = payload_dir.join("meta.json.tmp");
+        std::fs::write(&meta_tmp, meta_json.to_string())
+            .map_err(|e| format!("写入文档任务元数据失败: {e}"))?;
+        if let Err(e) = std::fs::rename(&meta_tmp, &meta_path) {
+            let _ = std::fs::remove_file(&meta_tmp);
+            return Err(format!("写入文档任务元数据失败: {e}"));
+        }
+        // 清理除当前载荷/meta 外的旧文件（旧文档副本不长期留在私有目录）。
+        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p != payload_path && p != meta_path {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        rclaw_android::start_doc_task(&display, &path, &payload, &theme, &content_id)
+            .map_err(|e| format!("打开文档任务窗失败: {e}"))?;
+        Ok(DocTaskOpenResult { verified })
+    }
+    #[cfg(not(all(target_os = "android", feature = "apk-host")))]
+    {
+        let _ = (state, display, chat_id, blob, theme);
+        Err("独立文档任务窗仅 Android 可用".into())
+    }
 }
 
 // 仅在非安卓宿主构建里被技能审批/配置命令的兜底分支调用；安卓（apk-host）

@@ -120,6 +120,7 @@ export default function TitleBar({
 
   return (
     <div
+      data-rclaw-chrome
       onMouseDown={onBarMouseDown}
       className="topbar-bg flex h-9 shrink-0 cursor-default select-none items-center border-b border-[#2a2f3a] bg-[#12151d]"
     >

@@ -188,6 +188,46 @@ function loadCollapsedGroups(): Record<string, boolean> {
   }
 }
 
+/** 会话行左侧状态指示：空闲 = 实心绿点；运行中 = 旋转弧环 + 呼吸芯（SVG，
+ *  自定义 keyframes；两种状态共用 12px 占位，切换时标题不横跳）。
+ *  样式见 index.css 的 rclaw-status-*。 */
+function SessionStatusIndicator({ busy }: { busy: boolean }) {
+  if (!busy) {
+    return (
+      <span title="空闲" className="ml-2.5 flex h-3 w-3 shrink-0 items-center justify-center">
+        <span className="rclaw-status-idle h-2 w-2 rounded-full bg-emerald-500" />
+      </span>
+    );
+  }
+  return (
+    <span
+      title="Agent 工作中"
+      role="status"
+      aria-label="Agent 工作中"
+      className="ml-2.5 flex h-3 w-3 shrink-0 items-center justify-center"
+    >
+      <svg
+        className="rclaw-status-ring block h-3 w-3"
+        viewBox="0 0 16 16"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="5.75" stroke="currentColor" strokeOpacity="0.22" strokeWidth="1.8" />
+        <circle
+          cx="8"
+          cy="8"
+          r="5.75"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeDasharray="14 23"
+        />
+        <circle cx="8" cy="8" r="1.5" className="rclaw-status-core" />
+      </svg>
+    </span>
+  );
+}
+
 export default function Sidebar({
   compact,
   collapsed,
@@ -663,15 +703,7 @@ export default function Sidebar({
             className="ml-2.5 h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:opacity-40"
           />
         )}
-        {renamingId !== chat.chat_id &&
-          (busy ? (
-            <span
-              title="Agent 工作中"
-              className="ml-2.5 h-2.5 w-2.5 shrink-0 animate-spin rounded-full border-[1.5px] border-indigo-400 border-t-transparent"
-            />
-          ) : (
-            <span title="空闲" className="ml-3 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-          ))}
+        {renamingId !== chat.chat_id && <SessionStatusIndicator busy={busy} />}
         {pendingAskChats.includes(chat.chat_id) && (
           <span
             title="有提问等待你的应答（进入会话在输入框上方作答）"

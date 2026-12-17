@@ -40,6 +40,11 @@ android {
             assets.directories.add(
                 layout.buildDirectory.dir("generated/rclawAssets").get().asFile.absolutePath,
             )
+            // 独立文档任务窗（DocTaskActivity）复用主前端产物（index.html + chunk）；
+            // 路径相对 gen/android：../../ui/dist = crates/rclaw-desktop/ui/dist。
+            assets.directories.add(
+                rootProject.projectDir.resolve("../../ui/dist").absolutePath,
+            )
         }
     }
     androidResources {

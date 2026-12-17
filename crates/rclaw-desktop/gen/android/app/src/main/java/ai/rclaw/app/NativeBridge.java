@@ -291,6 +291,34 @@ public final class NativeBridge {
         return out;
     }
 
+    /** 启动 Android 独立文档任务窗（DocTaskActivity）：独立 task / 最近任务可见，
+     *  可与 RClaw 主任务像两个 app 一样切换。载荷文件已在 Rust 侧写入私有目录。
+     *  Rust start_doc_task 的 JNI 入口；返回 "ok" 或 "error:..."。 */
+    static String startDocTask(
+            String display, String path, String payload, String theme, String contentId) {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return "error:app context 未初始化";
+        }
+        try {
+            android.content.Intent intent =
+                    new android.content.Intent(context, DocTaskActivity.class);
+            // NEW_DOCUMENT：文档任务与主任务分列最近任务；不含 MULTIPLE_TASK，
+            // 配合 DocTaskActivity 的 documentLaunchMode=intoExisting 复用同一文档任务。
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
+            intent.putExtra(DocTaskActivity.EXTRA_DISPLAY, display);
+            intent.putExtra(DocTaskActivity.EXTRA_PATH, path);
+            intent.putExtra(DocTaskActivity.EXTRA_PAYLOAD, payload);
+            intent.putExtra(DocTaskActivity.EXTRA_THEME, theme);
+            intent.putExtra(DocTaskActivity.EXTRA_CONTENT_ID, contentId);
+            context.startActivity(intent);
+            return "ok";
+        } catch (Throwable error) {
+            return "error:" + error.getMessage();
+        }
+    }
+
     /** 会话内点开工作区媒体（视频/图片）：经 FileProvider 授只读 URI，
      *  拉起系统播放器/查看器（Rust open_media 的 JNI 入口）。
      *  relativePath 是相对 agent/ 的路径（如 media/skilltest_fish.mp4）。 */
@@ -324,8 +352,9 @@ public final class NativeBridge {
 
     /** 分享/打开共用 MIME：FileProvider 按 MimeTypeMap 反查，对 md/csv 等
      *  文本类扩展常回 null/octet-stream——系统查看器拒收、微信收成乱码文件。
-     *  按扩展名显式补表，未命中的回落 ContentResolver 结果。 */
-    private static String sharedMime(android.content.Context context,
+     *  按扩展名显式补表，未命中的回落 ContentResolver 结果。
+     *  包内可见：DocTaskActivity 的「系统打开」也复用同一口径。 */
+    static String sharedMime(android.content.Context context,
             java.io.File file, android.net.Uri uri) {
         String name = file.getName().toLowerCase(java.util.Locale.ROOT);
         String ext = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1) : "";
@@ -344,6 +373,10 @@ public final class NativeBridge {
                 return "application/pdf";
             case "zip":
                 return "application/zip";
+            case "xlsx":
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            case "xls":
+                return "application/vnd.ms-excel";
             default:
                 String resolved = context.getContentResolver().getType(uri);
                 return resolved != null ? resolved : "application/octet-stream";

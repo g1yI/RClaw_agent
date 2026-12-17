@@ -51,6 +51,7 @@ import {
 import { useAgentExecutionCounts } from "./lib/agentExecutions";
 import Wizard from "./components/Wizard";
 import Chat, { type Entry, type QueueItem } from "./components/Chat";
+import DocViewer, { type DocTarget } from "./components/DocViewer";
 import AskUserCard from "./components/AskUserCard";
 import {
   applyAskEvent,
@@ -79,7 +80,7 @@ import EvolutionPanel from "./components/EvolutionPanel";
 import CronPanel from "./components/CronPanel";
 import SyncPanel from "./components/SyncPanel";
 import { SyncConfirm, SyncMarkTags } from "./components/SyncBits";
-import { SyncChatBar, useSyncAttachmentLoader } from "./components/SyncAttachments";
+import { SyncChatBar, clearAttachmentChanged, isAttachmentChangedError, markAttachmentChanged, refreshSyncAttachments, useSyncAttachmentLoader } from "./components/SyncAttachments";
 import { syncTitle } from "./lib/syncUi";
 import {
   isCancelCommand,
@@ -110,6 +111,7 @@ import PhotoEditor from "./components/PhotoEditor";
 import CaptureDialog from "./components/CaptureDialog";
 import KeepAliveCard from "./components/KeepAliveCard";
 import { useIsMobile, isAndroidDevice } from "./lib/useIsMobile";
+import { THEME_IDS, applyThemeToDocument, type ThemeId } from "./lib/themeTypes";
 import { useEdgeSwipe } from "./lib/useEdgeSwipe";
 import { dispatchBackKey, installBackNavigation, useBackClose } from "./lib/backNav";
 import {
@@ -172,8 +174,6 @@ function userEntryMatches(liveContent: string, committedContent: string): boolea
 // （浅色系加挂 theme-light），聊天/侧边栏背景由 index.css 的 theme-* 层接管。
 // ---------------------------------------------------------------------------
 
-type ThemeId = "dark" | "light" | "starry" | "forest" | "sakura" | "cream" | "salt";
-
 const THEMES: Array<{
   id: ThemeId;
   name: string;
@@ -225,8 +225,6 @@ function readStoredTitleScroll(): boolean {
     return true;
   }
 }
-
-const THEME_IDS: ThemeId[] = THEMES.map((t) => t.id);
 
 /** 会话右键菜单项统一样式。 */
 const CHAT_MENU_ITEM =
@@ -418,6 +416,106 @@ export default function App() {
   useEffect(() => {
     multiOpenRef.current = multiOpen;
   }, [multiOpen]);
+  // 内置文档阅读器（md/xlsx）：App 级常驻（跨会话/覆盖层保留）。按返回键/Esc 收起
+  // 后 DocViewer 仍挂载（内容、缩放、滚动都在），只隐藏；再点同一文档卡片切回。
+  const [docReader, setDocReader] = useState<{
+    target: DocTarget;
+    minimized: boolean;
+  } | null>(null);
+  /** 阅读器全屏可见（非最小化）。 */
+  const docReaderVisible = docReader !== null && !docReader.minimized;
+  /** 其它全屏覆盖层（设置/活动/群聊/对比）是否打开：打开时阅读器自动收到后台。 */
+  const otherOverlayOpen =
+    settings !== null || activity !== null || roomId !== null || multiOpen;
+  /** 供空依赖 effect（桌面快捷键）读取的最新可见性。 */
+  const docReaderVisibleRef = useRef(false);
+  docReaderVisibleRef.current = docReaderVisible;
+  /** 打开阅读器时的触发元素（关闭时归还焦点）。 */
+  const docTriggerRef = useRef<HTMLElement | null>(null);
+  const restoreDocFocusOnCloseRef = useRef(false);
+  /** Android 任务窗打开请求在途标记：串行化 doc_task_open（Rust 侧另有锁），
+   *  避免快速连点两张文档卡并发写入载荷/meta。 */
+  const docTaskOpeningRef = useRef(false);
+  /** 打开文档：Android 优先在独立任务窗（DocTaskActivity）打开——系统最近任务里
+   *  文档是单独一张卡，能与 RClaw 像两个 app 一样来回切换；任务窗拉不起来时回退
+   *  应用内阅读器。桌面走应用内阅读器（返回键/Esc 收起保留后台，再点同一卡片切回）。 */
+  const openDocReader = useCallback((target: DocTarget) => {
+    // 触发元素在点击当下同步记录（Android 分支异步回退时也不丢原焦点）。
+    const active = document.activeElement;
+    const trigger =
+      active instanceof HTMLElement && active !== document.body ? active : null;
+    if (isAndroidDevice()) {
+      if (docTaskOpeningRef.current) return;
+      docTaskOpeningRef.current = true;
+      let storedTheme = "dark";
+      try {
+        storedTheme = localStorage.getItem("rclaw_theme") ?? "dark";
+      } catch {
+        // 读不到主题偏好用默认深色。
+      }
+      // 包进 Promise.resolve().then 统一成异步链：即使 invoke 同步抛错也会走
+      // catch 回退，且链尾一定复位在途标记（不会永久锁死后续打开）。
+      void Promise.resolve()
+        .then(() =>
+          api.docTaskOpen(
+            target.path,
+            target.display,
+            target.chatId,
+            target.blob ?? null,
+            storedTheme,
+          ),
+        )
+        .then((r) => {
+          if (r.verified && target.blob) {
+            clearAttachmentChanged({ path: target.path, blob: target.blob });
+          }
+          // 独立任务窗已接管展示：清掉遗留的应用内阅读器状态（若有）。
+          setDocReader(null);
+        })
+        .catch((e) => {
+          // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
+          if (target.blob && isAttachmentChangedError(e)) {
+            markAttachmentChanged({ path: target.path, blob: target.blob });
+            refreshSyncAttachments();
+            setErrorToast(`打开文档失败: ${String(e)}`);
+            return;
+          }
+          // 任务窗拉不起来（个别 ROM 限制 / 桥异常）：退回应用内阅读器。
+          docTriggerRef.current = trigger;
+          setDocReader({ target, minimized: false });
+        })
+        .then(
+          () => {
+            docTaskOpeningRef.current = false;
+          },
+          () => {
+            docTaskOpeningRef.current = false;
+          },
+        );
+      return;
+    }
+    docTriggerRef.current = trigger;
+    setDocReader((prev) => {
+      if (
+        prev &&
+        prev.target.path === target.path &&
+        (prev.target.chatId ?? "") === (target.chatId ?? "") &&
+        (prev.target.blob ?? "") === (target.blob ?? "")
+      ) {
+        return prev.minimized ? { ...prev, minimized: false } : prev;
+      }
+      return { target, minimized: false };
+    });
+  }, []);
+  /** 返回会话：保留在后台（不卸载；再点同一文档卡片即可切回原阅读位置）。 */
+  const minimizeDocReader = useCallback(() => {
+    setDocReader((prev) => (prev && !prev.minimized ? { ...prev, minimized: true } : prev));
+  }, []);
+  /** 彻底关闭阅读器（放弃保留的阅读状态）。 */
+  const closeDocReader = useCallback(() => {
+    restoreDocFocusOnCloseRef.current = true;
+    setDocReader(null);
+  }, []);
   /** 对比视图打开前选定的目标会话（MultiChatView 挂载时选中，不回落旧会话）。 */
   const [multiTarget, setMultiTarget] = useState<string | null>(null);
   const multiTargetRef = useRef<string | null>(null);
@@ -800,6 +898,8 @@ ${event.payload.command}
   }, [drawerOpen]);
   const drawerViaBack = useRef(false);
   const chatWrapRef = useRef<HTMLDivElement | null>(null);
+  /** 主体区域包装（顶栏之下：侧栏 + 聊天 + 覆盖层）：文档阅读器全屏时整块隔离。 */
+  const appBodyWrapRef = useRef<HTMLDivElement | null>(null);
   const [groupCreateOpen, setGroupCreateOpen] = useState(false);
   /** 建群弹窗代次令牌（codex r5 基线 P1）：打开弹窗时记录 fgEpoch——创建
    *  回执只在弹窗仍开着且之后没有新的显式导航时才自动打开群聊，否则只刷新
@@ -861,7 +961,14 @@ ${event.payload.command}
       drawerViaBack.current = false;
       setDrawerOpen(false);
     },
-    enabled: isAndroidDevice() && compactLayout && !showWizard && !settings && !activity && !roomId,
+    enabled:
+      isAndroidDevice() &&
+      compactLayout &&
+      !showWizard &&
+      !settings &&
+      !activity &&
+      !roomId &&
+      !docReaderVisible,
   });
 
   // 安卓返回键导航（原生侧 MainActivity 把返回键翻译成 __rclawBack 调用）：
@@ -1153,19 +1260,60 @@ ${event.payload.command}
   }, [roomId, groupCreateOpen]);
   useBackClose(roomMenu !== null, () => setRoomMenu(null));
   // 前景覆盖层打开时把 Chat 从可访问性树/交互中隔离（桌面非模态：侧栏仍可用）。
-  const overlayOpenForChat =
-    settings !== null || activity !== null || roomId !== null || multiOpen;
-  useEffect(() => {
+  // 文档阅读器全屏可见时同样隔离 Chat；最小化到后台则不影响交互。
+  const overlayOpenForChat = otherOverlayOpen || docReaderVisible;
+  // 隔离的「施加」放 passive effect（晚于子级 useFocusTrap 记录触发元素并接管
+  // 焦点——支持 inert 的 Chromium 在 layout 阶段施压会把已聚焦的触发按钮打回
+  // body，关闭后焦点归还就会失效）；「解除」放 layout effect（早于子级 passive
+  // 清理里的 prev.focus()，归还时触发元素已恢复可聚焦）。
+  useLayoutEffect(() => {
+    if (overlayOpenForChat) return;
     const el = chatWrapRef.current;
     if (!el) return;
-    if (overlayOpenForChat) {
-      el.setAttribute("inert", "");
-      el.setAttribute("aria-hidden", "true");
-    } else {
+    el.removeAttribute("inert");
+    el.removeAttribute("aria-hidden");
+  }, [overlayOpenForChat]);
+  useEffect(() => {
+    if (!overlayOpenForChat) return;
+    const el = chatWrapRef.current;
+    if (!el) return;
+    el.setAttribute("inert", "");
+    el.setAttribute("aria-hidden", "true");
+  }, [overlayOpenForChat]);
+  // 全屏文档阅读器可见时：主体区域（侧栏 + 聊天 + 覆盖层容器）与顶栏（桌面标题栏 /
+  // 移动端顶栏，带 data-rclaw-chrome）对交互与读屏隔离；施加/解除同样分相。
+  const inertDocTargets = () => {
+    const targets: HTMLElement[] = [];
+    const body = appBodyWrapRef.current;
+    if (body) targets.push(body);
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>("[data-rclaw-chrome]"))) {
+      targets.push(el);
+    }
+    return targets;
+  };
+  useLayoutEffect(() => {
+    if (docReaderVisible) return;
+    for (const el of inertDocTargets()) {
       el.removeAttribute("inert");
       el.removeAttribute("aria-hidden");
     }
-  }, [overlayOpenForChat]);
+  }, [docReaderVisible, compactLayout, showWizard]);
+  useEffect(() => {
+    if (!docReaderVisible) return;
+    for (const el of inertDocTargets()) {
+      el.setAttribute("inert", "");
+      el.setAttribute("aria-hidden", "true");
+    }
+  }, [docReaderVisible, compactLayout, showWizard]);
+  // 关闭阅读器后把焦点还给触发元素（layout 阶段已解除 inert，触发卡片恢复可聚焦）。
+  useEffect(() => {
+    if (!restoreDocFocusOnCloseRef.current) return;
+    if (docReader !== null) return;
+    restoreDocFocusOnCloseRef.current = false;
+    const el = docTriggerRef.current;
+    docTriggerRef.current = null;
+    if (el?.isConnected && !el.closest("[inert]")) el.focus();
+  }, [docReader]);
   useEffect(() => {
     void api.setWindowTitle(sloganTitle).catch(() => {});
   }, [sloganTitle]);
@@ -1189,12 +1337,7 @@ ${event.payload.command}
       .catch(() => {});
   }, []);
   useEffect(() => {
-    const root = document.documentElement.classList;
-    for (const id of THEME_IDS) root.remove(`theme-${id}`);
-    root.add(`theme-${theme}`);
-    // 浅色系主题复用浅色调色板（文字/面板覆盖），背景由各自主题层接管。
-    const base = THEMES.find((t) => t.id === theme)?.base ?? "dark";
-    root.toggle("theme-light", base === "light");
+    applyThemeToDocument(theme);
   }, [theme]);
   const applyTheme = useCallback((next: ThemeId) => {
     setTheme(next);
@@ -6949,6 +7092,9 @@ ${event.payload.command}
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      // 全屏文档阅读器打开时，快捷键不得在背后打开抽屉/新建会话/设置（焦点会被
+      // 移进阅读器遮住的背景控件）。
+      if (docReaderVisibleRef.current) return;
       // 授权弹窗在顶层时不让快捷键打开背景抽屉/新会话/设置；批量确认框同理
       // （Ctrl+K 会把焦点移进被对话框盖住的背景搜索框）。
       if (permQueueRef.current.length > 0 || bulkOpenRef.current) return;
@@ -7263,6 +7409,7 @@ ${event.payload.command}
                 onSend={handleSend}
                 onCancel={handleCancel}
                 onError={setErrorToast}
+                onOpenDoc={openDocReader}
                 draft={chatDraft}
                 onDraftChange={setChatDraft}
                 onCapture={isAndroidDevice() ? handleCaptureAction : undefined}
@@ -7297,7 +7444,9 @@ ${event.payload.command}
                 onQueueSendNow={(item) => {
                   void dispatchQueuedItem(activeId, item, true);
                 }}
-                suspended={settings !== null || activity !== null || roomId !== null}
+                suspended={
+                  settings !== null || activity !== null || roomId !== null || docReaderVisible
+                }
                 futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
                 onToggleThinking={(collapsed) =>
                   setFutureThinkingCollapsed((prev) => ({ ...prev, [activeId]: collapsed }))
@@ -7577,7 +7726,7 @@ ${event.payload.command}
           onOpenSettings={() => openSettings()}
         />
       )}
-      <div className="min-h-0 flex-1">{body}</div>
+      <div ref={appBodyWrapRef} className="min-h-0 flex-1">{body}</div>
       {leaveConfirm && permQueue.length === 0 && (
         <div className="fixed bottom-0 left-0 right-0 top-0 z-[65] flex items-center justify-center bg-black/50">
           <div
@@ -7630,6 +7779,20 @@ ${event.payload.command}
             if (stillValid) openRoom(room.id);
             void refreshRooms();
           }}
+        />
+      )}
+      {/* 内置文档阅读器（md/xlsx）：App 级常驻；最小化只隐藏不卸载，切回即恢复。 */}
+      {docReader && (
+        <DocViewer
+          // 换文档时重挂载（清空旧文档的本地状态/滚动，不闪旧内容）；同一文档
+          // 最小化/切回 key 不变，保持挂载以保留内容、缩放与滚动。
+          key={`${docReader.target.path}|${docReader.target.chatId ?? ""}|${docReader.target.blob ?? ""}`}
+          doc={docReader.target}
+          minimized={docReader.minimized}
+          forceMinimize={otherOverlayOpen}
+          onError={setErrorToast}
+          onMinimize={minimizeDocReader}
+          onClose={closeDocReader}
         />
       )}
       {toast && (

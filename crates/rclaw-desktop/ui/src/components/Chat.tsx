@@ -33,7 +33,7 @@ import {
 } from "./SyncAttachments";
 import WorkflowCard from "./WorkflowCard";
 import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery";
-import DocViewer, { type DocTarget } from "./DocViewer";
+import type { DocTarget } from "./DocViewer";
 import ToolBatchRows from "./ToolCallRow";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import GlmPhoneLoginDialog from "./GlmPhoneLoginDialog";
@@ -145,6 +145,9 @@ interface Props {
   onQueueSendNow?: (item: QueueItem) => void;
   /** 当前会话上下文用量（App 每 5s 轮询 usage_snapshot）：底部环形按钮实时显示占比。 */
   usage?: UsageSnapshot | null;
+  /** 打开内置文档阅读器（md/xlsx）：由 App 级阅读器承载（可后台保留、随时切回）。
+   *  缺省时媒体卡不拦截，按老行为走系统打开。 */
+  onOpenDoc?: (doc: DocTarget) => void;
   /** 前景覆盖层（设置/活动/群聊）打开：关闭并注销所有内部弹层，避免返回键先关
    *  被遮住的弹层；由 App 传入。 */
   suspended?: boolean;
@@ -693,6 +696,7 @@ export default function Chat({
   fontScale,
   onFontScale,
   usage,
+  onOpenDoc,
   suspended = false,
 }: Props) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -903,9 +907,6 @@ export default function Chat({
     startBlob?: string;
     seed?: GallerySeed | null;
   } | null>(null);
-  // 内置文档阅读器（md/xlsx）：媒体卡点开在应用内阅读，不再跳系统应用
-  // （阅读器顶栏保留「系统打开」兜底）。
-  const [docViewer, setDocViewer] = useState<DocTarget | null>(null);
   // 媒体操作反馈气泡（保存成功 / 已复制；错误走 App toast）。
   const [notice, setNotice] = useState<string | null>(null);
   // 文字选择模式（安卓）：长按菜单「选择文字」进入——该条消息正文恢复原生
@@ -1578,8 +1579,6 @@ export default function Chat({
     setQuote(null);
     setSelectIds(null);
     setMsgMenu(null);
-    // 内置文档阅读器也随会话切换关闭（否则旧会话的阅读器以 z-60 盖在新前景上）。
-    setDocViewer(null);
     setExportResult(null);
     draftRef.current = "";
     // 手势态一并复位：残留的 active/zombie/ids 会把跟随压制带到新会话。
@@ -2315,7 +2314,6 @@ export default function Chat({
     window.getSelection?.()?.removeAllRanges();
     setSelectIds(null);
     setGallery(null);
-    setDocViewer(null);
     setAttachMenuOpen(false);
     setPermOpen(false);
     setNavOpen(false);
@@ -2711,8 +2709,11 @@ export default function Chat({
                     openGallery(path, { path, blob, src, preview: card ?? null }, blob)
                   }
                   onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
-                  onOpenDoc={({ path, display, blob }) =>
-                    setDocViewer({ path, display, blob, chatId: sessionKey })
+                  onOpenDoc={
+                    onOpenDoc
+                      ? ({ path, display, blob }) =>
+                          onOpenDoc({ path, display, blob, chatId: sessionKey })
+                      : undefined
                   }
                 />
                 {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
@@ -2790,8 +2791,11 @@ export default function Chat({
                   openGallery(path, { path, blob, src, preview: card ?? null }, blob)
                 }
                 onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
-                onOpenDoc={({ path, display, blob }) =>
-                  setDocViewer({ path, display, blob, chatId: sessionKey })
+                onOpenDoc={
+                  onOpenDoc
+                    ? ({ path, display, blob }) =>
+                        onOpenDoc({ path, display, blob, chatId: sessionKey })
+                    : undefined
                 }
               />
               {/* 操作行：复制 / 引用 / 分叉图标 + 时间 + 模型信息（时间之后），
@@ -4565,14 +4569,6 @@ export default function Chat({
           chatId={sessionKey}
           onError={onError}
           onClose={() => setGallery(null)}
-        />
-      )}
-      {/* 内置文档阅读器（md/xlsx）：媒体卡点开在应用内阅读。 */}
-      {docViewer && (
-        <DocViewer
-          doc={docViewer}
-          onError={onError}
-          onClose={() => setDocViewer(null)}
         />
       )}
     </div>

@@ -258,6 +258,7 @@ pub fn run() {
             commands::media_preview,
             commands::media_stream_url,
             commands::media_doc_read,
+            commands::doc_task_open,
             commands::open_media,
             commands::browser_toggle_visible,
             commands::save_media,

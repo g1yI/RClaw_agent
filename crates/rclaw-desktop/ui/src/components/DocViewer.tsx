@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { AssistantMarkdown } from "./Markdown";
 import { useBackClose } from "../lib/backNav";
+import { useFocusTrap } from "../lib/focusTrap";
 import {
   clearAttachmentChanged,
   isAttachmentChangedError,
@@ -114,12 +115,32 @@ function mdMentionsRelativeImages(text: string): boolean {
 
 export default function DocViewer({
   doc,
+  minimized = false,
+  forceMinimize = false,
+  loadBytes,
+  onOpenExternal,
   onError,
+  onMinimize,
   onClose,
 }: {
   doc: DocTarget;
+  /** 后台保留（最小化）：按返回键/Esc 收起时只隐藏不卸载——已加载内容、缩放、
+   *  当前工作表与滚动位置都保留；再点同一文档卡片即可切回原阅读位置。 */
+  minimized?: boolean;
+  /** 其它全屏层（设置/活动/群聊/对比）打开：请求自动收起——仍走 minimizeNow
+   *  （先快照滚动位置）再保留在后台。 */
+  forceMinimize?: boolean;
+  /** 文档字节加载器（Android 独立文档任务窗用：从原生载荷路由取字节，无 Tauri
+   *  IPC）；缺省走 `api.docRead`（media_doc_read，含同步附件核对）。 */
+  loadBytes?: () => Promise<Uint8Array>;
+  /** 「系统打开」动作覆盖（任务窗用原生桥打开）；缺省走 `api.openMedia` /
+   *  `api.syncOpenAttachment`。 */
+  onOpenExternal?: () => void;
   /** 加载/打开失败提示（冒泡到 App toast）。 */
   onError?: (message: string) => void;
+  /** 返回会话（保留在后台）：系统返回键 / Esc 与顶栏返回钮都走这里；
+   *  缺省时退回 onClose。 */
+  onMinimize?: () => void;
   onClose: () => void;
 }) {
   const md = isMarkdown(doc.path);
@@ -146,8 +167,48 @@ export default function DocViewer({
   // 缩放监听走原生 addEventListener——React 的 wheel/touchmove 在根上是
   // passive 的，preventDefault 不生效（浏览器会自己缩放页面/回弹）。
   const scrollRef = useRef<HTMLDivElement>(null);
-  // 系统返回键关闭阅读器（挂载即打开，常驻注册）。
-  useBackClose(true, onClose);
+  // xlsx 工作表标签条（横向可滚动，最小化恢复时同样回位）。
+  const sheetTabsRef = useRef<HTMLDivElement>(null);
+  // 最小化前的滚动位置（display:none 会丢 scrollTop 与内部横向滚动 scrollLeft，
+  // 恢复时按它回位）。
+  const savedScrollTop = useRef(0);
+  const savedHorizontalRef = useRef<Array<{ el: Element; left: number }>>([]);
+  // 收起前同步快照滚动位置（不等最后一帧 onScroll；隐藏瞬间若派发 0 值滚动
+  // 事件也不会覆盖保存值），再通知 App 切后台。
+  const minimizeNow = () => {
+    const el = scrollRef.current;
+    if (el) savedScrollTop.current = el.scrollTop;
+    const horizontal: Array<{ el: Element; left: number }> = [];
+    if (el) {
+      for (const node of Array.from(el.querySelectorAll(".table-scroll, pre"))) {
+        horizontal.push({ el: node, left: node.scrollLeft });
+      }
+    }
+    const tabs = sheetTabsRef.current;
+    if (tabs) horizontal.push({ el: tabs, left: tabs.scrollLeft });
+    savedHorizontalRef.current = horizontal;
+    onMinimize?.();
+  };
+  // 可见时视作全屏模态层：焦点限制在阅读器内（最小化时卸载 trap 并归还焦点）。
+  const trapRef = useFocusTrap<HTMLDivElement>(minimized ? "hidden" : "visible");
+  // 返回键 / Esc：可见时收起（保留在后台，可再切回），最小化时不再占返回栈。
+  useBackClose(!minimized, onMinimize ? minimizeNow : onClose);
+  // 从后台切回时恢复滚动位置（内容一直挂载，scrollHeight 已就绪）。
+  useLayoutEffect(() => {
+    if (minimized) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = savedScrollTop.current;
+    for (const { el: node, left } of savedHorizontalRef.current) {
+      if (node.isConnected) node.scrollLeft = left;
+    }
+  }, [minimized, loading]);
+  // 其它全屏层打开时自动收到后台：走同一 minimizeNow（先快照滚动位置再上报）。
+  // minimizeNow / onMinimize 是每次渲染的新闭包，触发只跟这两个状态有关。
+  useEffect(() => {
+    if (!forceMinimize || minimized) return;
+    minimizeNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [forceMinimize, minimized]);
 
   // 取数与解码：md 出文本；xlsx 解析工作簿并载入首表。重试（retryNonce 递增）
   // 复用同一取数流。
@@ -163,13 +224,21 @@ export default function DocViewer({
     setSheetPreview({ truncated: false, beyondCap: null });
     workbookRef.current = null;
     setScale(100);
-    api
-      .docRead(doc.path, doc.chatId, doc.blob ?? undefined)
-      .then(async (r) => {
+    // 换文档 / 重试：回到顶部并作废旧文档的滚动位置。
+    savedScrollTop.current = 0;
+    savedHorizontalRef.current = [];
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    const load = loadBytes
+      ? async () => ({ bytes: await loadBytes(), verified: false })
+      : async () => {
+          const r = await api.docRead(doc.path, doc.chatId, doc.blob ?? undefined);
+          return { bytes: base64ToBytes(r.base64), verified: r.verified };
+        };
+    load()
+      .then(async ({ bytes, verified }) => {
         if (!alive) return;
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
-        if (r.verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
-        const bytes = base64ToBytes(r.base64);
+        if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
         if (md) {
           setMdText(new TextDecoder().decode(bytes));
           return;
@@ -209,7 +278,7 @@ export default function DocViewer({
     return () => {
       alive = false;
     };
-  }, [doc.path, doc.blob, doc.chatId, md, retryNonce]);
+  }, [doc.path, doc.blob, doc.chatId, md, retryNonce, loadBytes]);
 
   // 切换工作表：从已解析的工作簿直接取（模块已加载，无重复解析成本）。
   const switchSheet = (name: string) => {
@@ -270,8 +339,17 @@ export default function DocViewer({
     };
   }, [loading, loadError]);
 
-  /** 顶栏「系统打开」兜底：与媒体卡点开同一链路（同步附件先按对象核对）。 */
+  /** 顶栏「系统打开」兜底：与媒体卡点开同一链路（同步附件先按对象核对）；
+   *  独立文档任务窗由 onOpenExternal 走原生桥。 */
   const openExternal = () => {
+    if (onOpenExternal) {
+      try {
+        onOpenExternal();
+      } catch (e) {
+        onError?.(`打开媒体失败: ${String(e)}`);
+      }
+      return;
+    }
     const open =
       doc.blob && doc.chatId
         ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
@@ -283,12 +361,29 @@ export default function DocViewer({
     "flex h-8 min-w-8 items-center justify-center rounded-md px-1.5 text-xs text-gray-300 transition hover:bg-white/10 active:bg-white/20";
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col bg-[#0b0e14]">
-      {/* 顶栏：文件名 + 缩放控制 + 系统打开 + 关闭。 */}
+    <div
+      ref={minimized ? undefined : trapRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`文档阅读器：${doc.display}`}
+      className={minimized ? "hidden" : "fixed inset-0 z-[60] flex flex-col bg-[#0b0e14]"}
+    >
+      {/* 顶栏：返回（保留在后台） + 文件名 + 缩放控制 + 系统打开 + 关闭。 */}
       <div
         className="flex shrink-0 items-center gap-1 border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1.5 text-xs"
         style={{ paddingTop: "calc(env(safe-area-inset-top) + 0.375rem)" }}
       >
+        {onMinimize && (
+          <button
+            className={headerBtn}
+            aria-label="返回会话（文档保留在后台）"
+            title="返回会话（文档保留在后台）"
+            onClick={minimizeNow}
+          >
+            ←
+          </button>
+        )}
         <span
           className="min-w-0 flex-1 truncate font-mono text-[11px] text-gray-300"
           title={doc.display}
@@ -327,7 +422,8 @@ export default function DocViewer({
         </button>
         <button
           onClick={onClose}
-          aria-label="关闭"
+          aria-label="关闭文档"
+          title="关闭文档"
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-base text-gray-300 transition hover:bg-white/10 active:bg-white/20"
         >
           ✕
@@ -335,7 +431,10 @@ export default function DocViewer({
       </div>
       {/* xlsx 工作表切换条。 */}
       {!md && sheetNames.length > 1 && (
-        <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1">
+        <div
+          ref={sheetTabsRef}
+          className="flex shrink-0 gap-1 overflow-x-auto border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1"
+        >
           {sheetNames.map((name) => (
             <button
               key={name}
@@ -353,6 +452,9 @@ export default function DocViewer({
       )}
       <div
         ref={scrollRef}
+        onScroll={(e) => {
+          if (!minimized) savedScrollTop.current = e.currentTarget.scrollTop;
+        }}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3"
         style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 0.75rem)" }}
       >

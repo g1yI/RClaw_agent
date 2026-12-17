@@ -11,6 +11,15 @@ import { api } from "../lib/api";
  * 的字号类在样式表里竞争优先级）。
  */
 
+/** 外部链接打开器覆盖（Android 独立文档任务窗用：没有 Tauri IPC，走原生桥；
+ *  null = 默认 api.browserOpenUrl）。 */
+let markdownLinkOpener: ((href: string) => void) | null = null;
+
+/** 设置/清除 Markdown 链接打开器（返回清理函数；任务窗卸载时复位）。 */
+export function setMarkdownLinkOpener(opener: ((href: string) => void) | null): void {
+  markdownLinkOpener = opener;
+}
+
 /** ReactMarkdown 的 components 配置（模块级常量）。内联字面量会让每次渲染产生
  *  新的组件类型，React 按类型不同直接重挂载子树——表格横向滚动位置丢失、触摸
  *  目标被摘除；稳定身份后与普通组件行为一致。 */
@@ -29,7 +38,11 @@ export const MD_COMPONENTS = {
           return;
         }
         e.preventDefault();
-        void api.browserOpenUrl(href).catch(() => undefined);
+        if (markdownLinkOpener) {
+          markdownLinkOpener(href);
+        } else {
+          void api.browserOpenUrl(href).catch(() => undefined);
+        }
       }}
     >
       {children}

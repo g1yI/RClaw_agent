@@ -29,6 +29,7 @@ export default function MobileTopBar({
 }) {
   return (
     <div
+      data-rclaw-chrome
       className="topbar-bg flex min-h-12 shrink-0 items-center gap-0.5 border-b border-[#2a2f3a] bg-[#12151d] pl-1 pr-1.5"
       style={{ paddingTop: "env(safe-area-inset-top)" }}
     >

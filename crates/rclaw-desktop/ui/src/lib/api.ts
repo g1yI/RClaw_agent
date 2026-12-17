@@ -2184,6 +2184,24 @@ export const api = {
   docRead: (path: string, chatId?: string, blob?: string) =>
     invoke<MediaPayload>("media_doc_read", { path, chatId, blob }),
 
+  /** Android 独立文档任务窗：读文档（同样先核对同步附件）写入私有载荷并拉起
+   *  DocTaskActivity（独立 task，最近任务里像另一个 app 一样与 RClaw 切换）。
+   *  仅 Android APK 宿主实现；其它平台返回错误。 */
+  docTaskOpen: (
+    path: string,
+    display: string,
+    chatId?: string,
+    blob?: string | null,
+    theme?: string,
+  ) =>
+    invoke<{ verified: boolean }>("doc_task_open", {
+      path,
+      display,
+      chatId,
+      blob,
+      theme,
+    }),
+
   /** 媒体的屏幕级预览图（大图缩到长边 1440 缓存于 media/cache/preview）。
    *  卡片与查看器 1x 显示都用它，避免前端解码 12MP 原图。 */
   /** 图片预览。`chatId`/`blob` 给定时先按对象核对这个文件（内联卡与画廊按路径读的

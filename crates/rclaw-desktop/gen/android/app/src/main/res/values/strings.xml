@@ -1,6 +1,7 @@
 <resources>
     <string name="app_name">"RClaw"</string>
     <string name="main_activity_title">"RClaw"</string>
+    <string name="doc_task_title">"RClaw 文档"</string>
     <string name="runtime_channel">RClaw runtime</string>
     <string name="runtime_running">RClaw 正在本机运行</string>
     <string name="runtime_starting">RClaw 正在启动…</string>

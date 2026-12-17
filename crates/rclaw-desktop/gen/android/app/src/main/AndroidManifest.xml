@@ -77,6 +77,19 @@
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
 
+        <!-- 独立文档任务窗：documentLaunchMode + 独立 taskAffinity → 最近任务里
+             单独一张卡，可与 RClaw 主任务像两个 app 一样来回切换。 -->
+        <activity
+            android:name=".DocTaskActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:documentLaunchMode="intoExisting"
+            android:excludeFromRecents="false"
+            android:exported="false"
+            android:label="@string/doc_task_title"
+            android:launchMode="singleTop"
+            android:taskAffinity="ai.rclaw.app.doc"
+            android:theme="@style/Theme.rclaw_desktop" />
+
         <receiver
             android:name=".WebLoginReceiver"
             android:exported="false">
