@@ -1,7 +1,7 @@
 # glmv-pdf-to-ppt — Prompt 模板
 
 把 PDF（论文/报告/文档）转成精修的 `.pptx` 演示文稿：渲染页面 → GLM-V 逐页分析 →
-规划 8–15 页大纲 → grounding 定位裁剪图表 → 复核 → 生成 PPTX → 附 outline.json 与 summary.md。
+规划 8–15 页大纲 → grounding 定位裁剪图表 → 复核 → 生成 PPTX → 附 outline.json 与 <pdf_stem>_summary.md。
 
 - 占位符用 `<>` 标出，替换后即可使用。
 - 编号为全集连续编号（P83 起），与其他分册不重号。
@@ -12,7 +12,7 @@
 ---
 
 ### P83 标准 PDF 转 PPT
-覆盖：完整七阶段流程（渲染 dpi 120 → 每批 ≤8 页逐页分析 → 8–15 页大纲 → 裁剪目标 grounding+复核 → 版式选择 → PPTX 生成 → summary.md）
+覆盖：完整七阶段流程（渲染 dpi 120 → 每批 ≤8 页逐页分析 → 8–15 页大纲 → 裁剪目标 grounding+复核 → 版式选择 → PPTX 生成 → <pdf_stem>_summary.md）
 
 ```text
 把这篇论文 <PDF路径或URL> 做成 PPT。
@@ -33,7 +33,7 @@
 | 功能点 | 覆盖的 prompt |
 |---|---|
 | 完整转换流程（渲染→分析→大纲→裁剪→PPTX） | P83 |
-| 大纲 outline.json + summary.md 伴随产物 | P83 |
+| 大纲 outline.json + <pdf_stem>_summary.md 伴随产物 | P83 |
 | 语言模式（中/英不混用） | P84 |
 | 风格指定/领域推断 | P84 |
 | 页数与布局偏好（图文并排/全宽/网格） | P84 |

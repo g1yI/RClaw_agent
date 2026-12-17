@@ -173,11 +173,13 @@
 
 ### 第七步：保存组合文件
 
-将组合信息写入 `reports/portfolio-latest.md`，包含：
+将组合信息写入 `reports/portfolio-latest.md`（latest 语义：每次覆盖，永远指向最近一次组合体检），包含：
 - 最新持仓表
 - 本次审视日期和结论
 - 调仓记录（追加）
 - 下次审视提醒
+
+用户需要历史留档时，另存一份 `reports/portfolio-YYYYMMDD.md`（日期快照，不参与 latest 覆盖）。
 
 ---
 

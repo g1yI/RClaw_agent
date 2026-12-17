@@ -75,7 +75,7 @@ https://www.goofish.com/search?q=<关键词>
 
 1. 工作区建目录 `xianyu_output/{安全任务名}_{YYYYMMDD_HHMMSS}/`（`{安全任务名}` 替换 `< > : " / \ | ? *` 为 `_`、限 80 字符；空则用 `xianyu`）。
 2. 写 `items.csv`：UTF-8；尽量以 BOM（U+FEFF）开头。**BOM 不可见、写入成功与否无法回读目检**——确认成功才可写「含 BOM」，没把握标注「BOM 未确认」，不得虚报。页面文本字段做防公式处理（`=` `+` `-` `@` 开头加单引号）。
-3. 写 `report.md`：关键词、采集时间、数量、结果表、异常与墙记录、**二手免责一行**（成色/真假/卖家信誉未经核验，以页面文本为准）。
+3. 写报告 Markdown：文件名带任务标识（不要固定叫 `report.md`，会话里多份产出靠文件名区分）——`采集报告_{安全任务名}_{YYYYMMDD_HHMMSS}.md`；内容含关键词、采集时间、数量、结果表、异常与墙记录、**二手免责一行**（成色/真假/卖家信誉未经核验，以页面文本为准）。
 4. 回复给结论摘要 + 文件路径；媒体交付按下方「媒体交付」节。
 5. 用户要 .xlsx：桌面端（有 shell + LibreOffice）用 xlsx 技能转换；手机 APK 如实说明只能交付 CSV。
 
@@ -86,7 +86,7 @@ https://www.goofish.com/search?q=<关键词>
 - **图片 URL**：详情页调 `browser_media` 取商品图清单，可作为图片直链附在回复里（点击可看原图）。
 - **视频**：闲鱼商品若带视频，`browser_media` 的 `[视频]` 条目即直链；用户要本地文件时用 `download_media` 落进 `media/download/` 后引用路径（聊天卡片可播，可保存/分享）。
 - **下载**：`download_media`（≤200 MB、仅公网地址）把任意媒体直链落进 `media/download/`，下载后引用 `media/…` 路径出聊天卡片。
-- **文档**：回复里引用 `xianyu_output/<run>/items.csv`、`report.md` 等产出文件一律用**反引号包裹的工作区相对路径**（如 `` `xianyu_output/iPhone15_20261018_180153/items.csv` ``）——聊天面板据此出「点开」卡片：点击用系统应用打开，长按可保存到本地 / 转发到微信等其它应用。不要只写裸文件名或不可点的纯文本路径。
+- **文档**：回复里引用 `xianyu_output/<run>/items.csv`、`采集报告_….md` 等产出文件一律用**反引号包裹的工作区相对路径**（如 `` `xianyu_output/iPhone15_20261018_180153/items.csv` ``）——聊天面板据此出「点开」卡片：点击打开（md/xlsx 在应用内阅读器打开，其它类型交系统应用），长按可保存到本地 / 转发到微信等其它应用。不要只写裸文件名或不可点的纯文本路径。
 - QQ 通道且用户要求发文件时：用 `skill__glm_master_skill__publish_media`（path 限 workspace 相对路径，media_type 按文件类型）；标记必须独占一行，不手写 marker。
 
 ## 纪律与限制

@@ -99,13 +99,13 @@ After `skill__glmocr_handwriting__extract_handwriting` returns, present the OCR 
 ### Save Result to File / 保存结果到文件
 
 ```json
-{"file":"notes.png","output":"result.json","pretty":true}
+{"file":"notes.png","output":"notes-text.json","pretty":true}
 ```
 
 ### Include Raw Upstream Response (Debug Only) / 包含原始上游响应（仅调试）
 
 ```json
-{"file":"notes.png","output":"result.json","include_raw":true}
+{"file":"notes.png","output":"notes-text.json","include_raw":true}
 ```
 
 ## 结构化工具参数

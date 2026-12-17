@@ -116,11 +116,11 @@ QDII、FOF、货币基金、公募 REIT、商品及短历史基金使用独立 c
 
 ## 9. 生成报告和外部投递
 
-按模板生成 `report.md`，至少包含宇宙覆盖、漏斗计数、分类候选、淘汰原因、稳健性检查和待深评清单。需要 HTML 或外部 channel 时，先读取 `skills/evaluate-fund/SKILL.md`，再调用 `skill__evaluate_fund__render_report`：
+按模板生成报告 Markdown，文件名必须带任务标识（不要固定叫 `report.md`——会话里多份产出靠文件名区分）：`筛选报告_{任务名}_{YYYYMMDD_HHMMSS}.md`，至少包含宇宙覆盖、漏斗计数、分类候选、淘汰原因、稳健性检查和待深评清单。需要 HTML 或外部 channel 时，先读取 `skills/evaluate-fund/SKILL.md`，再调用 `skill__evaluate_fund__render_report`：
 RClaw 会向专用工具注入当前真实来源 channel；所有外部 channel 共用同一媒体沙箱，不要在参数中手填或猜测 channel。
 
 ```json
-{"output_html":"<output_dir>/report.html","input":"<output_dir>/report.md","title":"基金全市场筛选报告"}
+{"output_html":"<output_dir>/筛选报告_{任务名}_{YYYYMMDD_HHMMSS}.html","input":"<output_dir>/筛选报告_{任务名}_{YYYYMMDD_HHMMSS}.md","title":"基金全市场筛选报告"}
 ```
 
 按 `evaluate-fund` 的约定读取 `OUTPUT_HTML=`；RClaw 会校验脚本 stdout 中的 `MEDIA_MARKER=` 并自动保留有效标记，不得手抄或手写 marker。没有有效 marker 时只返回本地文件路径，不得声称已发送。

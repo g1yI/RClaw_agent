@@ -12,7 +12,7 @@ description: 以中国境内公募基金为默认范围，系统评估一只或�
 - 启动前本 skill 会部署到 `agent/skills/evaluate-fund/`；结构化路径参数以 agent 根目录为基准。
 - 使用 `{SKILL_DIR}=skills/evaluate-fund`，不要在路径参数前再加 `agent/`。
 - 所有脚本入口都不得自行选择 Python、脚本路径或参数协议；读取本 Skill 后，由 Manifest 动态激活的专用工具负责定位脚本并直接启动进程。
-- 把每次完整分析写到 `fund_analysis_output/{任务名}_{YYYYMMDD_HHMMSS}/`，至少包含 `report.md`；`{任务名}` 只使用基金代码、字母、数字、中文、连字符和下划线，移除 Windows 保留字符。不要把运行产物写回 skill 目录。
+- 把每次完整分析写到 `fund_analysis_output/{任务名}_{YYYYMMDD_HHMMSS}/`，至少包含 `评估报告_{任务名}_{YYYYMMDD_HHMMSS}.md`（文件名必须带任务标识，不要固定叫 `report.md`——会话里多份产出靠文件名区分）；`{任务名}` 只使用基金代码、字母、数字、中文、连字符和下划线，移除 Windows 保留字符。不要把运行产物写回 skill 目录。
 
 ## 核心原则
 
@@ -209,13 +209,13 @@ description: 以中国境内公募基金为默认范围，系统评估一只或�
 
 ## 10. 生成并投递报告
 
-完整分析、持仓分析或外部 channel 请求必须生成 `report.md`。按对应模板写完并完成质量检查后调用 `skill__evaluate_fund__render_report`：
+完整分析、持仓分析或外部 channel 请求必须生成报告 Markdown：`评估报告_{任务名}_{YYYYMMDD_HHMMSS}.md`（与产出目录同名规则；不要固定叫 `report.md`——会话里多份产出靠文件名区分）。按对应模板写完并完成质量检查后调用 `skill__evaluate_fund__render_report`：
 
-报告中的图表先保存到 `report.md` 同目录或其子目录，再用相对路径引用。外部 channel 模式会内嵌这些本地图片；不要直接引用远程图片 URL。
+报告中的图表先保存到报告 Markdown 同目录或其子目录，再用相对路径引用。外部 channel 模式会内嵌这些本地图片；不要直接引用远程图片 URL。
 RClaw 会向专用工具注入当前真实来源 channel；所有外部 channel 共用同一媒体沙箱，不要在参数中手填或猜测 channel。
 
 ```json
-{"output_html":"<output_dir>/report.html","input":"<output_dir>/report.md","title":"基金评估报告"}
+{"output_html":"<output_dir>/评估报告_{任务名}_{YYYYMMDD_HHMMSS}.html","input":"<output_dir>/评估报告_{任务名}_{YYYYMMDD_HHMMSS}.md","title":"基金评估报告"}
 ```
 
 专用工具会直接捕获 stdout/stderr；不得退回 shell 包装脚本调用。
@@ -229,7 +229,7 @@ RClaw 会向专用工具注入当前真实来源 channel；所有外部 channel 
 
 - 已使能外部 channel（如 `weixin`、`napcat`/`napcatqq`）：脚本生成图片内嵌的自包含 HTML，并把 HTML+MD 复制到媒体目录后打印两个媒体标记。不要自动发送 PDF。
 - `cli` 且非 daemon：生成本地 HTML；可按平台打开浏览器，或直接返回路径。
-- daemon、system、未使能 channel，或缺少 `RCLAW_MEDIA_DIR`：只返回 `report.html` 与 `report.md` 路径，不伪造媒体标记。
+- daemon、system、未使能 channel，或缺少 `RCLAW_MEDIA_DIR`：只返回生成的 HTML 与 Markdown 路径，不伪造媒体标记。
 - 只有用户明确要求 PDF/DOCX 时，才调用相应文档能力另行导出。
 
 聊天正文先给一句话结论、最大风险和最重要动作，再说明报告文件；不要把完整报告重复粘贴一遍。
@@ -251,4 +251,4 @@ RClaw 会向专用工具注入当前真实来源 channel；所有外部 channel 
 - [ ] 涉及当前持仓的每项建议均一只基金一行，写明基金全称、六位代码、份额类别、场内/场外身份、渠道匹配动作以及当前值和目标值；不存在只用指数、类别或基金公司简称指代持仓的建议
 - [ ] 每个核心判断有来源，事实与推断分开
 - [ ] 结论包含反面证据、失效条件和数据缺口
-- [ ] `report.md` 已写入，HTML 已生成；外部 channel 的媒体标记来自脚本 stdout
+- [ ] 报告 Markdown 已写入（文件名带任务标识），HTML 已生成；外部 channel 的媒体标记来自脚本 stdout

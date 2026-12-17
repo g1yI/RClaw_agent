@@ -130,13 +130,13 @@ OCR API returns formulas in LaTeX format (e.g., `$\frac{1}{2}$`, `$\theta^{x+1}$
 ### Save Result to File / 保存结果到文件
 
 ```json
-{"file":"formula.png","output":"result.json","pretty":true}
+{"file":"formula.png","output":"formula-result.json","pretty":true}
 ```
 
 ### Include Raw Upstream Response (Debug Only) / 包含原始上游响应（仅调试）
 
 ```json
-{"file":"formula.png","output":"result.json","include_raw":true}
+{"file":"formula.png","output":"formula-result.json","include_raw":true}
 ```
 
 ## 结构化工具参数

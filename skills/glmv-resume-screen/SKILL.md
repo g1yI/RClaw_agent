@@ -83,13 +83,13 @@ write it to logs or generated artifacts.
 ### Save as Markdown
 
 ```json
-{"files":["https://example.com/resume1.pdf","https://example.com/resume2.docx"],"criteria":"本科以上学历，5年后端开发经验","output":"result.md"}
+{"files":["https://example.com/resume1.pdf","https://example.com/resume2.docx"],"criteria":"本科以上学历，5年后端开发经验","output":"resume-screening.md"}
 ```
 
 ### Save as JSON
 
 ```json
-{"files":["https://example.com/resume1.pdf","https://example.com/resume2.docx"],"criteria":"有机器学习经验","output":"result.json","pretty":true}
+{"files":["https://example.com/resume1.pdf","https://example.com/resume2.docx"],"criteria":"有机器学习经验","output":"resume-screening.json","pretty":true}
 ```
 
 ### Custom System Prompt

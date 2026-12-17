@@ -111,7 +111,7 @@ write it to logs or generated artifacts.
 ### Save Result to File
 
 ```json
-{"images":["photo.jpg"],"mode":"image","output":"prompt.md"}
+{"images":["photo.jpg"],"mode":"image","output":"image-prompt.md"}
 ```
 
 ## Output Example (image mode)

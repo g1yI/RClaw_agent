@@ -74,13 +74,13 @@ write it to logs or generated artifacts.
 ### Save as Markdown
 
 ```json
-{"files":["https://example.com/document1.pdf","https://example.com/document2.docx"],"requirements":"总结文档主要内容和核心观点","output":"result.md"}
+{"files":["https://example.com/document1.pdf","https://example.com/document2.docx"],"requirements":"总结文档主要内容和核心观点","output":"documents-summary.md"}
 ```
 
 ### Save as JSON
 
 ```json
-{"files":["https://example.com/document1.pdf","https://example.com/document2.docx"],"requirements":"撰写新闻稿","output":"result.json","pretty":true}
+{"files":["https://example.com/document1.pdf","https://example.com/document2.docx"],"requirements":"撰写新闻稿","output":"news-draft.json","pretty":true}
 ```
 
 ### Custom System Prompt

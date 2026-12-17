@@ -10,7 +10,7 @@ description: 以中国内地个人用户为默认对象，评估人民币与国�
 ## RClaw 路径约定
 
 - 部署后使用 `{SKILL_DIR}=skills/analyze-gold-market`；RClaw shell 默认 cwd 为 `agent` 根目录。
-- 把用户要求保存的报告写到 `gold_analysis_output/{安全任务名}_{YYYYMMDD_HHMMSS}/report.md`，不要写回 skill 目录。生成 `{安全任务名}` 时把控制字符及 Windows 非法字符 `< > : " / \ | ? *` 替换为 `_`，去除尾随点/空格并限制为 80 个字符；若第一个点前的名称（忽略大小写）命中 `CON/PRN/AUX/NUL/COM1..9/LPT1..9` 等 Windows 设备保留名，在前面加 `task_`，因此 `CON.txt` 也必须改写。结果为空或仅为点时使用 `gold_analysis`；同名同秒目录已存在时追加 `_2`、`_3` 等最小可用序号，不覆盖原报告。
+- 把用户要求保存的报告写到 `gold_analysis_output/{安全任务名}_{YYYYMMDD_HHMMSS}/黄金分析报告_{安全任务名}_{YYYYMMDD_HHMMSS}.md`（文件名带任务标识，不要固定叫 `report.md`——会话里多份产出靠文件名区分），不要写回 skill 目录。生成 `{安全任务名}` 时把控制字符及 Windows 非法字符 `< > : " / \ | ? *` 替换为 `_`，去除尾随点/空格并限制为 80 个字符；若第一个点前的名称（忽略大小写）命中 `CON/PRN/AUX/NUL/COM1..9/LPT1..9` 等 Windows 设备保留名，在前面加 `task_`，因此 `CON.txt` 也必须改写。结果为空或仅为点时使用 `gold_analysis`；同名同秒目录已存在时追加 `_2`、`_3` 等最小可用序号，不覆盖原报告。
 - 未指定时使用简体中文、北京时间（Asia/Shanghai）、人民币金额和人民币/克；国际价格同时标注美元/盎司作为对照。
 
 ## 按任务加载

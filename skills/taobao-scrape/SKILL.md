@@ -100,7 +100,7 @@ https://s.taobao.com/search?q=<关键词>&tab=mall            仅天猫
 
 1. 工作区建目录 `taobao_output/{安全任务名}_{YYYYMMDD_HHMMSS}/`：`{安全任务名}` 把控制字符及 `< > : " / \ | ? *` 替换为 `_`、限 80 字符；结果为空时用 `taobao`。
 2. 写 `items.csv`：首行表头，UTF-8 编码；来自页面的文本字段做防公式处理（`=` `+` `-` `@` 开头的在最前面加单引号，规则见 [references/field-rules.md](references/field-rules.md)）；尽量让文件以 BOM（U+FEFF 零宽字符）开头，Excel/WPS 直开不乱码。**BOM 是不可见字符，写入成功与否无法通过回读目检**——确认写入成功才可在报告写「含 BOM」，没把握就如实标注「BOM 未确认（Excel 直开可能乱码，建议用数据导入）」，不得虚报。
-3. 写 `report.md`：关键词、排序、采集时间、共 N 个商品（去重后）、结果表（markdown 表）、异常与墙记录（是否遇到登录/风控、跳过了哪些步骤）。
+3. 写报告 Markdown：文件名带任务标识（不要固定叫 `report.md`，会话里多份产出靠文件名区分）——`采集报告_{安全任务名}_{YYYYMMDD_HHMMSS}.md`；内容含关键词、排序、采集时间、共 N 个商品（去重后）、结果表（markdown 表）、异常与墙记录（是否遇到登录/风控、跳过了哪些步骤）。
 4. 回复用户时给结论摘要（数量、价格区间、销量前三）+ 文件路径。用户在 QQ 通道且要求发文件时，用 `skill__glm_master_skill__publish_media` 交付 CSV/报告。
 5. 用户要 Excel（.xlsx）时按宿主分流：**桌面端**（有 shell 与 LibreOffice）才用 xlsx 技能从 CSV 转换；**手机 APK**（无系统 shell、xlsx 技能的转换工具链不可用）如实说明当前设备只能交付 CSV，xlsx 请在桌面端处理。不得在手机上编造「已生成 xlsx」。
 
@@ -111,7 +111,7 @@ https://s.taobao.com/search?q=<关键词>&tab=mall            仅天猫
 - **图片直链**：详情页调 `browser_media` 取商品图清单（`[图]` 条目 = 原图 URL），可附在回复里。
 - **图片/视频下载**：`download_media` 把 `browser_media` 拿到的直链落进 `media/download/`（≤200 MB、仅公网地址）——下载后引用 `media/…` 路径出聊天卡片，用户可直接保存或分享。
 - **视频**：商品详情若带视频，`browser_media` 的 `[视频]` 条目即直链，附在回复里供点击播放；用户要本地文件时按上一条下载。
-- **文档**：回复里引用 `taobao_output/<run>/items.csv`、`report.md` 等产出文件一律用**反引号包裹的工作区相对路径**（如 `` `taobao_output/…/items.csv` ``）——聊天面板据此出「点开」卡片：点击用系统应用打开，长按可保存到本地 / 转发到微信等其它应用。不要只写裸文件名或不可点的纯文本路径。
+- **文档**：回复里引用 `taobao_output/<run>/items.csv`、`采集报告_….md` 等产出文件一律用**反引号包裹的工作区相对路径**（如 `` `taobao_output/…/items.csv` ``）——聊天面板据此出「点开」卡片：点击打开（md/xlsx 在应用内阅读器打开，其它类型交系统应用），长按可保存到本地 / 转发到微信等其它应用。不要只写裸文件名或不可点的纯文本路径。
 - QQ 通道且用户要求发文件时：用 `skill__glm_master_skill__publish_media`（path 限 workspace 相对路径）；标记独占一行，不手写 marker。
 
 ## 纪律与限制

@@ -115,7 +115,7 @@ reports/
 
 | Skill | 建议文件命名 |
 |---|---|
-| investment-team | `reports/{公司名}/最终报告.md`，必要时同时保存四个视角文件 |
+| investment-team | `reports/{公司名}/最终报告-YYYYMMDD.md`（带日期避免多次产出同名覆盖），必要时同时保存四个视角文件 |
 | investment-research | `reports/{公司名}/{公司名}-research-YYYYMMDD.md` |
 | daily-stock-analysis | `reports/{公司名}/{公司名}-daily-YYYYMMDD.md` |
 | investment-checklist | `reports/{公司名}/{公司名}-checklist-YYYYMMDD.md` 或 `reports/多公司对比-checklist-YYYYMMDD.md` |
@@ -125,7 +125,7 @@ reports/
 | earnings-review | `reports/{公司名}/{公司名}-earnings-{期间}.md` |
 | earnings-team | `reports/{公司名}/{公司名}-earnings-{期间}.md`，可附四个视角底稿 |
 | thesis-tracker | `reports/{公司名}/{公司名}-thesis.md` |
-| portfolio-review | `reports/portfolio-latest.md` |
+| portfolio-review | `reports/portfolio-latest.md`（latest 覆盖语义：永远指向最近一次组合体检；用户要历史留档时另存 `reports/portfolio-YYYYMMDD.md`） |
 | management-deep-dive | `reports/{公司名}/{公司名}-management-YYYYMMDD.md` |
 | news-pulse | `reports/{公司名}/{公司名}-news-YYYYMMDD.md` |
 | investment-memo-craft | 公司类新报告沿用 `reports/{公司名}/{公司名}-research-YYYYMMDD.md`；改写既有报告时沿用原路径 |

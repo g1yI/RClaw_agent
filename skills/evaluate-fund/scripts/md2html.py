@@ -289,11 +289,26 @@ def channel_enabled(channel: str) -> bool:
     )
 
 
+# 泛名报告在外部 channel 上互相不可区分（会话里多份产出都叫 report.md）。
+# 命中时用产出目录名（已含任务名+时间戳）拼出可区分的收件名。
+GENERIC_REPORT_NAMES = {
+    "report.md",
+    "report.html",
+    "summary.md",
+    "summary.html",
+    "result.md",
+    "result.html",
+}
+
+
 def publish_file(source: Path, channel: str, caption: str) -> tuple[Path, str] | None:
     media_root = (os.getenv("RCLAW_MEDIA_DIR") or "").strip()
     if not media_root:
         raise ValueError("RCLAW_MEDIA_DIR is required for an enabled external channel")
-    safe_name = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]+", "_", source.name)
+    recipient_name = source.name
+    if recipient_name.lower() in GENERIC_REPORT_NAMES and source.parent.name:
+        recipient_name = f"{source.parent.name}_{recipient_name}"
+    safe_name = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]+", "_", recipient_name)
     # marker 中的路径保留 RCLAW_MEDIA_DIR 的词法前缀：Android 上 /data/user/0 是
     # /data/data 的符号链接，resolve() 后前缀改变，运行时的词法沙箱校验会拒绝
     # 整条 marker（物理位置由运行时 canonicalize 兜底）。

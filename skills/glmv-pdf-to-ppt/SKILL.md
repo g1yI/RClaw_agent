@@ -14,7 +14,7 @@ description:
 > `skill__glmv_pdf_to_ppt__crop_image` 和 `skill__glmv_pdf_to_ppt__generate_presentation`。
 > 不得自行选择 Python、Node、脚本路径或参数。中间文件和成品都放在 workspace 任务目录。
 > 宿主 Agent 不得直接查看页面或裁剪图片；每次视觉解释都应读取相应 GLM Skill，调用其动态工具，
-> 并只使用返回的文本/JSON。外部 channel 的主交付物是 `presentation.pptx`，HTML 仅为可选预览。
+> 并只使用返回的文本/JSON。外部 channel 的主交付物是 `<pdf_stem>_presentation.pptx`，HTML 仅为可选预览。
 > RClaw 会注入真实来源 channel，不要手填或猜测。先读取 `skills/glm-master-skill/SKILL.md`，
 > 再调用 `skill__glm_master_skill__publish_media`，传入 PPTX 的实际 `path` 和
 > `media_type=file`。没有有效 `MEDIA_MARKER=` 时，只报告本地产物路径，不得声称已发送。
@@ -24,7 +24,7 @@ description:
 
 Convert any PDF into a real `.pptx` presentation. Pages are converted to images at DPI 120,
 analyzed through the GLM-5V-Turbo dynamic tool, summarized into `outline.json`/`slides.json`, and
-then packaged by `skill__glmv_pdf_to_ppt__generate_presentation`. Crops remain local and `summary.md` accompanies the deck.
+then packaged by `skill__glmv_pdf_to_ppt__generate_presentation`. Crops remain local and the `<pdf_stem>_summary.md` accompanies the deck.
 
 脚本入口与参数以同目录 `skill.toml` 为唯一事实源，只通过本 Skill 激活的动态工具调用。
 
@@ -63,13 +63,16 @@ ppt/
     ├── crops/              ← locally-saved cropped images
     │   ├── slide3_method_crop.png
     │   └── slide5_results_crop.png
-    ├── presentation.pptx   ← primary deliverable
-    ├── presentation.html   ← optional browser preview only
-    └── summary.md          ← final summary document
+    ├── <pdf_stem>_presentation.pptx   ← primary deliverable
+    ├── <pdf_stem>_presentation.html   ← optional browser preview only
+    └── <pdf_stem>_summary.md          ← final summary document
 ```
 
 - `<pdf_stem>` = PDF filename without extension
 - `<timestamp>` = format `YYYYMMDD_HHMMSS` (e.g. `20240119_143022`)
+- Deliverable filenames MUST carry the `<pdf_stem>` (never fixed generic names like
+  `presentation.pptx` / `summary.md`) so multiple runs stay distinguishable in the chat
+  panel, which shows only the file name.
 - Cropped images go in `crops/` subfolder
 - Each slide HTML references images via relative path `crops/<name>.png`
 
@@ -279,24 +282,24 @@ Create `<out_dir>/slides.json` from `outline.json` and the verified crops:
 `skill__glmv_pdf_to_ppt__generate_presentation`：
 
 ```json
-{"slides_json":"<out_dir>/slides.json","output":"<out_dir>/presentation.pptx"}
+{"slides_json":"<out_dir>/slides.json","output":"<out_dir>/<pdf_stem>_presentation.pptx"}
 ```
 
 The command must exit successfully and report the expected slide count. The HTML slide
-generator is optional preview tooling only and never replaces `presentation.pptx`.
+generator is optional preview tooling only and never replaces the generated PPTX.
 
 ---
 
-### Phase 7 — Generate summary.md
+### Phase 7 — Generate the summary markdown
 
-Write `<out_dir>/summary.md` in the same language as the slides (`lang` from `outline.json`).
+Write `<out_dir>/<pdf_stem>_summary.md` in the same language as the slides (`lang` from `outline.json`).
 
 Include:
 - Document title and basic info (authors, venue, year if applicable)
 - Brief abstract/overview (2–3 sentences)
 - Per-slide breakdown table: slide number, title, 1–2 sentence summary
 - Main contributions or takeaways (bullet list)
-- Link to `presentation.pptx`
+- Link to `<pdf_stem>_presentation.pptx`
 
 Example structure:
 ```markdown
@@ -317,7 +320,7 @@ Example structure:
 - ...
 
 ## 📂 演示文稿
-[下载 PowerPoint](presentation.pptx)
+[下载 PowerPoint](<<pdf_stem>_presentation.pptx>)
 ```
 
 ---
@@ -366,11 +369,11 @@ Each slide is a **standalone HTML file** — full `<html>…</html>` with embedd
 - [ ] `outline.json` saved with valid SlidesPlan schema
 - [ ] `slides.json` saved and every referenced image exists
 - [ ] All crops saved to `crops/` (local only, no cloud upload)
-- [ ] `presentation.pptx` opens and has the expected slide count
+- [ ] The `<pdf_stem>_presentation.pptx` opens and has the expected slide count
 - [ ] No slide content overflows the 16:9 canvas
 - [ ] Consistent theme across all slides
 - [ ] Slide number and presentation title visible on every slide
-- [ ] `summary.md` written in the correct language, links to `presentation.pptx`
+- [ ] `<pdf_stem>_summary.md` written in the correct language, links to `<pdf_stem>_presentation.pptx`
 
 ---
 

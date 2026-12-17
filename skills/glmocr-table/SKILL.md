@@ -100,13 +100,13 @@ After `skill__glmocr_table__extract_tables` returns, present the OCR result clea
 ### Save Result to File / 保存结果到文件
 
 ```json
-{"file":"table.png","output":"result.json","pretty":true}
+{"file":"table.png","output":"table-result.json","pretty":true}
 ```
 
 ### Include Raw Upstream Response (Debug Only) / 包含原始上游响应（仅调试）
 
 ```json
-{"file":"table.png","output":"result.json","include_raw":true}
+{"file":"table.png","output":"table-result.json","include_raw":true}
 ```
 
 ## 结构化工具参数
