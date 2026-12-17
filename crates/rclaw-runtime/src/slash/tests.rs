@@ -1343,7 +1343,11 @@ api_key = "hunyuan-secret"
     assert_eq!(cfg.reasoning.thinking, Some(true));
     assert_eq!(cfg.reasoning.effort.as_deref(), Some("high"));
     // KV 中的旧 low 已被归一写回 high。
-    let stored = session.journal().kv_get(&key).unwrap().expect("会话选择仍在");
+    let stored = session
+        .journal()
+        .kv_get(&key)
+        .unwrap()
+        .expect("会话选择仍在");
     assert_eq!(
         stored.get("effort").and_then(|value| value.as_str()),
         Some("high"),

@@ -395,8 +395,7 @@ fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) 
             //（2026-12-16 codex r1——UI 显示关闭、请求却带 enabled）。
             let disabled = thinking == Some(false) || effort == Some("none");
             if thinking.is_some() || effort == Some("none") {
-                body["thinking"] =
-                    json!({ "type": if disabled { "disabled" } else { "enabled" } });
+                body["thinking"] = json!({ "type": if disabled { "disabled" } else { "enabled" } });
                 body["enable_thinking"] = json!(!disabled);
                 // hy4 系列（含 hy4-flash）官方 reasoning_effort 只收 high / no_think
                 //（送 none 会 400）——关闭思考写 no_think；开关型模型（hy3 等）关闭

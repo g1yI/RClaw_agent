@@ -2331,9 +2331,8 @@ impl SlashRegistry {
     ) -> Result<(ProviderConfig, Arc<dyn rclaw_llm::Provider>), String> {
         // v2.8.74 及之前会话可能保存了 hy4 系列的 low 档；恢复/重建时先归一到
         // 当前值域（high），再走 options 校验与 profile 覆盖（dsh hyflash r1 P0）。
-        let normalized_effort = effort.map(|value| {
-            crate::thinking::normalize_effort_for_model(model, value)
-        });
+        let normalized_effort =
+            effort.map(|value| crate::thinking::normalize_effort_for_model(model, value));
         let effort = normalized_effort.as_deref();
         let snapshot = std::fs::read_to_string(&self.config_path).map_err(|error| {
             format!(
@@ -2448,9 +2447,8 @@ impl SlashRegistry {
         })?;
         // 与恢复路径同一口径：hy4 系列的旧 low 选择归一到 high，不让旧客户端/
         // 旧排队请求因值域收紧被拒（dsh hyflash r1 P0）。
-        let normalized_effort = effort.map(|value| {
-            crate::thinking::normalize_effort_for_model(profile.model, value)
-        });
+        let normalized_effort =
+            effort.map(|value| crate::thinking::normalize_effort_for_model(profile.model, value));
         let effort = normalized_effort.as_deref();
         let options = crate::thinking::options_for_model(profile.model);
         if let Some(effort) = effort {
