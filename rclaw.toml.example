@@ -408,6 +408,9 @@ auto_start = true
 #（通常 %USERPROFILE%\.rclaw\gbrain；brain.db/kb/artifacts/logs 在其下）。
 # Windows 桌面例外：显式 transport = "http" 或仅配 url 的 gbrain 条目交还通用 MCP
 #（远程 gbrain，不内嵌）；startup_timeout_secs 对进程内引擎不生效。
+# CLI / Termux 不内嵌 gbrain：使用 CLI / Termux 时请删除 [mcp.servers.gbrain] 与 [mcp.servers.gbrain.env]
+# 两段（整个 gbrain 配置，否则无法推断传输类型会启动报错），或改为仅配 url（transport = "http"）/
+# command 的外部 gbrain MCP server。
 enabled = true
 auto_start = true
 startup_timeout_secs = 30
@@ -550,8 +553,8 @@ GBRAIN_KB_ENABLED = "true"
 GBRAIN_KB_MAX_FILE_SIZE_MB = "128"
 
 # KB 允许处理的文件扩展名，必填非空逗号分隔列表。
-# 常见类型：pdf, docx, xlsx, csv, tsv, html, htm, txt, md, markdown, rst, json, xml, yaml, yml, toml, png, jpg, jpeg。
-GBRAIN_KB_ALLOWED_EXTENSIONS = "pdf,docx,xlsx,csv,tsv,html,htm,txt,md,markdown,rst,json,xml,yaml,yml,toml,png,jpg,jpeg"
+# 常见类型：pdf, docx, xls, xlsx, csv, tsv, html, htm, txt, md, markdown, rst, json, xml, yaml, yml, toml, png, jpg, jpeg。
+GBRAIN_KB_ALLOWED_EXTENSIONS = "pdf,docx,xls,xlsx,csv,tsv,html,htm,txt,md,markdown,rst,json,xml,yaml,yml,toml,png,jpg,jpeg"
 
 # 自定义 KB 存储根目录，必填。源码主要在清理安全检查中使用该根目录。
 # 安卓 APK：不配，App 归一化到应用私有目录 files/gbrain/kb。

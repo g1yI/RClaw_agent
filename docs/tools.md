@@ -20,7 +20,7 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | 技能管理 | `skills_list` `skill_manage` |
 | 定时任务 | `cron_add` `cron_list` `cron_remove` |
 | 多智能体 | `Agent` `Task` `AgentStatus` `AgentWait` `AgentCancel` `AgentResume` `TeamCreate` `TeamDelete` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `SendMessage` `PlanRun` `escalate` `ResolveWorkflowQuestion` `message_agent` 及工作流工具族 |
-| 知识库（仅安卓 APK） | 进程内 `gbrain__<name>` 工具族（18 个），见 [gbrain 知识库](gbrain.md) |
+| 知识库（Windows 桌面 / Android APK） | 进程内 `gbrain__<name>` 工具族（18 个），见 [gbrain 知识库](gbrain.md) |
 
 标记为 `parallel_safe` 的工具（`read` / `list` / `grep`、`web_search` 族、`session_search` 等只读工具）可在同一批次内并发；`shell`、`write` / `edit` / `delete`、`memory`、`browser_*` 等副作用或有状态工具串行。
 

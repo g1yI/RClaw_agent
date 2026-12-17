@@ -33,7 +33,7 @@
 - **记忆与自进化**：`MEMORY.md` / `USER.md` / 每日笔记三层记忆（预算制、写入脱敏与提示注入防护）、`SOUL.md` 人格库（四份内置人格——微信真人口吻 / 苏轼 / 东北老铁 / 李逵——配置页可切换、可从本机或手机存储批量导入；覆盖前确认并自动备份为 `SOUL.md.bak.<时间戳>`，`[agent] soul_enabled` 可整体停用）、turn 结束后的后台 review（token 预算 + 辅助模型）、技能结果记账、进化信号、`EXPERIENCE.md` 热经验层、curator 策展器的 Active → Stale → Archived 生命周期、sha256 台账逐变更回滚。→ [记忆与自进化](docs/self-evolution.md)
 - **多智能体协作**：`Agent` 子代理委派（拆分理由门控、前台 / 后台、结构化交接）、团队共享任务表与成员邮箱、子代理实时进度面板（状态 / 阶段 / 时长 / token，详情含完整活动记录并可对话）、`PlanRun` 依赖序多步计划（并行波次、对抗验证环、暂停 / 续跑、`escalate` 提问）、确定性 QuickJS **动态工作流**（`.ask<T>()` 类型编译、journal 零调用重放、amend 热修）、持久身份 **bot** 与 2–6 bot 群聊房间（成员也可加入免费网页模型）、`message_agent` 不可伪造交接链。→ [多智能体协作](docs/multi-agent.md)
 - **定时任务与心跳**：`after / at / clock / every` 与日 / 周 / 月 / 年 / 农历日历规则，一次性或重复；到期任务走完整 ReAct turn 并投递到指定通道；`HEARTBEAT.md` 周期自检。→ [定时任务](docs/cron.md)
-- **gbrain 知识库**（Windows 桌面 / Android APK 进程内集成）：SQLite + sqlite-vec + FTS5 的混合检索、文档解析与 GLM-OCR 管线、RAPTOR 递归摘要树、制品路由与审核队列，18 个工具。→ [gbrain 知识库](docs/gbrain.md)
+- **gbrain 知识库**（Windows 桌面 / Android APK 进程内集成）：本地「脑页」记忆 + 文档知识库 + 制品管理——SQLite + sqlite-vec + FTS5 混合检索（标题 / 全文 / 向量 / 摘要 / 表格 / 元数据，RRF 融合 + 可选 rerank）、PDF / DOCX / XLSX / CSV / HTML / Markdown / 图片等文档解析与 GLM-OCR 管线、RAPTOR 递归摘要树、制品路由与审核队列，向 agent 暴露 18 个 `gbrain__<name>` 工具。→ [gbrain 知识库](docs/gbrain.md)
 - **MCP 扩展**：`[mcp]` 段配置任意 stdio / streamable-http MCP server，工具以 `<server>__<tool>` 与内置工具同面调用；内置 ZCode 金融 MCP（同花顺 / Wind 数据轨）示例与令牌提取脚本。→ [MCP 扩展](docs/mcp.md)
 
 ### 运维与安全
@@ -53,6 +53,19 @@
 | Android | Termux CLI | 手机上直接编译运行 `rclaw`，专用低内存构建档 `release-termux` |
 
 预构建产物（安卓 APK、Windows 免安装桌面版、Termux aarch64 包）在 [GitHub Releases](https://github.com/sky6776/RClaw_agent/releases) 自动发布。v2.8.65 起发布产物名包含版本号；使用 v2.8.64 及更早客户端的用户，请先从 Releases 手动下载并安装新版一次，之后可使用应用内更新。详见 [平台与构建](docs/platforms.md)。
+
+## gbrain 知识库
+
+gbrain 是内置在 Windows 桌面版与 Android APK 中的本地知识库子系统（`crates/rclaw-gbrain`，随应用进程内运行，不启动 MCP 子进程），为 agent 提供长期「脑页」记忆、文档知识库与制品管理：
+
+- **长期脑页**：跨会话的稳定知识页面，Artifact 可投影到页面并保留来源追溯；
+- **文档知识库**：支持 PDF、DOCX、XLS / XLSX、CSV、TSV、HTML、Markdown、TXT、RST、JSON / XML / YAML / TOML 与 PNG / JPG 等格式，按「解析 → 分块 → embedding → 索引」管线处理；启用 OCR 并配置 Key 时，PDF / 图片可走智谱 GLM-OCR，DOCX / XLSX 内嵌图片自动 OCR；可按库启用 RAPTOR 递归摘要树；
+- **混合检索**：融合标题、FTS5 全文、sqlite-vec 向量、摘要、表格与元数据，以 RRF 排序（可选 rerank）；
+- **制品与审核**：上传的制品按意图与文件类型路由到知识库、脑页、影子页或附件，提升建议进入审核队列（`pending → accepted / applied`、`rejected`、`rolled_back`）；agent 通过 18 个 `gbrain__<name>` 工具写入、查询、审核与 OCR。
+
+**启用**：在 `rclaw.toml` 的 `[mcp.servers.gbrain]` 段打开（`enabled = true`），并在 `[mcp.servers.gbrain.env]` 配置 embedding、查询扩展、分块、RAPTOR、OCR、语音转写等环节的 Key / Base URL / 模型（完整键列表与样例见 [`rclaw.toml.example`](rclaw.toml.example) 的 gbrain 段）。Windows 桌面例外：显式 `transport = "http"` 或仅配置 `url` 的 `gbrain` 条目仍交给通用 MCP 远程连接，不启用进程内引擎。
+
+**数据位置**：Android 自动归一化到应用私有目录 `files/gbrain`；Windows 桌面缺省为 `%USERPROFILE%\.rclaw\gbrain`（`brain.db`、`kb/`、`artifacts/`、`logs/`）。CLI / Termux 不内嵌 gbrain：沿用示例中的 `[mcp.servers.gbrain]` 内嵌形态会因无法推断传输类型而启动报错，需删除 `[mcp.servers.gbrain]` 与 `[mcp.servers.gbrain.env]` 两段（整个 gbrain 配置），或改为 `url`（`transport = "http"`）/ `command` 通过 [MCP 扩展](docs/mcp.md) 外接远程或外部 gbrain server。详见 [gbrain 知识库](docs/gbrain.md)。
 
 ## 快速开始（CLI）
 
