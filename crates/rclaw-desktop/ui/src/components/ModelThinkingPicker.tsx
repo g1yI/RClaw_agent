@@ -57,6 +57,8 @@ function shortModelLabel(model: string): string {
       return "k3.1pro";
     case "kimi-k3":
       return "k3";
+    case "hy4-flash":
+      return "hy4F";
     case "hy4":
     case "hy3":
       return model;

@@ -197,18 +197,18 @@ reasoning_field = "reasoning_content"
 max_tokens_key = "max_completion_tokens"  # Kimi 已弃用 max_tokens
 flavor = "moonshot"
 
-# 腾讯混元（TokenHub 统一网关，OpenAI 兼容）：hy4 = 最新旗舰（1M / 64K 输出，
-# 多模态视觉理解，推理三档 高/低/无）；hy3 = 上一代（纯文本，思考开关）。
+# 腾讯混元（TokenHub 统一网关，OpenAI 兼容）：hy4 / hy4-flash = 最新一代（1M / 64K
+# 输出，多模态视觉理解，深度思考默认 high，可关闭）；hy3 = 上一代（纯文本，思考开关）。
 # 经典混元端点 api.hunyuan.cloud.tencent.com/v1 的 hunyuan-turbos 等模型名可手改。
 [[llm.providers]]
 name = "hunyuan"
 base_url = "https://tokenhub.tencentmaas.com/v1"
 model = "hy4"
 api_key = ""
-context_length = 1000000             # hy4 1M
-max_tokens = 65536                   # hy4 最大 64K 输出
+context_length = 1000000             # hy4 / hy4-flash 1M
+max_tokens = 65536                   # hy4 / hy4-flash 最大 64K 输出
 thinking = "enabled"
-reasoning_effort = "high"            # none / low / high
+reasoning_effort = "high"            # high（关闭思考：thinking = "disabled" 并删除/清空本键）
 media_wire = "openai"
 reasoning_field = "reasoning_content"
 max_tokens_key = "max_completion_tokens"  # TokenHub 平台优先使用

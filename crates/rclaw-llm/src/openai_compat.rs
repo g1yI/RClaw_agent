@@ -21,8 +21,8 @@ use rclaw_core::{
 
 use crate::config::{
     is_hunyuan_effort_model, is_kimi_k2_model, is_kimi_k3_model, is_qwen_effort_model,
-    qwen_supports_enable_thinking, AuthScheme, Dialect, MaxTokensKey, MediaWire, ProviderConfig,
-    ProviderFlavor, ReasoningField,
+    normalize_effort_for_model, qwen_supports_enable_thinking, AuthScheme, Dialect, MaxTokensKey,
+    MediaWire, ProviderConfig, ProviderFlavor, ReasoningField,
 };
 use crate::error::{LlmError, Result};
 use crate::protocol::{ChatProtocol, StreamDelta, StreamParser};
@@ -325,8 +325,9 @@ fn supports_zhipu_tool_stream(cfg: &ProviderConfig) -> bool {
 /// - Kimi：K3 系列思考常开，档位走 `reasoning_effort`（low/high/max，不发 thinking
 ///   对象）；K2.x 系列走 `thinking:{"type":enabled|disabled}` 开关、不发档位。
 /// - 腾讯混元（TokenHub）：统一口径 `thinking:{"type":…}` + `enable_thinking` 并发
-///   （平台按模型各自取用；TokenHub 文档两者等价、推荐 thinking.type），档位
-///   `reasoning_effort` 直传（hy4 三档 高/低/无）。
+///   （平台按模型各自取用；TokenHub 文档两者等价、推荐 thinking.type）；hy4 系列
+///   （含 hy4-flash）官方 `reasoning_effort` 只收 `high` / `no_think`——开启写
+///   high，关闭写 no_think（历史 low 配置归一 high）。
 fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) {
     let thinking = cfg.reasoning.thinking;
     let effort = cfg
@@ -336,6 +337,10 @@ fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) 
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let model = cfg.default_model.trim().to_ascii_lowercase();
+    // hy4 系列历史 low 归一 high——按模型名判定而非 flavor，显式 generic 代理条目
+    // 也不会出现「元数据 high、请求 low」分叉（dsh hyflash r2 P2）。
+    let normalized_effort = effort.map(|value| normalize_effort_for_model(&model, value));
+    let effort = normalized_effort.as_deref();
 
     // 1) 显式配置优先；千问 / Kimi / 混元走各自的方言分支。
     match cfg.flavor {
@@ -384,23 +389,26 @@ fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) 
             // 不认 thinking 字段：不透传（dsh r9 P2）。
         }
         ProviderFlavor::Hunyuan => {
-            // effort="none" 与 thinking=disabled 同义（hy4 三档的「无」）：统一
-            // 归一化成关闭三件套，不让「thinking enabled + effort none」的矛盾
-            // 组合发出去（2026-12-16 codex r1——UI 显示关闭、请求却带 enabled）。
+            let effort_model = is_hunyuan_effort_model(&model);
+            // effort="none" 与 thinking=disabled 同义（关闭思考）：统一归一化成
+            // 关闭三件套，不让「thinking enabled + effort none」的矛盾组合发出去
+            //（2026-12-16 codex r1——UI 显示关闭、请求却带 enabled）。
             let disabled = thinking == Some(false) || effort == Some("none");
             if thinking.is_some() || effort == Some("none") {
-                body["thinking"] = json!({ "type": if disabled { "disabled" } else { "enabled" } });
+                body["thinking"] =
+                    json!({ "type": if disabled { "disabled" } else { "enabled" } });
                 body["enable_thinking"] = json!(!disabled);
-                // 只有带档位的混元模型（hy4）才收 reasoning_effort；开关型模型（hy3
-                // 等）关闭思考只发 thinking / enable_thinking，不注入它不认的字段
-                //（2026-12-16 dsh r2 P1）。
-                if disabled && is_hunyuan_effort_model(&model) {
-                    body["reasoning_effort"] = json!("none");
+                // hy4 系列（含 hy4-flash）官方 reasoning_effort 只收 high / no_think
+                //（送 none 会 400）——关闭思考写 no_think；开关型模型（hy3 等）关闭
+                // 只发 thinking / enable_thinking，不注入它不认的字段（dsh r2 P1）。
+                if disabled && effort_model {
+                    body["reasoning_effort"] = json!("no_think");
                 }
             }
-            // 有效档位直传（none 已在上面归一化，不再重复发）；开关型模型
-            //（hy3 等）不收档位，配置层已拦，这里按模型再挡一道。
-            if is_hunyuan_effort_model(&model) {
+            // 有效档位直传（none/关闭已在上面归一化，历史 low 已在函数入口按模型
+            // 归一为 high，不再重复发）；开关型模型（hy3 等）不收档位，配置层已拦，
+            // 这里按模型再挡一道。
+            if effort_model && !disabled {
                 if let Some(effort) = effort.filter(|value| *value != "none") {
                     body["reasoning_effort"] = json!(effort);
                 }

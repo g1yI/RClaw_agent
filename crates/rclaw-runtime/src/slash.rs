@@ -69,8 +69,8 @@ struct ModelProfile {
 ///   档位直传 reasoning_effort（low/medium/xhigh）；
 /// - `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
 ///   effort low/high/max；
-/// - `hy4` / `hy3`：腾讯混元 TokenHub（1M），hy4 多模态、推理三档（高/低/无），
-///   hy3 纯文本、思考开关。
+/// - `hy4` / `hy4-flash` / `hy3`：腾讯混元 TokenHub（1M），hy4 与 hy4-flash 多模态、
+///   思考默认 high（支持高/关闭），hy3 纯文本、思考开关。
 ///
 /// 其它模型（`glm-5.3` / `glm-5.2` / `glm-5v-turbo` / `deepseek-v4-pro` 等）不再映射；
 /// 需要时手改 `rclaw.toml` 后重启。
@@ -183,7 +183,8 @@ const MODEL_PROFILES: &[ModelProfile] = &[
         // 腾讯 TokenHub 统一网关（OpenAI 兼容）。经典混元端点
         // api.hunyuan.cloud.tencent.com/v1 的 hunyuan-turbos 等模型名按需手改。
         base_url: "https://tokenhub.tencentmaas.com/v1",
-        // hy4：1M 上下文 / 64K 输出，多模态（视觉理解），推理三档 高/低/无。
+        // hy4：1M 上下文 / 64K 输出，多模态（视觉理解），深度思考默认 high
+        //（支持 high / no_think，关闭由 disabled 表达）。
         context_length: 1_000_000,
         max_tokens: 65_536,
         thinking: "enabled",
@@ -191,6 +192,21 @@ const MODEL_PROFILES: &[ModelProfile] = &[
         media_wire: "openai",
         reasoning_field: "reasoning_content",
         // TokenHub 平台优先使用 max_completion_tokens。
+        max_tokens_key: "max_completion_tokens",
+    },
+    ModelProfile {
+        model: "hy4-flash",
+        label: "Hunyuan Hy4 Flash",
+        provider: "hunyuan",
+        base_url: "https://tokenhub.tencentmaas.com/v1",
+        // hy4-flash：1M 上下文 / 64K 输出，多模态（视觉理解），轻量主力模型，
+        // 深度思考默认 high（支持 high / no_think，关闭由 disabled 表达）。
+        context_length: 1_000_000,
+        max_tokens: 65_536,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
         max_tokens_key: "max_completion_tokens",
     },
     ModelProfile {
@@ -1941,6 +1957,10 @@ impl SlashRegistry {
             .effective_session_config(channel, chat_id, fallback)
             .ok_or_else(|| "读取当前模型失败".to_string())?;
         check_expected_identity(&current, expected_provider, expected_model)?;
+        // 旧窗口/旧排队 IPC 可能仍传 hy4 系列的 low：与恢复路径同口径归一到 high。
+        let normalized_value =
+            crate::thinking::normalize_effort_for_model(&current.default_model, value);
+        let value = normalized_value.as_str();
         let options = crate::thinking::options_for(&current);
         if !options.iter().any(|option| option.value == value) {
             return Err(format!(
@@ -2195,6 +2215,35 @@ impl SlashRegistry {
             effort.as_deref(),
             profile_params,
         )?;
+        // 历史会话 KV 里的旧档位（如 hy4 系列的 low）在恢复时归一为当前值域，
+        // 并 CAS 写回 KV——load_session_entry 被多处只读路径（锁外 session_route /
+        // 身份复核）调用，不能用无条件 kv_set 覆盖并发 set_session_thinking_at
+        // 或删除后复活的旧记录（dsh hyflash r1 P0 / r2 P2）。
+        let normalized_effort = effort
+            .as_deref()
+            .map(|value| crate::thinking::normalize_effort_for_model(model, value));
+        if normalized_effort != effort {
+            let mut updated = value.clone();
+            if let Some(object) = updated.as_object_mut() {
+                object.insert(
+                    "effort".into(),
+                    match normalized_effort.as_deref() {
+                        Some(effort) => serde_json::Value::String(effort.to_string()),
+                        None => serde_json::Value::Null,
+                    },
+                );
+            }
+            let key = rclaw_store::session::session_model_key(channel, chat_id);
+            match store.journal().kv_compare_and_set(&key, &value, &updated) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!("历史会话档位归一写回跳过：KV 已被并发修改或删除");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "归一化历史会话档位后写回失败（仍按归一值恢复）");
+                }
+            }
+        }
         Ok(Some(SessionModelEntry {
             config,
             provider,
@@ -2253,6 +2302,8 @@ impl SlashRegistry {
         mut base: ProviderConfig,
         value: &str,
     ) -> Result<ProviderConfig, String> {
+        let normalized = crate::thinking::normalize_effort_for_model(&base.default_model, value);
+        let value = normalized.as_str();
         if !crate::thinking::options_for(&base)
             .iter()
             .any(|option| option.value == value)
@@ -2278,6 +2329,12 @@ impl SlashRegistry {
         effort: Option<&str>,
         profile_params: bool,
     ) -> Result<(ProviderConfig, Arc<dyn rclaw_llm::Provider>), String> {
+        // v2.8.74 及之前会话可能保存了 hy4 系列的 low 档；恢复/重建时先归一到
+        // 当前值域（high），再走 options 校验与 profile 覆盖（dsh hyflash r1 P0）。
+        let normalized_effort = effort.map(|value| {
+            crate::thinking::normalize_effort_for_model(model, value)
+        });
+        let effort = normalized_effort.as_deref();
         let snapshot = std::fs::read_to_string(&self.config_path).map_err(|error| {
             format!(
                 "读取 rclaw.toml 失败（{}）：{error}",
@@ -2389,6 +2446,12 @@ impl SlashRegistry {
                 .join(" / ");
             format!("不支持的模型「{model}」。可选：{supported}")
         })?;
+        // 与恢复路径同一口径：hy4 系列的旧 low 选择归一到 high，不让旧客户端/
+        // 旧排队请求因值域收紧被拒（dsh hyflash r1 P0）。
+        let normalized_effort = effort.map(|value| {
+            crate::thinking::normalize_effort_for_model(profile.model, value)
+        });
+        let effort = normalized_effort.as_deref();
         let options = crate::thinking::options_for_model(profile.model);
         if let Some(effort) = effort {
             if !options.iter().any(|option| option.value == effort) {
@@ -2657,6 +2720,10 @@ impl SlashRegistry {
             // 用磁盘条目的最新凭据（可能刚轮换过 key）；只覆盖思考参数，其余保持磁盘值。
             config = disk;
         }
+        // 旧窗口/旧客户端可能仍传 hy4 系列的 low：与恢复路径同口径归一到 high。
+        let normalized_value =
+            crate::thinking::normalize_effort_for_model(&config.default_model, value);
+        let value = normalized_value.as_str();
         let options = crate::thinking::options_for(&config);
         if options.is_empty() {
             return Err(format!(

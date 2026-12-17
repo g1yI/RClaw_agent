@@ -2041,6 +2041,16 @@ fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
             .as_deref(),
         Some("high")
     );
+    let hy4_flash = ok.replace("model = \"hy4\"", "model = \"hy4-flash\"");
+    let cfg = Config::from_toml(&hy4_flash).unwrap();
+    assert_eq!(
+        cfg.build_provider_config()
+            .unwrap()
+            .reasoning
+            .effort
+            .as_deref(),
+        Some("high")
+    );
     let hy3 = ok.replace("model = \"hy4\"", "model = \"hy3\"");
     let cfg = Config::from_toml(&hy3).unwrap();
     let err = cfg.build_provider_config().unwrap_err().to_string();

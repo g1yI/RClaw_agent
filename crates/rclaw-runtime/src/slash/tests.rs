@@ -54,6 +54,14 @@ fn resolves_only_supported_models_case_insensitively() {
     assert_eq!(deepseek.context_length, 1_048_576);
     assert_eq!(deepseek.media_wire, "deepseek");
 
+    let hy_flash = resolve_model_spec("hy4-flash").expect("hy4-flash");
+    assert_eq!(hy_flash.provider, "hunyuan");
+    assert_eq!(hy_flash.base_url, "https://tokenhub.tencentmaas.com/v1");
+    assert_eq!(hy_flash.context_length, 1_000_000);
+    assert_eq!(hy_flash.max_tokens, 65_536);
+    assert_eq!(hy_flash.reasoning_effort, "high");
+    assert_eq!(hy_flash.max_tokens_key, "max_completion_tokens");
+
     // 不在白名单：模型选择器 / set_model 明确拒绝（如需使用请手改 rclaw.toml）。
     assert!(resolve_model_spec("glm-5.3").is_none());
     assert!(resolve_model_spec("glm-5.2").is_none());
@@ -142,7 +150,7 @@ fn model_state_lists_three_models_and_current() {
     assert!(state.supported);
     assert_eq!(state.model, "glm-5.3");
     assert_eq!(state.provider, "zhipu");
-    assert_eq!(state.models.len(), 9);
+    assert_eq!(state.models.len(), 10);
     // 新增三家 provider 的候选模型 + 档位集（与 MODEL_PROFILES / thinking.rs 同口径）。
     let efforts_of = |model: &str| -> Vec<String> {
         let found = state
@@ -185,8 +193,10 @@ fn model_state_lists_three_models_and_current() {
     // qwen3.5（不在选择器白名单，无候选）；kimi-k3 / k3.1-pro：low/high/max。
     assert_eq!(efforts_of("kimi-k3.1-pro"), vec!["low", "high", "max"]);
     assert_eq!(efforts_of("kimi-k3"), vec!["low", "high", "max"]);
-    // hy4 三档（disabled/low/high）；hy3 开关（disabled/enabled）。
-    assert_eq!(efforts_of("hy4"), vec!["disabled", "low", "high"]);
+    // hy4 / hy4-flash：官方仅 high / no_think（关闭由 disabled 表达）；
+    // hy3 开关（disabled/enabled）。
+    assert_eq!(efforts_of("hy4"), vec!["disabled", "high"]);
+    assert_eq!(efforts_of("hy4-flash"), vec!["disabled", "high"]);
     assert_eq!(efforts_of("hy3"), vec!["disabled", "enabled"]);
 }
 
@@ -529,6 +539,17 @@ fn qwen_fixture() -> rclaw_llm::ProviderConfig {
     cfg.api_key = secrecy::SecretString::from(String::from("qwen-intl-secret"));
     cfg.default_model = "qwen4-max".into();
     cfg.flavor = rclaw_llm::ProviderFlavor::Qwen;
+    cfg.media_wire = rclaw_llm::MediaWire::OpenAiCompat;
+    cfg
+}
+
+fn hunyuan_fixture() -> rclaw_llm::ProviderConfig {
+    let mut cfg = deepseek_fixture();
+    cfg.name = "hunyuan".into();
+    cfg.base_url = "https://tokenhub.tencentmaas.com/v1".into();
+    cfg.api_key = secrecy::SecretString::from(String::from("hunyuan-secret"));
+    cfg.default_model = "hy4-flash".into();
+    cfg.flavor = rclaw_llm::ProviderFlavor::Hunyuan;
     cfg.media_wire = rclaw_llm::MediaWire::OpenAiCompat;
     cfg
 }
@@ -1265,4 +1286,67 @@ api_key = "secret"
         .with_session_store(session);
     let reloaded = reg2.session_llm_state("desktop", "chat-w", None);
     assert_eq!(reloaded.model.model, "glm-5.4");
+}
+
+/// 旧会话 KV 兼容：v2.8.74 允许 hy4/hy4-flash 选 low 档，升级到只开放
+/// disabled/high 后，冷读恢复必须把 low 归一到 high 并把归一值写回 KV，
+/// 不能让该会话路由报错 / 回退默认 provider（dsh hyflash r1 P0）。
+#[test]
+fn restored_session_normalizes_legacy_hunyuan_low_effort_to_high() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rclaw.toml");
+    std::fs::write(
+        &path,
+        r#"[llm]
+provider = "hunyuan"
+
+[[llm.providers]]
+name = "hunyuan"
+base_url = "https://tokenhub.tencentmaas.com/v1"
+model = "hy4-flash"
+api_key = "hunyuan-secret"
+"#,
+    )
+    .unwrap();
+    let provider = Arc::new(SwappableProvider::new(hunyuan_fixture()).expect("build swappable"));
+    let factory: ProviderFactory = Arc::new(
+        |name: &str, _text: &str, over: Option<&ProviderProfileOverride<'_>>| match name {
+            "hunyuan" => Ok(apply_profile(hunyuan_fixture(), over)),
+            other => Err(format!("unknown provider {other}")),
+        },
+    );
+    let session = rclaw_store::SessionStore::open(rclaw_store::Layout::new(dir.path())).unwrap();
+    let key = rclaw_store::session::session_model_key("desktop", "chat-old");
+    session
+        .journal()
+        .kv_set(
+            &key,
+            &serde_json::json!({
+                "kind": "paid",
+                "provider": "hunyuan",
+                "base_url": "https://tokenhub.tencentmaas.com/v1",
+                "model": "hy4-flash",
+                "effort": "low",
+                "profile": true
+            }),
+        )
+        .unwrap();
+    let reg = SlashRegistry::new(provider, path, "hunyuan".into())
+        .with_provider_factory(factory)
+        .with_session_store(session.clone());
+
+    let entry = reg
+        .session_provider("desktop", "chat-old")
+        .expect("旧低档会话应能恢复，不得回退默认 provider");
+    let cfg = entry.config_snapshot().expect("ProtocolProvider 快照");
+    assert_eq!(cfg.default_model, "hy4-flash");
+    assert_eq!(cfg.reasoning.thinking, Some(true));
+    assert_eq!(cfg.reasoning.effort.as_deref(), Some("high"));
+    // KV 中的旧 low 已被归一写回 high。
+    let stored = session.journal().kv_get(&key).unwrap().expect("会话选择仍在");
+    assert_eq!(
+        stored.get("effort").and_then(|value| value.as_str()),
+        Some("high"),
+        "{stored}"
+    );
 }

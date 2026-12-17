@@ -441,7 +441,7 @@ pub struct ProviderEntry {
     /// - qwen4 / qwen3.8（DashScope）：low / medium / xhigh（其余千问模型没有档位，
     ///   只有 enable_thinking 开关）
     /// - Kimi K3 系列：low / high / max（思考常开；K2.x 没有档位）
-    /// - 腾讯混元 hy4：none / low / high
+    /// - 腾讯混元 hy4 / hy4-flash：high（关闭思考用 thinking="disabled" 并删除本键；历史 low 兼容映射 high）
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// 媒体 content part 的 wire 方言：`openai` / `deepseek`；缺省按 base_url 自动判定。
@@ -1276,7 +1276,7 @@ const DEFAULT_KIMI_TABLE_PREFIX: &str =
     "# 启动时自动补齐的默认 Kimi 条目：填入 api_key 后即可在会话页选择 Kimi 模型\n";
 
 /// 启动迁移要补的默认腾讯混元条目：hy4 档（TokenHub 网关，1M / 64K 输出 / 多模态 /
-/// 推理默认高档）。
+/// 深度思考默认 high；同族 hy4-flash 可在模型选择器直接切换）。
 const DEFAULT_HUNYUAN_ENTRY: rclaw_store::toml_file::NewProviderEntry<'static> =
     rclaw_store::toml_file::NewProviderEntry {
         name: "hunyuan",
@@ -2340,7 +2340,9 @@ fn check_thinking_effort(
                 matches!(effort, "low" | "high" | "max")
             }
             ProviderFlavor::Moonshot => false,
-            // 腾讯混元 hy4：推理三档 高/低/无（none = 无档）；hy3 等开关型没有档位。
+            // 腾讯混元 hy4 系列（含 hy4-flash）：官方只收 high / no_think；配置层
+            // 保留 none（关闭）与历史 low（wire 映射 high）兼容旧配置；hy3 等开关型
+            // 没有档位。
             ProviderFlavor::Hunyuan if is_hunyuan_effort_model(default_model) => {
                 matches!(effort, "none" | "low" | "high")
             }
@@ -3100,6 +3102,11 @@ impl Config {
             }
             None => entry_thinking_values(&name, flavor, &default_model, entry)?,
         };
+        // hy4 系列历史 low 统一归一到 high（与 current_for / wire / session 恢复同
+        // 口径）：保证最终 ProviderConfig 不残留超出官方值域的 effort——即使条目是
+        // 显式 generic 代理（wire 不进入 Hunyuan 分支）也不会显示 high 实际发 low。
+        let reasoning_effort = reasoning_effort
+            .map(|effort| rclaw_llm::normalize_effort_for_model(&default_model, &effort));
         check_thinking_effort(
             &name,
             flavor,

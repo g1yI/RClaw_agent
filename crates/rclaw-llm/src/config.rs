@@ -64,8 +64,8 @@ pub fn model_supports_multimodal(model: &str) -> bool {
     {
         return true;
     }
-    // 腾讯混元：hy4（含 preview）支持视觉理解；hy3 是纯文本；经典端点的
-    // hunyuan-*-vision 系列支持图像。
+    // 腾讯混元：hy4 系列（含 hy4-flash / hy4-preview）支持视觉理解；hy3 是纯文本；
+    // 经典端点的 hunyuan-*-vision 系列支持图像。
     if lower.starts_with("hy4") || (lower.starts_with("hunyuan") && lower.contains("vision")) {
         return true;
     }
@@ -303,11 +303,24 @@ pub fn is_kimi_k2_model(model: &str) -> bool {
     model.starts_with("kimi-k2")
 }
 
-/// 腾讯混元「档位直传」模型（hy4 系列，推理三档 高/低/无）；hy3 等其余混元模型
-/// 只有 thinking 开关、没有档位。
+/// 腾讯混元「档位直传」模型（hy4 系列，含 hy4 / hy4-flash / hy4-preview：官方
+/// `reasoning_effort` 只接受 `high` / `no_think`）；hy3 等其余混元模型只有 thinking
+/// 开关、没有档位。
 pub fn is_hunyuan_effort_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     model.starts_with("hy4")
+}
+
+/// 把历史档位归一到当前模型值域：hy4 系列（含 hy4-flash）官方只收 `high` /
+/// `no_think`，v2.8.74 及之前允许的 `low`（配置 / 会话 KV / UI 选择）统一按
+/// `high` 处理。配置装配、会话恢复、显式 setter 与 wire 共用这一份判定，
+/// 不依赖 proxy/条目的 flavor 是否显式声明。
+pub fn normalize_effort_for_model(model: &str, effort: &str) -> String {
+    if is_hunyuan_effort_model(model) && effort == "low" {
+        "high".to_string()
+    } else {
+        effort.to_string()
+    }
 }
 
 /// provider 级显式思考参数。
@@ -527,7 +540,9 @@ pub fn validate_provider_config(cfg: &ProviderConfig) -> Result<(), LlmError> {
                 matches!(effort, "low" | "high" | "max")
             }
             ProviderFlavor::Moonshot => false,
-            // 腾讯混元 hy4：推理三档 高/低/无；hy3 等开关型模型没有档位。
+            // 腾讯混元 hy4 系列（含 hy4-flash）：官方只收 high / no_think；配置层
+            // 保留 none（关闭）与历史 low（wire 映射 high）以兼容旧配置；hy3 等
+            // 开关型模型没有档位。
             ProviderFlavor::Hunyuan if is_hunyuan_effort_model(&model) => {
                 matches!(effort, "none" | "low" | "high")
             }
@@ -660,16 +675,19 @@ mod tests {
             assert!(validate_provider_config(&cfg).is_ok(), "{old}");
         }
 
-        // hy4：none/low/high 合法；xhigh / max 越界。
-        let mut cfg = flavored("hy4", ProviderFlavor::Hunyuan);
-        cfg.reasoning.effort = Some("high".into());
-        assert!(validate_provider_config(&cfg).is_ok());
-        cfg.reasoning.effort = Some("none".into());
-        assert!(validate_provider_config(&cfg).is_ok());
-        cfg.reasoning.effort = Some("xhigh".into());
-        assert!(validate_provider_config(&cfg).is_err());
-        cfg.reasoning.effort = Some("max".into());
-        assert!(validate_provider_config(&cfg).is_err());
+        // hy4 / hy4-flash：none（关闭）/ low（历史兼容，wire 映射 high）/ high 合法；
+        // xhigh / max 越界。
+        for model in ["hy4", "hy4-flash"] {
+            let mut cfg = flavored(model, ProviderFlavor::Hunyuan);
+            cfg.reasoning.effort = Some("high".into());
+            assert!(validate_provider_config(&cfg).is_ok(), "{model}");
+            cfg.reasoning.effort = Some("none".into());
+            assert!(validate_provider_config(&cfg).is_ok(), "{model}");
+            cfg.reasoning.effort = Some("xhigh".into());
+            assert!(validate_provider_config(&cfg).is_err(), "{model}");
+            cfg.reasoning.effort = Some("max".into());
+            assert!(validate_provider_config(&cfg).is_err(), "{model}");
+        }
     }
 
     #[test]

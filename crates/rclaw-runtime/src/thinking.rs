@@ -12,6 +12,8 @@ use rclaw_llm::{
     is_hunyuan_effort_model, is_kimi_k2_model, is_kimi_k3_model, is_qwen_effort_model,
     qwen_supports_enable_thinking, ProviderConfig, ProviderFlavor, SwappableProvider,
 };
+// 历史档位归一（hy4* low → high）定义在 rclaw-llm，配置装配 / session / wire 共用。
+pub use rclaw_llm::normalize_effort_for_model;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ThinkingOption {
@@ -168,8 +170,9 @@ pub fn options_for(config: &ProviderConfig) -> Vec<ThinkingOption> {
         ProviderFlavor::Moonshot if is_kimi_k3_model(&model) => &["low", "high", "max"],
         ProviderFlavor::Moonshot if is_kimi_k2_model(&model) => &["disabled", "enabled"],
         ProviderFlavor::Moonshot => &[],
-        // 腾讯混元：hy4 三档（高/低/无——「无」由 disabled 表达）；hy3 只有开关。
-        ProviderFlavor::Hunyuan if is_hunyuan_effort_model(&model) => &["disabled", "low", "high"],
+        // 腾讯混元：hy4 系列（含 hy4-flash）官方只支持 high / no_think（「关闭」
+        // 由 disabled 表达，wire 写 no_think）；hy3 只有开关。
+        ProviderFlavor::Hunyuan if is_hunyuan_effort_model(&model) => &["disabled", "high"],
         ProviderFlavor::Hunyuan => &["disabled", "enabled"],
         _ => &[],
     };
@@ -195,7 +198,7 @@ pub fn options_for_model(model: &str) -> Vec<ThinkingOption> {
     } else if is_kimi_k2_model(&model) {
         &["disabled", "enabled"]
     } else if model.starts_with("hy4") {
-        &["disabled", "low", "high"]
+        &["disabled", "high"]
     } else if model.starts_with("hy") || model.starts_with("hunyuan") {
         &["disabled", "enabled"]
     } else {
@@ -230,7 +233,7 @@ pub fn current_for(config: &ProviderConfig) -> Option<String> {
             .clone()
             .filter(|effort| !effort.is_empty());
         match effort {
-            Some(effort) => Some(effort),
+            Some(effort) => Some(normalize_effort_for_model(&model, &effort)),
             // 开关型模型【显式开启】（thinking=Some(true)、无档位）显示「开启」；
             // 未配置（thinking=None）保持「默认」——选择器忽略点击当前选中项，
             // 显示「开启」会让用户无法从服务端默认态显式切到开启。
@@ -397,5 +400,41 @@ mod tests {
         assert_eq!(model_values("kimi-k2.6"), "disabled,enabled");
         assert_eq!(model_values("moonshot-v1-128k"), "");
         assert_eq!(model_values("kimi-for-coding"), "");
+    }
+
+    #[test]
+    fn hunyuan_hy4_family_options_are_disabled_and_high() {
+        // hy4 / hy4-flash / hy4-preview 官方 reasoning_effort 只收 high / no_think：
+        // UI 只提供「关闭」（disabled，wire 写 no_think）与「高」；hy3 仍为开关。
+        let mut cfg = ProviderConfig::deepseek(secrecy::SecretString::from(String::from("sk")));
+        cfg.flavor = ProviderFlavor::Hunyuan;
+        let values = |cfg: &ProviderConfig| {
+            options_for(cfg)
+                .into_iter()
+                .map(|o| o.value)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let model_values = |model: &str| {
+            options_for_model(model)
+                .into_iter()
+                .map(|o| o.value)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for model in ["hy4", "hy4-flash", "hy4-preview"] {
+            cfg.default_model = model.into();
+            assert_eq!(values(&cfg), "disabled,high", "{model}");
+            assert_eq!(model_values(model), "disabled,high", "{model}");
+        }
+        cfg.default_model = "hy3".into();
+        assert_eq!(values(&cfg), "disabled,enabled");
+        assert_eq!(model_values("hy3"), "disabled,enabled");
+
+        // 历史 low 配置归一显示 high（wire 同步映射），不再展示不可选档位。
+        cfg.default_model = "hy4-flash".into();
+        cfg.reasoning.thinking = Some(true);
+        cfg.reasoning.effort = Some("low".into());
+        assert_eq!(current_for(&cfg).as_deref(), Some("high"));
     }
 }

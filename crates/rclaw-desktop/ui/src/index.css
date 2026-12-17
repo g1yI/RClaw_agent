@@ -303,8 +303,7 @@ html.theme-light #root {
 .theme-light .bg-\[\#0f131b\] {
   background-color: #f6f7f9;
 }
-.theme-light .bg-\[\#1a1f29\],
-.theme-light .hover\:bg-\[\#1a1f29\]:hover {
+.theme-light .bg-\[\#1a1f29\] {
   background-color: #e3e6eb;
 }
 /* 紧凑侧栏/安卓顶栏的开创快捷按钮 active 按压底：active: 变体也编译成独立类名，
@@ -336,11 +335,8 @@ html.theme-light #root {
 .theme-light .bg-\[\#1a2030\]\/90 {
   background-color: #ffffffef;
 }
-/* 工具条按钮（权限/附件/思考块/轮次导航）的 hover 底：hover: 变体同样编译成
-   独立类名，缺覆盖会在浅色主题下 hover 出深底（同上面 /90 的病）。 */
-.theme-light .hover\:bg-\[\#1a2030\]:hover {
-  background-color: #e4e8fb;
-}
+/* 工具条按钮的 hover 底等 hover 变体覆盖统一收在文末 @media (hover: hover) 块中，
+   与 Tailwind 的 hoverOnlyWhenSupported 行为一致，避免触屏 sticky hover。 */
 /* 轮次导航面板的激活行 indigo 半透明底：/15 修饰符独立类名，浅色下换浅靛。 */
 .theme-light .bg-indigo-500\/15 {
   background-color: #e0e7ff;
@@ -348,8 +344,7 @@ html.theme-light #root {
 .theme-light .border-\[\#2a2f3a\] {
   border-color: #d8dce4;
 }
-.theme-light .border-\[\#3a4150\],
-.theme-light .hover\:border-\[\#3a4150\]:hover {
+.theme-light .border-\[\#3a4150\] {
   border-color: #c9cfda;
 }
 /* 工具调用面板（ToolCallRow）：展开详情底、文本块底与边框。这三个字面量只有
@@ -377,13 +372,6 @@ html.theme-light #root {
 }
 .theme-light .toolcall-panel .bg-red-500\/10 {
   background-color: #fee2e2;
-}
-/* 「重试」等按钮的 hover 提亮（hover:text-gray-100，全应用 30+ 处）：hover 变体被
-   编进样式表末尾的 @media(hover:hover)，同权重下压过前面的 theme-light 覆盖，
-   浅色 hover 会变近白字（#f3f4f6 on #eceef2 ≈ 1.06:1，标签消失）。用 3 类选择器
-   压过它；必须与下一条 /95 底色修复同批——那条是唯一容器底没有浅色覆盖的使用点。 */
-.theme-light .hover\:text-gray-100:hover {
-  color: #111827;
 }
 /* 「回到底部」悬浮钮的 /95 半透明深底：/95 修饰符编译成独立类名，既有的
    .bg-\[\#141821\] 覆盖匹配不到它（与 bg-[#1a2030]/90 同病），浅色下深底配深字。 */
@@ -442,12 +430,10 @@ html.theme-light #root {
 .theme-light .text-gray-100 {
   color: #111827;
 }
-.theme-light .text-gray-200,
-.theme-light .hover\:text-gray-200:hover {
+.theme-light .text-gray-200 {
   color: #1f2937;
 }
-.theme-light .text-gray-300,
-.theme-light .hover\:text-gray-300:hover {
+.theme-light .text-gray-300 {
   color: #374151;
 }
 .theme-light .text-gray-400 {
@@ -462,34 +448,28 @@ html.theme-light #root {
 .theme-light .text-indigo-100 {
   color: #3730a3;
 }
-.theme-light .text-indigo-200,
-.theme-light .hover\:text-indigo-200:hover {
+.theme-light .text-indigo-200 {
   color: #4338ca;
 }
-.theme-light .text-indigo-300,
-.theme-light .hover\:text-indigo-300:hover {
+.theme-light .text-indigo-300 {
   color: #4f46e5;
 }
 .theme-light .text-indigo-400 {
   color: #4f46e5;
 }
-.theme-light .text-red-300,
-.theme-light .hover\:text-red-300:hover {
+.theme-light .text-red-300 {
   color: #b91c1c;
 }
-.theme-light .text-red-400,
-.theme-light .hover\:text-red-400:hover {
+.theme-light .text-red-400 {
   color: #dc2626;
 }
 .theme-light .text-emerald-400 {
   color: #059669;
 }
-.theme-light .text-emerald-300,
-.theme-light .hover\:text-emerald-300:hover {
+.theme-light .text-emerald-300 {
   color: #047857;
 }
-.theme-light .text-amber-300,
-.theme-light .hover\:text-amber-300:hover {
+.theme-light .text-amber-300 {
   color: #b45309;
 }
 .theme-light .text-amber-400 {
@@ -593,8 +573,12 @@ html.theme-light #root {
   background: #fffaf0;
 }
 
-/* ---- 盐青护眼：SiYuan「写味 Savor」主题 Salt 配色的背景色系（青灰调，
-        主底 #eaf2f2 / 面板 #dde6e5，低刺激、长时间阅读不刺眼） ---- */
+/* ---- 盐青护眼：SiYuan「写味 Savor」主题 Salt 配色的全 UI 覆盖（青灰调）
+        调色板取自 Savor Salt：主底 #eaf2f2 / 侧栏顶栏 #dde6e5 / 卡片弹层
+        #eff8f7 / 输入卡片与弹窗 #d7e0df（surface）/ 主色 #007a95。
+        theme-light 的通用覆盖会把卡片、输入、气泡、工具面板刷成白/中性灰，
+        强调色也仍是靛蓝；以下用更高特异性的 .theme-light.theme-salt 规则把
+        所有表面、边框、占位、Markdown、滚动条与强调色统一改成青灰/青蓝。 ---- */
 .theme-light.theme-salt .chat-bg {
   background-image: linear-gradient(180deg, #eaf2f2 0%, #e6efee 60%, #e2ecec 100%);
   background-attachment: fixed;
@@ -602,6 +586,429 @@ html.theme-light #root {
 .theme-light.theme-salt .sidebar-bg,
 .theme-light.theme-salt .topbar-bg {
   background: #dde6e5;
+}
+html.theme-light.theme-salt,
+html.theme-light.theme-salt body,
+html.theme-light.theme-salt #root {
+  background-color: #eaf2f2;
+}
+
+/* 表面层：主背景 / 卡片弹层 / 输入卡片 / 侧栏与面板工具条。 */
+.theme-light.theme-salt .bg-\[\#0f131b\],
+.theme-light.theme-salt .bg-\[\#0f1117\],
+.theme-light.theme-salt .bg-\[\#0b0e14\] {
+  background-color: #eaf2f2;
+}
+.theme-light.theme-salt .bg-\[\#141821\] {
+  background-color: #eff8f7;
+}
+.theme-light.theme-salt .bg-\[\#161a22\] {
+  background-color: #d7e0df;
+}
+.theme-light.theme-salt .bg-\[\#10141c\],
+.theme-light.theme-salt .bg-\[\#12151d\] {
+  background-color: #dde6e5;
+}
+.theme-light.theme-salt .bg-\[\#11151d\] {
+  background-color: #e6f0ef;
+}
+.theme-light.theme-salt .bg-\[\#0d1117\] {
+  background-color: #dde6e5;
+}
+.theme-light.theme-salt .bg-\[\#1d2433\] {
+  background-color: #d6e5e4;
+}
+.theme-light.theme-salt .bg-\[\#232936\] {
+  background-color: #d4e1e0;
+}
+.theme-light.theme-salt .bg-\[\#232937\] {
+  background-color: #c5d8d7;
+}
+.theme-light.theme-salt .bg-\[\#3a2a2a\] {
+  background-color: #f5e3cf;
+}
+.theme-light.theme-salt .bg-\[\#3b5bdb\] {
+  background-color: #007a95;
+}
+.theme-light.theme-salt .bg-red-500\/80,
+.theme-light.theme-salt .bg-red-600\/90 {
+  background-color: #b91c1c;
+}
+.theme-light.theme-salt .bg-red-500\/10 {
+  background-color: rgba(153, 27, 27, 0.1);
+}
+
+/* 选中 / 用户气泡 / 半透明浮层（hover 变体规则统一收在文末 @media (hover: hover) 块）。 */
+.theme-light.theme-salt .bg-\[\#1a1f29\] {
+  background-color: #d3e2e1;
+}
+.theme-light.theme-salt .active\:bg-\[\#1a1f29\]:active {
+  background-color: #c4d8d7;
+}
+.theme-light.theme-salt .bg-\[\#1a2030\] {
+  background-color: #d0e4e6;
+}
+.theme-light.theme-salt .bg-\[\#1a2030\]\/90 {
+  background-color: rgba(208, 228, 230, 0.9);
+}
+.theme-light.theme-salt .bg-\[\#141821\]\/95 {
+  background-color: rgba(239, 248, 247, 0.95);
+}
+.theme-light.theme-salt .bg-gray-200 {
+  background-color: #c7d9d8;
+}
+.theme-light.theme-salt .bg-gray-500\/10 {
+  background-color: rgba(95, 119, 118, 0.12);
+}
+.theme-light.theme-salt .bg-gray-500 {
+  background-color: #93aaa9;
+}
+.theme-light.theme-salt .bg-gray-600 {
+  background-color: #829a99;
+}
+
+/* 边框：按钮/卡片/工具面板/弹窗分隔线。 */
+.theme-light.theme-salt .border-\[\#2a2f3a\] {
+  border-color: #b6cdcb;
+}
+.theme-light.theme-salt .border-\[\#242a36\],
+.theme-light.theme-salt .border-\[\#252b36\],
+.theme-light.theme-salt .border-\[\#252a33\] {
+  border-color: #c0d3d1;
+}
+.theme-light.theme-salt .border-\[\#3a4150\],
+.theme-light.theme-salt .border-\[\#3a4050\],
+.theme-light.theme-salt .border-\[\#363e50\] {
+  border-color: #9bb7b5;
+}
+.theme-light.theme-salt .disabled\:border-\[\#252a33\]:disabled {
+  border-color: #c0d3d1;
+}
+.theme-light.theme-salt .focus\:border-\[\#4a5468\]:focus {
+  border-color: #007a95;
+}
+
+/* Markdown 正文、占位符、原生控件、滚动条与选区。 */
+.theme-light.theme-salt .md-body pre {
+  background: #dde6e5;
+  border-color: #b6cdcb;
+}
+.theme-light.theme-salt .md-body :not(pre) > code {
+  background: #d8e5e4;
+}
+.theme-light.theme-salt .md-body th,
+.theme-light.theme-salt .md-body td {
+  border-color: #b6cdcb;
+}
+.theme-light.theme-salt .md-body a {
+  color: #006b82;
+}
+.theme-light.theme-salt .md-body blockquote {
+  border-left-color: #9bb7b5;
+  color: #55696a;
+}
+.theme-light.theme-salt *::-webkit-scrollbar-thumb {
+  background: #a9c2c0;
+}
+.theme-light.theme-salt *::-webkit-scrollbar-thumb:hover {
+  background: #8aa9a6;
+}
+.theme-light.theme-salt ::selection {
+  background: #b7dfe3;
+  color: #0d2f33;
+}
+.theme-light.theme-salt input::placeholder,
+.theme-light.theme-salt textarea::placeholder,
+.theme-light.theme-salt .placeholder\:text-gray-600::placeholder,
+.theme-light.theme-salt .placeholder\:text-gray-500::placeholder {
+  color: #4d6665;
+}
+.theme-light.theme-salt select option {
+  background-color: #eff8f7;
+  color: #1f2937;
+}
+html.theme-light.theme-salt button:focus-visible {
+  outline-color: #007a95;
+}
+
+/* 浅青底比 theme-light 白底更暗（含 hover 底 #c4d8d7 / #c0dbe0）：灰阶
+   500/600 与语义文本加深，保证所有 salt 表面均 ≥4.5:1。 */
+.theme-light.theme-salt .text-gray-500 {
+  color: #485c5b;
+}
+.theme-light.theme-salt .text-gray-600,
+.theme-light.theme-salt .disabled\:text-gray-600:disabled {
+  color: #4a5e5d;
+}
+
+/* 语义状态文字在浅青底上加深；Tailwind 的 text-<color>/90 是同色带透明度的
+   独立类名，theme-light 的 .text-amber-400 等覆盖匹配不到它，不补会在浅底上发白。 */
+.theme-light.theme-salt .text-amber-200,
+.theme-light.theme-salt .text-amber-300,
+.theme-light.theme-salt .text-amber-400,
+.theme-light.theme-salt .text-amber-500,
+.theme-light.theme-salt .text-amber-300\/80,
+.theme-light.theme-salt .text-amber-300\/90,
+.theme-light.theme-salt .text-amber-400\/80,
+.theme-light.theme-salt .text-amber-400\/90,
+.theme-light.theme-salt .text-amber-500\/80 {
+  color: #92400e;
+}
+.theme-light.theme-salt .text-red-200,
+.theme-light.theme-salt .text-red-300,
+.theme-light.theme-salt .text-red-400,
+.theme-light.theme-salt .text-red-300\/80,
+.theme-light.theme-salt .text-red-400\/80,
+.theme-light.theme-salt .text-red-400\/90 {
+  color: #991b1b;
+}
+.theme-light.theme-salt .text-emerald-200,
+.theme-light.theme-salt .text-emerald-300,
+.theme-light.theme-salt .text-emerald-400,
+.theme-light.theme-salt .text-emerald-400\/90 {
+  color: #026645;
+}
+.theme-light.theme-salt .text-sky-300,
+.theme-light.theme-salt .text-sky-400,
+.theme-light.theme-salt .text-sky-500 {
+  color: #075985;
+}
+.theme-light.theme-salt .text-orange-400 {
+  color: #9a3412;
+}
+
+/* 强调色：Salt 主色 #007a95（Savor --b3-theme-primary），把靛蓝工具类统一改青蓝。 */
+.theme-light.theme-salt .text-indigo-100 {
+  color: #0a4554;
+}
+.theme-light.theme-salt .text-indigo-200,
+.theme-light.theme-salt .text-indigo-300,
+.theme-light.theme-salt .text-indigo-400 {
+  color: #00566a;
+}
+.theme-light.theme-salt .active\:text-indigo-300:active {
+  color: #00566a;
+}
+.theme-light.theme-salt .bg-indigo-600 {
+  background-color: #006b82;
+}
+.theme-light.theme-salt .bg-indigo-500 {
+  background-color: #007a95;
+}
+/* /80 只用于白字主按钮：基础色按 bg-indigo-600 处理（#006b82），悬停时再由
+   hover:bg-indigo-500 提亮到 #007a95，既保白字对比又保留悬停反馈。 */
+.theme-light.theme-salt .bg-indigo-500\/80 {
+  background-color: #006b82;
+}
+.theme-light.theme-salt .bg-indigo-500\/70 {
+  background-color: rgba(0, 122, 149, 0.7);
+}
+.theme-light.theme-salt .bg-indigo-500\/30 {
+  background-color: rgba(0, 122, 149, 0.3);
+}
+.theme-light.theme-salt .bg-indigo-500\/20,
+.theme-light.theme-salt .active\:bg-indigo-500\/20:active {
+  background-color: rgba(0, 122, 149, 0.2);
+}
+.theme-light.theme-salt .bg-indigo-500\/15 {
+  background-color: rgba(0, 122, 149, 0.15);
+}
+.theme-light.theme-salt .bg-indigo-500\/10 {
+  background-color: rgba(0, 122, 149, 0.1);
+}
+.theme-light.theme-salt .bg-indigo-500\/5 {
+  background-color: rgba(0, 122, 149, 0.05);
+}
+.theme-light.theme-salt .bg-indigo-400 {
+  background-color: #2d9cb0;
+}
+.theme-light.theme-salt .decoration-indigo-400\/40 {
+  text-decoration-color: rgba(0, 122, 149, 0.4);
+}
+.theme-light.theme-salt .border-indigo-400 {
+  border-color: #2d9cb0;
+}
+.theme-light.theme-salt .border-indigo-500 {
+  border-color: #007a95;
+}
+.theme-light.theme-salt .border-indigo-400\/60 {
+  border-color: rgba(45, 156, 176, 0.6);
+}
+.theme-light.theme-salt .border-indigo-400\/50 {
+  border-color: rgba(45, 156, 176, 0.5);
+}
+.theme-light.theme-salt .border-indigo-400\/40 {
+  border-color: rgba(45, 156, 176, 0.4);
+}
+.theme-light.theme-salt .border-indigo-400\/30 {
+  border-color: rgba(45, 156, 176, 0.3);
+}
+.theme-light.theme-salt .border-indigo-500\/60 {
+  border-color: rgba(0, 122, 149, 0.6);
+}
+.theme-light.theme-salt .border-indigo-500\/50 {
+  border-color: rgba(0, 122, 149, 0.5);
+}
+.theme-light.theme-salt .border-indigo-500\/40 {
+  border-color: rgba(0, 122, 149, 0.4);
+}
+.theme-light.theme-salt .focus\:border-indigo-500:focus,
+.theme-light.theme-salt .focus\:border-indigo-500\/50:focus,
+.theme-light.theme-salt .focus\:border-indigo-500\/60:focus,
+.theme-light.theme-salt .focus-within\:border-indigo-500\/70:focus-within,
+.theme-light.theme-salt .focus\:border-indigo-400:focus,
+.theme-light.theme-salt .focus\:border-indigo-400\/50:focus {
+  border-color: #007a95;
+}
+.theme-light.theme-salt .ring-indigo-300 {
+  --tw-ring-color: rgba(45, 156, 176, 0.75);
+}
+.theme-light.theme-salt .ring-indigo-400 {
+  --tw-ring-color: #007a95;
+}
+.theme-light.theme-salt .ring-indigo-500\/50 {
+  --tw-ring-color: rgba(0, 122, 149, 0.5);
+}
+.theme-light.theme-salt .ring-indigo-500\/30,
+.theme-light.theme-salt .focus\:ring-indigo-500\/30:focus {
+  --tw-ring-color: rgba(0, 122, 149, 0.3);
+}
+.theme-light.theme-salt .focus-visible\:ring-indigo-500\/50:focus-visible {
+  --tw-ring-color: rgba(0, 122, 149, 0.5);
+}
+.theme-light.theme-salt .accent-indigo-500,
+.theme-light.theme-salt input[type="checkbox"],
+.theme-light.theme-salt input[type="radio"],
+.theme-light.theme-salt input[type="range"] {
+  accent-color: #007a95;
+}
+
+/* 与 Tailwind hoverOnlyWhenSupported 对齐：hover 变体覆盖全部收进
+   @media (hover: hover) and (pointer: fine)，与 Tailwind 实际生成条件一致，
+   触屏点按不残留 hover 底色。 */
+@media (hover: hover) and (pointer: fine) {
+  .theme-light .hover\:bg-\[\#1a1f29\]:hover {
+    background-color: #e3e6eb;
+  }
+  .theme-light .hover\:bg-\[\#1a2030\]:hover {
+    background-color: #e4e8fb;
+  }
+  .theme-light .hover\:border-\[\#3a4150\]:hover {
+    border-color: #c9cfda;
+  }
+  .theme-light .hover\:text-gray-100:hover {
+    color: #111827;
+  }
+  .theme-light .hover\:text-gray-200:hover {
+    color: #1f2937;
+  }
+  .theme-light .hover\:text-gray-300:hover {
+    color: #374151;
+  }
+  .theme-light .hover\:text-indigo-200:hover {
+    color: #4338ca;
+  }
+  .theme-light .hover\:text-indigo-300:hover {
+    color: #4f46e5;
+  }
+  .theme-light .hover\:text-red-300:hover {
+    color: #b91c1c;
+  }
+  .theme-light .hover\:text-red-400:hover {
+    color: #dc2626;
+  }
+  .theme-light .hover\:text-emerald-300:hover {
+    color: #047857;
+  }
+  .theme-light .hover\:text-amber-300:hover {
+    color: #b45309;
+  }
+
+  .theme-light.theme-salt .hover\:bg-\[\#364fc7\]:hover {
+    background-color: #006b82;
+  }
+  .theme-light.theme-salt .hover\:bg-\[\#1a1f29\]:hover {
+    background-color: #c4d8d7;
+  }
+  .theme-light.theme-salt .hover\:bg-\[\#1a2030\]:hover {
+    background-color: #c0dbe0;
+  }
+  .theme-light.theme-salt .hover\:bg-\[\#1c2230\]:hover {
+    background-color: #d3e2e1;
+  }
+  .theme-light.theme-salt .hover\:bg-white:hover {
+    background-color: #d8e7e6;
+  }
+  .theme-light.theme-salt .hover\:border-\[\#3a4150\]:hover {
+    border-color: #87a7a4;
+  }
+  .theme-light.theme-salt .hover\:text-indigo-200:hover {
+    color: #004c5e;
+  }
+  .theme-light.theme-salt .hover\:text-indigo-300:hover {
+    color: #00566a;
+  }
+  .theme-light.theme-salt .hover\:text-red-300:hover,
+  .theme-light.theme-salt .hover\:text-red-400:hover {
+    color: #991b1b;
+  }
+  .theme-light.theme-salt .hover\:text-emerald-300:hover {
+    color: #026645;
+  }
+  .theme-light.theme-salt .hover\:text-amber-300:hover {
+    color: #92400e;
+  }
+  .theme-light.theme-salt .enabled\:hover\:text-indigo-300:enabled:hover {
+    color: #00566a;
+  }
+  .theme-light.theme-salt .enabled\:hover\:border-indigo-500\/50:enabled:hover {
+    border-color: rgba(0, 122, 149, 0.75);
+  }
+  .theme-light.theme-salt .hover\:bg-red-500:hover {
+    background-color: #991b1b;
+  }
+  .theme-light.theme-salt .hover\:bg-red-500\/10:hover {
+    background-color: rgba(153, 27, 27, 0.12);
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-500:hover {
+    background-color: #007a95;
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-600:hover {
+    background-color: #005e73;
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-500\/20:hover {
+    background-color: rgba(0, 122, 149, 0.2);
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-500\/15:hover {
+    background-color: rgba(0, 122, 149, 0.15);
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-500\/10:hover {
+    background-color: rgba(0, 122, 149, 0.1);
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-500\/40:hover {
+    background-color: rgba(0, 122, 149, 0.4);
+  }
+  .theme-light.theme-salt .hover\:bg-indigo-400\/30:hover {
+    background-color: rgba(45, 156, 176, 0.3);
+  }
+  .theme-light.theme-salt .hover\:border-red-500\/50:hover {
+    border-color: rgba(185, 28, 28, 0.65);
+  }
+  .theme-light.theme-salt .hover\:border-red-500\/70:hover {
+    border-color: rgba(153, 27, 27, 0.8);
+  }
+  .theme-light.theme-salt .hover\:border-emerald-500\/50:hover {
+    border-color: rgba(3, 107, 78, 0.65);
+  }
+  .theme-light.theme-salt .hover\:border-indigo-400\/40:hover {
+    border-color: rgba(45, 156, 176, 0.65);
+  }
+  .theme-light.theme-salt .hover\:border-indigo-500\/50:hover {
+    border-color: rgba(0, 122, 149, 0.75);
+  }
+  .theme-light.theme-salt .hover\:border-indigo-500\/40:hover {
+    border-color: rgba(0, 122, 149, 0.55);
+  }
 }
 
 /* ---- 会话文字大小：消息正文按 --chat-font-scale 缩放（图片/视频卡不缩放） ---- */

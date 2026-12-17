@@ -1365,8 +1365,64 @@ fn hunyuan_hy4_sends_thinking_enable_and_effort() {
     assert_eq!(body["reasoning_effort"], "high");
 }
 
+/// 混元 hy4-flash：同族（high / no_think）；默认 high，关闭写 no_think，历史 low 映射 high。
+#[test]
+fn hunyuan_hy4_flash_supports_high_and_no_think() {
+    let mut cfg = hunyuan_cfg("hy4-flash");
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(true),
+        effort: Some("high".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["enable_thinking"], true);
+    assert_eq!(body["reasoning_effort"], "high");
+
+    // 关闭思考：官方只收 high / no_think（送 none 会 400），这里写 no_think。
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: Some(false),
+        effort: None,
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert_eq!(body["enable_thinking"], false);
+    assert_eq!(body["reasoning_effort"], "no_think");
+
+    // 历史 low 配置（旧版 UI 允许）归一到 high，避免 TokenHub 400。
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: None,
+        effort: Some("low".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("thinking").is_none());
+}
+
+/// hy4 系列历史 low 归一按模型名生效，不依赖 flavor：显式 generic 代理条目也
+/// 不会出现「元数据 high、请求 low」分叉（dsh hyflash r2 P2）。
+#[test]
+fn hunyuan_model_effort_low_normalizes_even_on_generic_proxy() {
+    let mut cfg = hunyuan_cfg("hy4-flash");
+    cfg.flavor = crate::config::ProviderFlavor::Generic;
+    cfg.base_url = "https://proxy.example.com/v1".into();
+    cfg.reasoning = crate::config::ReasoningConfig {
+        thinking: None,
+        effort: Some("low".into()),
+    };
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &plain_request(), true)
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
 /// 矛盾组合归一化：thinking=enabled + effort=none → 关闭三件套（codex r1 P1：
-/// UI 显示关闭、请求却带 enabled 会撕裂）。
+/// UI 显示关闭、请求却带 enabled 会撕裂）；hy4 系列关闭档位写 no_think。
 #[test]
 fn hunyuan_effort_none_normalizes_to_disabled() {
     let mut cfg = hunyuan_cfg("hy4");
@@ -1379,7 +1435,7 @@ fn hunyuan_effort_none_normalizes_to_disabled() {
         .unwrap();
     assert_eq!(body["thinking"]["type"], "disabled");
     assert_eq!(body["enable_thinking"], false);
-    assert_eq!(body["reasoning_effort"], "none");
+    assert_eq!(body["reasoning_effort"], "no_think");
 }
 
 /// 未配置（thinking=None、无档位）：混元不发任何思考参数，跟随服务端默认。
@@ -1419,8 +1475,9 @@ fn new_provider_multimodal_whitelist() {
     assert!(mm("moonshot-v1-8k-vision-preview"));
     assert!(!mm("moonshot-v1-128k"));
     assert!(!mm("kimi-for-coding"));
-    // 混元：hy4 多模态；hy3 纯文本；hunyuan vision 系列多模态。
+    // 混元：hy4 / hy4-flash 多模态；hy3 纯文本；hunyuan vision 系列多模态。
     assert!(mm("hy4"));
+    assert!(mm("hy4-flash"));
     assert!(mm("hy4-preview"));
     assert!(!mm("hy3"));
     assert!(mm("hunyuan-turbos-vision"));
