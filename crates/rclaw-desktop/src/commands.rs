@@ -11465,6 +11465,111 @@ fn encode_base64(data: &[u8]) -> String {
     out
 }
 
+/// 内置文档阅读器支持的格式（md 文本 + xlsx 工作簿）；其余扩展名仍走 open_media
+/// 交系统应用。
+const DOC_EXTENSIONS: [&str; 4] = ["md", "markdown", "xlsx", "xls"];
+
+/// 扩展名 → MIME（只认内置阅读器支持的文档类型）。
+fn doc_mime(path: &str) -> Result<&'static str, String> {
+    let extension = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !DOC_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(format!("不支持的文档类型: {extension}"));
+    }
+    Ok(match extension.as_str() {
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        _ => "text/markdown",
+    })
+}
+
+/// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
+/// 解码。同步附件登记（`chat_id`+`blob`）先按对象核对再读，与 media_base64 同一
+/// 纪律；普通路径按 media_base64_blocking 同样的守卫读工作区文件。
+#[tauri::command]
+pub async fn media_doc_read(
+    state: State<'_, AppState>,
+    path: String,
+    chat_id: Option<String>,
+    blob: Option<String>,
+) -> Result<MediaPayload, String> {
+    // 提前判一次扩展名：同步分支与本地分支都要拒绝不支持的类型。
+    doc_mime(&path)?;
+    // 同步附件：读到内存里、核对过的那份字节直接编码（同一次读里算的摘要）。
+    if let (Some(chat_id), Some(blob), Some(engine)) = (chat_id.clone(), blob.clone(), state.sync())
+    {
+        let source = path.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            engine.read_attachment_bytes(CHANNEL_DESKTOP, &chat_id, &blob, &source, MEDIA_MAX_BYTES)
+        })
+        .await
+        .map_err(|e| format!("读取文档任务失败: {e}"))?;
+        match outcome {
+            rclaw_sync::AttachmentBytes::Bytes(bytes) => {
+                let mime = doc_mime(&path)?;
+                return Ok(MediaPayload {
+                    mime: mime.into(),
+                    base64: encode_base64(&bytes),
+                    verified: true,
+                });
+            }
+            rclaw_sync::AttachmentBytes::TooLarge => {
+                return Err(format!(
+                    "文档超过大小上限（{} MB）",
+                    MEDIA_MAX_BYTES / 1024 / 1024
+                ))
+            }
+            rclaw_sync::AttachmentBytes::Rejected => {
+                return Err("这份文件已经不是这条消息引用的那一份了（可能被就地改写过）".into())
+            }
+            // 核对读取暂时失败：不退回按路径重读（理由同上），报可重试错误。
+            rclaw_sync::AttachmentBytes::Failed => {
+                return Err("读取文档失败（权限或 I/O），稍后再试".into())
+            }
+            rclaw_sync::AttachmentBytes::Unverifiable => {}
+        }
+    }
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || media_doc_read_blocking(&home, &path))
+        .await
+        .map_err(|e| format!("读取文档任务失败: {e}"))?
+}
+
+fn media_doc_read_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayload, String> {
+    if path.contains("..") || path.contains('\\') || path.starts_with('/') {
+        return Err("非法文档路径".into());
+    }
+    let mime = doc_mime(path)?;
+    let root = home.join("agent");
+    let full = root.join(path);
+    // 归一后必须在 agent/ 之内（防符号链接/相对段逃逸）。
+    let full = full
+        .canonicalize()
+        .map_err(|e| format!("文档文件不存在: {e}"))?;
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("工作区不可用: {e}"))?;
+    if !full.starts_with(&root_canon) {
+        return Err("文档路径越出工作区".into());
+    }
+    let meta = std::fs::metadata(&full).map_err(|e| format!("读取文档失败: {e}"))?;
+    if meta.len() > MEDIA_MAX_BYTES {
+        return Err(format!(
+            "文档超过大小上限（{} MB）",
+            MEDIA_MAX_BYTES / 1024 / 1024
+        ));
+    }
+    let bytes = std::fs::read(&full).map_err(|e| format!("读取文档失败: {e}"))?;
+    Ok(MediaPayload {
+        mime: mime.into(),
+        base64: encode_base64(&bytes),
+        verified: false,
+    })
+}
+
 // 仅在非安卓宿主构建里被技能审批/配置命令的兜底分支调用；安卓（apk-host）
 // 构建里这些分支整体消失，helper 若不随 cfg 消失就是 dead_code。
 #[cfg(not(all(target_os = "android", feature = "apk-host")))]

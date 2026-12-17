@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -1905,6 +1906,11 @@ ${event.payload.command}
   const mergeThinking = useCallback((chatId: string, content: string) => {
     const isSnapshot = content.startsWith(THINKING_SNAPSHOT_PREFIX);
     const delta = isSnapshot ? null : content.slice(THINKING_DELTA_PREFIX.length);
+    // 空正文快照（「💭 思考中...」后没有思考文本）= 运行时的「清空」信号：
+    // 权威 reasoning 为空但增量已流出（服务端中途撤回思考）。库里不会有
+    // thinking 条目可与之对位，直播块必须删掉，否则残留孤儿块。
+    const isClearSignal =
+      isSnapshot && content.slice(THINKING_SNAPSHOT_PREFIX.length).trim() === "...";
     setEntriesByChat((prev) => {
       const existing = prev.get(chatId) ?? [];
       const last = existing[existing.length - 1];
@@ -1912,6 +1918,9 @@ ${event.payload.command}
       // 已入账的上一块），新 turn 的分片不得写进去——运行时注入的轮（收件箱 /
       // 通知）没有直播 user 条目隔开，末尾恰是上一块时就会撞上。
       if (last?.role === "thinking" && last.msgId === undefined) {
+        if (isClearSignal) {
+          return new Map(prev).set(chatId, existing.slice(0, -1));
+        }
         const next = existing.slice();
         next[next.length - 1] = {
           ...last,
@@ -1919,6 +1928,8 @@ ${event.payload.command}
         };
         return new Map(prev).set(chatId, next);
       }
+      // 清空信号落空（末尾不是未盖章思考块）：无块可删，忽略，不凭空建块。
+      if (isClearSignal) return prev;
       const initial = delta === null ? content : `💭 思考中...\n${delta}`;
       return new Map(prev).set(chatId, [
         ...existing,
@@ -5582,6 +5593,31 @@ ${event.payload.command}
     // 的返还锚点（导出对话框关闭时用）。
     trigger: HTMLElement | null;
   } | null>(null);
+  // 菜单定位收口（Chat 消息菜单同款 place() 模式）：菜单高度随「移到项目」等
+  // 行数浮动，打开入口只按点击点粗夹了上下界（远小于实际高度），高菜单会探出
+  // 视口下沿——容器内没有可滚动的溢出时，越界的项既看不见也够不到（长按菜单
+  // 「划不动」的主因之一；另一主因是安卓 WebView 83 不认 max-h 里的 dvh）。
+  // top/left 只由本 effect 管理（style prop 不含它们，重渲染不会把打开时的旧
+  // 公式写回）；视口变化（缩窗/转屏）时按新宽高重测。useLayoutEffect 绘制前
+  // 生效，无首帧跳位。真放不下时贴边，由容器 max-h + overflow-y-auto 兜底滚动。
+  const chatMenuRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = chatMenuRef.current;
+    if (!el || !chatMenu) return;
+    const place = () => {
+      // 绝对定位的自动宽度受旧 left 限制（可用宽度 = 视口 - left）：先把
+      // left 落到 8px（最大可用宽度）测出稳定宽度，再按它夹紧 left——
+      // 夹紧后可用宽度仍 ≥ 实测宽度，宽度不再变化，一次收敛。
+      el.style.left = "8px";
+      const maxLeft = window.innerWidth - 8 - el.offsetWidth;
+      el.style.left = `${Math.max(8, Math.min(chatMenu.x, maxLeft))}px`;
+      const maxTop = window.innerHeight - 8 - el.offsetHeight;
+      el.style.top = `${Math.max(8, Math.min(chatMenu.y, maxTop))}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [chatMenu]);
   // 刷新后同键记录已变化（或消失）：旧菜单失效，避免用旧标题删到新记录。
   useEffect(() => {
     if (!chatMenu) return;
@@ -7721,13 +7757,15 @@ ${event.payload.command}
           </div>
         </div>
       )}
-      {/* 会话右键菜单（置顶 / 重命名 / 刷新 / 导出 / 归档 / 删除）。视口过矮时
-          菜单内部滚动（定位时也夹了上下界，这里只是极端情况的兜底）。 */}
+      {/* 会话右键菜单（置顶 / 重命名 / 刷新 / 导出 / 归档 / 删除）。打开后按
+          实际尺寸把位置夹回视口（见 chatMenuRef 的 useLayoutEffect）；视口比
+          菜单还矮时容器内部滚动兜底。max-h 用 vh：安卓 WebView 83 不认 dvh，
+          整条 max-height 会被丢弃，菜单原样探出屏幕且内部无可滚动溢出。 */}
       {chatMenu && (
         <div
           data-chat-menu
-          className="fixed z-50 min-w-40 max-h-[calc(100dvh-8px)] overflow-y-auto rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
-          style={{ left: chatMenu.x, top: chatMenu.y }}
+          ref={chatMenuRef}
+          className="fixed z-50 min-w-40 max-h-[calc(100vh-16px)] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
         >
           <button
             className={CHAT_MENU_ITEM}
@@ -7845,7 +7883,10 @@ ${event.payload.command}
                               moveChatToProject(p.id, m.chatId, m.recordId, menuAssignment);
                             }}
                           >
-                            {member ? `✓ ${p.name}` : `移到 ${p.name}`}
+                            {/* 长项目名截断（容器已有 max-w）：不撑宽菜单也不换行撑高。 */}
+                            <span className="block truncate">
+                              {member ? `✓ ${p.name}` : `移到 ${p.name}`}
+                            </span>
                           </button>
                         );
                       })}

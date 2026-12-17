@@ -898,6 +898,9 @@ impl TurnManager {
                 .filter(|digest| !digest.is_empty())
         };
         let lease_token = commit_lease.cancellation();
+        // 增量是否真的到达总线（try_send 成功计数）：轮末据此决定要不要发「清空」
+        // 快照——只有直播思考块确实建过，收口才有意义（见下方 Ok 分支）。
+        let reasoning_streamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // 推理增量回调按**当前租约**构造：401 续期后必须换成新租约的令牌，
         // 否则新代际的增量会被已撤销的旧令牌全部丢弃（A04/A06）。
         let make_on_reasoning =
@@ -905,19 +908,25 @@ impl TurnManager {
                 let outbound_tx = self.outbound_tx.clone();
                 let msg = msg.clone();
                 let lease_gate = gate.clone();
+                let streamed = reasoning_streamed.clone();
                 Arc::new(move |delta: &str| {
                     // 代际撤销后不再外发任何增量（清除/换号后的迟到回调）。
                     if !stream_reasoning || delta.is_empty() || lease_gate.is_cancelled() {
                         return;
                     }
-                    let _ = outbound_tx.try_send(
-                        BusMessage::new(
-                            msg.channel.clone(),
-                            msg.chat_id.clone(),
-                            format!("💭\n{delta}"),
+                    if outbound_tx
+                        .try_send(
+                            BusMessage::new(
+                                msg.channel.clone(),
+                                msg.chat_id.clone(),
+                                format!("💭\n{delta}"),
+                            )
+                            .with_intermediate(),
                         )
-                        .with_intermediate(),
-                    );
+                        .is_ok()
+                    {
+                        streamed.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 })
             };
         let on_reasoning = make_on_reasoning(&lease_token);
@@ -1212,6 +1221,56 @@ impl TurnManager {
 
         match outcome {
             Ok(outcome) => {
+                // 轮末整段权威快照（与付费路径的「💭 思考中...」收口同一机制）：
+                // 流式增量是直播视图，厂商改写/重放（deepseek 快照重放、只含
+                // RESPONSE 的清空帧）会让它偏离落库的权威 reasoning；落库前先把
+                // 整段思考按快照格式覆盖直播块，落库行才能按同文盖章——否则盖
+                // 不上就追加成第二个思考块（「思考块输出两次」）。门禁与增量同
+                // 一把尺（reasoning_stream）；内容与已流出的增量同源，无新增暴露。
+                // 权威快照用 send().await 而非 try_send：桌面 outbound 队列容量
+                // 有限、思考增量按 token 逐条入队，突发时可能占满——快照被丢
+                // 弃则收敛失效且无日志（dsh R1 P1）。
+                if stream_reasoning {
+                    let reasoning = outcome
+                        .reasoning
+                        .as_ref()
+                        .map(|reasoning| reasoning.trim())
+                        .filter(|reasoning| !reasoning.is_empty());
+                    match reasoning {
+                        Some(reasoning) => {
+                            let _ = self
+                                .outbound_tx
+                                .send(
+                                    BusMessage::new(
+                                        msg.channel.clone(),
+                                        msg.chat_id.clone(),
+                                        format!("💭 思考中...\n{reasoning}"),
+                                    )
+                                    .with_intermediate(),
+                                )
+                                .await;
+                        }
+                        // 权威值为空但直播增量已经建过思考块（服务端中途清空思考，
+                        // 如只含 RESPONSE 的收尾快照）：发一条空正文快照作为「清空」
+                        // 信号，前端据此删掉未盖章的直播块——库里没有 thinking 条目
+                        // 可与它对位，不删会残留一个只在本次会话可见的孤儿思考块
+                        //（dsh R1 P2）。没流出过增量就不发（否则会凭空新建块）。
+                        None if reasoning_streamed.load(std::sync::atomic::Ordering::Acquire) => {
+                            let _ = self
+                                .outbound_tx
+                                .send(
+                                    BusMessage::new(
+                                        msg.channel.clone(),
+                                        msg.chat_id.clone(),
+                                        "💭 思考中...".to_string(),
+                                    )
+                                    .with_intermediate(),
+                                )
+                                .await;
+                        }
+                        None => {}
+                    }
+                }
                 let reply = outcome.text;
                 let mut blocks = vec![ContentBlock::text(reply.clone())];
                 if let Some(reasoning) = outcome.reasoning.as_ref() {

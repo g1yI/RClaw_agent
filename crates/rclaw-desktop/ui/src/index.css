@@ -373,6 +373,12 @@ html.theme-light #root {
 .theme-light .toolcall-panel .bg-red-500\/10 {
   background-color: #fee2e2;
 }
+/* 模型信息 chip 的「free」徽章（ModelInfoTag）：同一条 /10 编译类，浅色下
+   10% 绿底几乎不可见——按 chip 作用域换浅绿实色；文字 text-emerald-300
+   已有上方全局覆盖（深绿字），无需再补。 */
+.theme-light .model-info-tag .bg-emerald-500\/10 {
+  background-color: #d1fae5;
+}
 /* 「回到底部」悬浮钮的 /95 半透明深底：/95 修饰符编译成独立类名，既有的
    .bg-\[\#141821\] 覆盖匹配不到它（与 bg-[#1a2030]/90 同病），浅色下深底配深字。 */
 .theme-light .bg-\[\#141821\]\/95 {

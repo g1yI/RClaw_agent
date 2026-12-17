@@ -129,6 +129,12 @@ pub async fn chat(
 struct StreamState {
     text: String,
     reasoning: Option<String>,
+    /// 已经通过回调外发给实时订阅者的正文/思考拼接。快照回调只外发相对它的
+    /// 前缀扩展；服务端改写（非扩展）时不再整段重发——整段重发会把直播思考
+    /// 块原样重复一遍（freeweb deepseek 思考块输出两次的根因之一）。权威值
+    /// 仍记进 `text` / `reasoning` 供落库，直播视图由运行时的轮末整段快照覆盖。
+    emitted_text: String,
+    emitted_reasoning: String,
     /// 最近一个片段的类型：APPEND patch 的 `-1` 指向它。
     last_fragment: FragmentKind,
     /// 上一条内容路径决定后续裸 token 属于哪一类。
@@ -447,10 +453,12 @@ impl StreamState {
                 self.reasoning
                     .get_or_insert_with(String::new)
                     .push_str(token);
+                self.emitted_reasoning.push_str(token);
                 on_reasoning(token);
             }
             FragmentKind::Response => {
                 self.text.push_str(token);
+                self.emitted_text.push_str(token);
                 on_text(token);
             }
             FragmentKind::Ignored => {}
@@ -464,22 +472,22 @@ impl StreamState {
         on_text: &OnText,
         on_reasoning: &OnReasoning,
     ) {
-        // 快照是权威值：只把新增后缀推给回调（文本可能被服务端重写）。
-        if let Some(suffix) = text.strip_prefix(self.text.as_str()) {
+        // 快照是权威值：只把相对**已外发内容**的新增后缀推给回调（前缀扩展）。
+        // 服务端改写/重放（非扩展，含只含 RESPONSE 的清空帧）时不重发——旧实现
+        // 会把整段内容当增量再发一次，直播思考块随之原样重复；这里只更新权威
+        // 值（落库用），直播视图由运行时轮末的整段快照覆盖收敛。
+        if let Some(suffix) = text.strip_prefix(self.emitted_text.as_str()) {
             if !suffix.is_empty() {
                 on_text(suffix);
             }
-        } else if text != self.text {
-            on_text(&text);
+            self.emitted_text = text.clone();
         }
         self.text = text;
-        let old_reasoning = self.reasoning.clone().unwrap_or_default();
-        if let Some(suffix) = reasoning.strip_prefix(old_reasoning.as_str()) {
+        if let Some(suffix) = reasoning.strip_prefix(self.emitted_reasoning.as_str()) {
             if !suffix.is_empty() {
                 on_reasoning(suffix);
             }
-        } else if reasoning != old_reasoning {
-            on_reasoning(&reasoning);
+            self.emitted_reasoning = reasoning.clone();
         }
         self.reasoning = (!reasoning.is_empty()).then_some(reasoning);
     }

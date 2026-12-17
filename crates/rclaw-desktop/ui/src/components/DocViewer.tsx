@@ -1,0 +1,446 @@
+import { useEffect, useRef, useState } from "react";
+import { api } from "../lib/api";
+import { AssistantMarkdown } from "./Markdown";
+import { useBackClose } from "../lib/backNav";
+import {
+  clearAttachmentChanged,
+  isAttachmentChangedError,
+  markAttachmentChanged,
+  refreshSyncAttachments,
+} from "./SyncAttachments";
+
+/** 内置文档阅读器（agent 输出的 md / xlsx 点卡在应用内打开，不再跳系统应用）：
+ * - md：AssistantMarkdown 同管线渲染（GFM 表格 / 代码块），支持缩放文字大小；
+ * - xlsx/xls：SheetJS 解析，按工作表切换、表格展示（大表截断提示）；
+ * - 缩放：桌面 Ctrl+滚轮、安卓双指捏合（与会话文字缩放同一交互，±5% 吸附）；
+ *   顶栏另有 −/+ 按钮与百分比复位；
+ * - 顶栏保留「系统打开」兜底（转发/保存等场景仍走系统应用）；
+ * - 关闭：右上 ✕ 或系统返回键（经 backNav 弹层栈接管）。
+ * 取数走 media_doc_read：同步附件登记（chatId+blob）先按对象核对再读，与
+ * 图片查看器同一纪律（核对过才清「内容对不上」标记）。 */
+
+/** 一次阅读请求的目标（Chat 层从媒体卡上抛组装）。 */
+export interface DocTarget {
+  path: string;
+  display: string;
+  /** 会话（同步附件读取前的核对用）。 */
+  chatId?: string;
+  /** 这条消息引用的附件对象名：读取前按它核对内容。 */
+  blob?: string | null;
+}
+
+/** 缩放档位界与吸附步长（与会话文字缩放同一口径的 ±5%）。 */
+const SCALE_MIN = 50;
+const SCALE_MAX = 300;
+const SCALE_STEP = 5;
+/** 每个工作表最多渲染的行数（再大 WebView 渲染不动，截断提示）。 */
+const MAX_ROWS = 1000;
+
+const isMarkdown = (path: string) => /\.(?:md|markdown)$/i.test(path);
+
+/** base64 → 字节（文档内容经 media_doc_read 返回 base64，前端解码）。 */
+function base64ToBytes(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/** xlsx 工作表 → 行列字符串（raw:false 按单元格格式出文本）。解析阶段已被
+ *  XLSX.read 的 sheetRows 限到 MAX_ROWS+1 行（见下），这里只做格式规整；
+ *  行数达到上限即视为截断（+1 是留给截断判定的哨兵行）。 */
+function sheetToRows(
+  XLSX: typeof import("xlsx"),
+  sheet: import("xlsx").WorkSheet,
+): { rows: string[][]; truncated: boolean; beyondCap: number | null } {
+  const all = XLSX.utils.sheet_to_json<string[]>(sheet, {
+    header: 1,
+    defval: "",
+    raw: false,
+  });
+  const rows = all
+    .slice(0, MAX_ROWS)
+    .map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? "")) : []));
+  // 截断判定不能用行数推（sheetRows 是 1-based 绝对行号上限：前导空行会把
+  // 哨兵挤掉、有效区从上限之后开始时甚至解析出空表）。SheetJS 截断时把原始
+  // 范围留在 !fullref。**先判起点越窗再判尾行截断**：full.s.r ≤ full.e.r，
+  // 起点落在解析窗口之后时必然也满足「尾行超过窗口」，先判截断会把
+  // beyondCap 永远遮蔽成 truncated（dsh R3 P2）。无 !fullref（无 dimension
+  // 的空表等）维持旧行为按空表显示。
+  const full = decodeRange(XLSX, sheet, "!fullref");
+  const ref = decodeRange(XLSX, sheet, "!ref");
+  if (!full) {
+    return { rows, truncated: false, beyondCap: null };
+  }
+  if (!ref || full.s.r > ref.e.r) {
+    return { rows, truncated: false, beyondCap: full.s.r + 1 };
+  }
+  if (full.e.r > ref.e.r) {
+    return { rows, truncated: true, beyondCap: null };
+  }
+  return { rows, truncated: false, beyondCap: null };
+}
+
+/** 读工作表上的范围属性并解析成 0-based 行界（属性缺失/坏值返回 null）。 */
+function decodeRange(
+  XLSX: typeof import("xlsx"),
+  sheet: import("xlsx").WorkSheet,
+  key: "!ref" | "!fullref",
+): { s: { r: number }; e: { r: number } } | null {
+  const value = (sheet as Record<string, unknown>)[key];
+  if (typeof value !== "string") return null;
+  try {
+    const range = XLSX.utils.decode_range(value);
+    return { s: range.s, e: range.e };
+  } catch {
+    return null;
+  }
+}
+
+/** Markdown 里引用相对路径图片（技能报告把图表存同目录再相对引用的写法）。
+ *  内置阅读器不解析本地图片（CSP 只放行 self/data/blob，且相对路径会按应用
+ *  源解析），命中时在文末提示走「系统打开」。先剥掉 ```/~~~ 围栏块与行内
+ *  反引号代码再测（代码里的 Markdown 示例不算引用）；目标允许尖括号、
+ *  「标题」后缀与一层成对小括号（`chart(1).png`），按图片扩展名收窄，
+ *  http(s)/data: 之外的都视为本地路径——它们同样渲染不了，提示语仍成立。 */
+function mdMentionsRelativeImages(text: string): boolean {
+  const body = text
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, "\n")
+    .replace(/`[^`\n]*`/g, " ");
+  return /!\[[^\]]*\]\(\s*<?(?!https?:\/\/|data:)[^()]*(?:\([^()]*\))?[^()]*\.(?:png|jpe?g|gif|webp|bmp|svg)[^()]*>?\s*\)/i.test(
+    body,
+  );
+}
+
+export default function DocViewer({
+  doc,
+  onError,
+  onClose,
+}: {
+  doc: DocTarget;
+  /** 加载/打开失败提示（冒泡到 App toast）。 */
+  onError?: (message: string) => void;
+  onClose: () => void;
+}) {
+  const md = isMarkdown(doc.path);
+  /** 缩放百分比（100 = 阅读器基准字号）。 */
+  const [scale, setScale] = useState(100);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [mdText, setMdText] = useState<string | null>(null);
+  /** xlsx：工作表名列表 + 当前表 + 当前行。工作簿与已加载的 xlsx 模块挂 ref
+   *  （切表不重读文件；模块动态 import，不进主包）。 */
+  const [sheetNames, setSheetNames] = useState<string[]>([]);
+  const [activeSheet, setActiveSheet] = useState<string>("");
+  const [rows, setRows] = useState<string[][]>([]);
+  /** 当前表预览状态：truncated = 已截断（!fullref 尾行超解析窗口）；
+   *  beyondCap = 数据整体在预览上限之后（1-based 起始行），无行可显。 */
+  const [sheetPreview, setSheetPreview] = useState<{
+    truncated: boolean;
+    beyondCap: number | null;
+  }>({ truncated: false, beyondCap: null });
+  const workbookRef = useRef<import("xlsx").WorkBook | null>(null);
+  const xlsxModuleRef = useRef<typeof import("xlsx") | null>(null);
+  // 缩放监听走原生 addEventListener——React 的 wheel/touchmove 在根上是
+  // passive 的，preventDefault 不生效（浏览器会自己缩放页面/回弹）。
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // 系统返回键关闭阅读器（挂载即打开，常驻注册）。
+  useBackClose(true, onClose);
+
+  // 取数与解码：md 出文本；xlsx 解析工作簿并载入首表。重试（retryNonce 递增）
+  // 复用同一取数流。
+  const [retryNonce, setRetryNonce] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setLoadError(null);
+    setMdText(null);
+    setSheetNames([]);
+    setActiveSheet("");
+    setRows([]);
+    setSheetPreview({ truncated: false, beyondCap: null });
+    workbookRef.current = null;
+    setScale(100);
+    api
+      .docRead(doc.path, doc.chatId, doc.blob ?? undefined)
+      .then(async (r) => {
+        if (!alive) return;
+        // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
+        if (r.verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
+        const bytes = base64ToBytes(r.base64);
+        if (md) {
+          setMdText(new TextDecoder().decode(bytes));
+          return;
+        }
+        const XLSX = xlsxModuleRef.current ?? (await import("xlsx"));
+        if (!alive) return;
+        xlsxModuleRef.current = XLSX;
+        // sheetRows 把解析限制在每个工作表前 MAX_ROWS+1 行：先在解析层封顶，
+        // 而不是把 ≤25MB 工作簿的整表物化成数组后再裁（低端 WebView 上大表
+        // 全量 sheet_to_json 会卡死/OOM；dsh R1 P2）。
+        const workbook = XLSX.read(bytes, { type: "array", sheetRows: MAX_ROWS + 1 });
+        workbookRef.current = workbook;
+        const first = workbook.SheetNames[0] ?? "";
+        setSheetNames(workbook.SheetNames);
+        setActiveSheet(first);
+        if (first) {
+          const parsed = sheetToRows(XLSX, workbook.Sheets[first]);
+          setRows(parsed.rows);
+          setSheetPreview({
+            truncated: parsed.truncated,
+            beyondCap: parsed.beyondCap,
+          });
+        }
+      })
+      .catch((e) => {
+        if (!alive) return;
+        // 内容对不上：消息里的卡也换成附件卡（带重新下载），别只留一句通用提示。
+        if (doc.blob && isAttachmentChangedError(e)) {
+          markAttachmentChanged({ path: doc.path, blob: doc.blob });
+          refreshSyncAttachments();
+        }
+        setLoadError(String(e));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [doc.path, doc.blob, doc.chatId, md, retryNonce]);
+
+  // 切换工作表：从已解析的工作簿直接取（模块已加载，无重复解析成本）。
+  const switchSheet = (name: string) => {
+    const XLSX = xlsxModuleRef.current;
+    const workbook = workbookRef.current;
+    if (!XLSX || !workbook || name === activeSheet || !workbook.Sheets[name]) return;
+    setActiveSheet(name);
+    const parsed = sheetToRows(XLSX, workbook.Sheets[name]);
+    setRows(parsed.rows);
+    setSheetPreview({ truncated: parsed.truncated, beyondCap: parsed.beyondCap });
+  };
+
+  // 缩放：桌面 Ctrl+滚轮、安卓双指捏合（与会话文字缩放同一实现）。
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const clamp = (value: number) =>
+      Math.min(SCALE_MAX, Math.max(SCALE_MIN, Math.round(value / SCALE_STEP) * SCALE_STEP));
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      setScale(clamp(scaleRef.current + (e.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
+    };
+    let pinch: { distance: number; scale: number } | null = null;
+    const distance = (touches: TouchList) =>
+      Math.hypot(
+        touches[0].clientX - touches[1].clientX,
+        touches[0].clientY - touches[1].clientY,
+      );
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 2) return;
+      pinch = { distance: Math.max(1, distance(e.touches)), scale: scaleRef.current };
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (!pinch) return;
+      if (e.touches.length !== 2) {
+        pinch = null;
+        return;
+      }
+      e.preventDefault();
+      const ratio = distance(e.touches) / pinch.distance;
+      setScale(clamp(pinch.scale * ratio));
+    };
+    const onTouchEnd = () => {
+      pinch = null;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchEnd);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [loading, loadError]);
+
+  /** 顶栏「系统打开」兜底：与媒体卡点开同一链路（同步附件先按对象核对）。 */
+  const openExternal = () => {
+    const open =
+      doc.blob && doc.chatId
+        ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
+        : api.openMedia(doc.path);
+    void open.catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
+  };
+
+  const headerBtn =
+    "flex h-8 min-w-8 items-center justify-center rounded-md px-1.5 text-xs text-gray-300 transition hover:bg-white/10 active:bg-white/20";
+
+  return (
+    <div className="fixed inset-0 z-[60] flex flex-col bg-[#0b0e14]">
+      {/* 顶栏：文件名 + 缩放控制 + 系统打开 + 关闭。 */}
+      <div
+        className="flex shrink-0 items-center gap-1 border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1.5 text-xs"
+        style={{ paddingTop: "calc(env(safe-area-inset-top) + 0.375rem)" }}
+      >
+        <span
+          className="min-w-0 flex-1 truncate font-mono text-[11px] text-gray-300"
+          title={doc.display}
+        >
+          {doc.display}
+        </span>
+        <button
+          className={headerBtn}
+          aria-label="缩小"
+          onClick={() => setScale((s) => Math.max(SCALE_MIN, s - SCALE_STEP))}
+        >
+          A−
+        </button>
+        <button
+          className={headerBtn}
+          aria-label="重置缩放"
+          title="重置缩放"
+          onClick={() => setScale(100)}
+        >
+          {scale}%
+        </button>
+        <button
+          className={headerBtn}
+          aria-label="放大"
+          onClick={() => setScale((s) => Math.min(SCALE_MAX, s + SCALE_STEP))}
+        >
+          A+
+        </button>
+        <button
+          className={headerBtn}
+          aria-label="用系统应用打开"
+          title="用系统应用打开"
+          onClick={openExternal}
+        >
+          ↗
+        </button>
+        <button
+          onClick={onClose}
+          aria-label="关闭"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-base text-gray-300 transition hover:bg-white/10 active:bg-white/20"
+        >
+          ✕
+        </button>
+      </div>
+      {/* xlsx 工作表切换条。 */}
+      {!md && sheetNames.length > 1 && (
+        <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1">
+          {sheetNames.map((name) => (
+            <button
+              key={name}
+              onClick={() => switchSheet(name)}
+              className={`max-w-40 shrink-0 truncate rounded px-2 py-0.5 text-[11px] transition ${
+                name === activeSheet
+                  ? "bg-indigo-600 text-white"
+                  : "text-gray-400 hover:bg-white/10 hover:text-gray-200"
+              }`}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+      )}
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3"
+        style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 0.75rem)" }}
+      >
+        {loading && (
+          <div className="flex h-full items-center justify-center">
+            <span className="block h-8 w-8 animate-spin rounded-full border-2 border-gray-500 border-t-transparent" />
+          </div>
+        )}
+        {!loading && loadError !== null && (
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-gray-400">
+            <span>文档加载失败</span>
+            <span className="max-w-full truncate px-4 font-mono text-[11px] text-gray-500">
+              {loadError}
+            </span>
+            <button
+              className="rounded-lg border border-[#2a2f3a] px-3 py-1.5 text-xs text-gray-300 transition hover:bg-white/10"
+              onClick={() => setRetryNonce((n) => n + 1)}
+            >
+              重试
+            </button>
+          </div>
+        )}
+        {!loading && loadError === null && md && mdText !== null && (
+          <div
+            className="mx-auto max-w-3xl text-gray-200"
+            style={{ fontSize: `${(14 * scale) / 100}px` }}
+          >
+            <AssistantMarkdown content={mdText} />
+            {mdMentionsRelativeImages(mdText) && (
+              <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
+                文中引用了本地/相对路径的图片，内置阅读器不加载；带图完整版请用顶栏
+                「↗ 系统打开」查看。
+              </p>
+            )}
+          </div>
+        )}
+        {!loading && loadError === null && !md && (
+          <div style={{ fontSize: `${(13 * scale) / 100}px` }}>
+            {sheetPreview.beyondCap !== null ? (
+              <div className="py-10 text-center text-sm text-gray-500">
+                该表数据从第 {sheetPreview.beyondCap} 行开始，超出前 {MAX_ROWS} 行预览上限；
+                请用顶栏「↗ 系统打开」查看完整内容。
+              </div>
+            ) : rows.length === 0 ? (
+              sheetPreview.truncated ? (
+                <div className="py-10 text-center text-sm text-gray-500">
+                  预览窗口内没有该表数据（内容超出前 {MAX_ROWS} 行范围）；
+                  请用顶栏「↗ 系统打开」查看完整内容。
+                </div>
+              ) : (
+                <div className="py-10 text-center text-sm text-gray-500">（空工作表）</div>
+              )
+            ) : (
+              <>
+                {/* .table-scroll 的横向滚动规则定义在 .md-body 之下，xlsx 表格
+                    不在 .md-body 里，这里直接自带 overflow-x-auto。 */}
+                <div className="table-scroll overflow-x-auto">
+                  <table className="w-max min-w-full border-collapse text-left">
+                    <tbody>
+                      {rows.map((row, i) => (
+                        <tr key={i}>
+                          {row.map((cell, j) => (
+                            <td
+                              key={j}
+                              className={`whitespace-nowrap border border-[#2a2f3a] px-2 py-1 ${
+                                i === 0
+                                  ? "bg-[#141a24] font-semibold text-gray-100"
+                                  : "text-gray-300"
+                              }`}
+                            >
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {sheetPreview.truncated && (
+                  <p className="mt-2 text-[11px] text-gray-500">
+                    已显示前 {MAX_ROWS} 行，完整内容请用系统应用打开。
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

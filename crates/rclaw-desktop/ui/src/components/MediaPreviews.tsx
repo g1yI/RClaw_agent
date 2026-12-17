@@ -211,6 +211,7 @@ export default function MediaPreviews({
   onMediaMenu,
   onViewImage,
   onOpenVideo,
+  onOpenDoc,
 }: {
   content: string;
   /** 会话（多端同步的附件清单按它取）。没有就不查清单，全部按工作区路径出卡。 */
@@ -243,6 +244,9 @@ export default function MediaPreviews({
     display: string;
     blob?: string;
   }) => void;
+  /** 文档（md/xlsx）：内置阅读器（Chat 层挂全屏 DocViewer）。缺省 = 按老行为
+   *  交系统应用打开。 */
+  onOpenDoc?: (payload: { path: string; display: string; blob: string | null }) => void;
 }) {
   const [urls, setUrls] = useState<Record<string, string>>({});
   const requested = useRef<Set<string>>(new Set());
@@ -476,6 +480,16 @@ export default function MediaPreviews({
   useEffect(() => () => pressGuardRef.current?.cancel(), []);
 
   const openItem = (item: PreviewItem) => {
+    // 内置阅读器支持的文档（md/xlsx）：点卡直接进应用内阅读，不再跳系统应用；
+    // 阅读器顶栏保留「系统打开」。同步附件登记照传（阅读器读前按对象核对）。
+    if (onOpenDoc && /\.(?:md|markdown|xlsx|xls)$/i.test(item.path)) {
+      onOpenDoc({
+        path: item.path,
+        display: item.display || item.path,
+        blob: mine.get(item.path)?.blob ?? null,
+      });
+      return;
+    }
     // 这条消息登记过的附件：带上对象名打开，后端先核对内容——清单核过之后文件仍可能
     // 被改写，这是不让用户看到另一个版本的最后一道关。
     const attachment = mine.get(item.path);
@@ -668,7 +682,11 @@ export default function MediaPreviews({
               openItem(it);
             }}
             className="flex max-w-full items-center gap-2 self-start rounded-xl border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-left transition hover:border-indigo-500/50"
-            title="点击用系统应用打开（长按 / 右键更多操作）"
+            title={
+              onOpenDoc && /\.(?:md|markdown|xlsx|xls)$/i.test(it.path)
+                ? "点击应用内阅读（长按 / 右键更多操作）"
+                : "点击用系统应用打开（长按 / 右键更多操作）"
+            }
           >
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-white">
               {/\.(?:mp4|webm|m4v|mov)$/i.test(it.path) ? "▶" : "📄"}
