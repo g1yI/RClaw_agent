@@ -1078,24 +1078,15 @@ html.theme-light.theme-salt button:focus-visible {
 }
 
 /* ---- 会话列表状态指示（Sidebar 的 SessionStatusIndicator）：
-   运行中 = 旋转弧环 + 呼吸芯（SVG 圆环用 stroke-dasharray 切出弧段，整枚 svg
-   匀速自转）；空闲 = 实心绿点，运行时→结束挂载时轻微 pop。浅色主题把靛蓝加深
-   一档保证对比度；系统开启「减弱动态效果」时放慢旋转、停掉呼吸/弹入。 ---- */
+   运行中 = 旋转弧环（SVG 圆环用 stroke-dasharray 切出弧段，整枚 svg 匀速
+   自转）；空闲 = 实心绿点，运行时→结束挂载时轻微 pop。浅色主题把靛蓝加深
+   一档保证对比度；系统开启「减弱动态效果」时放慢旋转、停掉弹入。 ---- */
 @keyframes rclaw-status-spin {
   from {
     transform: rotate(0deg);
   }
   to {
     transform: rotate(360deg);
-  }
-}
-@keyframes rclaw-status-breathe {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
   }
 }
 @keyframes rclaw-status-pop {
@@ -1114,10 +1105,6 @@ html.theme-light.theme-salt button:focus-visible {
   filter: drop-shadow(0 0 2px rgba(129, 140, 248, 0.55));
   animation: rclaw-status-spin 1s linear infinite;
 }
-.rclaw-status-core {
-  fill: #c7d2fe;
-  animation: rclaw-status-breathe 1.5s ease-in-out infinite;
-}
 .rclaw-status-idle {
   animation: rclaw-status-pop 0.22s ease-out;
 }
@@ -1125,23 +1112,13 @@ html.theme-light.theme-salt button:focus-visible {
   color: #4f46e5;
   filter: drop-shadow(0 0 2px rgba(79, 70, 229, 0.35));
 }
-.theme-light .rclaw-status-core {
-  fill: #6366f1;
-}
 .theme-light.theme-salt .rclaw-status-ring {
   color: #00566a;
   filter: drop-shadow(0 0 2px rgba(0, 122, 149, 0.35));
 }
-.theme-light.theme-salt .rclaw-status-core {
-  fill: #007a95;
-}
 @media (prefers-reduced-motion: reduce) {
   .rclaw-status-ring {
     animation-duration: 2.4s;
-  }
-  .rclaw-status-core {
-    animation: none;
-    opacity: 0.8;
   }
   .rclaw-status-idle {
     animation: none;

@@ -188,9 +188,9 @@ function loadCollapsedGroups(): Record<string, boolean> {
   }
 }
 
-/** 会话行左侧状态指示：空闲 = 实心绿点；运行中 = 旋转弧环 + 呼吸芯（SVG，
- *  自定义 keyframes；两种状态共用 12px 占位，切换时标题不横跳）。
- *  样式见 index.css 的 rclaw-status-*。 */
+/** 会话行左侧状态指示：空闲 = 实心绿点；运行中 = 旋转弧环（SVG 圆环用
+ *  stroke-dasharray 切出弧段，整枚 svg 匀速自转；两种状态共用 12px 占位，
+ *  切换时标题不横跳）。样式见 index.css 的 rclaw-status-*。 */
 function SessionStatusIndicator({ busy }: { busy: boolean }) {
   if (!busy) {
     return (
@@ -222,7 +222,6 @@ function SessionStatusIndicator({ busy }: { busy: boolean }) {
           strokeLinecap="round"
           strokeDasharray="14 23"
         />
-        <circle cx="8" cy="8" r="1.5" className="rclaw-status-core" />
       </svg>
     </span>
   );
