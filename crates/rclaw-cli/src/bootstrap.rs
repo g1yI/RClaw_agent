@@ -24,9 +24,10 @@ use rclaw_store::fs::Layout;
 use rclaw_store::memory::MemoryStore;
 use rclaw_store::session::SessionStore;
 use rclaw_tools::{
-    CronController, DeepSeekBackend, DoubaoBackend, MemoryTool, ProviderSearchTool, ReaderBackend,
-    SearchBackend, SessionSearchTool, SkillListTool, SkillManageTool, SkillUsageStore,
-    TavilyClient, TavilyExtract, ToolRegistry, WebSearch, WebSearchControl, WxbotChatHistoryTool,
+    CronController, DeepSeekBackend, DoubaoBackend, FailedQuotaTarget, MemoryTool,
+    ProviderQuotaTool, ProviderSearchTool, QuotaTarget, ReaderBackend, SearchBackend,
+    SessionSearchTool, SkillListTool, SkillManageTool, SkillUsageStore, TavilyClient,
+    TavilyExtract, ToolRegistry, WebSearch, WebSearchControl, WxbotChatHistoryTool,
     WxbotChatListTool, WxbotMessageSearchTool, ZhipuBackend,
 };
 
@@ -1258,6 +1259,46 @@ pub async fn assemble_core_with(
     tools.register(Box::new(WxbotChatHistoryTool::new(wxbot_db_path.clone())));
     tools.register(Box::new(WxbotMessageSearchTool::new(wxbot_db_path)));
 
+    // provider_quota 工具：查询已配置 provider 的剩余额度（余额/窗口用量/限流配额）。
+    // 只收有 api_key 的条目；单条构造失败不阻断启动，但进入「装配失败」清单随工具
+    // 如实呈现（不能让模型误以为用户没配 key，dsh r1 bootstrap P1）。
+    let mut quota_targets = Vec::new();
+    let mut quota_failed = Vec::new();
+    for entry in &cfg.llm.providers {
+        // trim 后非空的 key 才值得构造（空 key 条目保持静默跳过）。
+        let Some(trimmed_key) = entry
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            continue;
+        };
+        match cfg.build_provider_config_for(&entry.name) {
+            Ok(pcfg) => quota_targets.push(QuotaTarget::from(pcfg)),
+            Err(error) => {
+                // build_provider_config_for 的错误文案只含字段名与配置值、绝不含 key
+                //（config.rs 全部 bail!/context 均无 key 内插）；此处仍对本条目
+                // base_url 与 key 做替换兜底（base_url 可能被配成带 userinfo/query
+                // 的畸形 URL），reason 会随工具输出进模型可见文本。
+                let reason =
+                    sanitize_quota_failure_reason(&error.to_string(), &entry.base_url, trimmed_key);
+                tracing::warn!(
+                    "provider '{}' 额度查询装配失败，已跳过: {reason}",
+                    entry.name
+                );
+                quota_failed.push(FailedQuotaTarget {
+                    name: entry.name.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    tools.register(Box::new(ProviderQuotaTool::new(
+        quota_targets,
+        quota_failed,
+    )));
+
     // 浏览器能力统一为 CDP browser_* 工具面，由宿主装配钩子注册（桌面/APK 的
     // customize 调 rclaw_tools::cdp_browser::register）；CLI/Termux 无浏览器工具。
     // web_search 工具：router 统一负责顺序、启禁、fallback、总时间预算和熔断。
@@ -1838,9 +1879,24 @@ pub async fn assemble_core_with(
     })
 }
 
+/// 额度装配失败原因的双兜底脱敏：先换 base_url（可能内嵌 key，先换 key 会破坏
+/// base_url 完整匹配）再换 key；两者为空时跳过——`str::replace("")` 会在每个
+/// 字符边界插入占位符（dsh r3 bootstrap P2）。
+fn sanitize_quota_failure_reason(error: &str, base_url: &str, api_key: &str) -> String {
+    let mut reason = error.to_string();
+    let base = base_url.trim();
+    if !base.is_empty() {
+        reason = reason.replace(base, "<endpoint>");
+    }
+    if !api_key.is_empty() {
+        reason = reason.replace(api_key, "<redacted>");
+    }
+    reason
+}
+
 #[cfg(test)]
 mod tests {
-    use super::media_dir_consistent;
+    use super::{media_dir_consistent, sanitize_quota_failure_reason};
 
     #[test]
     fn media_dir_consistency_invariant() {
@@ -1853,5 +1909,22 @@ mod tests {
         assert!(media_dir_consistent(None, "/x/media"));
         // 不一致 = 宿主装配漂移，debug_assert 会炸。
         assert!(!media_dir_consistent(Some("/other/media"), "/x/media"));
+    }
+
+    #[test]
+    fn quota_failure_reason_sanitizes_url_and_key() {
+        // base_url 内嵌 key：先换 base_url 再换 key，两处都脱敏。
+        let reason = sanitize_quota_failure_reason(
+            "bad https://u:p@host.example/v1?key=sk-secret and sk-secret leaked",
+            "https://u:p@host.example/v1?key=sk-secret",
+            "sk-secret",
+        );
+        assert_eq!(reason, "bad <endpoint> and <redacted> leaked");
+        // base_url 为空：不做 replace("")（否则逐字符插占位符），key 照常脱敏。
+        let reason = sanitize_quota_failure_reason("base_url 为空 sk-secret", "  ", "sk-secret");
+        assert_eq!(reason, "base_url 为空 <redacted>");
+        // key 为空：跳过 key 替换。
+        let reason = sanitize_quota_failure_reason("plain error", "https://h.example", "");
+        assert_eq!(reason, "plain error");
     }
 }

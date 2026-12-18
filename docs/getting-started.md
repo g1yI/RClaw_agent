@@ -103,7 +103,7 @@ auth = "bearer"
 | 文件 | 字段 | 用途 |
 |---|---|---|
 | `skills/glm-master-skill/config.toml` | `[zhipu].api_key` | 一份 Key 供 GLM 技能族（OCR / 视觉理解 / 图像生成）共用（`glmv-stock-analyst` 除外） |
-| `skills/glmv-stock-analyst/config.toml` | `api_key` + `tushare_token` | 股票分析技能的多模态模型 Key 与 tushare 数据 token；`glm-quota-query` 与 `evaluate-fund`（识图）复用此 Key |
+| `skills/glmv-stock-analyst/config.toml` | `api_key` + `tushare_token` | 股票分析技能的多模态模型 Key 与 tushare 数据 token；`evaluate-fund`（识图）复用此 Key |
 | `skills/ark_key.toml` | `[ark].api_key` | 火山方舟（Seedance / Seedream）生成技能 |
 | `skills/happyhorse_key.toml` | `[happyhorse].api_key` | 阿里百炼（HappyHorse）视频生成技能 |
 | `skills/ai-berkshire/local/finmind_token.txt` | — | 可选，台股数据 FinMind token（也可用环境变量 `FINMIND_TOKEN`；该目录已 gitignore） |

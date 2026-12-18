@@ -4,7 +4,8 @@
 //! - [`Tool`] trait：统一工具接口（名字、描述、JSON Schema、async execute）。
 //! - [`ToolRegistry`]：注册表，产出工具描述（供 LLM）、按名执行。
 //! - 内置工具：read/write/edit/list/grep/shell + health-aware web_search /
-//!   provider-specific search tools / tavily_extract + 拟人化 CDP 浏览器
+//!   provider-specific search tools / tavily_extract + provider_quota（各 provider
+//!   剩余额度）+ 拟人化 CDP 浏览器
 //!   browser_* 工具面（cdp_browser）+ cron_add/list/remove。
 //!
 //! 用 `Box<dyn Tool>` 而非静态数组 + 函数指针，便于扩展。
@@ -19,6 +20,7 @@ pub mod env_guard;
 pub mod files;
 pub mod mcp;
 pub mod memory_tool;
+pub mod provider_quota;
 pub mod session_search;
 pub mod shell;
 pub mod shell_jobs;
@@ -40,6 +42,7 @@ pub use mcp::{
     McpToolTarget, McpToolWrapper,
 };
 pub use memory_tool::MemoryTool;
+pub use provider_quota::{FailedQuotaTarget, ProviderQuotaTool, QuotaTarget};
 pub use session_search::SessionSearchTool;
 pub use shell::Shell;
 pub use shell_jobs::ShellPoll;

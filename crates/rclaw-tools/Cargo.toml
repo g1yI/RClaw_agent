@@ -18,6 +18,10 @@ rust-version.workspace = true
 [dependencies]
 rclaw-core = { workspace = true }
 rclaw-store = { workspace = true }
+# provider_quota 工具：复用 ProviderFlavor（能力族单一事实源）路由各家额度端点。
+rclaw-llm = { workspace = true }
+# provider_quota：key 以 SecretString 持有，防意外打印（与 rclaw-llm 同源）。
+secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"

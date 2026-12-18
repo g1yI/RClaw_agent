@@ -13,6 +13,7 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | 文件 | `read` `write` `edit` `delete` `list` `grep` `rewind_files` |
 | 执行 | `shell` `shell_poll` |
 | 记忆与检索 | `memory` `session_search` `session_handoff` |
+| Provider 额度 | `provider_quota`（各 LLM provider 剩余额度） |
 | 微信消息（wxbot） | `wxbot_chat_list` `wxbot_chat_history` `wxbot_message_search` |
 | 联网 | `web_search`（及各来源独立工具 `doubao_custom_search` / `tavily_search` / `deepseek_search` / `zhipu_search` / `doubao_global_search`）`tavily_extract` |
 | 浏览器 | `browser_navigate` `browser_snapshot` `browser_extract` `browser_click` `browser_type` `browser_scroll` `browser_screenshot` `browser_media` `browser_close` |
@@ -22,7 +23,7 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | 多智能体 | `Agent` `Task` `AgentStatus` `AgentWait` `AgentCancel` `AgentResume` `TeamCreate` `TeamDelete` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `SendMessage` `PlanRun` `escalate` `ResolveWorkflowQuestion` `message_agent` 及工作流工具族 |
 | 知识库（Windows 桌面 / Android APK） | 进程内 `gbrain__<name>` 工具族（18 个），见 [gbrain 知识库](gbrain.md) |
 
-标记为 `parallel_safe` 的工具（`read` / `list` / `grep`、`web_search` 族、`session_search` 等只读工具）可在同一批次内并发；`shell`、`write` / `edit` / `delete`、`memory`、`browser_*` 等副作用或有状态工具串行。
+标记为 `parallel_safe` 的工具（`read` / `list` / `grep`、`web_search` 族、`session_search`、`provider_quota` 等只读工具）可在同一批次内并发；`shell`、`write` / `edit` / `delete`、`memory`、`browser_*` 等副作用或有状态工具串行。
 
 ## 文件工具
 
@@ -58,6 +59,12 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | `session_handoff` | `chat_id`, `query`, `channel?`, `max_chars=24000` | 把另一段会话的脉络带进当前会话，4K–48K 字符预算 |
 
 后两者的细节见 [长程会话](context-management.md#跨会话检索与交接)。
+
+## Provider 额度
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `provider_quota` | `provider?`（条目名，缺省查全部） | 查询 `[[llm.providers]]` 已配置 key 的 provider 剩余额度：DeepSeek / Kimi 账户余额（官方接口）；智谱 Coding Plan 的 5 小时/每周窗口、MCP 月度配额与档位（平台监控端点）；千问（DashScope）各模型限流配额，分页最多 4×50 个模型（sk- key 查不到余额，输出中已注明口径）。混元（TokenHub）与自定义代理无公开接口，如实说明。只读、`parallel_safe`；单请求 15s 超时、最多 4 路分批并发，千问单目标最多 4 页串行（最坏 60s）。密钥不进入模型输出/日志（仅经 HTTPS `Authorization` 头发往 provider 本域） |
 
 ## 微信消息读取（wxbot 通道）
 

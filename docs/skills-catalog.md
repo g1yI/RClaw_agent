@@ -2,13 +2,13 @@
 
 [← 返回 README](../README.md)
 
-仓库 `skills/` 下共 **40 个顶层技能**（含 4 个多子技能包），按类别：智谱 GLM 官方族 16、图像视频生成 7、投研金融 7、办公文档 4、电商与社媒抓取 4、工具类 2。技能机制见 [技能系统](skills.md)。GLM 族、图像视频、投研金融与 `cron-task-patterns` 的详细说明在 `skills/doc/<名称>.md`；办公文档、抓取与 `extract-archive` 直接看各自的 `SKILL.md`。
+仓库 `skills/` 下共 **39 个顶层技能**（含 4 个多子技能包），按类别：智谱 GLM 官方族 15、图像视频生成 7、投研金融 7、办公文档 4、电商与社媒抓取 4、工具类 2。技能机制见 [技能系统](skills.md)。GLM 族、图像视频、投研金融与 `cron-task-patterns` 的详细说明在 `skills/doc/<名称>.md`；办公文档、抓取与 `extract-archive` 直接看各自的 `SKILL.md`。
 
 **Key 文件标记**（这些文件以空占位入库、未 gitignore，填入 Key 后勿提交）：
 
 | 标记 | 文件 | 说明 |
 |---|---|---|
-| KZ | `skills/glm-master-skill/config.toml` | `[zhipu].api_key`，GLM 技能族共用（`glmv-stock-analyst` / `glm-quota-query` 除外，见 KS） |
+| KZ | `skills/glm-master-skill/config.toml` | `[zhipu].api_key`，GLM 技能族共用（`glmv-stock-analyst` 除外，见 KS） |
 | KS | `skills/glmv-stock-analyst/config.toml` | `api_key` + `tushare_token` |
 | KA | `skills/ark_key.toml` | 火山方舟 `[ark].api_key` |
 | KH | `skills/happyhorse_key.toml` | 阿里百炼 `[happyhorse].api_key` |
@@ -16,7 +16,7 @@
 
 技能目录每轮只以标题 + 60 字符描述进系统提示（渐进披露），模型按需读取 `SKILL.md` 后才激活其工具。
 
-## 智谱 GLM 官方技能族（16：15 个移植自 zai-org/GLM-skills，`glm-quota-query` 为 RClaw 自研）
+## 智谱 GLM 官方技能族（15：全部移植自 zai-org/GLM-skills）
 
 | 技能 | 用途 | Key | 运行依赖 |
 |---|---|---|---|
@@ -35,7 +35,9 @@
 | `glmv-resume-screen` | 多简历批量筛选，输出对比表 | KZ | requests |
 | `glmv-stock-analyst` | 股票多维综合分析（港股 / A 股 / 美股），产出图文报告 | KS | pandas / numpy / matplotlib / akshare / yfinance / tushare / PyMuPDF / fpdf2 等 |
 | `glm-image-gen` | GLM-Image 文生图（科学插画、人像、海报） | KZ | Python 标准库 |
-| `glm-quota-query` | 查询智谱 GLM Coding Plan 实时额度与用量 | KS | PowerShell 或 curl / sed / awk |
+
+> 智谱 Coding Plan 额度查询已由内置工具 `provider_quota` 承接（2026-12-18 起，原
+> `glm-quota-query` skill 删除；见 [内置工具](tools.md#provider-额度)）。
 
 ## 图像 / 视频生成（7）
 

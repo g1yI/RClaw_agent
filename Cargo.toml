@@ -7,7 +7,8 @@
 # 依赖方向（无环）：
 #   rclaw-cli ──► rclaw-runtime ──► { rclaw-core, rclaw-llm,
 #                                     rclaw-channels, rclaw-tools, rclaw-store }
-#   rclaw-llm / rclaw-channels / rclaw-tools / rclaw-store ──► rclaw-core
+#   rclaw-llm / rclaw-channels / rclaw-store ──► rclaw-core
+#   rclaw-tools ──► { rclaw-core, rclaw-store, rclaw-llm }  （provider_quota 复用能力族）
 #   rclaw-cli ──► rclaw-sync ──► { rclaw-core, rclaw-store }   （多端同步，不依赖 runtime）
 #
 # 这样设计的好处（双入口理念）：
