@@ -215,21 +215,24 @@ pub fn open_url(url: &str) -> Result<()> {
 
 /// Android 独立文档任务窗：拉起 `DocTaskActivity`（独立 task，最近任务可见、
 /// 可与 RClaw 主任务像两个 app 一样切换）。`payload` 为私有载荷文件绝对路径；
-/// `content_id` 为内容哈希标识（同文档同内容重开不重载）。
+/// `doc_key` 为每篇文档的稳定标识（文档身份哈希 path|chatId|blob，Intent data
+/// URI 主体：同一篇复用任务卡、不同文档各开一张）；`meta_path` 为本篇 meta
+/// 文件路径（冷重建/关闭清理以它为准）。
 pub fn start_doc_task(
     display: &str,
     path: &str,
     payload: &str,
     theme: &str,
-    content_id: &str,
+    doc_key: &str,
+    meta_path: &str,
 ) -> Result<()> {
     #[cfg(target_os = "android")]
     {
-        jni_bridge::start_doc_task(display, path, payload, theme, content_id)
+        jni_bridge::start_doc_task(display, path, payload, theme, doc_key, meta_path)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (display, path, payload, theme, content_id);
+        let _ = (display, path, payload, theme, doc_key, meta_path);
         Err(anyhow!("start_doc_task 仅在 Android 宿主可用"))
     }
 }
@@ -4014,7 +4017,8 @@ pub mod jni_bridge {
         path: &str,
         payload: &str,
         theme: &str,
-        content_id: &str,
+        doc_key: &str,
+        meta_path: &str,
     ) -> Result<()> {
         let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
         let mut env = vm
@@ -4026,18 +4030,20 @@ pub mod jni_bridge {
         let jpath = env.new_string(path)?;
         let jpayload = env.new_string(payload)?;
         let jtheme = env.new_string(theme)?;
-        let jcontent = env.new_string(content_id)?;
+        let jdockey = env.new_string(doc_key)?;
+        let jmetapath = env.new_string(meta_path)?;
         let value = env
             .call_static_method(
                 class,
                 "startDocTask",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                 &[
                     JValue::Object(&JObject::from(jdisplay)),
                     JValue::Object(&JObject::from(jpath)),
                     JValue::Object(&JObject::from(jpayload)),
                     JValue::Object(&JObject::from(jtheme)),
-                    JValue::Object(&JObject::from(jcontent)),
+                    JValue::Object(&JObject::from(jdockey)),
+                    JValue::Object(&JObject::from(jmetapath)),
                 ],
             )
             .map_err(|error| {

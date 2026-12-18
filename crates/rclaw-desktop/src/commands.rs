@@ -11601,11 +11601,20 @@ pub struct DocTaskOpenResult {
 #[cfg(all(target_os = "android", feature = "apk-host"))]
 static DOC_TASK_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Android 独立文档任务窗：读文档（与 media_doc_read 同一核对口径）写入私有载荷
-/// 文件 `doc_task/payload-<nonce>.<ext>`（原子 rename），并把最新元数据原子写入
-/// `doc_task/meta.json`（进程被回收后从最近任务冷重建时以 meta 为准），再拉起
-/// `DocTaskActivity`（独立 task，系统最近任务里单独一张卡，可与 RClaw 像两个 app
-/// 一样来回切换）。仅 Android APK 宿主可用；其它平台返回错误（桌面走应用内阅读器）。
+/// Android 独立文档任务窗：读文档（与 media_doc_read 同一核对口径）写入私有
+/// 载荷 `doc_task/payload-<内容哈希>.<ext>`（内容寻址：同内容复用同一文件，
+/// 缺失才写，`.tmp → rename` 原子发布），并把本篇元数据原子写入
+/// `doc_task/meta-<文档身份哈希>-<代次>.json`（文件名含代次、永不重写已有
+/// 文件），原子重写 `latest-<文档身份哈希>.json` 指针（冷重建时系统可能沿用
+/// 首次 Intent extras——首代 meta——Activity 优先读指针拿最新代），再拉起
+/// `DocTaskActivity`。每篇文档以「文档身份哈希（path|chatId|blob）」为 Intent
+/// data 稳定标识：intoExisting 按 filterEquals 复用同文档任务、不同文档各开
+/// 一张最近任务卡，可同时保留多篇。文件生命周期归用户管：Activity 顶栏 ✕
+/// 关闭只删自己那份 meta（代次独占、无并发对象）；载荷孤儿由本命令（单写
+/// 者、锁内）按「现存 meta 引用」回收（引用扫描 fail-safe、兼容旧版
+/// meta.json），Activity 不删载荷，无跨进程竞态；不做时限回收。仅 Android
+/// APK 宿主可用；其它平台返回错误（桌面走应用内阅读器，桌面支持同时保留多
+/// 篇）。
 #[tauri::command]
 pub async fn doc_task_open(
     state: State<'_, AppState>,
@@ -11650,10 +11659,14 @@ pub async fn doc_task_open(
         let payload_dir = home.join("doc_task");
         std::fs::create_dir_all(&payload_dir)
             .map_err(|e| format!("创建文档任务目录失败: {e}"))?;
-        // 逻辑内容标识 = 内容 SHA-256 前 12 字节 hex：Task 的 onNewIntent 凭它
-        // 判断「同文档同内容重开」（不重载、保留阅读位置/缩放）；物理载荷文件
-        // 仍每次打开唯一（内容标识 + 时间戳 + pid + 序号），实现任务独占：Activity
-        // 关闭只删自己的文件，不会误删新任务/同内容任务的载荷。
+        // 两类标识分离：
+        // - 内容标识 content_id = 文档字节 SHA-256 前 12 字节 hex：载荷文件按它
+        //   寻址（同内容复用同一文件）；meta 里带回给 Activity，onNewIntent 凭
+        //   它判断同文档内容变化是否重载。
+        // - 文档身份 doc_key = `path|chatId|blob` 身份串的哈希（与桌面 readerId
+        //   同口径，JSON 数组序列化避免分隔符歧义）：Intent data 主体与 meta
+        //   文件名——同一篇（同路径同来源）再点复用原任务卡，不同文档（哪怕
+        //   内容相同）各自一张卡、各自一份 meta。
         let content_id: String = {
             use sha2::{Digest, Sha256};
             Sha256::digest(&bytes)
@@ -11662,53 +11675,238 @@ pub async fn doc_task_open(
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
-        let nonce = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let pid = std::process::id();
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            format!("{nanos:x}-{pid:x}-{seq:x}")
+        let doc_key: String = {
+            use sha2::{Digest, Sha256};
+            let identity = serde_json::to_vec(&(
+                path.as_str(),
+                chat_id.as_deref().unwrap_or(""),
+                blob.as_deref().unwrap_or(""),
+            ))
+            .unwrap_or_else(|_| {
+                format!(
+                    "{path}|{}|{}",
+                    chat_id.as_deref().unwrap_or(""),
+                    blob.as_deref().unwrap_or(""),
+                )
+                .into_bytes()
+            });
+            Sha256::digest(&identity)
+                .iter()
+                .take(12)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
         };
-        let payload_path = payload_dir.join(format!("payload-{content_id}-{nonce}.{extension}"));
-        let tmp_path = payload_dir.join(format!("payload-{content_id}-{nonce}.{extension}.tmp"));
-        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("写入文档载荷失败: {e}"));
+        let payload_path = payload_dir.join(format!("payload-{content_id}.{extension}"));
+        if !payload_path.is_file() {
+            let tmp_path = payload_dir.join(format!("payload-{content_id}.{extension}.tmp"));
+            std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
+            if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("写入文档载荷失败: {e}"));
+            }
         }
         let payload = payload_path.to_string_lossy().to_string();
-        // meta.json 原子落盘：最近任务冷重建时 DocTaskActivity 优先读它（系统
-        // 可能只保留首次启动的 Intent extras，不保证带最新一次 onNewIntent）。
+        // latest 指针路径与旧内容备份（先于 gen 计算：gen 取「now 与上一代
+        // nanos+1」较大者，系统时钟回拨不会让代次排序反向）。
+        let pointer_path = payload_dir.join(format!("latest-{doc_key}.json"));
+        let pointer_exists = pointer_path.exists();
+        let prev_pointer: Option<String> = if pointer_exists {
+            std::fs::read_to_string(&pointer_path).ok()
+        } else {
+            None
+        };
+        // 指针存在但读不到：本轮跳过指针更新（绝不覆盖未知内容）；Activity
+        // 冷重建有「扫描本篇最新有效 meta」兜底，不依赖指针。
+        let pointer_unreadable = pointer_exists && prev_pointer.is_none();
+        let prev_gen_nanos: u64 = prev_pointer
+            .as_deref()
+            .and_then(|prev| serde_json::from_str::<serde_json::Value>(prev).ok())
+            .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
+            .and_then(|g| g.split('-').next().and_then(|n| u64::from_str_radix(n, 16).ok()))
+            .unwrap_or(0);
+        // gen 高水位不只看指针：指针写失败滞留/读取失败时，磁盘上本篇现存
+        // meta 的最大 gen 仍是事实高水位（读失败的份当作缺席，残余窗口极窄）。
+        let mut high_water = prev_gen_nanos;
+        let meta_prefix = format!("meta-{doc_key}-");
+        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !p.is_file() || !name.starts_with(&meta_prefix) || !name.ends_with(".json") {
+                    continue;
+                }
+                let nanos = std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
+                    .and_then(|g| g.split('-').next().and_then(|n| u64::from_str_radix(n, 16).ok()));
+                if let Some(n) = nanos {
+                    high_water = high_water.max(n);
+                }
+            }
+        }
+        // 每篇每代一份 meta 原子落盘（文件名 = 文档身份 + 代次，永不重写已有
+        // 文件——并发下 Activity/Rust 各持有各自代次路径，无同一文件竞争）：
+        // 最近任务冷重建时 DocTaskActivity 按 EXTRA_META 指向的这份恢复显示
+        // 信息；contentId 供 onNewIntent 判断同文档内容变化是否重载。
+        let gen = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            // as u64：nanos 自 1970 起到 2554 年才溢出 64 位，届时需换排序口径。
+            let now_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let base = now_nanos.max(high_water.saturating_add(1));
+            format!(
+                "{base:x}-{:x}-{:x}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            )
+        };
+        let meta_path = payload_dir.join(format!("meta-{doc_key}-{gen}.json"));
         let meta_json = serde_json::json!({
             "display": display.as_str(),
             "path": path.as_str(),
             "payload": payload.as_str(),
             "theme": theme.as_str(),
             "contentId": content_id.as_str(),
+            "gen": gen.as_str(),
         });
-        let meta_path = payload_dir.join("meta.json");
-        let meta_tmp = payload_dir.join("meta.json.tmp");
+        let meta_tmp = payload_dir.join(format!("meta-{doc_key}-{gen}.json.tmp"));
         std::fs::write(&meta_tmp, meta_json.to_string())
             .map_err(|e| format!("写入文档任务元数据失败: {e}"))?;
         if let Err(e) = std::fs::rename(&meta_tmp, &meta_path) {
             let _ = std::fs::remove_file(&meta_tmp);
             return Err(format!("写入文档任务元数据失败: {e}"));
         }
-        // 清理除当前载荷/meta 外的旧文件（旧文档副本不长期留在私有目录）。
+        // latest 指针原子重写（每篇一份、只由本命令写，内容含 meta 路径与
+        // 代次）：冷重建时 Activity 在指针与 extras 之外还会扫描本篇全部代次
+        // 取最新有效代，指针滞留/失效不再导致恢复旧代。
+        let pointer_written = if pointer_unreadable {
+            false
+        } else {
+            let pointer_tmp = payload_dir.join(format!("latest-{doc_key}.json.tmp"));
+            let pointer_json = serde_json::json!({
+                "meta": meta_path.to_string_lossy(),
+                "gen": gen.as_str(),
+            });
+            let ok = std::fs::write(&pointer_tmp, pointer_json.to_string()).is_ok()
+                && std::fs::rename(&pointer_tmp, &pointer_path).is_ok();
+            if !ok {
+                let _ = std::fs::remove_file(&pointer_tmp);
+            }
+            ok
+        };
+        // 只清理中断写入留下的 .tmp 残片；载荷/meta 的生命周期归用户管——
+        // 顶栏 ✕ 关闭任务窗时由 Activity 删本篇 meta（代次独占），这里不做
+        // 时限回收。
         if let Ok(entries) = std::fs::read_dir(&payload_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file() && p != payload_path && p != meta_path {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if p.is_file() && name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(p);
                 }
             }
         }
-        rclaw_android::start_doc_task(&display, &path, &payload, &theme, &content_id)
-            .map_err(|e| format!("打开文档任务窗失败: {e}"))?;
+        let meta = meta_path.to_string_lossy().to_string();
+        rclaw_android::start_doc_task(&display, &path, &payload, &theme, &doc_key, &meta)
+            .map_err(|e| {
+                // 任务窗拉起失败：本代 meta 没有对应任务，回滚 meta（删除失败
+                // 重试一次；仍删不掉改名为 failed- 前缀 tombstone——Activity
+                // 扫描与 GC 引用收集都不再把它当 meta，其载荷成为孤儿由下轮
+                // 回收）并把指针原子恢复到打开前的内容——恢复失败则删除指针，
+                // 不留悬空指向已删 meta（Activity 有本篇最新代扫描兜底）。
+                if std::fs::remove_file(&meta_path).is_err() {
+                    let failed = payload_dir.join(format!("failed-{doc_key}-{gen}.json"));
+                    if std::fs::rename(&meta_path, &failed).is_err() {
+                        let _ = std::fs::remove_file(&meta_path);
+                    }
+                }
+                if pointer_written {
+                    match prev_pointer {
+                        Some(prev) if !prev.trim().is_empty() => {
+                            let restore_tmp =
+                                payload_dir.join(format!("latest-{doc_key}.restore.tmp"));
+                            let restored = std::fs::write(&restore_tmp, prev).is_ok()
+                                && std::fs::rename(&restore_tmp, &pointer_path).is_ok();
+                            if !restored {
+                                let _ = std::fs::remove_file(&restore_tmp);
+                                let _ = std::fs::remove_file(&pointer_path);
+                            }
+                        }
+                        _ => {
+                            let _ = std::fs::remove_file(&pointer_path);
+                        }
+                    }
+                }
+                format!("打开文档任务窗失败: {e}")
+            })?;
+        // 载荷孤儿回收（单写者、锁内；无时限 GC，用户口径「由用户自己关闭」）：
+        // 删除不被任何现存 meta 引用的 payload-*（覆盖崩溃残留、写 meta 失败
+        // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。引用
+        // 集合兼容旧版 v2.8.78 的 meta.json（升级残留的旧载荷据此保留）。任何
+        // 读取/解析失败都放弃整轮回收（fail-safe：宁可留孤儿不误删）。
+        let mut referenced_payloads: Vec<std::path::PathBuf> = Vec::new();
+        let mut scan_failed = false;
+        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+            for entry in entries {
+                // 迭代中个别条目出错也不能当「无引用」继续删（fail-safe）。
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        scan_failed = true;
+                        break;
+                    }
+                };
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let is_meta = p.is_file() && (name.starts_with("meta-") || name == "meta.json");
+                if !is_meta {
+                    continue;
+                }
+                let referenced = std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| {
+                        v.get("payload")
+                            .and_then(|x| x.as_str())
+                            .map(std::path::PathBuf::from)
+                    });
+                match referenced {
+                    Some(referenced) => referenced_payloads.push(referenced),
+                    // meta 读失败/损坏：本轮不删任何载荷（下轮打开再试）。
+                    None => {
+                        scan_failed = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            scan_failed = true;
+        }
+        if !scan_failed {
+            if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        // 删除轮遇到迭代错误：保守中止本轮删除。
+                        Err(_) => break,
+                    };
+                    let p = entry.path();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let is_payload =
+                        p.is_file() && name.starts_with("payload-") && !name.ends_with(".tmp");
+                    if !is_payload || p == payload_path {
+                        continue;
+                    }
+                    if !referenced_payloads.iter().any(|r| r == &p) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
         Ok(DocTaskOpenResult { verified })
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]

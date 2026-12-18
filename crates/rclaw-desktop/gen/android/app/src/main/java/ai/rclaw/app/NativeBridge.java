@@ -295,7 +295,12 @@ public final class NativeBridge {
      *  可与 RClaw 主任务像两个 app 一样切换。载荷文件已在 Rust 侧写入私有目录。
      *  Rust start_doc_task 的 JNI 入口；返回 "ok" 或 "error:..."。 */
     static String startDocTask(
-            String display, String path, String payload, String theme, String contentId) {
+            String display,
+            String path,
+            String payload,
+            String theme,
+            String docKey,
+            String metaPath) {
         android.content.Context context = appContext;
         if (context == null) {
             return "error:app context 未初始化";
@@ -304,14 +309,18 @@ public final class NativeBridge {
             android.content.Intent intent =
                     new android.content.Intent(context, DocTaskActivity.class);
             // NEW_DOCUMENT：文档任务与主任务分列最近任务；不含 MULTIPLE_TASK，
-            // 配合 DocTaskActivity 的 documentLaunchMode=intoExisting 复用同一文档任务。
+            // 配合 manifest documentLaunchMode=intoExisting 按 Intent filterEquals
+            //（含 data，不含 extras）复用任务：docKey 是每篇文档的稳定标识，
+            // 同一篇再点回到原任务卡，不同文档各开一张卡、可同时保留。
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                     | android.content.Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
+            intent.setData(android.net.Uri.parse("rclawdoc://doc/" + docKey));
             intent.putExtra(DocTaskActivity.EXTRA_DISPLAY, display);
             intent.putExtra(DocTaskActivity.EXTRA_PATH, path);
             intent.putExtra(DocTaskActivity.EXTRA_PAYLOAD, payload);
             intent.putExtra(DocTaskActivity.EXTRA_THEME, theme);
-            intent.putExtra(DocTaskActivity.EXTRA_CONTENT_ID, contentId);
+            intent.putExtra(DocTaskActivity.EXTRA_DOC_KEY, docKey);
+            intent.putExtra(DocTaskActivity.EXTRA_META, metaPath);
             context.startActivity(intent);
             return "ok";
         } catch (Throwable error) {

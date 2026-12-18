@@ -42,7 +42,12 @@ class DocTaskActivity : ComponentActivity() {
         const val EXTRA_PATH = "path"
         const val EXTRA_PAYLOAD = "payload"
         const val EXTRA_THEME = "theme"
-        const val EXTRA_CONTENT_ID = "contentId"
+        /** 每篇文档的稳定标识（文档身份哈希）：Intent data URI 的主体，intoExisting
+         *  按 filterEquals（含 data）复用同文档任务、区分不同文档任务，实现多文档
+         *  各自一张最近任务卡。 */
+        const val EXTRA_DOC_KEY = "docKey"
+        /** 本篇文档的 meta 文件绝对路径（冷重建时以它为准恢复显示信息）。 */
+        const val EXTRA_META = "meta"
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val START_URL = "https://$ASSET_HOST/index.html"
         private const val PAYLOAD_ROUTE = "__doc_payload__"
@@ -55,7 +60,9 @@ class DocTaskActivity : ComponentActivity() {
     @Volatile private var path = "document.md"
     @Volatile private var payloadPath = ""
     @Volatile private var theme = "dark"
+    /** 内容哈希（仅来自 meta；onNewIntent 凭它判断同文档内容变化是否重载）。 */
     @Volatile private var contentId = ""
+    @Volatile private var metaPath = ""
 
     private val assetLoader: WebViewAssetLoader by lazy {
         WebViewAssetLoader.Builder()
@@ -101,6 +108,9 @@ class DocTaskActivity : ComponentActivity() {
         val previousTheme = theme
         setIntent(intent)
         applyIntent(intent)
+        // 同一篇再点时 Rust 已按新代次发布新 meta（EXTRA_META 指向它）：
+        // 重新采用后再比较，contentId 只存在于此，缺了它重载判定恒为真。
+        adoptPersistedMeta()
         applyThemeChrome()
         // 同一份文档再次点卡：path/display/内容标识/主题全未变时保留当前页
         // （阅读位置/缩放/工作表），不因物理载荷文件名唯一而重载；换文档、
@@ -127,45 +137,132 @@ class DocTaskActivity : ComponentActivity() {
 
     private fun applyIntent(intent: Intent?) {
         if (intent == null) return
+        // 每个 Intent 先按 extras 重置状态；meta 权威字段（contentId）由
+        // adoptPersistedMeta 再填充——adopt 失败时不得沿用上一轮的值。
+        contentId = ""
         display = (intent.getStringExtra(EXTRA_DISPLAY) ?: "文档").ifBlank { "文档" }
         path = intent.getStringExtra(EXTRA_PATH) ?: "document.md"
         payloadPath = intent.getStringExtra(EXTRA_PAYLOAD) ?: ""
         theme = intent.getStringExtra(EXTRA_THEME) ?: "dark"
-        contentId = intent.getStringExtra(EXTRA_CONTENT_ID) ?: ""
+        metaPath = intent.getStringExtra(EXTRA_META) ?: ""
         updateTaskDescription()
     }
 
-    /** Rust 在拉起本 Activity 前已把最新文档信息原子写入载荷同目录 meta.json。
-     *  冷重建（进程被杀后从最近任务回来）时以该 meta 为准，旧 Intent extras 只
-     *  作兜底。 */
+    /** Rust 在拉起本 Activity 前已把本篇文档信息写入专属 meta 文件。冷重建时
+     *  系统可能沿用首次启动的 Intent extras（指向首代 meta）；而 latest 指针
+     *  也可能因 Rust 写失败滞留旧代。候选取自三方：指针、本篇全部代次扫描
+     *  （兜底：指针与 extras 都旧时也能找到磁盘最新有效代）、extras meta——
+     *  按 gen 取更新的一代采用；全不可用则不采用（走加载失败 UI）。 */
     private fun adoptPersistedMeta() {
-        val basePayload = payloadPath
-        if (basePayload.isEmpty()) return
-        val dir = File(basePayload).parentFile ?: return
-        try {
-            val metaFile = File(dir, "meta.json")
-            if (!metaFile.isFile) return
-            val meta = JSONObject(metaFile.readText())
+        val docKey = intent?.getStringExtra(EXTRA_DOC_KEY) ?: ""
+        val baseDir = File(payloadPath.ifEmpty { metaPath }).parentFile
+        val candidates = ArrayList<MetaCandidate>(3)
+        if (docKey.isNotEmpty() && baseDir != null) {
+            // Rust 的 latest 指针（内容为最新代 meta 路径，单写者原子重写）。
+            val pointerMeta = try {
+                JSONObject(File(baseDir, "latest-$docKey.json").readText()).optString("meta")
+            } catch (_: Exception) {
+                ""
+            }
+            if (pointerMeta.isNotEmpty()) readMetaCandidate(pointerMeta)?.let { candidates.add(it) }
+            // 兜底扫描：本篇全部已发布代次 meta（指针滞留/失效时这里能找到
+            // 最新代）。只认 .json 终稿——写 meta 中途被杀留下的 .tmp 是未
+            // 提交代次，不进候选。
+            baseDir
+                .listFiles { f ->
+                    f.isFile &&
+                        f.name.startsWith("meta-$docKey-") &&
+                        f.name.endsWith(".json")
+                }
+                ?.forEach { f -> readMetaCandidate(f.path)?.let { candidates.add(it) } }
+        }
+        if (metaPath.isNotEmpty()) readMetaCandidate(metaPath)?.let { candidates.add(it) }
+        // gen 相同（如指针 = 扫描命中同一文件）取列表靠后者；extras 列在最后，
+        // 与指针/扫描同代时以本代 Intent 为准。
+        var best: MetaCandidate? = null
+        for (candidate in candidates) {
+            best =
+                if (best == null || genNewer(candidate.gen, best.gen) || candidate.gen == best.gen) {
+                    candidate
+                } else {
+                    best
+                }
+        }
+        val adopted = best ?: return
+        display = adopted.display.ifBlank { display }
+        path = adopted.path.ifBlank { path }
+        payloadPath = adopted.payload
+        theme = adopted.theme.ifBlank { theme }
+        contentId = adopted.contentId.ifBlank { contentId }
+        // 关闭清理删除的是当前展示代次的 meta，与采用来源保持一致。
+        metaPath = adopted.file
+        updateTaskDescription()
+    }
+
+    /** meta gen 代次（nanos-pid-seq 十六进制三元组）解析为可比较值；解析失败
+     *  视为最旧（ULong.MIN_VALUE 起底）。 */
+    private fun parseGen(gen: String): Triple<ULong, ULong, ULong> {
+        val parts = gen.split("-")
+        if (parts.size != 3) {
+            return Triple(ULong.MIN_VALUE, ULong.MIN_VALUE, ULong.MIN_VALUE)
+        }
+        val nanos =
+            parts[0].toULongOrNull(16) ?: return Triple(ULong.MIN_VALUE, ULong.MIN_VALUE, ULong.MIN_VALUE)
+        val pid =
+            parts[1].toULongOrNull(16) ?: return Triple(ULong.MIN_VALUE, ULong.MIN_VALUE, ULong.MIN_VALUE)
+        val seq =
+            parts[2].toULongOrNull(16) ?: return Triple(ULong.MIN_VALUE, ULong.MIN_VALUE, ULong.MIN_VALUE)
+        return Triple(nanos, pid, seq)
+    }
+
+    /** 逐分量比较代次三元组：a 是否严格新于 b。 */
+    private fun genNewer(
+        a: Triple<ULong, ULong, ULong>,
+        b: Triple<ULong, ULong, ULong>,
+    ): Boolean {
+        if (a.first != b.first) return a.first > b.first
+        if (a.second != b.second) return a.second > b.second
+        return a.third > b.third
+    }
+
+    /** 一份可用 meta 候选（payload 文件存在才有效）。 */
+    private data class MetaCandidate(
+        val file: String,
+        val gen: Triple<ULong, ULong, ULong>,
+        val payload: String,
+        val display: String,
+        val path: String,
+        val theme: String,
+        val contentId: String,
+    )
+
+    /** 读一份 meta 为候选；文件缺失/损坏/payload 不存在返回 null。 */
+    private fun readMetaCandidate(metaFilePath: String): MetaCandidate? {
+        return try {
+            val meta = JSONObject(File(metaFilePath).readText())
             val metaPayload = meta.optString("payload")
-            if (metaPayload.isEmpty() || !File(metaPayload).isFile) return
-            display = meta.optString("display").ifBlank { display }
-            path = meta.optString("path").ifBlank { path }
-            payloadPath = metaPayload
-            theme = meta.optString("theme").ifBlank { theme }
-            contentId = meta.optString("contentId").ifBlank { contentId }
-            updateTaskDescription()
+            if (metaPayload.isEmpty() || !File(metaPayload).isFile) return null
+            MetaCandidate(
+                file = metaFilePath,
+                gen = parseGen(meta.optString("gen")),
+                payload = metaPayload,
+                display = meta.optString("display"),
+                path = meta.optString("path"),
+                theme = meta.optString("theme"),
+                contentId = meta.optString("contentId"),
+            )
         } catch (_: Exception) {
+            null
         }
     }
 
-    /** 顶栏 ✕ 关闭（isFinishing）时只清理本任务自己的唯一载荷副本；共享的
-     *  meta.json 由 Rust 在下一次打开时原子覆盖，Activity 不碰它（避免与
-     *  doc_task_open 的 meta 写入形成读-删 TOCTOU 竞态）。 */
+    /** 顶栏 ✕ 关闭（isFinishing）时删除本篇自己的 meta 文件。meta 文件名含本篇
+     *  代次（Rust 每次打开新文件），不会被任何其它打开重写，删除无并发对象；
+     *  载荷回收统一由 Rust 在下次打开文档时按「现存 meta 引用」清孤儿——单写
+     *  者、DOC_TASK_OPEN_LOCK 锁内，Activity 不参与载荷删除（无跨进程竞态）。 */
     private fun cleanupPayload() {
         try {
-            val payload = payloadPath
-            if (payload.isEmpty()) return
-            File(payload).delete()
+            if (metaPath.isNotEmpty()) File(metaPath).delete()
         } catch (_: Throwable) {
         }
     }

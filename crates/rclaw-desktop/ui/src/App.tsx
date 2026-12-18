@@ -416,14 +416,23 @@ export default function App() {
   useEffect(() => {
     multiOpenRef.current = multiOpen;
   }, [multiOpen]);
-  // 内置文档阅读器（md/xlsx）：App 级常驻（跨会话/覆盖层保留）。按返回键/Esc 收起
-  // 后 DocViewer 仍挂载（内容、缩放、滚动都在），只隐藏；再点同一文档卡片切回。
-  const [docReader, setDocReader] = useState<{
+  // 内置文档阅读器（md/xlsx）：App 级常驻，可同时保留多篇。数组顺序 = 打开先后
+  // （末位在最上）；同屏只有最上层一篇可见，其余收起在后台不卸载（内容、缩放、
+  // 滚动都在），再点同一文档卡片即切回。打开另一篇时旧篇经 forceMinimize 走
+  // minimizeNow 快照滚动后自动收起；按返回键/Esc 收起当前篇。
+  const [docReaders, setDocReaders] = useState<Array<{
     target: DocTarget;
     minimized: boolean;
-  } | null>(null);
-  /** 阅读器全屏可见（非最小化）。 */
-  const docReaderVisible = docReader !== null && !docReader.minimized;
+  }>>([]);
+  /** 阅读器实例身份：路径 + 会话 + 附件对象（同一文档不同来源算不同实例）。
+   *  JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。 */
+  const readerId = useCallback(
+    (target: DocTarget) =>
+      JSON.stringify([target.path, target.chatId ?? "", target.blob ?? ""]),
+    [],
+  );
+  /** 阅读器有全屏可见篇（非最小化）。 */
+  const docReaderVisible = docReaders.some((r) => !r.minimized);
   /** 其它全屏覆盖层（设置/活动/群聊/对比）是否打开：打开时阅读器自动收到后台。 */
   const otherOverlayOpen =
     settings !== null || activity !== null || roomId !== null || multiOpen;
@@ -436,86 +445,105 @@ export default function App() {
   /** Android 任务窗打开请求在途标记：串行化 doc_task_open（Rust 侧另有锁），
    *  避免快速连点两张文档卡并发写入载荷/meta。 */
   const docTaskOpeningRef = useRef(false);
+  /** 追加/置顶一篇应用内阅读器（桌面主路径与 Android 任务窗失败回退共用）：
+   *  同 id 已存在则置顶并取消收起（保留原实例状态），不存在则追加到最上。 */
+  const upsertDocReader = useCallback(
+    (target: DocTarget) => {
+      setDocReaders((prev) => {
+        const id = readerId(target);
+        const idx = prev.findIndex((r) => readerId(r.target) === id);
+        if (idx < 0) return [...prev, { target, minimized: false }];
+        const entry = prev[idx];
+        if (!entry.minimized && idx === prev.length - 1) return prev;
+        const rest = prev.filter((_, i) => i !== idx);
+        return [...rest, { target: entry.target, minimized: false }];
+      });
+    },
+    [readerId],
+  );
   /** 打开文档：Android 优先在独立任务窗（DocTaskActivity）打开——系统最近任务里
-   *  文档是单独一张卡，能与 RClaw 像两个 app 一样来回切换；任务窗拉不起来时回退
-   *  应用内阅读器。桌面走应用内阅读器（返回键/Esc 收起保留后台，再点同一卡片切回）。 */
-  const openDocReader = useCallback((target: DocTarget) => {
-    // 触发元素在点击当下同步记录（Android 分支异步回退时也不丢原焦点）。
-    const active = document.activeElement;
-    const trigger =
-      active instanceof HTMLElement && active !== document.body ? active : null;
-    if (isAndroidDevice()) {
-      if (docTaskOpeningRef.current) return;
-      docTaskOpeningRef.current = true;
-      let storedTheme = "dark";
-      try {
-        storedTheme = localStorage.getItem("rclaw_theme") ?? "dark";
-      } catch {
-        // 读不到主题偏好用默认深色。
+   *  每篇文档单独一张卡，能与 RClaw 像多个 app 一样来回切换；任务窗拉不起来时
+   *  回退应用内阅读器。桌面走应用内阅读器：同一篇再点切回（置顶并取消收起），
+   *  新篇追加到最上（旧可见篇由渲染层 forceMinimize 快照后收起）。 */
+  const openDocReader = useCallback(
+    (target: DocTarget) => {
+      // 触发元素在点击当下同步记录（Android 分支异步回退时也不丢原焦点）。
+      const active = document.activeElement;
+      const trigger =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+      if (isAndroidDevice()) {
+        if (docTaskOpeningRef.current) return;
+        docTaskOpeningRef.current = true;
+        let storedTheme = "dark";
+        try {
+          storedTheme = localStorage.getItem("rclaw_theme") ?? "dark";
+        } catch {
+          // 读不到主题偏好用默认深色。
+        }
+        // 包进 Promise.resolve().then 统一成异步链：即使 invoke 同步抛错也会走
+        // catch 回退，且链尾一定复位在途标记（不会永久锁死后续打开）。
+        void Promise.resolve()
+          .then(() =>
+            api.docTaskOpen(
+              target.path,
+              target.display,
+              target.chatId,
+              target.blob ?? null,
+              storedTheme,
+            ),
+          )
+          .then((r) => {
+            if (r.verified && target.blob) {
+              clearAttachmentChanged({ path: target.path, blob: target.blob });
+            }
+            // 独立任务窗已接管本篇展示：只移除本篇的应用内实例（若有），
+            // 用户用回退阅读器保留的其它文档不受影响。
+            const id = readerId(target);
+            setDocReaders((prev) => prev.filter((r) => readerId(r.target) !== id));
+          })
+          .catch((e) => {
+            // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
+            if (target.blob && isAttachmentChangedError(e)) {
+              markAttachmentChanged({ path: target.path, blob: target.blob });
+              refreshSyncAttachments();
+              setErrorToast(`打开文档失败: ${String(e)}`);
+              return;
+            }
+            // 任务窗拉不起来（个别 ROM 限制 / 桥异常）：退回应用内阅读器。
+            docTriggerRef.current = trigger;
+            upsertDocReader(target);
+          })
+          .then(
+            () => {
+              docTaskOpeningRef.current = false;
+            },
+            () => {
+              docTaskOpeningRef.current = false;
+            },
+          );
+        return;
       }
-      // 包进 Promise.resolve().then 统一成异步链：即使 invoke 同步抛错也会走
-      // catch 回退，且链尾一定复位在途标记（不会永久锁死后续打开）。
-      void Promise.resolve()
-        .then(() =>
-          api.docTaskOpen(
-            target.path,
-            target.display,
-            target.chatId,
-            target.blob ?? null,
-            storedTheme,
-          ),
-        )
-        .then((r) => {
-          if (r.verified && target.blob) {
-            clearAttachmentChanged({ path: target.path, blob: target.blob });
-          }
-          // 独立任务窗已接管展示：清掉遗留的应用内阅读器状态（若有）。
-          setDocReader(null);
-        })
-        .catch((e) => {
-          // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
-          if (target.blob && isAttachmentChangedError(e)) {
-            markAttachmentChanged({ path: target.path, blob: target.blob });
-            refreshSyncAttachments();
-            setErrorToast(`打开文档失败: ${String(e)}`);
-            return;
-          }
-          // 任务窗拉不起来（个别 ROM 限制 / 桥异常）：退回应用内阅读器。
-          docTriggerRef.current = trigger;
-          setDocReader({ target, minimized: false });
-        })
-        .then(
-          () => {
-            docTaskOpeningRef.current = false;
-          },
-          () => {
-            docTaskOpeningRef.current = false;
-          },
-        );
-      return;
-    }
-    docTriggerRef.current = trigger;
-    setDocReader((prev) => {
-      if (
-        prev &&
-        prev.target.path === target.path &&
-        (prev.target.chatId ?? "") === (target.chatId ?? "") &&
-        (prev.target.blob ?? "") === (target.blob ?? "")
-      ) {
-        return prev.minimized ? { ...prev, minimized: false } : prev;
-      }
-      return { target, minimized: false };
-    });
-  }, []);
-  /** 返回会话：保留在后台（不卸载；再点同一文档卡片即可切回原阅读位置）。 */
-  const minimizeDocReader = useCallback(() => {
-    setDocReader((prev) => (prev && !prev.minimized ? { ...prev, minimized: true } : prev));
-  }, []);
-  /** 彻底关闭阅读器（放弃保留的阅读状态）。 */
-  const closeDocReader = useCallback(() => {
-    restoreDocFocusOnCloseRef.current = true;
-    setDocReader(null);
-  }, []);
+      docTriggerRef.current = trigger;
+      upsertDocReader(target);
+    },
+    [readerId, upsertDocReader],
+  );
+  /** 收起指定篇（保留在后台；再点同一文档卡片即可切回原阅读位置）。 */
+  const minimizeDocReader = useCallback((id: string) => {
+    setDocReaders((prev) =>
+      prev.map((r) =>
+        readerId(r.target) === id && !r.minimized ? { ...r, minimized: true } : r,
+      ),
+    );
+  }, [readerId]);
+  /** 彻底关闭指定篇（放弃保留的阅读状态）。 */
+  const closeDocReader = useCallback(
+    (id: string) => {
+      restoreDocFocusOnCloseRef.current = true;
+      setDocReaders((prev) => prev.filter((r) => readerId(r.target) !== id));
+    },
+    [readerId],
+  );
   /** 对比视图打开前选定的目标会话（MultiChatView 挂载时选中，不回落旧会话）。 */
   const [multiTarget, setMultiTarget] = useState<string | null>(null);
   const multiTargetRef = useRef<string | null>(null);
@@ -1308,12 +1336,12 @@ ${event.payload.command}
   // 关闭阅读器后把焦点还给触发元素（layout 阶段已解除 inert，触发卡片恢复可聚焦）。
   useEffect(() => {
     if (!restoreDocFocusOnCloseRef.current) return;
-    if (docReader !== null) return;
+    if (docReaders.length > 0) return;
     restoreDocFocusOnCloseRef.current = false;
     const el = docTriggerRef.current;
     docTriggerRef.current = null;
     if (el?.isConnected && !el.closest("[inert]")) el.focus();
-  }, [docReader]);
+  }, [docReaders]);
   useEffect(() => {
     void api.setWindowTitle(sloganTitle).catch(() => {});
   }, [sloganTitle]);
@@ -7781,20 +7809,32 @@ ${event.payload.command}
           }}
         />
       )}
-      {/* 内置文档阅读器（md/xlsx）：App 级常驻；最小化只隐藏不卸载，切回即恢复。 */}
-      {docReader && (
-        <DocViewer
-          // 换文档时重挂载（清空旧文档的本地状态/滚动，不闪旧内容）；同一文档
-          // 最小化/切回 key 不变，保持挂载以保留内容、缩放与滚动。
-          key={`${docReader.target.path}|${docReader.target.chatId ?? ""}|${docReader.target.blob ?? ""}`}
-          doc={docReader.target}
-          minimized={docReader.minimized}
-          forceMinimize={otherOverlayOpen}
-          onError={setErrorToast}
-          onMinimize={minimizeDocReader}
-          onClose={closeDocReader}
-        />
-      )}
+      {/* 内置文档阅读器（md/xlsx）：App 级常驻，可同时保留多篇。数组末位在最上；
+          同屏只有最上层一篇可见，其余收起在后台不卸载。打开另一篇时旧可见篇拿
+          到 forceMinimize，走自身 minimizeNow 快照滚动后自动收起（不丢横滚）。 */}
+      {(() => {
+        let newestVisibleReaderId: string | null = null;
+        for (const entry of docReaders) {
+          if (!entry.minimized) newestVisibleReaderId = readerId(entry.target);
+        }
+        return docReaders.map((entry) => {
+          const id = readerId(entry.target);
+          return (
+            <DocViewer
+              key={id}
+              doc={entry.target}
+              minimized={entry.minimized}
+              forceMinimize={
+                otherOverlayOpen ||
+                (!entry.minimized && id !== newestVisibleReaderId)
+              }
+              onError={setErrorToast}
+              onMinimize={() => minimizeDocReader(id)}
+              onClose={() => closeDocReader(id)}
+            />
+          );
+        });
+      })()}
       {toast && (
         // z-[60]：错误提示必须压在前景覆盖层（群聊/对比/设置 z-40/50）之上
         // ——改名/移除失败等错误正是发生在前景页里（codex r1 基线 P2）。
