@@ -34,8 +34,13 @@ export interface DocTarget {
 const SCALE_MIN = 50;
 const SCALE_MAX = 300;
 const SCALE_STEP = 5;
+/** 缩放档位吸附（±SCALE_STEP 取整 + 上下限），滚轮/捏合/按钮共用。 */
+const clampScale = (value: number) =>
+  Math.min(SCALE_MAX, Math.max(SCALE_MIN, Math.round(value / SCALE_STEP) * SCALE_STEP));
 /** 每个工作表最多渲染的行数（再大 WebView 渲染不动，截断提示）。 */
 const MAX_ROWS = 1000;
+/** 阅读位置条滑块的最小高度（px）：长文档里滑块不至于小到点不中。 */
+const POS_THUMB_MIN = 32;
 
 const isMarkdown = (path: string) => /\.(?:md|markdown)$/i.test(path);
 
@@ -173,6 +178,75 @@ export default function DocViewer({
   // 恢复时按它回位）。
   const savedScrollTop = useRef(0);
   const savedHorizontalRef = useRef<Array<{ el: Element; left: number }>>([]);
+  // 右缘阅读位置条（细轨 + 滑块）：滚动/缩放/换页后同步滑块位置；内容不足
+  // 一屏时整条隐藏。滑块直接改 style（不走 state），滚动每帧不触发重渲染。
+  const posBarRef = useRef<HTMLDivElement>(null);
+  const posThumbRef = useRef<HTMLDivElement>(null);
+  /** 正在拖动位置条的 pointerId（null = 未拖动；同时兼做多指去重）。 */
+  const posActivePointerRef = useRef<number | null>(null);
+  /** 由滚动容器算滑块几何：thumbH 夹在 [POS_THUMB_MIN, trackH]（极矮轨道不
+   *  溢出）；span 为滑块可移动距离。sync 与 seek 共用，保证换算一致。 */
+  const posThumbMetrics = (trackH: number) => {
+    const el = scrollRef.current;
+    if (!el || trackH <= 0) return null;
+    const max = el.scrollHeight - el.clientHeight;
+    const ratio = el.scrollHeight > 0 ? Math.min(1, el.clientHeight / el.scrollHeight) : 1;
+    const thumbH = Math.min(trackH, Math.max(POS_THUMB_MIN, Math.round(ratio * trackH)));
+    return { max, thumbH, span: Math.max(0, trackH - thumbH) };
+  };
+  const syncPosBar = () => {
+    const el = scrollRef.current;
+    const bar = posBarRef.current;
+    const thumb = posThumbRef.current;
+    if (!el || !bar || !thumb) return;
+    // 先按内容可滚动性决定显隐，把条显示出来后再量轨道——display:none 时
+    // clientHeight 恒为 0，先量后显会死锁成永远隐藏。
+    if (el.scrollHeight - el.clientHeight <= 1) {
+      bar.style.display = "none";
+      return;
+    }
+    bar.style.display = "";
+    const metrics = posThumbMetrics(bar.clientHeight);
+    if (!metrics || metrics.max <= 1) {
+      bar.style.display = "none";
+      return;
+    }
+    const progress = Math.min(1, Math.max(0, el.scrollTop / metrics.max));
+    thumb.style.height = `${metrics.thumbH}px`;
+    thumb.style.top = `${Math.round(metrics.span * progress)}px`;
+  };
+  // 点按 / 拖动位置条：滑块中心对齐指针，把内容滚到对应位置。
+  const posSeekFromY = (clientY: number) => {
+    const el = scrollRef.current;
+    const bar = posBarRef.current;
+    if (!el || !bar) return;
+    const rect = bar.getBoundingClientRect();
+    const metrics = posThumbMetrics(rect.height);
+    if (!metrics || metrics.max <= 0) return;
+    const rel = Math.min(
+      Math.max(clientY - rect.top - metrics.thumbH / 2, 0),
+      metrics.span,
+    );
+    el.scrollTop = (metrics.span > 0 ? rel / metrics.span : 0) * metrics.max;
+  };
+  /** 结束位置条拖动：清活动指针并 try/catch 释放可能仍持有的 capture
+   *  （最小化/失焦/隐藏路径收不到 pointerup 时也要主动收尾）。 */
+  const resetActivePointer = () => {
+    const id = posActivePointerRef.current;
+    if (id === null) return;
+    posActivePointerRef.current = null;
+    const bar = posBarRef.current;
+    if (!bar) return;
+    try {
+      bar.releasePointerCapture(id);
+    } catch {
+      // 未持有捕获时 release 会抛：忽略即可。
+    }
+  };
+  const posEndDrag = (pointerId: number) => {
+    if (posActivePointerRef.current !== pointerId) return;
+    resetActivePointer();
+  };
   // 收起前同步快照滚动位置（不等最后一帧 onScroll；隐藏瞬间若派发 0 值滚动
   // 事件也不会覆盖保存值），再通知 App 切后台。
   const minimizeNow = () => {
@@ -201,6 +275,8 @@ export default function DocViewer({
     for (const { el: node, left } of savedHorizontalRef.current) {
       if (node.isConnected) node.scrollLeft = left;
     }
+    syncPosBar();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [minimized, loading]);
   // 其它全屏层打开时自动收到后台：走同一 minimizeNow（先快照滚动位置再上报）。
   // minimizeNow / onMinimize 是每次渲染的新闭包，触发只跟这两个状态有关。
@@ -295,12 +371,10 @@ export default function DocViewer({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const clamp = (value: number) =>
-      Math.min(SCALE_MAX, Math.max(SCALE_MIN, Math.round(value / SCALE_STEP) * SCALE_STEP));
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      setScale(clamp(scaleRef.current + (e.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
+      setScale(clampScale(scaleRef.current + (e.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
     };
     let pinch: { distance: number; scale: number } | null = null;
     const distance = (touches: TouchList) =>
@@ -320,7 +394,7 @@ export default function DocViewer({
       }
       e.preventDefault();
       const ratio = distance(e.touches) / pinch.distance;
-      setScale(clamp(pinch.scale * ratio));
+      setScale(clampScale(pinch.scale * ratio));
     };
     const onTouchEnd = () => {
       pinch = null;
@@ -338,6 +412,68 @@ export default function DocViewer({
       el.removeEventListener("touchcancel", onTouchEnd);
     };
   }, [loading, loadError]);
+
+  // 内容渲染 / 缩放 / 换工作表 / 转屏后同步位置条（等一帧让布局落地再量高度）；
+  // 同时观察滚动内容的子元素尺寸（图片解码/异步布局撑高文档时滑块比例跟随）。
+  useEffect(() => {
+    if (minimized) return;
+    const el = scrollRef.current;
+    const raf = requestAnimationFrame(syncPosBar);
+    const ro = new ResizeObserver(() => syncPosBar());
+    if (el) for (const child of Array.from(el.children)) ro.observe(child);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, loadError, mdText, rows, activeSheet, scale, minimized]);
+  // 窗口尺寸变化（转屏 / 分屏）时重新量滑块。
+  useEffect(() => {
+    const onResize = () => syncPosBar();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 位置条滚轮：Ctrl+滚轮与内容区同一缩放语义——必须原生非 passive 监听才能
+  // preventDefault，挡住 WebView 对 Ctrl+wheel 的默认页面缩放；普通滚轮按
+  // deltaMode 规整后转发为纵向滚动。
+  useEffect(() => {
+    const bar = posBarRef.current;
+    if (!bar) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        setScale(clampScale(scaleRef.current + (e.deltaY < 0 ? SCALE_STEP : -SCALE_STEP)));
+        return;
+      }
+      const el = scrollRef.current;
+      if (!el) return;
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+      el.scrollTop += e.deltaY * unit;
+    };
+    bar.addEventListener("wheel", onWheel, { passive: false });
+    return () => bar.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 拖动中途最小化 / 窗口失焦 / 页面隐藏：可能收不到 pointerup，主动结束
+  // 位置条拖动（含释放 capture），避免恢复后新按下被「已有活动指针」忽略。
+  useEffect(() => {
+    if (minimized) resetActivePointer();
+  }, [minimized]);
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") resetActivePointer();
+    };
+    window.addEventListener("blur", resetActivePointer);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", resetActivePointer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** 顶栏「系统打开」兜底：与媒体卡点开同一链路（同步附件先按对象核对）；
    *  独立文档任务窗由 onOpenExternal 走原生桥。 */
@@ -450,12 +586,65 @@ export default function DocViewer({
           ))}
         </div>
       )}
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          if (!minimized) savedScrollTop.current = e.currentTarget.scrollTop;
-        }}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3"
+      {/* 内容区：滚动容器 + 右缘阅读位置条（原生滚动条在安卓 WebView 上几乎
+          不可见，用它标示当前读到哪；点按/拖动滑块可跳转）。 */}
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={posBarRef}
+          aria-hidden="true"
+          style={{
+            display: "none",
+            // 底部避让手势条/导航栏安全区（与滚动容器同一 offset）。
+            bottom: "calc(env(safe-area-inset-bottom) + 0.5rem)",
+          }}
+          className="absolute right-0 top-2 z-10 w-4 touch-none"
+          onPointerDown={(e) => {
+            // 已有指针在拖动时忽略新触点（多指去重）；主指针且鼠标仅左键。
+            if (posActivePointerRef.current !== null) return;
+            if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
+            posActivePointerRef.current = e.pointerId;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // 旧 WebView 不支持 capture：指针滑出条外时由 onPointerLeave 结束拖动。
+            }
+            posSeekFromY(e.clientY);
+          }}
+          onPointerMove={(e) => {
+            if (posActivePointerRef.current !== e.pointerId) return;
+            posSeekFromY(e.clientY);
+          }}
+          onPointerUp={(e) => {
+            posEndDrag(e.pointerId);
+          }}
+          onPointerCancel={(e) => {
+            posEndDrag(e.pointerId);
+          }}
+          onLostPointerCapture={(e) => {
+            if (posActivePointerRef.current === e.pointerId) posActivePointerRef.current = null;
+          }}
+          onPointerLeave={(e) => {
+            // capture 失败的兜底：同一指针滑出条外即结束拖动（capture 成功时
+            // 拖动中不会触发 leave；其它指针的 leave 不影响）。
+            if (posActivePointerRef.current === e.pointerId) posActivePointerRef.current = null;
+          }}
+        >
+          {/* 视觉轨（细，右缘留 4px）；命中区是外层 16px 宽的透明容器。 */}
+          <div className="absolute inset-y-0 right-1 w-2">
+            <div
+              ref={posThumbRef}
+              className="doc-pos-thumb absolute left-1/2 w-1 -translate-x-1/2 rounded-full bg-gray-500"
+              style={{ top: 0, height: `${POS_THUMB_MIN}px` }}
+            />
+          </div>
+        </div>
+        <div
+          ref={scrollRef}
+          onScroll={(e) => {
+            if (!minimized) savedScrollTop.current = e.currentTarget.scrollTop;
+            syncPosBar();
+          }}
+          className="h-full overflow-y-auto overscroll-contain px-4 py-3"
         style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 0.75rem)" }}
       >
         {loading && (
@@ -542,6 +731,7 @@ export default function DocViewer({
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

@@ -677,6 +677,11 @@ html.theme-light.theme-salt #root {
 .theme-light.theme-salt .bg-gray-500 {
   background-color: #93aaa9;
 }
+/* 阅读位置条滑块（DocViewer）：salt 主题把 bg-gray-500 翻成浅灰 #93aaa9，
+   细滑块落在页面底 #eaf2f2 上对比不足（约 2.1:1），单独加深到可辨。 */
+.theme-light.theme-salt .doc-pos-thumb {
+  background-color: #40635f;
+}
 .theme-light.theme-salt .bg-gray-600 {
   background-color: #829a99;
 }
