@@ -40,6 +40,12 @@ export interface DocTarget {
   /** true = 媒体回执产出的卡（runtime 校验字节落在存储沙箱）：读/写钉死存储根，
    *  不参与项目目录优先的双根解析（codex R1 P2-04）。 */
   storageOnly?: boolean;
+  /** v2.8.83（codex R2 P1-02/P1-03）：任务窗宿主失败回退带回的已定位绑定
+   *  （根身份 + 完整相对路径）。存在时首读 / 重试 / 复核按该根 + 该路径精确
+   *  读取（后端校验根仍属会话候选集），不重新搜索；path 仍是原卡片身份
+   *  （readerId / 脏稿恢复不受影响）。 */
+  boundWorkspace?: string | null;
+  boundResolvedPath?: string | null;
 }
 
 /** 缩放档位界与吸附步长（与会话文字缩放同一口径的 ±5%）。 */
@@ -192,6 +198,10 @@ export default function DocViewer({
   const scaleRef = useRef(scale);
   scaleRef.current = scale;
   const [loading, setLoading] = useState(true);
+  // v2.8.83（codex R4 P2-02）：整卡加载中的同步标记（state 在 effect 内才更新，
+  // 换绑+恢复可见的同一提交里恢复可见的 effect 读不到新 state，必须看这个 ref）。
+  // 整卡加载开始时置 true，仅当前有效加载（alive）结束时清回 false。
+  const loadingRef = useRef(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mdText, setMdText] = useState<string | null>(null);
   // ---- md 编辑态（codex 方案评审修正后的设计）----
@@ -201,6 +211,11 @@ export default function DocViewer({
   // P1-03（codex R1）：读取命中的工作区根（后端产出）。保存时回传 docWrite 钉死
   // 同一棵树——双根下两树同名同内容，哈希无法区分，只有根身份能防读 A 写 B。
   const [docWorkspace, setDocWorkspace] = useState<string | null>(null);
+  // v2.8.83（codex 方案评审 P1）：读取实际命中的完整工作区相对路径（后端产出，
+  // 技能包短路径兜底命中时是 `skills/<技能>/<path>`）。保存 / 系统打开回传它，
+  // 后端只做精确解析、不再重新搜索（防读后新增同名文件「读 A 写 B」）；复核
+  // 也比对它——命中变化时保护脏稿并暂停保存。原 doc.path 仍用于展示与重新查找。
+  const [docResolvedPath, setDocResolvedPath] = useState<string | null>(null);
   /** md 字节不是严格 UTF-8（或读的是二进制伪装）：只读。 */
   const [mdDecodeFailed, setMdDecodeFailed] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -392,6 +407,13 @@ export default function DocViewer({
       setSaveErrorHint("工作区状态待复核，保存暂停；请重试后再保存");
       return;
     }
+    // v2.8.83（codex R1 P0-01）：普通本地读取应同时带回根身份与解析路径——
+    // 只有根没有路径（后端响应缺字段 / 旧版本）时暂停保存并提示重开：此时
+    // path 可能仍是未展开的短路径，精确解析会失败或落到另一份文件。
+    if (!loadBytes && docWorkspace !== null && docResolvedPath === null) {
+      setSaveErrorHint("缺少文档解析路径，请重新打开文档后再保存");
+      return;
+    }
     const seq = ++saveSeqRef.current;
     const submitted = draft;
     setSaving(true);
@@ -401,7 +423,9 @@ export default function DocViewer({
         saveContent ??
         ((text: string, expected: string) =>
           api.docWrite(
-            doc.path,
+            // v2.8.83：回传读取时实际命中的完整相对路径（技能包短路径兜底），
+            // 后端保存只做精确解析、不再重新搜索。
+            docResolvedPath ?? doc.path,
             text,
             expected,
             doc.blob ?? undefined,
@@ -518,6 +542,7 @@ export default function DocViewer({
   useEffect(() => {
     // 整卡重载开始：作废在途静默复核（其结论针对旧读取，不得写入新卡）。
     recheckSeqRef.current += 1;
+    loadingRef.current = true;
     let alive = true;
     setLoading(true);
     setLoadError(null);
@@ -536,6 +561,7 @@ export default function DocViewer({
     setConfirmDiscard(null);
     setBaselineSha(null);
     setDocWorkspace(null);
+    setDocResolvedPath(null);
     setMdDecodeFailed(false);
     saveSeqRef.current += 1;
     // 换文档 / 重试：回到顶部并作废旧文档的滚动位置。
@@ -543,29 +569,37 @@ export default function DocViewer({
     savedHorizontalRef.current = [];
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     const load = loadBytes
-      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256, workspace: null })
+      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256, workspace: null, resolvedPath: null })
       : async () => {
           const r = await api.docRead(
             doc.path,
             doc.chatId,
             doc.blob ?? undefined,
             doc.storageOnly,
+            // v2.8.83（codex R2 P1-02）：回退时带回的已定位绑定（根 + 完整相对
+            // 路径）透传给后端——只在该根精确读绑定路径，不重新搜索。
+            doc.boundWorkspace ?? undefined,
+            doc.boundResolvedPath ?? undefined,
           );
           return {
             bytes: base64ToBytes(r.base64),
             verified: r.verified,
             sha256: r.sha256,
             workspace: r.workspace ?? null,
+            resolvedPath: r.resolvedPath ?? null,
           };
         };
     load()
-      .then(async ({ bytes, verified, sha256, workspace }) => {
+      .then(async ({ bytes, verified, sha256, workspace, resolvedPath }) => {
         if (!alive) return;
         lastShaRef.current = sha256 ?? null;
         setRecheckFailed(false);
         // P1-03（codex R5）：读取命中的根身份必须落状态——保存绑定/重新激活
         // 复核/系统打开绑定全部依赖它；缺失会导致项目会话保存被拒、恢复必重载。
         setDocWorkspace(workspace);
+        // v2.8.83：实际命中的完整工作区相对路径（技能包短路径兜底），保存与
+        // 系统打开都用它；任务窗（loadBytes）走 meta.path（已是解析后路径）。
+        setDocResolvedPath(resolvedPath);
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
         if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
         if (md) {
@@ -619,12 +653,25 @@ export default function DocViewer({
         setLoadError(String(e));
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        // 仅当前有效加载清标记（被替换/卸载的旧加载不得清掉新加载的 loading）。
+        if (alive) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [doc.path, doc.blob, doc.chatId, md, retryNonce, loadBytes]);
+  }, [
+    doc.path,
+    doc.blob,
+    doc.chatId,
+    doc.boundWorkspace,
+    doc.boundResolvedPath,
+    md,
+    retryNonce,
+    loadBytes,
+  ]);
 
   // P2-05（codex R3）：后台保留实例重新激活（最小化 → 可见）时**静默复核**双根
   // 命中——普通卡首次打开可能回退存储根，项目树随后出现同名报告，沿用旧实例会
@@ -656,9 +703,14 @@ export default function DocViewer({
         doc.chatId,
         doc.blob ?? undefined,
         doc.storageOnly,
+        // v2.8.83（codex R2 P1-02）：复核与首读同绑定——只在该根精确读绑定路径，
+        // 不得因二次搜索把实例静默绑到另一棵树/另一份文件上。
+        doc.boundWorkspace ?? undefined,
+        doc.boundResolvedPath ?? undefined,
       );
       const unchanged =
         (r.workspace ?? null) === (docWorkspace ?? null) &&
+        (r.resolvedPath ?? null) === (docResolvedPath ?? null) &&
         (doc.blob || r.sha256 === lastShaRef.current);
       // 编辑/保存/确认中：只更新失败结论，绝不整卡重载（保护草稿）。
       if (busyRef.current) {
@@ -675,13 +727,28 @@ export default function DocViewer({
       setRecheckFailed(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc.path, doc.chatId, doc.blob, doc.storageOnly, docWorkspace]);
+  }, [
+    doc.path,
+    doc.chatId,
+    doc.blob,
+    doc.storageOnly,
+    doc.boundWorkspace,
+    doc.boundResolvedPath,
+    docWorkspace,
+    docResolvedPath,
+  ]);
 
   const prevMinimizedRef = useRef(minimized);
   useEffect(() => {
     const was = prevMinimizedRef.current;
     prevMinimizedRef.current = minimized;
     if (!was || minimized || loadBytes !== undefined) return;
+    // v2.8.83（codex R4 P2-02）：换绑与恢复可见在同一提交时，绑定变化已触发
+    // 整卡加载——整卡正在加载就跳过这次自动复核（本渲染快照里的 docWorkspace /
+    // docResolvedPath 仍是旧绑定的状态，复核会用旧状态比较新文件，误置
+    // recheckFailed 或递增 retryNonce 再读一次）。手动重试与绑定未变的恢复复核
+    // 不受影响。
+    if (loadingRef.current) return;
     void runSilentRecheck();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [minimized, runSilentRecheck]);
@@ -818,15 +885,49 @@ export default function DocViewer({
       }
       return;
     }
+    // v2.8.83（codex R3 P1-01）：加载中禁用「系统打开」——读回绑定（根 + 解析
+    // 路径）尚未落到状态时打开会按原卡片路径重新搜索，可能开到另一份文件。
+    if (loading || loadingRef.current) {
+      onError?.("文档正在加载，请稍候");
+      return;
+    }
     // P1-03（codex R4）：复核失败 = 旧绑定可信度存疑，拒绝旧绑定系统打开。
     if (recheckFailed && !doc.blob) {
       onError?.("文档工作区状态待复核，请点重试后再操作");
       return;
     }
+    // v2.8.83（codex R3 P1-01）：宿主失败回退带回预绑定（boundWorkspace /
+    // boundResolvedPath，任一非空）的普通文档，必须成对使用该绑定：
+    // - 字段不全 → 拒绝；
+    // - 本次读取未成功 / 读回的绑定与当前目标不一致 → 拒绝（不得退回按原
+    //   短路径重新搜索，否则可能把另一份文件交给外部应用）；
+    // - 读取成功且读回一致 → 用读回绑定精确打开（下方 openMedia）。
+    // 原生任务窗（onOpenExternal 已返回）、blob 与无预绑定的 loadBytes 大文件
+    // 流程保持不变。
+    if (!loadBytes && !doc.blob) {
+      const boundWs = doc.boundWorkspace ?? null;
+      const boundResolved = doc.boundResolvedPath ?? null;
+      const hasAnyBound = !!boundWs || !!boundResolved;
+      if (hasAnyBound) {
+        if (!boundWs || !boundResolved) {
+          onError?.("文档定位信息不完整，请重新打开文档后再打开");
+          return;
+        }
+        if (docWorkspace !== boundWs || docResolvedPath !== boundResolved) {
+          onError?.("文档定位信息已失效，请重新打开文档后再打开");
+          return;
+        }
+      } else if (docWorkspace !== null && docResolvedPath === null) {
+        // v2.8.83（codex R1 P0-01）：有根身份却没有解析路径时拒绝绑定打开
+        // （path 可能仍是短路径，无法保证打开的就是当前展示的这一份）。
+        onError?.("缺少文档解析路径，请重新打开文档后再打开");
+        return;
+      }
+    }
     const open =
       doc.blob && doc.chatId
         ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
-        : api.openMedia(doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
+        : api.openMedia(docResolvedPath ?? doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
     void open.catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
   };
 
@@ -939,7 +1040,8 @@ export default function DocViewer({
         <button
           className={headerBtn}
           aria-label="用系统应用打开"
-          title="用系统应用打开"
+          title={loading ? "文档加载中，请稍候" : "用系统应用打开"}
+          disabled={loading}
           onClick={openExternal}
         >
           ↗

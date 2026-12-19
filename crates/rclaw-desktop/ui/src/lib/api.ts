@@ -1136,6 +1136,27 @@ export interface MediaPayload {
    *  md 编辑保存时回传 docWrite，把写回钉死在同一棵树（项目工作目录读侧对齐，
    *  防双根同名文件「读 A 树写 B 树」）。 */
   workspace?: string;
+  /** 本次读取实际命中的完整工作区相对路径（Rust 产出）。只有 media_doc_read
+   *  的本地读取返回：精确命中 = 请求路径原样；技能包短路径兜底命中 =
+   *  `skills/<技能>/<path>`。保存 / 系统打开回传它，后端只做精确解析、不再重新
+   *  搜索（v2.8.83，防读后新增同名文件「读 A 写 B」）。 */
+  resolvedPath?: string;
+}
+
+/** Android 独立文档任务窗打开结果（doc_task_open，v2.8.83 结构化结果）。 */
+export interface DocTaskOpenResult {
+  /** 任务窗是否已拉起。 */
+  launched: boolean;
+  /** 字节通过同步附件核对（launched=true 时有意义）。 */
+  verified: boolean;
+  /** launched=false 时的失败说明。 */
+  message?: string | null;
+  /** 失败是否属于「宿主 / 桥接」类（可自动回退应用内阅读器）；false = 定位类
+   *  （缺文件 / 歧义 / 守卫拒绝 / 根失效），直接提示、不再自动回退重搜。 */
+  fallback?: boolean;
+  /** 已定位的绑定（回退应用内阅读器时沿用，避免二次搜索选到另一份）。 */
+  workspace?: string | null;
+  resolvedPath?: string | null;
 }
 
 export interface UpdateInfo {
@@ -2189,15 +2210,35 @@ export const api = {
   /** 工作区文档原文（内置 md / xlsx 阅读器取数，字节 base64、前端解码）。
    *  `chatId`/`blob` 给定时先按对象核对，读到的才是核对过的那个版本。
    *  `storageOnly` = 媒体回执卡（存储沙箱来源）：钉死存储根，不参与项目
-   *  目录优先的双根解析。 */
-  docRead: (path: string, chatId?: string, blob?: string, storageOnly?: boolean) =>
-    invoke<MediaPayload>("media_doc_read", { path, chatId, blob, storageOnly }),
+   *  目录优先的双根解析。v2.8.83：普通聊天文档来源在精确路径缺失时按
+   *  `skills/<技能>/<path>` 兜底（唯一命中才采用），响应的 `resolvedPath`
+   *  带回实际命中的完整相对路径。v2.8.83（codex R2 P1-02）：任务窗宿主失败
+   *  回退时带回的定位绑定（`workspace` 根 + `resolvedPath` 完整相对路径）透传
+   *  给后端——校验根仍在会话候选集后只在该根精确读绑定路径，不重新搜索。 */
+  docRead: (
+    path: string,
+    chatId?: string,
+    blob?: string,
+    storageOnly?: boolean,
+    workspace?: string,
+    resolvedPath?: string,
+  ) =>
+    invoke<MediaPayload>("media_doc_read", {
+      path,
+      chatId,
+      blob,
+      storageOnly,
+      workspace,
+      resolvedPath,
+    }),
 
   /** 内置 md 阅读器保存（写回侧）：expectedSha256 是读取时的内容哈希——编辑
    *  期间文件被 agent/其它程序改写会拒绝并报错，绝不静默覆盖。返回新内容的
    *  SHA-256（前端更新基线，连续保存不需要重读文件）。`chatId` 用于项目工作
    *  目录会话的同树回写；`workspace` 是读取时后端返回的根身份（钉死同一棵树，
-   *  防双根同名文件读 A 写 B）；`storageOnly` 同 docRead。 */
+   *  防双根同名文件读 A 写 B）；`storageOnly` 同 docRead。v2.8.83：`path` 传
+   *  读取响应里的 `resolvedPath`（无则原 path）——后端保存只做精确解析、不再
+   *  重新搜索。 */
   docWrite: (
     path: string,
     content: string,
@@ -2219,7 +2260,9 @@ export const api = {
 
   /** Android 独立文档任务窗：读文档（同样先核对同步附件）写入私有载荷并拉起
    *  DocTaskActivity（独立 task，最近任务里像另一个 app 一样与 RClaw 切换）。
-   *  仅 Android APK 宿主实现；其它平台返回错误。 */
+   *  仅 Android APK 宿主实现；其它平台返回错误。v2.8.83：返回结构化结果——
+   *  `launched=false` 时按 `fallback` 区分定位类失败（直接提示、不回退重搜）
+   *  与宿主 / 桥接失败（回退应用内阅读器，沿用 `resolvedPath` 绑定）。 */
   docTaskOpen: (
     path: string,
     display: string,
@@ -2228,7 +2271,7 @@ export const api = {
     theme?: string,
     storageOnly?: boolean,
   ) =>
-    invoke<{ verified: boolean }>("doc_task_open", {
+    invoke<DocTaskOpenResult>("doc_task_open", {
       path,
       display,
       chatId,
@@ -2258,7 +2301,9 @@ export const api = {
   /** 系统打开工作区媒体/文档。`chatId` 用于项目工作目录会话的同根解析
    *  （项目会话的文档在项目目录树里）；`storageOnly` 同 docRead（媒体回执卡
    *  钉存储根）；`workspace` 为阅读器读取时命中的根身份（绑定同一棵树）。
-   *  安卓项目目录文件走暂存副本（FileProvider 只覆盖应用私有存储）。 */
+   *  安卓项目目录文件走暂存副本（FileProvider 只覆盖应用私有存储）。
+   *  v2.8.83：聊天文档卡首次打开（无 workspace、blob、chatId 有值、非媒体）
+   *  带技能包短路径兜底；阅读器绑定（workspace / resolvedPath）只做精确解析。 */
   openMedia: (path: string, chatId?: string, storageOnly?: boolean, workspace?: string) =>
     invoke<void>("open_media", { path, chatId, storageOnly, workspace }),
 

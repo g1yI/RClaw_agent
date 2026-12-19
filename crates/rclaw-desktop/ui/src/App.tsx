@@ -464,11 +464,25 @@ export default function App() {
         const idx = prev.findIndex((r) => readerId(r.target) === id);
         if (idx < 0) return [...prev, { target, minimized: false, hasUnsaved: false }];
         const entry = prev[idx];
-        if (!entry.minimized && idx === prev.length - 1) return prev;
+        // v2.8.83（codex R2 P1-03）：脏稿实例保留旧目标与旧绑定（草稿属于旧绑定）；
+        // 干净实例接收新目标 / 新绑定（如任务窗宿主失败带回的已定位绑定）——目标
+        // 换新后 DocViewer 的读依赖变化会触发重读；目标完全一致时保留原引用。
+        const sameTarget =
+          entry.target.path === target.path &&
+          entry.target.display === target.display &&
+          (entry.target.chatId ?? null) === (target.chatId ?? null) &&
+          (entry.target.blob ?? null) === (target.blob ?? null) &&
+          entry.target.storageOnly === target.storageOnly &&
+          (entry.target.boundWorkspace ?? null) === (target.boundWorkspace ?? null) &&
+          (entry.target.boundResolvedPath ?? null) === (target.boundResolvedPath ?? null);
+        const nextTarget = entry.hasUnsaved || sameTarget ? entry.target : target;
+        if (!entry.minimized && idx === prev.length - 1 && nextTarget === entry.target) {
+          return prev;
+        }
         const rest = prev.filter((_, i) => i !== idx);
         return [
           ...rest,
-          { target: entry.target, minimized: false, hasUnsaved: entry.hasUnsaved },
+          { target: nextTarget, minimized: false, hasUnsaved: entry.hasUnsaved },
         ];
       });
     },
@@ -520,20 +534,48 @@ export default function App() {
             ),
           )
           .then((r) => {
-            if (r.verified && target.blob) {
-              clearAttachmentChanged({ path: target.path, blob: target.blob });
+            if (r.launched) {
+              if (r.verified && target.blob) {
+                clearAttachmentChanged({ path: target.path, blob: target.blob });
+              }
+              // 独立任务窗已接管本篇展示：无脏稿的实例直接移除；有脏稿（编辑
+              // 未保存）的实例转最小化保留草稿——任务窗显示的载荷可能是旧版，
+              // 直接丢弃会丢稿（codex R1 P1-10）。
+              const id = readerId(target);
+              setDocReaders((prev) =>
+                prev.map((r) =>
+                  readerId(r.target) === id ? { ...r, minimized: true } : r,
+                ),
+              );
+              return;
             }
-            // 独立任务窗已接管本篇展示：无脏稿的实例直接移除；有脏稿（编辑
-            // 未保存）的实例转最小化保留草稿——任务窗显示的载荷可能是旧版，
-            // 直接丢弃会丢稿（codex R1 P1-10）。
-            const id = readerId(target);
-            setDocReaders((prev) =>
-              prev.map((r) =>
-                readerId(r.target) === id ? { ...r, minimized: true } : r,
-              ),
-            );
+            const message = r.message ?? "打开文档失败";
+            // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
+            if (target.blob && isAttachmentChangedError(message)) {
+              markAttachmentChanged({ path: target.path, blob: target.blob });
+              refreshSyncAttachments();
+              setErrorToast(`打开文档失败: ${message}`);
+              return;
+            }
+            // v2.8.83（codex R1 P2-04）：定位类失败（缺文件 / 歧义 / 守卫拒绝 /
+            // 根失效）直接提示，不自动回退阅读器重新搜索一遍（目录变化时二次
+            // 扫描可能开到另一份文件）；用户可再点卡片重试。
+            if (!r.fallback) {
+              setErrorToast(`打开文档失败: ${message}`);
+              return;
+            }
+            // 宿主 / 桥接失败：回退应用内阅读器；已有定位结果时沿用绑定——保留
+            // 原卡片路径（readerId / 脏稿恢复仍按原卡身份），绑定作为独立字段
+            // 透传给首读 / 重试 / 复核（codex R2 P1-02 / P1-03）。
+            docTriggerRef.current = trigger;
+            upsertDocReader({
+              ...target,
+              boundWorkspace: r.workspace ?? null,
+              boundResolvedPath: r.resolvedPath ?? null,
+            });
           })
           .catch((e) => {
+            // invoke 自身失败（桥异常，拿不到结构化结果）：保留旧回退语义。
             // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
             if (target.blob && isAttachmentChangedError(e)) {
               markAttachmentChanged({ path: target.path, blob: target.blob });
@@ -541,7 +583,6 @@ export default function App() {
               setErrorToast(`打开文档失败: ${String(e)}`);
               return;
             }
-            // 任务窗拉不起来（个别 ROM 限制 / 桥异常）：退回应用内阅读器。
             docTriggerRef.current = trigger;
             upsertDocReader(target);
           })

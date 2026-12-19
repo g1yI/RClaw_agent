@@ -300,6 +300,7 @@ fn append_shared_body(
                 "- read / write / edit / list / delete: 操作 agent 存储下的文件；read 对 PDF 先本地检测:文本型直接提取为文本(可 offset/limit 分页);扫描/混合型作为多模态附件(需视觉模型;精确表格/长文档提取可激活 glmocr skill)。图片/视频仍作为多模态附件。文件工具的相对 path 以 agent 存储根解析，也可使用绝对路径；不要重复拼接 `agent/`。\n",
             );
         }
+        s.push_str("- 回复正文引用本地文档（如交付报告、图表）时，用反引号包住「相对文件所在根的完整路径」，保留目录层级、使用正斜杠，例如 `skills/ai-berkshire/reports/报告.md`，或项目根下的报告按实际路径写如 `reports/周报.md`；不要只写裸文件名或省略目录前缀——RClaw 的文档卡与链接按工作区相对路径解析，省略会被判成另一条路径而打不开。以上写法供聊天卡定位；文件工具和 shell 仍遵循本轮工作目录规则（项目模式下访问存储区技能文件用存储区绝对路径）。\n");
     }
     if host.has_tool("grep") {
         s.push_str("- grep: 用正则在 agent 存储下搜索文件内容（文件或目录递归），定位匹配行。\n");

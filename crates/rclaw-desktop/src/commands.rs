@@ -986,8 +986,11 @@ fn path_key(path: &std::path::Path) -> String {
     };
     let text = text.as_str();
     if cfg!(windows) {
-        // Unicode 大小写折叠：NTFS/ReFS 的不区分大小写不只覆盖 ASCII。
-        text.to_lowercase()
+        // 统一分隔符（`home.join("agent").join("media/cache/…")` 这类相对路径
+        // 追加会保留正斜杠，句柄最终路径是反斜杠，不统一会把同一文件误判成
+        // 不同路径，codex R2 P1-01）+ Unicode 大小写折叠（NTFS/ReFS 的不区分
+        // 大小写不只覆盖 ASCII）。
+        text.replace('/', "\\").to_lowercase()
     } else {
         text.to_string()
     }
@@ -10855,6 +10858,15 @@ pub struct MediaPayload {
     /// 保存侧仍会校验它确实属于该会话的候选根集合。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// 实际命中的完整工作区相对路径（`media_doc_read` 的本地读取返回：精确
+    /// 命中 = 请求路径原样；技能包短路径兜底命中 = `skills/<技能>/<path>`）。
+    /// 前端保存（`media_doc_write`）与系统打开（`open_media`）回传它——后端
+    /// 只做精确解析，不再重新搜索（防止读后新增同名文件导致「读 A 写 B」，
+    /// codex 方案评审 P1）。blob 对象分支不携带。
+    // serde 字段名与前端 MediaPayload.resolvedPath 对齐（codex R1 P0-01：结构体
+    // 无 rename 时序列化键是 snake_case 的 `resolved_path`，前端读不到）。
+    #[serde(rename = "resolvedPath", skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
 }
 
 const MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -11100,6 +11112,7 @@ fn image_preview_bytes(
             verified: true,
             sha256: None,
         workspace: None,
+        resolved_path: None,
         });
     }
     let key: String = {
@@ -11122,6 +11135,7 @@ fn image_preview_bytes(
             verified: true,
             sha256: None,
         workspace: None,
+        resolved_path: None,
         });
     }
     let (encoded, out_mime) = match encode_preview(bytes)? {
@@ -11134,6 +11148,7 @@ fn image_preview_bytes(
                 verified: true,
                 sha256: None,
             workspace: None,
+            resolved_path: None,
         })
         }
         Some((encoded, out_mime)) => (encoded, out_mime),
@@ -11145,6 +11160,7 @@ fn image_preview_bytes(
         verified: true,
         sha256: None,
     workspace: None,
+    resolved_path: None,
         })
 }
 
@@ -11180,6 +11196,7 @@ fn image_preview_payload(
             verified: false,
             sha256: None,
         workspace: None,
+        resolved_path: None,
         });
     }
 
@@ -11212,6 +11229,7 @@ fn image_preview_payload(
             verified: false,
             sha256: None,
         workspace: None,
+        resolved_path: None,
         });
     }
 
@@ -11331,6 +11349,7 @@ fn image_preview_encode(
             verified,
             sha256: None,
         workspace: None,
+        resolved_path: None,
         });
     };
     let cache_dir = home.join(MEDIA_PREVIEW_CACHE_DIR);
@@ -11349,6 +11368,7 @@ fn image_preview_encode(
         verified,
         sha256: None,
     workspace: None,
+    resolved_path: None,
         })
 }
 
@@ -11379,6 +11399,7 @@ pub async fn media_base64(
                     verified: true,
                     sha256: None,
                 workspace: None,
+                resolved_path: None,
         });
             }
             rclaw_sync::AttachmentBytes::TooLarge => {
@@ -11467,6 +11488,7 @@ fn media_base64_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayl
         verified: false,
         sha256: None,
     workspace: None,
+    resolved_path: None,
         })
 }
 
@@ -11583,40 +11605,504 @@ async fn doc_workspace_roots(
     }
 }
 
-/// 在候选根里解析工作区相对路径（读/写共用）：按序尝试，第一个命中
-/// （canonicalize 存在 + containment 通过）的根胜出；全败返回最后一个错误
-/// （候选序 [项目根, 存储根] 时即存储根的报错，与升级前口径一致）。
-/// 桌面目标下唯一调用方在 android-gated 的 doc_task_open 里，允许 dead_code。
-#[cfg_attr(
-    not(all(target_os = "android", feature = "apk-host")),
-    allow(dead_code)
-)]
-fn resolve_doc_in_roots(
-    roots: &[std::path::PathBuf],
-    path: &str,
-) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
-    let mut last_err = String::new();
-    for root in roots {
-        match resolve_workspace_doc_path(root, path) {
-            Ok(full) => return Ok((root.clone(), full)),
-            // P1-01（codex R2）：只有「该树没有此文件」才试下一根；守卫拒绝/
-            // 越界/权限/根失效立即返回，不静默换树。
-            Err(DocResolveError::Missing(e)) => last_err = e,
-            Err(DocResolveError::Denied(e)) => return Err(e),
+/// 带技能包相对路径兜底的候选根定位结果（v2.8.83）。
+#[derive(Debug)]
+struct LocatedDoc {
+    /// 命中的候选根（canonical，与候选根字符串一致）。
+    root: std::path::PathBuf,
+    /// 候选根在调用方 roots 里的下标。
+    root_index: usize,
+    /// 通过守卫的完整工作区相对路径：精确命中 = 传入 path 原样；兜底命中 =
+    /// `skills/<技能>/<path>`。保存 / 系统打开 / 任务窗身份都按这个路径走。
+    rel: String,
+    /// 实际文件的 canonical 绝对路径（本次 I/O 用）。
+    full: std::path::PathBuf,
+}
+
+/// 复核候选根仍是 canonical 身份（未被删除 / 重定向）：读侧解析、媒体解析与
+/// 兜底阶段二共用（根消失分类为 Denied，不当作「该树没有」）。
+fn verify_root_identity(root: &std::path::Path) -> Result<(), DocResolveError> {
+    let root_canon = match canonicalize_classified(root, "工作区不可用") {
+        Ok(canon) => canon,
+        Err(DocResolveError::Missing(m)) => return Err(DocResolveError::Denied(m)),
+        Err(other) => return Err(other),
+    };
+    if root_canon != root {
+        return Err(DocResolveError::Denied(
+            "工作区根身份已改变，请重新打开文档".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 把相对路径按**分量**追加到 `base`（逐分量 `push`，不保留 `rel` 里的正斜杠，
+/// 避免 Windows 上 `base.join("media/cache/…")` 产生混分隔符、与句柄最终路径
+/// 比较误判，codex R2 P1-01）；只接受纯普通分量的相对路径（绝对 / 父目录 /
+/// 当前目录 / 前缀分量一律拒绝）。
+fn join_relative_components(
+    base: &std::path::Path,
+    rel: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                any = true;
+            }
+            _ => return Err(format!("非法相对路径: {rel}")),
         }
     }
-    Err(last_err)
+    if !any {
+        return Err("相对路径为空".into());
+    }
+    Ok(out)
+}
+
+/// 工作区相对路径首个**有效分量**是否为 `skills`（按平台口径：Windows 大小写
+/// 不敏感——NTFS 上 `Skills/a/x.md` 与 `skills/a/x.md` 是同一目录），返回
+/// `skills/` 之后的剩余部分（codex R1 P2-02）。
+/// v2.8.83（codex R4 P2-01）：识别前缀时跳过前导空段与单点段——文件系统会把
+/// `./skills/...`、`.//./skills/...` 解析成 `skills/...`，前导 `.` 不能让技能
+/// 路径逃过包内守卫（命中后由 `skill_pkg_of` 对原始路径执行
+/// `validate_workspace_rel_path`，非法拼写直接拒绝）。
+fn skills_prefix_rest(rel: &str) -> Option<&str> {
+    let mut rest = rel;
+    loop {
+        let (first, tail) = rest.split_once('/')?;
+        if first.is_empty() || first == "." {
+            rest = tail;
+            continue;
+        }
+        let is_skills = if cfg!(windows) {
+            first.eq_ignore_ascii_case("skills")
+        } else {
+            first == "skills"
+        };
+        return is_skills.then_some(tail);
+    }
+}
+
+/// 聊天文档卡正则（parseMediaItems reDoc）支持的文档扩展名：媒体动作的技能
+/// 包短路径兜底只对这些扩展名启用（图片 / 视频 / 音频 / 未识别类型不猜路径，
+/// codex R1 P2-03）。
+fn is_chat_doc_card_ext(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "csv" | "tsv" | "md" | "markdown" | "txt" | "log" | "json" | "html" | "htm"
+            | "pdf" | "zip" | "xls" | "xlsx" | "doc" | "docx" | "ppt" | "pptx"
+    )
+}
+
+/// 技能包短路径兜底的来源判定（v2.8.83，codex R1 P2-03）：只对「普通聊天文档
+/// 来源」启用——会话上下文非空白、无同步附件 blob、非媒体回执（storageOnly）、
+/// 无阅读器绑定（workspace）。文件面板 / 导出等无 chatId 的调用、blob 卡、
+/// 回执卡与已有绑定的系统打开 / 保存一律不启用。
+fn skill_fallback_source_allowed(
+    chat_id: Option<&str>,
+    blob: Option<&str>,
+    storage_only: Option<bool>,
+    workspace: Option<&str>,
+) -> bool {
+    chat_id.is_some_and(|id| !id.trim().is_empty())
+        && blob.is_none()
+        && storage_only != Some(true)
+        && workspace.is_none_or(|w| w.is_empty())
+}
+
+/// 技能包短路径兜底的输入校验：必须是安全的工作区相对路径——非空、无 `\`、
+/// 不以 `/` 开头、必须有目录段（文档卡路径都带目录；无目录的裸名不猜技能包），
+/// 复用 [`validate_workspace_rel_path`] 的平台分量守卫（Windows 非法字符 /
+/// DOS 设备名 / 尾点空格等），拒绝空段 / `.` / `..` / 点开头段 / 控制字符，
+/// 且不能已带 `skills` 前缀（首段按平台口径识别；完整路径不二次补前缀）。
+fn skill_fallback_rel_safe(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') {
+        return false;
+    }
+    if !rel.contains('/') || validate_workspace_rel_path(rel).is_err() {
+        return false;
+    }
+    if skills_prefix_rest(rel).is_some() {
+        return false;
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg.chars().any(char::is_control)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 技能目录名段：保守只认普通单段（非空、非点开头、无分隔符 / 控制字符）。
+fn skill_segment_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+/// 元数据是否表示「链接重定向」（符号链接 / Windows 重解析点）。
+fn is_redirect_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 技能包身份识别（`SKILL.md` 文件或包内 `skills/` 目录；与 skill_sync 的
+/// `is_skill_dir` 同口径）。逐标记用 `symlink_metadata` 判定：明确不存在或
+/// 类型不符 → 不算该标记；链接 / 重解析点 → 不算标记；其它元数据错误不吞
+/// （读不到就无法证明「没有该标记」，fail-closed 报错）。任一真实有效标记即
+/// 认包。（codex R1 P1-01：`is_file()/is_dir()` 会吞错并跟随链接。）
+fn skill_pkg_marker_present(pkg_dir: &std::path::Path) -> Result<bool, DocResolveError> {
+    let mut present = false;
+    for (marker, want_dir) in [("SKILL.md", false), ("skills", true)] {
+        let p = pkg_dir.join(marker);
+        match std::fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                if is_redirect_meta(&meta) {
+                    continue;
+                }
+                if (want_dir && meta.is_dir()) || (!want_dir && meta.is_file()) {
+                    present = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(DocResolveError::Denied(format!(
+                    "读取技能目录失败: {e}"
+                )))
+            }
+        }
+    }
+    Ok(present)
+}
+
+/// 逐段检查 `base/rel` 的每个前缀都不是链接重定向，且类型正确：中间分量必须
+/// 是目录、叶子必须是普通文件（明确的目录 / 非目录中间分量 → `Missing` 非命中，
+/// 不计入候选；特殊文件（FIFO/设备等）→ `Denied`；读元数据错误同样 `Denied`，
+/// 不吞错）。
+fn check_no_redirect_components(
+    base: &std::path::Path,
+    rel: &str,
+) -> Result<(), DocResolveError> {
+    let segs: Vec<&str> = rel.split('/').collect();
+    let mut cur = base.to_path_buf();
+    for (index, seg) in segs.iter().enumerate() {
+        if seg.is_empty() || *seg == "." || *seg == ".." {
+            return Err(DocResolveError::Denied("非法文档路径".into()));
+        }
+        cur.push(seg);
+        let is_leaf = index + 1 == segs.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_redirect_meta(&meta) {
+                    return Err(DocResolveError::Denied(
+                        "技能包路径包含链接重定向，已拒绝".into(),
+                    ));
+                }
+                if is_leaf {
+                    if meta.is_dir() {
+                        // 明确是目录：不算文件命中（codex R1 P2-01）。
+                        return Err(DocResolveError::Missing("文档文件不存在: 目标是目录".into()));
+                    }
+                    if !meta.is_file() {
+                        return Err(DocResolveError::Denied("文档路径不是普通文件".into()));
+                    }
+                } else if !meta.is_dir() {
+                    // 中间分量按类型分类（codex R3 P2-01）：普通文件占用中间分量
+                    // 明确不是该路径的命中（可继续找别的包/根）；其他类型（FIFO /
+                    // 设备等特殊文件）→ Denied，不静默跳过。
+                    if meta.is_file() {
+                        return Err(DocResolveError::Missing(
+                            "文档文件不存在: 上级路径不是目录".into(),
+                        ));
+                    }
+                    return Err(DocResolveError::Denied(
+                        "技能包路径包含特殊文件，已拒绝".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DocResolveError::Missing(format!("文档文件不存在: {e}")));
+            }
+            Err(e) => {
+                return Err(DocResolveError::Denied(format!(
+                    "读取技能包路径失败: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 路径是否含独立的父目录段（`..`）：按 `/` 分量判断而不是子串 `contains("..")`
+/// ——普通名称内部的连续点是合法文件名（如技能包名 `a..b`、`report..md`；
+/// codex R3 P2-02）。
+fn has_parent_segment(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "..")
+}
+
+/// 技能包路径统一判定（v2.8.83，codex R3 P1-02）：`rel` 形如
+/// `skills/<技能>/<至少一段>`（首段按平台口径识别）时返回 `Ok(Some(<技能>))`；
+/// 非技能路径 / `skills/<单段>` 返回 `Ok(None)`（不做链接 / 包边界守卫）。
+/// 带 `skills/` 前缀但原始分量非法（空段 / `.` / `..` / 平台分量违规）→
+/// `Err(Denied)`：文件系统会把 `skills//a/x.md`、`skills/./a/x.md` 解析成
+/// `skills/a/x.md`，不能因包名判空而跳过包内守卫（codex R3 P1-02）；分量校验
+/// 复用 [`validate_workspace_rel_path`]（允许包名内部连续点 `a..b`，P2-02）。
+fn skill_pkg_of(rel: &str) -> Result<Option<&str>, DocResolveError> {
+    let Some(rest) = skills_prefix_rest(rel) else {
+        return Ok(None);
+    };
+    validate_workspace_rel_path(rel)
+        .map_err(|_| DocResolveError::Denied("非法文档路径".into()))?;
+    let mut segs = rest.split('/');
+    let Some(pkg) = segs.next() else {
+        return Ok(None);
+    };
+    if pkg.is_empty() || pkg.starts_with('.') || segs.next().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(pkg))
+}
+
+/// 技能包路径的**规范化前**逐段守卫（v2.8.83，codex R1 P1-02 / R2 P1-04）：
+/// 当 `rel` 是 `skills/<技能>/...` 时先逐段检查链接 / 类型——
+/// - 悬空链接、链接指向缺失目标、链接重定向、特殊文件 → `Denied`（必须在
+///   canonicalize 之前判成拒绝，不能落成 Missing 让别包顶成唯一命中）；
+/// - 明确不存在的普通分量 / 叶子是目录 / 中间分量是普通文件 → `Missing`
+///   （非命中，可继续查找；中间分量是普通文件也不等 canonicalize 的
+///   NotADirectory 分类，codex R2 P2-01）。
+/// 非技能包路径直接 `Ok`（既有宽口径不变）。
+fn precheck_skill_pkg_components(
+    base: &std::path::Path,
+    rel: &str,
+) -> Result<(), DocResolveError> {
+    if skill_pkg_of(rel)?.is_none() {
+        return Ok(());
+    }
+    check_no_redirect_components(base, rel)
+}
+
+/// 技能包路径的**规范化后**边界守卫：真实目标必须仍落在 `base/skills/<技能>/`
+/// 内（包内别名不得换包 / 出包；包边界按平台路径口径比较）。读（精确 / 兜底 /
+/// 任务窗锁内重读）、保存、媒体打开全部复用。
+fn check_skill_pkg_boundary(
+    base: &std::path::Path,
+    rel: &str,
+    full: &std::path::Path,
+) -> Result<(), DocResolveError> {
+    let Some(pkg) = skill_pkg_of(rel)? else {
+        return Ok(());
+    };
+    let pkg_root = base.join("skills").join(pkg);
+    if !path_key_starts_with(full, &pkg_root) {
+        return Err(DocResolveError::Denied(
+            "技能包路径指向所属技能包之外，已拒绝".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 候选根定位（v2.8.83 技能包短路径兜底）：
+/// - 阶段一：按 roots 原顺序精确解析 `resolve_one(root, rel)`——第一个 Ok
+///   选定（`rel` 原样保留：精确命中不转成链接真身，保存侧叶子链接禁写仍能
+///   拦住）；`Missing` 继续下一根；`Denied`（非法 / 越界 / 根失效）立即返回。
+/// - 阶段二（仅 `allow_skill_fallback` 且阶段一全部 Missing）：先复核各根
+///   身份仍有效（根消失 / 重定向 → Denied，不当成没有技能目录），再枚举
+///   `<root>/skills/` 的直接子目录（真实目录、非点开头、技能包身份见
+///   [`skill_pkg_marker_present`]），用同一 `resolve_one` 尝试
+///   `skills/<技能>/<rel>`。跨根合计恰好一个命中才采用；零个返回阶段一最后
+///   的 `Missing`（错误文案与升级前一致）；两个及以上拒绝（歧义）。
+/// 技能目录读取 / 枚举 / 识别出错、候选被守卫拒绝都 fail-closed 报错，不吞错
+/// （否则「唯一命中」不可证明）；返回唯一结果前复核参与查找的根仍有效。
+fn locate_in_roots(
+    roots: &[std::path::PathBuf],
+    rel: &str,
+    allow_skill_fallback: bool,
+    resolve_one: &dyn Fn(&std::path::Path, &str) -> Result<std::path::PathBuf, DocResolveError>,
+) -> Result<LocatedDoc, DocResolveError> {
+    let mut last_err = String::new();
+    for (index, root) in roots.iter().enumerate() {
+        match resolve_one(root, rel) {
+            Ok(full) => {
+                return Ok(LocatedDoc {
+                    root: root.clone(),
+                    root_index: index,
+                    rel: rel.to_string(),
+                    full,
+                })
+            }
+            // P1-01（codex R2）：只有「该树没有此文件」才试下一根；守卫拒绝 /
+            // 越界 / 权限 / 根失效立即返回，不静默换树。
+            Err(DocResolveError::Missing(e)) => last_err = e,
+            Err(DocResolveError::Denied(e)) => return Err(DocResolveError::Denied(e)),
+        }
+    }
+    if !allow_skill_fallback || !skill_fallback_rel_safe(rel) {
+        return Err(DocResolveError::Missing(last_err));
+    }
+    let mut hits: Vec<LocatedDoc> = Vec::new();
+    for (index, root) in roots.iter().enumerate() {
+        // 阶段一之后根可能消失 / 被重定向：先复核根身份再查看 skills 目录
+        // （NotFound 的 skills 只在根身份有效时才等于「确实没有技能目录」，
+        // codex R1 P1-03）。
+        verify_root_identity(root)?;
+        let skills_dir = root.join("skills");
+        let dir_meta = match std::fs::symlink_metadata(&skills_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(DocResolveError::Denied(format!(
+                    "读取技能目录失败: {e}"
+                )))
+            }
+        };
+        if is_redirect_meta(&dir_meta) {
+            return Err(DocResolveError::Denied(
+                "技能目录被链接重定向，已拒绝兜底查找".into(),
+            ));
+        }
+        if !dir_meta.is_dir() {
+            // 与逐段守卫同一分类（codex R3 P2-01）：普通文件占位 = 没有技能目录；
+            // 特殊文件（FIFO / 设备等）→ Denied，不静默跳过。
+            if dir_meta.is_file() {
+                continue;
+            }
+            return Err(DocResolveError::Denied(
+                "技能目录不是普通目录，已拒绝兜底查找".into(),
+            ));
+        }
+        let entries = std::fs::read_dir(&skills_dir)
+            .map_err(|e| DocResolveError::Denied(format!("读取技能目录失败: {e}")))?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| DocResolveError::Denied(format!("读取技能目录失败: {e}")))?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if !skill_segment_ok(name) {
+                continue;
+            }
+            let pkg_dir = entry.path();
+            // 只枚举真实的直接子目录；符号链接 / Windows 联接不是候选条目。
+            // symlink_metadata 错误不吞：读不到元数据就无法证明候选唯一。
+            let pkg_meta = match std::fs::symlink_metadata(&pkg_dir) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(DocResolveError::Denied(format!(
+                        "读取技能目录失败: {e}"
+                    )))
+                }
+            };
+            if is_redirect_meta(&pkg_meta) {
+                continue;
+            }
+            if !pkg_meta.is_dir() {
+                // 普通文件不是技能包目录；特殊文件 → Denied（无法证明候选唯一）。
+                if pkg_meta.is_file() {
+                    continue;
+                }
+                return Err(DocResolveError::Denied(
+                    "技能目录包含特殊文件，已拒绝兜底查找".into(),
+                ));
+            }
+            if !skill_pkg_marker_present(&pkg_dir)? {
+                continue;
+            }
+            names.push(name.to_string());
+        }
+        names.sort();
+        for name in names {
+            let candidate_rel = format!("skills/{name}/{rel}");
+            // 平台分量守卫同样作用于拼接后的路径（Windows 非法字符 / 设备名等）。
+            if validate_workspace_rel_path(&candidate_rel).is_err() {
+                continue;
+            }
+            // 候选路径的逐段链接 / 类型 / 包边界守卫在 resolve_one 内
+            // （resolve_workspace_doc_path / resolve_media_file 都带
+            // check_skill_pkg_containment），这里不再重复。
+            match resolve_one(root, &candidate_rel) {
+                Ok(full) => hits.push(LocatedDoc {
+                    root: root.clone(),
+                    root_index: index,
+                    rel: candidate_rel,
+                    full,
+                }),
+                Err(DocResolveError::Missing(_)) => continue,
+                Err(DocResolveError::Denied(e)) => return Err(DocResolveError::Denied(e)),
+            }
+        }
+    }
+    match hits.len() {
+        0 => Err(DocResolveError::Missing(last_err)),
+        1 => {
+            // 返回唯一结果前复核参与查找的根仍有效：扫描期间根消失 / 被重定向
+            // 时「其它根没有候选」不成立，拒绝而非把别树结果当唯一（P1-03）。
+            for root in roots {
+                verify_root_identity(root)?;
+            }
+            Ok(hits.remove(0))
+        }
+        _ => Err(DocResolveError::Denied(format!(
+            "多个技能包里都有该文件（{}），无法确定指向哪一份；请确认来源后用完整路径打开",
+            hits.iter()
+                .map(|hit| format!(
+                    "{}: {}",
+                    if roots.len() > 1 && hit.root_index == 0 {
+                        "项目"
+                    } else {
+                        "存储"
+                    },
+                    hit.rel
+                ))
+                .collect::<Vec<_>>()
+                .join("、")
+        ))),
+    }
 }
 
 /// 读内置阅读器文档原始字节：同步附件登记（`chat_id`+`blob`）先按对象核对再读
-/// （与 media_base64 同一纪律）；普通路径按候选根序守卫读文件。返回 (字节, verified)。
+/// （与 media_base64 同一纪律）；普通路径按候选根守卫读文件（带技能包短路径
+/// 兜底，仅聊天文档来源允许）。返回字节 + verified + 命中的根 + 实际相对路径。
+struct DocReadPayload {
+    bytes: Vec<u8>,
+    verified: bool,
+    /// 命中的工作区根；blob 对象分支为空 PathBuf（根身份 None）。
+    root_used: std::path::PathBuf,
+    /// 实际命中的完整工作区相对路径（blob 分支 = 传入 path 原样）。
+    resolved_rel: String,
+}
+
 async fn read_doc_bytes(
     roots: &[std::path::PathBuf],
     sync: Option<rclaw_sync::SyncEngine>,
     path: &str,
     chat_id: Option<&str>,
     blob: Option<&str>,
-) -> Result<(Vec<u8>, bool, std::path::PathBuf), String> {
+    allow_skill_fallback: bool,
+) -> Result<DocReadPayload, String> {
     // 提前判一次扩展名：同步分支与本地分支都要拒绝不支持的类型。
     doc_mime(path)?;
     // 同步附件：读到内存里、核对过的那份字节直接用（同一次读里算的摘要）。
@@ -11632,7 +12118,12 @@ async fn read_doc_bytes(
         match outcome {
             rclaw_sync::AttachmentBytes::Bytes(bytes) => {
                 // 对象核对的字节不落任何一棵工作区树，根身份返回 None。
-                return Ok((bytes, true, std::path::PathBuf::new()));
+                return Ok(DocReadPayload {
+                    bytes,
+                    verified: true,
+                    root_used: std::path::PathBuf::new(),
+                    resolved_rel: path.to_string(),
+                });
             }
             rclaw_sync::AttachmentBytes::TooLarge => {
                 return Err(format!(
@@ -11655,27 +12146,20 @@ async fn read_doc_bytes(
     // P2-01（codex R1）：按根「先解析后读」——解析失败（该树无此文件）才试下
     // 一棵树；解析命中后的读取错误（超限/权限/非普通文件）立即返回，绝不落到
     // 另一棵树的同名文件上（否则项目树 25MB 超限会被存储树小同名顶替）。
-    let (bytes, root_used) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut last_err = String::new();
-            for root in &roots {
-                let full = match resolve_workspace_doc_path(root, &path) {
-                    Ok(full) => full,
-                    // P1-01（codex R2）：仅缺文件才换树；守卫拒绝/权限立即返回。
-                    Err(DocResolveError::Missing(e)) => {
-                        last_err = e;
-                        continue;
-                    }
-                    Err(DocResolveError::Denied(e)) => return Err(e),
-                };
-                let bytes = read_regular_file_capped(&full)?;
-                return Ok((bytes, root.clone()));
-            }
-            Err(last_err)
+    tauri::async_runtime::spawn_blocking(move || -> Result<DocReadPayload, String> {
+        let located =
+            locate_in_roots(&roots, &path, allow_skill_fallback, &resolve_workspace_doc_path)
+                .map_err(|e| e.to_string())?;
+        let bytes = read_regular_file_capped(&located.full)?;
+        Ok(DocReadPayload {
+            bytes,
+            verified: false,
+            root_used: located.root,
+            resolved_rel: located.rel,
         })
-        .await
-        .map_err(|e| format!("读取文档任务失败: {e}"))??;
-    Ok((bytes, false, root_used))
+    })
+    .await
+    .map_err(|e| format!("读取文档任务失败: {e}"))?
 }
 
 /// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
@@ -11688,6 +12172,8 @@ pub async fn media_doc_read(
     chat_id: Option<String>,
     blob: Option<String>,
     storage_only: Option<bool>,
+    workspace: Option<String>,
+    resolved_path: Option<String>,
 ) -> Result<MediaPayload, String> {
     // P1-02（codex R1）：同步附件卡的对象分流先行于项目归属查询——blob 卡的
     // 字节按对象核对取得，不落工作区树，项目目录失效不得挡住核对成功的读取。
@@ -11699,21 +12185,72 @@ pub async fn media_doc_read(
         doc_workspace_roots(&state, chat_id.as_deref()).await?
     };
     let sync = state.sync();
-    let (bytes, verified, root_used) =
-        read_doc_bytes(&roots, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
-    let mime = doc_mime(&path)?;
+    // 技能包短路径兜底（v2.8.83）：只对普通聊天文档来源启用——blob 同步附件与
+    // 媒体回执（storageOnly）恒走精确路径 / 对象流程，不猜路径；空白会话 / 无
+    // 会话上下文不启用（共用来源判定，codex R1 P2-03）。
+    let mut allow_skill_fallback =
+        skill_fallback_source_allowed(chat_id.as_deref(), blob.as_deref(), storage_only, None);
+    // v2.8.83（codex R2 P1-02）：任务窗宿主失败回退应用内阅读器时带回的定位绑定
+    // （命中的根 + 完整相对路径）。blob 卡继续走对象核对（绑定不参与）；普通工作区
+    // 文档先校验绑定根仍在当前会话候选根集合内（原始字符串直比，同保存侧口径），
+    // 再只在该根精确读绑定路径——不再重新搜索、也不开技能包兜底；绑定失效直接
+    // 拒绝（失效的绑定若回退重搜，可能在另一棵树选到同名/同展开路径的另一份）。
+    let mut read_roots = roots;
+    let mut read_path = path.clone();
+    let mut bound = false;
+    if blob.is_none() {
+        match (workspace.as_deref(), resolved_path.as_deref()) {
+            (Some(bound_ws), Some(bound_rel)) => {
+                validate_workspace_rel_path(bound_rel)
+                    .map_err(|_| "文档定位信息已失效，请重新打开文档".to_string())?;
+                let hit = read_roots
+                    .iter()
+                    .find(|candidate| candidate.to_string_lossy() == bound_ws)
+                    .cloned()
+                    .ok_or_else(|| "文档所在工作区已变化，请重新打开文档".to_string())?;
+                read_roots = vec![hit];
+                read_path = bound_rel.to_string();
+                allow_skill_fallback = false;
+                bound = true;
+            }
+            (None, None) => {}
+            _ => return Err("文档定位信息不完整，请重新打开文档".into()),
+        }
+    }
+    let read = read_doc_bytes(
+        &read_roots,
+        sync,
+        &read_path,
+        chat_id.as_deref(),
+        blob.as_deref(),
+        allow_skill_fallback,
+    )
+    .await
+    .map_err(|e| {
+        if bound {
+            format!("{e}（文档定位信息已失效，请重新打开文档）")
+        } else {
+            e
+        }
+    })?;
+    let mime = doc_mime(&read_path)?;
+    let workspace = if read.root_used.as_os_str().is_empty() {
+        None
+    } else {
+        Some(read.root_used.to_string_lossy().into_owned())
+    };
     Ok(MediaPayload {
         mime: mime.into(),
-        base64: encode_base64(&bytes),
-        verified,
+        base64: encode_base64(&read.bytes),
+        verified: read.verified,
         // 读时哈希：内置阅读器 md 编辑保存时的并发写校验基线。
-        sha256: Some(doc_sha256_hex(&bytes)),
+        sha256: Some(doc_sha256_hex(&read.bytes)),
         // P1-03：命中的工作区根随载荷返回，保存时回传钉死同一棵树。
-        workspace: if root_used.as_os_str().is_empty() {
-            None
-        } else {
-            Some(root_used.to_string_lossy().into_owned())
-        },
+        workspace: workspace.clone(),
+        // 实际命中的完整工作区相对路径（技能包短路径兜底命中时是
+        // `skills/<技能>/<path>`）：保存 / 系统打开回传它，后端只做精确解析，
+        // 不再重新搜索（codex 方案评审 P1）。
+        resolved_path: workspace.map(|_| read.resolved_rel),
     })
 }
 
@@ -11728,6 +12265,14 @@ fn read_regular_file_capped(full: &std::path::Path) -> Result<Vec<u8>, String> {
     // （codex R1 P1-6；JNI 保存持打开锁期间尤其不能卡）。
     let file =
         rclaw_tools::files::open_regular_file(full).map_err(|e| format!("读取文档失败: {e}"))?;
+    // 句柄真实落点核对（v2.8.83，codex R1 P1-02）：解析（含技能包守卫）与打开
+    // 之间父目录可能被换成指向别处的链接——核对打开句柄的真实路径仍是 `full`，
+    // 之后一律从该句柄读取（不再按路径重开）。核对不了同样 fail-closed。
+    let real = handle_path(&file).ok_or_else(|| "无法核对文档真实路径".to_string())?;
+    let real = normalize_handle_path(real);
+    if !same_path_key(&real, full) {
+        return Err("文档路径在打开时发生变化，请重试".to_string());
+    }
     let meta = file.metadata().map_err(|e| format!("读取文档失败: {e}"))?;
     if !meta.is_file() {
         return Err("文档路径不是普通文件".into());
@@ -11826,7 +12371,7 @@ fn resolve_workspace_doc_path(
     base: &std::path::Path,
     path: &str,
 ) -> Result<std::path::PathBuf, DocResolveError> {
-    if path.contains("..") || path.contains('\\') || path.starts_with('/') {
+    if has_parent_segment(path) || path.contains('\\') || path.starts_with('/') {
         return Err(DocResolveError::Denied("非法文档路径".into()));
     }
     doc_mime(path).map_err(DocResolveError::Denied)?;
@@ -11834,25 +12379,22 @@ fn resolve_workspace_doc_path(
     // P1-04（codex R3）：**先复核根**——根消失（项目目录被删/网络盘断开）时
     // 文件路径的 canonicalize 也会 NotFound，若先查文件会把「根失效」误分类成
     // Missing 而跨树回退，命中存储同名文件。根复核失败一律 Denied。
-    let root_canon = match canonicalize_classified(root, "工作区不可用") {
-        Ok(canon) => canon,
-        Err(DocResolveError::Missing(m)) => return Err(DocResolveError::Denied(m)),
-        Err(other) => return Err(other),
-    };
     // 身份一致性（codex R4 P1-02）：候选根本身已是 canonical 形态——重新
     // canonicalize 后若与候选根字符串不等，说明目录在候选形成后被换成指向
     // 其它树的链接（身份被重解释），拒绝而非沿用新身份做 containment。
-    if root_canon != root {
-        return Err(DocResolveError::Denied(
-            "工作区根身份已改变，请重新打开文档".into(),
-        ));
-    }
+    verify_root_identity(root)?;
+    // 技能包路径：**规范化之前**先逐段核链接与类型（悬空链接 / 链接重定向必须在
+    // canonicalize 前落成 Denied，不能变成 Missing 让别包顶成唯一命中；codex R2
+    // P1-04 / P2-01）。
+    precheck_skill_pkg_components(root, path)?;
     let full = root.join(path);
     let full = canonicalize_classified(&full, "文档文件不存在")?;
     // 归一后必须在 agent/ 之内（防符号链接/相对段逃逸）。
-    if !full.starts_with(&root_canon) {
+    if !full.starts_with(root) {
         return Err(DocResolveError::Denied("文档路径越出工作区".into()));
     }
+    // 技能包边界（规范化之后）：真实目标必须仍在该技能包内（包内别名不得换包）。
+    check_skill_pkg_boundary(root, path, &full)?;
     Ok(full)
 }
 
@@ -11885,6 +12427,9 @@ fn resolve_workspace_doc_save_path(
     {
         return Err("不支持通过符号链接保存文档".into());
     }
+    // 技能包路径：规范化前先逐段核链接与类型（与读侧同序；悬空链接 / 重定向在
+    // canonicalize 前落成 Denied，codex R2 P1-04）。
+    precheck_skill_pkg_components(root, path).map_err(|e| e.to_string())?;
     let full = joined
         .canonicalize()
         .map_err(|e| format!("文档文件不存在: {e}"))?;
@@ -11899,6 +12444,9 @@ fn resolve_workspace_doc_save_path(
     if !full.starts_with(&root_canon) {
         return Err("文档路径越出工作区".into());
     }
+    // 技能包边界（规范化之后；与读侧 / 兜底 / 任务窗重读同一把尺子）：包内别名
+    // 不得换包 / 出包，边界按平台路径口径比较（codex R1 P1-02）。
+    check_skill_pkg_boundary(root, path, &full).map_err(|e| e.to_string())?;
     // 解析后（跟随一切链接/别名到真身）再核对：真实相对路径不得落入点开头的
     // 运行时目录（父目录别名把保存引到 .attachments 内也算命中，codex P1-1）。
     let rel_from_root = full
@@ -11923,6 +12471,17 @@ fn resolve_workspace_doc_save_path(
         return Err("保存目标命中运行时保留文件，已拒绝".into());
     }
     Ok(full)
+}
+
+/// 保存路径解析失败时的引导：`文档文件不存在` 往往是旧任务窗 / 旧阅读器仍
+/// 持有回退前的短路径，或文件已被移动 / 删除——保存只做精确解析不换目标，
+/// 明确提示重开文档拿到最新路径（v2.8.83）。
+fn save_resolve_hint(err: String) -> String {
+    if err.contains("文档文件不存在") {
+        format!("{err}（文档可能已移动或来源已过期，请重新打开文档后再保存）")
+    } else {
+        err
+    }
 }
 
 /// 读工作区文档文件（路径守卫 + 大小上限），返回原始字节。
@@ -12019,13 +12578,13 @@ async fn save_workspace_doc_with_lock(
             }
         }
         let (Some(base), Some(full)) = (chosen_base, chosen_full) else {
-            return Err(last_err);
+            return Err(save_resolve_hint(last_err));
         };
         let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
         let _guard = lock.blocking_lock();
         // 锁内复核（codex R1 P1-5）：等锁期间父目录别名/链接可能被换——重新解析
         // 并确认仍解析到同一真实文件，否则拒绝重试。
-        let full_now = resolve_workspace_doc_save_path(&base, &path)?;
+        let full_now = resolve_workspace_doc_save_path(&base, &path).map_err(save_resolve_hint)?;
         if full_now != full {
             return Err("保存目标在等待期间被移动，已取消（请重试）".into());
         }
@@ -12036,7 +12595,10 @@ async fn save_workspace_doc_with_lock(
 }
 
 /// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：见
-/// [`save_workspace_doc_with_lock`]。返回新内容的 SHA-256 hex。
+/// [`save_workspace_doc_with_lock`]。`path` 是读取时回传的 `resolvedPath`
+/// （精确命中 = 原请求路径；技能包短路径兜底 = `skills/<技能>/<path>`）——
+/// 保存只做精确解析，不再重新搜索，原目标消失就拒绝（codex 方案评审 P1）。
+/// 返回新内容的 SHA-256 hex。
 #[tauri::command]
 pub async fn media_doc_write(
     state: State<'_, AppState>,
@@ -12099,21 +12661,33 @@ pub(crate) fn save_workspace_doc_with_lock_blocking(
     // 返回值 / canonical 存储根；测试传 canonical 化后的临时目录根）。入口不再
     // canonicalize——项目根被换成指向存储的链接时，入口重解释会绕过身份检查
     // （codex R5 P1-01）。
-    let full = resolve_workspace_doc_save_path(base, path)?;
+    let full = resolve_workspace_doc_save_path(base, path).map_err(save_resolve_hint)?;
     let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
     let _guard = lock.blocking_lock();
     // 锁内复核（同上）：等锁期间目标身份可能变化。
-    let full_now = resolve_workspace_doc_save_path(&base, path)?;
+    let full_now = resolve_workspace_doc_save_path(&base, path).map_err(save_resolve_hint)?;
     if full_now != full {
         return Err("保存目标在等待期间被移动，已取消（请重试）".into());
     }
     save_workspace_doc_locked(&full, content, expected_sha256)
 }
 
-/// Android 独立文档任务窗打开结果（verified = 字节通过同步附件核对）。
+/// Android 独立文档任务窗打开结果（v2.8.83，codex R1 P2-04）：
+/// - `launched=true`：任务窗已拉起，`verified` = 字节通过同步附件核对。
+/// - `launched=false`：未拉起。`fallback=true` 表示任务窗宿主 / 桥接失败（可自动
+///   回退应用内阅读器；`workspace` / `resolved_path` 带回已定位的绑定，回退阅读器
+///   沿用它，避免二次搜索选到另一份）；`fallback=false` 表示定位类失败（缺文件 /
+///   歧义 / 守卫拒绝 / 根失效）——直接提示、不自动回退重搜。
 #[derive(Debug, Serialize)]
 pub struct DocTaskOpenResult {
+    pub launched: bool,
     pub verified: bool,
+    pub message: Option<String>,
+    pub fallback: bool,
+    pub workspace: Option<String>,
+    // serde 键名与前端对齐（camelCase，同 MediaPayload.resolvedPath）。
+    #[serde(rename = "resolvedPath")]
+    pub resolved_path: Option<String>,
 }
 
 /// `doc_task_open` 的落盘/清理/拉起串行锁：载荷与 meta 的清理、写入、拉起
@@ -12540,9 +13114,22 @@ pub async fn doc_task_open(
     theme: Option<String>,
     storage_only: Option<bool>,
 ) -> Result<DocTaskOpenResult, String> {
-    doc_mime(&path)?;
     #[cfg(all(target_os = "android", feature = "apk-host"))]
     {
+        // 定位类失败（缺文件 / 歧义 / 守卫拒绝 / 根失效）：直接提示，不自动回退
+        // 应用内阅读器——回退会按原路径再搜一遍，目录变化时可能开到另一份文件
+        // （codex R1 P2-04）。
+        let locate_fail = |message: String| DocTaskOpenResult {
+            launched: false,
+            verified: false,
+            message: Some(message),
+            fallback: false,
+            workspace: None,
+            resolved_path: None,
+        };
+        if let Err(e) = doc_mime(&path) {
+            return Ok(locate_fail(e));
+        }
         let home = state.home.clone();
         // P1-02（codex R1）：blob 卡先走对象分流（read_doc_bytes 内），且候选根
         // 恒为存储根——blob 引用的文档按定义在存储侧，项目目录失效不得挡住核对
@@ -12550,11 +13137,34 @@ pub async fn doc_task_open(
         let roots = if blob.is_some() || storage_only == Some(true) {
             vec![storage_workspace_root(&home)]
         } else {
-            doc_workspace_roots(&state, chat_id.as_deref()).await?
+            match doc_workspace_roots(&state, chat_id.as_deref()).await {
+                Ok(roots) => roots,
+                Err(e) => return Ok(locate_fail(e)),
+            }
         };
         let sync = state.sync();
-        let (bytes, verified, _) =
-            read_doc_bytes(&roots, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
+        // 技能包短路径兜底（v2.8.83）：只对普通聊天文档来源启用——blob 同步附件
+        // 与媒体回执（storageOnly）恒走精确路径 / 对象流程，不猜路径；空白会话 /
+        // 无会话上下文不启用（共用来源判定，codex R1 P2-03）。
+        let allow_skill_fallback = skill_fallback_source_allowed(
+            chat_id.as_deref(),
+            blob.as_deref(),
+            storage_only,
+            None,
+        );
+        let read = match read_doc_bytes(
+            &roots,
+            sync,
+            &path,
+            chat_id.as_deref(),
+            blob.as_deref(),
+            allow_skill_fallback,
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(e) => return Ok(locate_fail(e)),
+        };
         let extension = path.rsplit('.').next().unwrap_or("md").to_ascii_lowercase();
         let theme = theme
             .filter(|t| {
@@ -12565,16 +13175,25 @@ pub async fn doc_task_open(
             })
             .unwrap_or_else(|| "dark".to_string());
         let display = display.chars().take(160).collect::<String>();
+        let workspace_str = if read.root_used.as_os_str().is_empty() {
+            None
+        } else {
+            Some(read.root_used.to_string_lossy().into_owned())
+        };
 
         // P2-03（codex R1）：锁内整段（重读/发布/回滚/回收）全是同步文件 I/O，
         // 项目工作目录可能是网络盘——整体移入阻塞池，锁也在闭包内自取，不跨
         // await 持有 std 锁。锁序不变：OPEN_LOCK 内不取路径锁。
-        let roots = roots.clone();
         let chat_id_clone = chat_id.clone();
         let blob_clone = blob.clone();
-        let path_for_task = path.clone();
-        let (verified, doc_key) =
-            tauri::async_runtime::spawn_blocking(move || -> Result<(bool, String), String> {
+        let first_root = read.root_used;
+        let resolved_rel = read.resolved_rel;
+        let bytes = read.bytes;
+        let verified = read.verified;
+        // 已定位的绑定（宿主 / 桥接失败回退应用内阅读器时沿用，避免二次搜索）。
+        let resolved_rel_result = resolved_rel.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(
+            move || -> Result<(bool, String), (bool, String)> {
                 let _guard = DOC_TASK_OPEN_LOCK
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -12584,13 +13203,17 @@ pub async fn doc_task_open(
                 // chatId 只是会话上下文（聊天卡片恒带 sessionKey），不影响可写性。
                 let writable = blob_clone.is_none();
                 // P1-3：取数（锁外）与发布（锁内）之间，可写文档可能已被编辑保存——
-                // 锁内重读发布，保证发布的代次不比磁盘旧。按候选根序解析，选中的根
-                // 一并交给发布（meta.base），任务窗保存凭它同树回写。
+                // 锁内重读发布，保证发布的代次不比磁盘旧。首读命中（含技能包短路径
+                // 兜底）已带回选中的根与完整相对路径：锁内只按该根 + 该相对路径
+                // **精确**重读（不再重新搜索，codex 方案评审：取数与发布之间新增
+                // 同名文件不得把发布带偏）；选中的根一并交给发布（meta.base），
+                // 任务窗保存凭它同树回写。失败按定位类（fallback=false）直接提示。
                 let workspace_base;
                 let bytes = if writable {
-                    let (chosen_base, full) = resolve_doc_in_roots(&roots, &path_for_task)?;
-                    let fresh = read_regular_file_capped(&full)?;
-                    workspace_base = chosen_base;
+                    let full = resolve_workspace_doc_path(&first_root, &resolved_rel)
+                        .map_err(|e| (false, e.to_string()))?;
+                    let fresh = read_regular_file_capped(&full).map_err(|e| (false, e))?;
+                    workspace_base = first_root;
                     fresh
                 } else {
                     // 只读（同步附件引用）：附件字节已核对，工作区根不参与保存；发布
@@ -12600,24 +13223,26 @@ pub async fn doc_task_open(
                 };
                 // P1-05（codex R1）：文档身份纳入选中根——双根下两树同名文档
                 // 各自一张任务卡、各自一份 meta；否则存储旧代的脏稿保存会按
-                // 最新 meta（项目树）写进另一棵树。canonical base 字符串入哈希，
-                // 旧版任务卡（无根身份）随升级自然换代。
+                // 最新 meta（项目树）写进另一棵树。v2.8.83 起身份路径用展开后的
+                // 完整相对路径（兜底命中 = `skills/<技能>/<path>`）：同一文件的
+                // 短路径与完整路径复用同一张任务卡，同根不同技能包各自成卡。
                 let doc_key = doc_task_doc_key(
-                    &path_for_task,
+                    &resolved_rel,
                     chat_id_clone.as_deref(),
                     blob_clone.as_deref(),
                     Some(&workspace_base),
                 );
                 let published = publish_doc_task_generation(
-                    &home, &doc_key, &display, &path_for_task, &theme, &bytes, &extension,
+                    &home, &doc_key, &display, &resolved_rel, &theme, &bytes, &extension,
                     writable, &workspace_base,
-                )?;
+                )
+                .map_err(|e| (true, e))?;
                 // 注意：打开成功 ≠ 旧代可退役——Activity 可能因脏稿拒收新代仍指向旧代
                 // （codex R1 P1-1）。旧代退役只在任务窗编辑保存（页面确认接管）后发生。
                 let meta = published.meta_path.to_string_lossy().to_string();
                 rclaw_android::start_doc_task(
                     &display,
-                    &path_for_task,
+                    &resolved_rel,
                     &published.payload,
                     &theme,
                     &doc_key,
@@ -12661,22 +13286,46 @@ pub async fn doc_task_open(
                             }
                         }
                     }
-                    format!("打开文档任务窗失败: {e}")
+                    (true, format!("打开文档任务窗失败: {e}"))
                 })?;
                 // 载荷孤儿回收（单写者、锁内；无时限 GC，用户口径「由用户自己关闭」）：
                 // 删除不被任何现存 meta 引用的 payload-*（覆盖崩溃残留、写 meta 失败
                 // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。
                 crate::commands::reclaim_doc_task_orphans(&home);
                 Ok((verified, doc_key))
-            })
-            .await
-            .map_err(|e| format!("打开文档任务失败: {e}"))??;
-        let _ = doc_key;
-        Ok(DocTaskOpenResult { verified })
+            },
+        )
+        .await;
+        match outcome {
+            Ok(Ok((verified, _doc_key))) => Ok(DocTaskOpenResult {
+                launched: true,
+                verified,
+                message: None,
+                fallback: false,
+                workspace: workspace_str,
+                resolved_path: Some(resolved_rel_result),
+            }),
+            Ok(Err((fallback, message))) => Ok(DocTaskOpenResult {
+                launched: false,
+                verified: false,
+                message: Some(message),
+                fallback,
+                workspace: workspace_str,
+                resolved_path: Some(resolved_rel_result),
+            }),
+            Err(join_err) => Ok(DocTaskOpenResult {
+                launched: false,
+                verified: false,
+                message: Some(format!("打开文档任务失败: {join_err}")),
+                fallback: true,
+                workspace: workspace_str,
+                resolved_path: Some(resolved_rel_result),
+            }),
+        }
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
     {
-        let _ = (state, display, chat_id, blob, theme, storage_only);
+        let _ = (state, path, display, chat_id, blob, theme, storage_only);
         Err("独立文档任务窗仅 Android 可用".into())
     }
 }
@@ -12873,23 +13522,17 @@ pub async fn skill_config_write(path: String, content: String) -> Result<(), Str
 
 /// 校验并解析工作区相对媒体路径 → 绝对路径（open/save/share 共用：拒穿越与
 /// 反斜杠，canonicalize 后必须仍落在 agent/ 工作区内且文件存在）。
-/// 双根版 [`resolve_media_file`]（v2.8.82 项目工作目录读侧对齐）：按候选根序
-/// 尝试，第一个命中胜出，返回 (命中下标, 绝对路径)；全败返回最后一个错误
-/// （候选序 [项目根, 存储根] 时即存储根的报错，与升级前口径一致）。
+/// 双根版 [`resolve_media_file`]（v2.8.82 项目工作目录读侧对齐 + v2.8.83 技能
+/// 包短路径兜底）：走共用 [`locate_in_roots`]——先按候选根序精确解析，全部缺失
+/// 且 `allow_skill_fallback` 时才跨根找唯一的 `skills/<技能>/<rel>`。返回定位
+/// 结果（根下标 / 完整相对路径 / canonical 绝对路径）；错误文案与升级前一致。
 fn resolve_media_in_roots(
     roots: &[std::path::PathBuf],
     rel: &str,
-) -> Result<(usize, std::path::PathBuf), String> {
-    let mut last_err = String::new();
-    for (index, root) in roots.iter().enumerate() {
-        match resolve_media_file(root, rel) {
-            Ok(abs) => return Ok((index, abs)),
-            // P1-01（codex R2）：仅缺文件才换树；守卫拒绝/越界/权限立即返回。
-            Err(DocResolveError::Missing(e)) => last_err = e,
-            Err(DocResolveError::Denied(e)) => return Err(e),
-        }
-    }
-    Err(last_err)
+    allow_skill_fallback: bool,
+) -> Result<LocatedDoc, String> {
+    locate_in_roots(roots, rel, allow_skill_fallback, &resolve_media_file)
+        .map_err(|e| e.to_string())
 }
 
 /// 校验并解析工作区相对媒体路径 → 绝对路径。`base` 即工作区根本身（存储根或
@@ -12939,51 +13582,85 @@ fn stage_media_share_copy(
     let dest_dir = share_dir.join(&rand);
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
     let dest = dest_dir.join(&name);
-    std::fs::copy(full, &dest).map_err(|e| {
+    // 从核对过的同一句柄流式复制（codex R1 P1-02）：解析与复制之间父目录可能
+    // 被换成指向别处的链接——先核对打开句柄的真实落点仍是 `full`，再复制该句柄。
+    // P2-02（codex R2）：用 open_regular_file（Unix O_NONBLOCK + 句柄普通文件核对）
+    // 打开，防解析后原位换成 FIFO 在 open 处阻塞、句柄类型不符合也拦得住。
+    let copied = (|| -> Result<(), String> {
+        let mut src = rclaw_tools::files::open_regular_file(full)
+            .map_err(|e| format!("暂存副本失败: {e}"))?;
+        let real = handle_path(&src).ok_or_else(|| "无法核对源文件真实路径".to_string())?;
+        if !same_path_key(&normalize_handle_path(real), full) {
+            return Err("源文件在复制前发生变化，请重试".to_string());
+        }
+        let mut dest_file = std::fs::File::create(&dest).map_err(|e| format!("暂存副本失败: {e}"))?;
+        std::io::copy(&mut src, &mut dest_file).map_err(|e| format!("暂存副本失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = copied {
         let _ = std::fs::remove_dir_all(&dest_dir);
-        format!("暂存副本失败: {e}")
-    })?;
+        return Err(e);
+    }
     Ok(format!(
         ".media_share/{rand}/{name}",
     ))
 }
 
-/// `full`（canonical）是否落在存储工作区（`home/agent`）内：Android 打开/转发
-/// 分流用——在内走既有 agent 相对路径，在外（项目工作目录）走暂存副本。
+/// `full`（canonical）落在存储工作区（`home/agent`）内时返回它相对 agent 根的
+/// 无损相对路径（正斜杠）：Android 打开 / 转发分流用——存储根命中走
+/// `openMedia(rel)` / `shareFile(rel)`（Java 按 filesDir/agent 相对路径解析），
+/// 项目工作目录命中走暂存副本。v2.8.83：必须传**解析后的实际相对路径**——
+/// 技能包短路径兜底命中后原始请求路径在 Java 侧不存在（codex 方案评审 §4）。
+/// 非 UTF-8 名称 / 路径分量异常 / 存储根不可用一律报错（绝不 lossy 转换，也
+/// 不把失败误判成项目命中走暂存）；不在存储根内 → `Ok(None)`。
 #[cfg(target_os = "android")]
-fn in_storage_workspace(home: &std::path::Path, full: &std::path::Path) -> bool {
-    let agent = home.join("agent");
-    match agent.canonicalize() {
-        Ok(agent_canon) => full.starts_with(&agent_canon),
-        // 存储根不可用：full 不可能在其内。
-        Err(_) => false,
+fn storage_agent_relative(
+    home: &std::path::Path,
+    full: &std::path::Path,
+) -> Result<Option<String>, String> {
+    let agent_canon = home
+        .join("agent")
+        .canonicalize()
+        .map_err(|e| format!("工作区不可用: {e}"))?;
+    let Ok(rel) = full.strip_prefix(&agent_canon) else {
+        return Ok(None);
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let Some(seg) = seg.to_str() else {
+                    return Err("路径含非 UTF-8 名称，无法交给系统打开".into());
+                };
+                parts.push(seg);
+            }
+            _ => return Err("路径形态异常，无法交给系统打开".into()),
+        }
     }
+    if parts.is_empty() {
+        return Err("路径形态异常，无法交给系统打开".into());
+    }
+    Ok(Some(parts.join("/")))
 }
 
 fn resolve_media_file(base: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, DocResolveError> {
-    if rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+    if has_parent_segment(rel) || rel.contains('\\') || rel.starts_with('/') {
         return Err(DocResolveError::Denied("非法媒体路径".into()));
     }
     let root = base;
     // P1-04（codex R3）：先复核根（同 resolve_workspace_doc_path）——根失效
     // 不是「该树没有此文件」，禁止跨树回退。
-    let root_canon = match canonicalize_classified(root, "工作区不可用") {
-        Ok(canon) => canon,
-        Err(DocResolveError::Missing(m)) => return Err(DocResolveError::Denied(m)),
-        Err(other) => return Err(other),
-    };
-    // 身份一致性（codex R4 P1-02，同 resolve_workspace_doc_path）：候选根是
-    // canonical 形态，重新 canonicalize 不等 = 目录被重定向，拒绝。
-    if root_canon != root {
-        return Err(DocResolveError::Denied(
-            "工作区根身份已改变，请重新打开文档".into(),
-        ));
-    }
+    verify_root_identity(root)?;
+    // 技能包路径：规范化前先逐段核链接与类型（与 resolve_workspace_doc_path 同序，
+    // codex R2 P1-04）。
+    precheck_skill_pkg_components(root, rel)?;
     let full = root.join(rel);
     let full = canonicalize_classified(&full, "媒体文件不存在")?;
-    if !full.starts_with(&root_canon) {
+    if !full.starts_with(&root) {
         return Err(DocResolveError::Denied("媒体路径越出工作区".into()));
     }
+    // 技能包边界：系统打开 / 保存 / 转发也只认包内真实目标（与读侧同一把尺子）。
+    check_skill_pkg_boundary(root, rel, &full)?;
     Ok(full)
 }
 
@@ -13066,8 +13743,9 @@ pub async fn browser_toggle_visible() -> Result<bool, String> {
 /// 会话内点开工作区媒体：安卓经 FileProvider 拉起系统播放器/查看器，
 /// 桌面用系统默认程序打开（路径校验同 media_base64）。路径按文档卡候选根
 /// （项目工作目录优先、存储根兜底）解析——项目会话的系统打开与阅读器同根
-/// （v2.8.82；安卓侧 FileProvider 只覆盖应用私有存储，项目目录文件的系统
-/// 打开仍会失败并如实报错，阅读器内打开不受影响）。
+/// （v2.8.82）。v2.8.83：普通聊天文档的首次打开带技能包短路径兜底
+/// （`reports/...` → `skills/<技能>/reports/...`）；阅读器绑定（workspace 回传
+/// 已解析路径）、blob / 媒体回执来源与非文档媒体只做精确解析。
 #[tauri::command]
 pub async fn open_media(
     state: State<'_, AppState>,
@@ -13081,71 +13759,84 @@ pub async fn open_media(
     } else {
         doc_workspace_roots(&state, chat_id.as_deref()).await?
     };
+    // v2.8.83：技能包短路径兜底只对「聊天文档卡首次打开」启用——有阅读器绑定
+    // （workspace 回传已解析路径）、媒体回执（storageOnly）、非聊天文档卡扩展名
+    // （图片 / 视频 / 音频 / 未知类型）与无会话上下文 / 空白会话的调用（文件面板 /
+    // 导出）一律只做精确解析（codex 方案评审 §5 + R1 P2-03）。
+    let allow_skill_fallback =
+        skill_fallback_source_allowed(chat_id.as_deref(), None, storage_only, workspace.as_deref())
+            && is_chat_doc_card_ext(&path);
     // P2-06（codex R2）：阅读器系统打开回传读取时命中的根（workspace），按保存
     // 侧同规则绑定（字符串直比候选根集）——系统打开与阅读器当前内容同树；聊天
     // 卡首次打开无 workspace，仍按候选根顺序。解析在阻塞池（P2-04）。
-    // P2-01（codex R3）：绑定单根解析返回的下标是**绑定子列表**的下标（恒 0），
-    // 换算回原始候选根集的下标再交 Android 守卫——否则仅存储根存在时绑定存储
-    // 根会被误报「项目文件不支持系统打开」。
-    let (index, full) = tauri::async_runtime::spawn_blocking({
+    // v2.8.83：Android 打开要交解析后的实际相对路径（技能包短路径兜底命中后
+    // 原始请求路径在 Java 侧不存在）——在阻塞池内由 full 对存储根反推。
+    let home = state.home.clone();
+    let (full, storage_rel) = tauri::async_runtime::spawn_blocking({
         let roots = roots.clone();
         let path = path.clone();
         let workspace = workspace.clone();
-        move || -> Result<(usize, std::path::PathBuf), String> {
-            let (order, base_index) = match workspace.as_deref() {
+        let home = home.clone();
+        move || -> Result<(std::path::PathBuf, Option<String>), String> {
+            let order: Vec<std::path::PathBuf> = match workspace.as_deref() {
                 Some(w) if !w.is_empty() => {
                     let pos = roots
                         .iter()
                         .position(|c| c.to_string_lossy() == w)
                         .ok_or("文档所在工作区已变化，请重新打开文档后再打开")?;
-                    (vec![roots[pos].clone()], pos)
+                    vec![roots[pos].clone()]
                 }
-                _ => (roots.clone(), 0),
+                _ => roots.clone(),
             };
-            let (index_in_order, full) = resolve_media_in_roots(&order, &path)?;
-            Ok((base_index + index_in_order, full))
+            let located = resolve_media_in_roots(&order, &path, allow_skill_fallback)?;
+            #[cfg(target_os = "android")]
+            let storage_rel = storage_agent_relative(&home, &located.full)?;
+            #[cfg(not(target_os = "android"))]
+            let storage_rel: Option<String> = {
+                let _ = &home;
+                None
+            };
+            Ok((located.full, storage_rel))
         }
     })
     .await
     .map_err(|e| format!("打开媒体任务失败: {e}"))??;
     #[cfg(not(target_os = "android"))]
-    let _ = index;
+    let _ = &storage_rel;
 
     #[cfg(target_os = "android")]
     {
         // FileProvider 的 URI 需要调用方包名上下文，转交 Java 侧执行。Java 侧
         // 按相对路径在应用私有 agent/ 下解析：
-        // - 存储根命中 → 既有 agent 相对路径直开；
-        // - 项目根命中 → R4 起不再拒绝（用户要求支持），复制暂存副本到
-        //   files/.media_share 后交 openMediaUnderFiles 打开副本（FileProvider
-        //   config_root 覆盖整个 files 目录）。
-        if in_storage_workspace(&state.home, &full) {
-            rclaw_android::open_media(&path).map_err(|e| format!("打开媒体失败: {e}"))
-        } else {
-            let rel = run_blocking("暂存副本", {
-                let home = state.home.clone();
-                let full = full.clone();
-                move || stage_media_share_copy(&home, &full)
-            })
-            .await?;
-            // Java 侧拒绝（无可用应用等）时清掉刚建的暂存副本（codex 方案评审：
-            // 连续失败会残留成堆副本）。rel = .media_share/<rand>/<名>。
-            if let Err(e) = rclaw_android::open_media_under_files(&rel) {
-                let home = state.home.clone();
-                let rel_cleanup = rel.clone();
-                let _ = run_blocking("清理暂存", move || -> Result<(), String> {
-                    let mut comps = std::path::Path::new(&rel_cleanup).components();
-                    let _ = comps.next(); // .media_share
-                    if let Some(rand) = comps.next() {
-                        let _ = std::fs::remove_dir_all(home.join(".media_share").join(rand));
-                    }
-                    Ok(())
-                })
-                .await;
-                return Err(format!("打开媒体失败: {e}"));
-            }
-            Ok(())
+        // - 存储根命中 → 解析后的实际 agent 相对路径直开（v2.8.83）；
+        // - 项目根命中 → 复制暂存副本到 files/.media_share 后交
+        //   openMediaUnderFiles 打开副本（FileProvider config_root 覆盖整个 files）。
+        if let Some(rel) = storage_rel {
+            return rclaw_android::open_media(&rel).map_err(|e| format!("打开媒体失败: {e}"));
         }
+        let rel = run_blocking("暂存副本", {
+            let home = state.home.clone();
+            let full = full.clone();
+            move || stage_media_share_copy(&home, &full)
+        })
+        .await?;
+        // Java 侧拒绝（无可用应用等）时清掉刚建的暂存副本（codex 方案评审：
+        // 连续失败会残留成堆副本）。rel = .media_share/<rand>/<名>。
+        if let Err(e) = rclaw_android::open_media_under_files(&rel) {
+            let home = state.home.clone();
+            let rel_cleanup = rel.clone();
+            let _ = run_blocking("清理暂存", move || -> Result<(), String> {
+                let mut comps = std::path::Path::new(&rel_cleanup).components();
+                let _ = comps.next(); // .media_share
+                if let Some(rand) = comps.next() {
+                    let _ = std::fs::remove_dir_all(home.join(".media_share").join(rand));
+                }
+                Ok(())
+            })
+            .await;
+            return Err(format!("打开媒体失败: {e}"));
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -13224,9 +13915,12 @@ pub async fn save_media(
         match staged {
             rclaw_sync::AttachmentStage::Staged(rel) => {
                 let home = state.home.clone();
-                let abs = home.join("agent").join(rel);
                 let kind = kind.to_string();
                 return run_blocking("保存到本地", move || {
+                    // 从已核准的规范存储根按分量构建暂存路径（不保留 rel 里的 '/'，
+                    // 避免 Windows 上混用分隔符把句柄真实路径比较误判，codex R2 P1-01）。
+                    let root = storage_workspace_root(&home);
+                    let abs = join_relative_components(&root, &rel)?;
                     let result = if kind != "file" {
                         save_to_gallery_abs(&home, &abs, &kind)
                     } else {
@@ -13262,7 +13956,9 @@ pub async fn save_media(
         let home = state.home.clone();
         let kind = kind.to_string();
         return run_blocking("保存到相册", move || {
-            let abs = resolve_media_in_roots(&roots, &path)?.1;
+            // v2.8.83：图片 / 视频 / 音频卡只走精确路径（媒体回执与短路径不承诺
+            // 技能包兜底，codex 方案评审 §5/P2）。
+            let abs = resolve_media_in_roots(&roots, &path, false)?.full;
             save_to_gallery_abs(&home, &abs, &kind)
         })
         .await;
@@ -13273,6 +13969,12 @@ pub async fn save_media(
     } else {
         doc_workspace_roots(&state, chat_id.as_deref()).await?
     };
+    // v2.8.83：技能包短路径兜底只对聊天文档来源启用（blob 卡、媒体回执、无会话
+    // 上下文 / 空白会话的文件面板与导出调用只做精确解析），且仅限聊天文档卡
+    // 支持的扩展名（codex R1 P2-03）。
+    let allow_skill_fallback =
+        skill_fallback_source_allowed(chat_id.as_deref(), blob.as_deref(), storage_only, None)
+            && is_chat_doc_card_ext(&path);
     // P2-04（codex R2）：路径解析与导出复制入阻塞池（项目目录可能是网络盘）。
     let home = state.home.clone();
     let is_virtual = is_config_virtual(&state.home.join("agent"), &path);
@@ -13280,7 +13982,7 @@ pub async fn save_media(
         let abs = if is_virtual {
             home.join(CONFIG_NAME)
         } else {
-            resolve_media_in_roots(&roots, &path)?.1
+            resolve_media_in_roots(&roots, &path, allow_skill_fallback)?.full
         };
         save_document(&home, &abs)
     })
@@ -13291,9 +13993,18 @@ pub async fn save_media(
 fn save_document(home: &std::path::Path, abs: &std::path::Path) -> Result<String, String> {
     #[cfg(target_os = "android")]
     {
-        let _ = home;
-        let result = rclaw_android::save_to_downloads(&abs.to_string_lossy())
-            .map_err(|e| format!("保存到下载目录失败: {e}"))?;
+        // P1-05（codex R2）：不再把工作区绝对路径交给 Kotlin 二次打开（isFile 与
+        // inputStream / copyTo 之间有父目录重定向窗口）——先用经句柄核对的私有
+        // 暂存副本（与 stage_media_share_copy 同源：open_regular_file 非阻塞打开 +
+        // 句柄落点核对 + 同句柄流式复制），再交 saveToDownloads，完成后清理暂存。
+        let staged_rel = stage_media_share_copy(home, abs)?;
+        let staged_abs = home.join(&staged_rel);
+        let outcome = rclaw_android::save_to_downloads(&staged_abs.to_string_lossy())
+            .map_err(|e| format!("保存到下载目录失败: {e}"));
+        if let Some(parent) = staged_abs.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        let result = outcome?;
         if let Some(reason) = result.strip_prefix("error:") {
             return Err(reason.to_string());
         }
@@ -13307,7 +14018,48 @@ fn save_document(home: &std::path::Path, abs: &std::path::Path) -> Result<String
         let dir = base.join("RClaw");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
         let name = abs.file_name().ok_or("非法文件名")?;
-        std::fs::copy(abs, dir.join(name)).map_err(|e| format!("保存失败: {e}"))?;
+        // 从核对过的同一句柄复制（codex R1 P1-02 / R2 P2-02）：open_regular_file
+        // 非阻塞打开 + 句柄普通文件核对，再核句柄真实落点仍是 `abs`。
+        let mut src = rclaw_tools::files::open_regular_file(abs)
+            .map_err(|e| format!("保存失败: {e}"))?;
+        let real = handle_path(&src).ok_or_else(|| "无法核对源文件真实路径".to_string())?;
+        if !same_path_key(&normalize_handle_path(real), abs) {
+            return Err("源文件在复制前发生变化，请重试".to_string());
+        }
+        let dest = dir.join(name);
+        // P0-01（codex R2）：目标已存在且就是源文件本身（项目根设为下载目录 RClaw /
+        // 硬链接别名）时直接返回——绝不截断最终目标，否则会把源清成 0 字节后报成功。
+        if dest.is_file()
+            && dest
+                .canonicalize()
+                .ok()
+                .is_some_and(|d| same_path_key(&d, abs))
+        {
+            return Ok("ok".into());
+        }
+        // 目标可能已有旧导出：在目标目录独占创建临时文件、从已核对的源句柄复制、
+        // 成功后原子替换最终目标；失败仅清理本次创建的临时文件（不碰已有目标）。
+        // P2-04（codex R3）：临时名只用固定短前缀 + 随机串 + `.tmp`，不拼原名
+        // （长文件名在 NTFS 单名 255 字符上限下加后缀会超长）；最终 rename 仍用原名。
+        let tmp_name = format!(".rclaw-save-{}.tmp", rclaw_sync::ids::random_hex::<6>());
+        let tmp_path = dir.join(&tmp_name);
+        // P2-03（codex R3）：独占创建单独处理——create_new 失败时文件不是本次创建的
+        // （如 AlreadyExists），绝不能走复制失败分支把别人的文件删掉。
+        let mut dest_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("保存失败: {e}"))?;
+        if let Err(e) = std::io::copy(&mut src, &mut dest_file) {
+            drop(dest_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("保存失败: {e}"));
+        }
+        drop(dest_file);
+        if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("保存失败: {e}"));
+        }
         Ok("ok".into())
     }
 }
@@ -13533,19 +14285,39 @@ pub async fn share_media(
         } else {
             doc_workspace_roots(&state, chat_id.as_deref()).await?
         };
-        let (index, share_full) = tauri::async_runtime::spawn_blocking({
+        // v2.8.83：技能包短路径兜底只对聊天文档来源启用（blob 卡含暂存副本、
+        // 媒体回执、空白会话与非聊天文档卡扩展名只做精确解析；codex R1 P2-03）。
+        let allow_skill_fallback = skill_fallback_source_allowed(
+            chat_id.as_deref(),
+            blob.as_deref(),
+            storage_only,
+            None,
+        ) && is_chat_doc_card_ext(&path);
+        let (share_full, storage_rel) = tauri::async_runtime::spawn_blocking({
             let roots = roots.clone();
             let share_for_check = share_path.clone();
-            move || resolve_media_in_roots(&roots, &share_for_check)
+            let home_for_check = state.home.clone();
+            move || -> Result<(std::path::PathBuf, Option<String>), String> {
+                let located =
+                    resolve_media_in_roots(&roots, &share_for_check, allow_skill_fallback)?;
+                #[cfg(target_os = "android")]
+                let storage_rel = storage_agent_relative(&home_for_check, &located.full)?;
+                #[cfg(not(target_os = "android"))]
+                let storage_rel: Option<String> = {
+                    let _ = &home_for_check;
+                    None
+                };
+                Ok((located.full, storage_rel))
+            }
         })
         .await
         .map_err(|e| format!("转发任务失败: {e}"))??;
-        // P1-04（codex R1）→ R4 用户要求支持：存储命中直走既有 share_file；
-        // 项目根命中复制暂存副本后转交 shareFileUnderFiles（防静默转发另一棵树
-        // 的同名文件，同时让项目文件真正可转发）。
-        if in_storage_workspace(&state.home, &share_full) {
-            return rclaw_android::share_file(&share_path)
-                .map_err(|e| format!("转发失败: {e}"));
+        // P1-04（codex R1）→ R4 用户要求支持：存储命中走既有 share_file（v2.8.83
+        // 传解析后的实际相对路径）；项目根命中复制暂存副本后转交
+        // shareFileUnderFiles（防静默转发另一棵树的同名文件，同时让项目文件真正
+        // 可转发）。
+        if let Some(rel) = storage_rel {
+            return rclaw_android::share_file(&rel).map_err(|e| format!("转发失败: {e}"));
         }
         let rel = run_blocking("暂存副本", {
             let home = state.home.clone();
@@ -17187,5 +17959,417 @@ mod doc_save_tests {
             error.contains("符号链接") || error.contains("Markdown"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod skill_fallback_tests {
+    use super::{
+        doc_sha256_hex, locate_in_roots, resolve_media_in_roots,
+        save_workspace_doc_with_lock_blocking, storage_workspace_root,
+    };
+    use std::path::Path;
+
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("agent")).expect("创建 agent 根");
+        (dir, home)
+    }
+
+    /// 建一个可被识别为技能包的目录（包内 `skills/` 目录 = 技能包结构；与
+    /// skill_sync 的 `SKILL.md || skills/` 口径一致，ai-berkshire 走的是后者）。
+    fn write_skill_report(root: &Path, pkg: &str, rel: &str, content: &str) {
+        let pkg_dir = root.join("skills").join(pkg);
+        std::fs::create_dir_all(pkg_dir.join("skills")).expect("建技能包");
+        let file = pkg_dir.join(rel);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("建目录");
+        }
+        std::fs::write(file, content).expect("写技能产物");
+    }
+
+    #[test]
+    fn fallback_unique_hit_returns_expanded_rel_and_full() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.md", "# hi");
+        let located =
+            locate_in_roots(&[root.clone()], "reports/x.md", true, &super::resolve_workspace_doc_path)
+                .expect("兜底应命中");
+        assert_eq!(located.rel, "skills/demo-skill/reports/x.md");
+        assert_eq!(located.root, root);
+        assert_eq!(located.root_index, 0);
+        assert!(located
+            .full
+            .starts_with(root.join("skills").join("demo-skill")));
+        assert!(std::fs::read_to_string(&located.full)
+            .expect("读")
+            .contains("hi"));
+    }
+
+    #[test]
+    fn exact_path_wins_over_skill_fallback() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.md", "skill");
+        std::fs::create_dir_all(root.join("reports")).expect("建目录");
+        std::fs::write(root.join("reports").join("x.md"), "exact").expect("写精确文件");
+        let located =
+            locate_in_roots(&[root.clone()], "reports/x.md", true, &super::resolve_workspace_doc_path)
+                .expect("精确命中");
+        assert_eq!(located.rel, "reports/x.md");
+        assert_eq!(std::fs::read_to_string(&located.full).expect("读"), "exact");
+    }
+
+    #[test]
+    fn fallback_disabled_keeps_missing_error() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.md", "skill");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            false,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("未启用兜底应缺文件");
+        assert!(err.to_string().contains("文档文件不存在"), "{err}");
+    }
+
+    #[test]
+    fn ambiguous_skill_candidates_reject() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "alpha", "reports/x.md", "a");
+        write_skill_report(&root, "beta", "reports/x.md", "b");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("多份命中应拒绝");
+        let msg = err.to_string();
+        assert!(msg.contains("多个技能包"), "{msg}");
+        assert!(msg.contains("skills/alpha/reports/x.md"), "{msg}");
+        assert!(msg.contains("skills/beta/reports/x.md"), "{msg}");
+    }
+
+    #[test]
+    fn exact_in_storage_wins_over_skill_candidate_in_project() {
+        let (_dir, home) = workspace();
+        let storage = storage_workspace_root(&home);
+        let project_dir = tempfile::tempdir().expect("项目目录");
+        let project_root = project_dir.path().canonicalize().expect("canonical");
+        write_skill_report(&project_root, "alpha", "reports/x.md", "proj-skill");
+        std::fs::create_dir_all(storage.join("reports")).expect("建目录");
+        std::fs::write(storage.join("reports").join("x.md"), "storage-exact").expect("写精确文件");
+        let located = locate_in_roots(
+            &[project_root.clone(), storage.clone()],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect("存储根精确命中");
+        assert_eq!(located.root, storage);
+        assert_eq!(located.root_index, 1);
+        assert_eq!(located.rel, "reports/x.md");
+    }
+
+    #[test]
+    fn ambiguous_across_roots_reports_both_labels() {
+        let (_dir, home) = workspace();
+        let storage = storage_workspace_root(&home);
+        let project_dir = tempfile::tempdir().expect("项目目录");
+        let project_root = project_dir.path().canonicalize().expect("canonical");
+        write_skill_report(&project_root, "alpha", "reports/x.md", "p");
+        write_skill_report(&storage, "beta", "reports/x.md", "s");
+        let err = locate_in_roots(
+            &[project_root, storage],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("跨根两份应拒绝")
+        .to_string();
+        assert!(err.contains("项目: skills/alpha/reports/x.md"), "{err}");
+        assert!(err.contains("存储: skills/beta/reports/x.md"), "{err}");
+    }
+
+    #[test]
+    fn hidden_and_non_skill_dirs_are_not_candidates() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        // 点开头（.archive）与没有 SKILL.md / 包内 skills/ 的普通目录都不是候选。
+        let hidden = root.join("skills").join(".archive").join("reports");
+        std::fs::create_dir_all(&hidden).expect("建隐藏目录");
+        std::fs::write(hidden.join("x.md"), "hidden").expect("写");
+        let plain = root.join("skills").join("not-a-skill").join("reports");
+        std::fs::create_dir_all(&plain).expect("建普通目录");
+        std::fs::write(plain.join("x.md"), "plain").expect("写");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("无候选应缺文件");
+        assert!(err.to_string().contains("文档文件不存在"), "{err}");
+    }
+
+    #[test]
+    fn full_skills_path_is_not_second_guessed() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.md", "skill");
+        // 已带 skills/ 前缀的路径不做二次 `skills/<技能>/skills/...` 补前缀。
+        let err = locate_in_roots(
+            &[root],
+            "skills/nope/reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("完整路径不兜底");
+        assert!(err.to_string().contains("文档文件不存在"), "{err}");
+    }
+
+    #[test]
+    fn save_uses_resolved_path_exactly_and_rejects_short_path() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.md", "old");
+        let abs = root.join("skills/demo-skill/reports/x.md");
+        let baseline = doc_sha256_hex(b"old");
+        // 旧短路径保存：只做精确解析 → 拒绝并带重新打开提示（不搜索兜底）。
+        let err = save_workspace_doc_with_lock_blocking(&root, "reports/x.md", b"new", &baseline)
+            .expect_err("短路径保存应被拒");
+        assert!(err.contains("文档文件不存在"), "{err}");
+        assert!(err.contains("重新打开文档"), "{err}");
+        assert_eq!(std::fs::read_to_string(&abs).expect("读"), "old");
+        // 解析后的完整相对路径：精确解析成功、写回技能包内原文件。
+        let sha = save_workspace_doc_with_lock_blocking(
+            &root,
+            "skills/demo-skill/reports/x.md",
+            b"new",
+            &baseline,
+        )
+        .expect("完整路径保存成功");
+        assert_eq!(sha, doc_sha256_hex(b"new"));
+        assert_eq!(std::fs::read_to_string(&abs).expect("读"), "new");
+    }
+
+    #[test]
+    fn media_resolve_falls_back_only_when_allowed() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "demo-skill", "reports/x.pdf", "pdf");
+        let located = resolve_media_in_roots(&[root.clone()], "reports/x.pdf", true)
+            .expect("启用兜底应命中");
+        assert_eq!(located.rel, "skills/demo-skill/reports/x.pdf");
+        let err = resolve_media_in_roots(&[root], "reports/x.pdf", false)
+            .expect_err("未启用兜底应缺文件");
+        assert!(err.contains("媒体文件不存在"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_rejects_redirect_in_package() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        let pkg = root.join("skills").join("demo-skill");
+        std::fs::create_dir_all(pkg.join("skills")).expect("建技能包");
+        std::fs::create_dir_all(pkg.join("real")).expect("建真实目录");
+        std::fs::write(pkg.join("real").join("x.md"), "x").expect("写");
+        std::os::unix::fs::symlink("real", pkg.join("reports")).expect("建链接");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("包内链接重定向应被拒")
+        .to_string();
+        assert!(err.contains("链接重定向"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_package_subdir_redirect() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        let pkg = root.join("skills").join("alpha");
+        std::fs::create_dir_all(pkg.join("skills")).expect("建技能包");
+        let pkg_b = root.join("skills").join("beta");
+        std::fs::create_dir_all(&pkg_b).expect("建第二个包");
+        std::fs::write(pkg_b.join("x.md"), "b").expect("写");
+        std::os::unix::fs::symlink("../beta", pkg.join("reports")).expect("建链接");
+        let err = save_workspace_doc_with_lock_blocking(
+            &root,
+            "skills/alpha/reports/x.md",
+            b"new",
+            &doc_sha256_hex(b"b"),
+        )
+        .expect_err("包内别名保存应被拒");
+        assert!(err.contains("链接重定向"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(pkg_b.join("x.md")).expect("读"),
+            "b"
+        );
+    }
+
+    #[test]
+    fn media_payload_serializes_camel_case_resolved_path() {
+        let payload = super::MediaPayload {
+            mime: "text/markdown".into(),
+            base64: String::new(),
+            verified: false,
+            sha256: Some("x".into()),
+            workspace: Some("/r".into()),
+            resolved_path: Some("skills/a/reports/x.md".into()),
+        };
+        let json = serde_json::to_string(&payload).expect("序列化");
+        assert!(
+            json.contains("\"resolvedPath\":\"skills/a/reports/x.md\""),
+            "{json}"
+        );
+        assert!(!json.contains("resolved_path"), "{json}");
+        let none = super::MediaPayload {
+            mime: "text/markdown".into(),
+            base64: String::new(),
+            verified: false,
+            sha256: None,
+            workspace: None,
+            resolved_path: None,
+        };
+        let json = serde_json::to_string(&none).expect("序列化");
+        assert!(!json.contains("resolvedPath"), "{json}");
+    }
+
+    #[test]
+    fn directory_leaf_is_not_a_candidate_hit() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        let pkg = root.join("skills").join("alpha");
+        std::fs::create_dir_all(pkg.join("skills")).expect("建包");
+        std::fs::create_dir_all(pkg.join("reports").join("x.md")).expect("建同名目录");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("目录不算命中");
+        assert!(err.to_string().contains("文档文件不存在"), "{err}");
+    }
+
+    #[test]
+    fn source_gate_requires_trimmed_chat_and_no_blob_or_binding() {
+        use super::skill_fallback_source_allowed as allow;
+        assert!(allow(Some("c1"), None, None, None));
+        assert!(allow(Some("c1"), None, Some(false), Some("")));
+        assert!(!allow(Some("   "), None, None, None));
+        assert!(!allow(None, None, None, None));
+        assert!(!allow(Some("c1"), Some("blob"), None, None));
+        assert!(!allow(Some("c1"), None, Some(true), None));
+        assert!(!allow(Some("c1"), None, None, Some("/root")));
+    }
+
+    #[test]
+    fn chat_doc_card_ext_allowlist() {
+        use super::is_chat_doc_card_ext as ok;
+        for p in [
+            "a/report.md",
+            "a/x.xlsx",
+            "a/x.pdf",
+            "a/x.csv",
+            "a/x.zip",
+            "a/x.docx",
+            "a/x.pptx",
+        ] {
+            assert!(ok(p), "{p}");
+        }
+        for p in ["a/pic.png", "a/v.mp4", "a/noext", "a/x.exe"] {
+            assert!(!ok(p), "{p}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_marker_is_not_a_skill_package() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        let skills = root.join("skills");
+        let pkg = skills.join("fake");
+        std::fs::create_dir_all(pkg.join("reports")).expect("建目录");
+        std::fs::write(pkg.join("reports").join("x.md"), "x").expect("写");
+        std::fs::write(skills.join("SKILL.md.target"), "x").expect("写标记目标");
+        std::os::unix::fs::symlink(skills.join("SKILL.md.target"), pkg.join("SKILL.md"))
+            .expect("建标记链接");
+        let err = locate_in_roots(
+            &[root],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect_err("链接标记不算技能包");
+        assert!(err.to_string().contains("文档文件不存在"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_exact_skill_path_rejects_redirect() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        let pkg = root.join("skills").join("alpha");
+        std::fs::create_dir_all(pkg.join("skills")).expect("建包");
+        let other = root.join("skills").join("beta");
+        std::fs::create_dir_all(&other).expect("建第二个包");
+        std::fs::write(other.join("x.md"), "b").expect("写");
+        std::os::unix::fs::symlink("../beta", pkg.join("reports")).expect("建链接");
+        let err = super::resolve_workspace_doc_path(&root, "skills/alpha/reports/x.md")
+            .expect_err("读侧包内别名应被拒");
+        assert!(err.to_string().contains("链接重定向"), "{err}");
+    }
+
+    #[test]
+    fn leading_dot_or_empty_segments_do_not_bypass_skill_pkg_guard() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        write_skill_report(&root, "alpha", "reports/x.md", "a");
+        for bad in ["./skills/alpha/reports/x.md", ".//./skills/alpha/reports/x.md"] {
+            let doc = super::resolve_workspace_doc_path(&root, bad)
+                .expect_err("文档读：前导 ./ 技能路径必须拒绝");
+            assert!(doc.to_string().contains("非法文档路径"), "{bad}: {doc}");
+            let media = resolve_media_in_roots(&[root.clone()], bad, false)
+                .expect_err("媒体：前导 ./ 技能路径必须拒绝");
+            assert!(media.contains("非法文档路径"), "{bad}: {media}");
+        }
+        // 非技能路径的前导 ./ 不受影响（既有行为）。
+        std::fs::create_dir_all(root.join("reports")).expect("建目录");
+        std::fs::write(root.join("reports").join("plain.md"), "p").expect("写");
+        assert!(super::resolve_workspace_doc_path(&root, "./reports/plain.md").is_ok());
+    }
+
+    #[test]
+    fn dotdot_inside_package_name_is_a_normal_name_not_traversal() {
+        let (_dir, home) = workspace();
+        let root = storage_workspace_root(&home);
+        // a..b 是合法技能包名（内部连续点）；它没有 reports/x.md，不得中断扫描
+        // 而挡住后面的 beta 包唯一命中（codex R3 P2-02）。
+        write_skill_report(&root, "a..b", "other/y.md", "z");
+        write_skill_report(&root, "beta", "reports/x.md", "hit");
+        let located = locate_in_roots(
+            &[root.clone()],
+            "reports/x.md",
+            true,
+            &super::resolve_workspace_doc_path,
+        )
+        .expect("a..b 包名不应挡住 beta 的唯一命中");
+        assert_eq!(located.rel, "skills/beta/reports/x.md");
+        // 独立的 .. 段仍按穿越拒绝。
+        let err = super::resolve_workspace_doc_path(&root, "skills/beta/../beta/reports/x.md")
+            .expect_err(".. 段必须拒绝");
+        assert!(err.to_string().contains("非法文档路径"), "{err}");
     }
 }
