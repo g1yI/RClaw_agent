@@ -667,7 +667,11 @@ fn physical_dir_matches_recorded(recorded: &str, resolved: &std::path::Path) -> 
     normalize(recorded) == normalize(resolved_text)
 }
 
-fn validate_workspace_hint(
+/// 项目工作目录值的统一校验（turn 侧工具基座与宿主文档卡读侧共用同一把尺子，
+/// v2.8.82：读侧若各自放宽，两棵树的落点判断就会分叉）。规则见函数体：
+/// trim 即拒 / 绝对路径 / canonicalize + 记录值一致 / 是目录 / 有父目录 /
+/// 不与存储子树互含 / 不是 home 本体与 home 子树 / 目录下无 `sync`。
+pub fn validate_workspace_hint(
     hint: &str,
     layout: &rclaw_store::fs::Layout,
 ) -> Option<std::path::PathBuf> {

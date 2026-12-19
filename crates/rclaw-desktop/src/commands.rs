@@ -10848,6 +10848,13 @@ pub struct MediaPayload {
     /// 写校验——编辑期间文件被 agent/其它程序改写就拒绝落盘。其它载荷不携带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 本次读取命中的工作区根（项目工作目录或存储根，绝对路径）。只有
+    /// `media_doc_read` 返回：保存（`media_doc_write`）回传它把写回钉死在
+    /// 同一棵树——双根下两树同名同内容的文件，哈希校验无法区分，只有根身份
+    /// 能防「读 A 树写 B 树」（codex R1 P1-03）。由 Rust 产出，前端不得指定；
+    /// 保存侧仍会校验它确实属于该会话的候选根集合。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 const MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -11092,6 +11099,7 @@ fn image_preview_bytes(
             base64: encode_base64(bytes),
             verified: true,
             sha256: None,
+        workspace: None,
         });
     }
     let key: String = {
@@ -11113,6 +11121,7 @@ fn image_preview_bytes(
             base64: encode_base64(&cached),
             verified: true,
             sha256: None,
+        workspace: None,
         });
     }
     let (encoded, out_mime) = match encode_preview(bytes)? {
@@ -11124,7 +11133,8 @@ fn image_preview_bytes(
                 base64: encode_base64(bytes),
                 verified: true,
                 sha256: None,
-            })
+            workspace: None,
+        })
         }
         Some((encoded, out_mime)) => (encoded, out_mime),
     };
@@ -11134,7 +11144,8 @@ fn image_preview_bytes(
         base64: encode_base64(&encoded),
         verified: true,
         sha256: None,
-    })
+    workspace: None,
+        })
 }
 
 /// 预览图的核心：`full` 是调用方已经校验过的图片文件，`extension` 是它的小写扩展名
@@ -11168,6 +11179,7 @@ fn image_preview_payload(
             base64: encode_base64(&original),
             verified: false,
             sha256: None,
+        workspace: None,
         });
     }
 
@@ -11199,6 +11211,7 @@ fn image_preview_payload(
             base64: encode_base64(&cached),
             verified: false,
             sha256: None,
+        workspace: None,
         });
     }
 
@@ -11317,6 +11330,7 @@ fn image_preview_encode(
             base64: encode_base64(original),
             verified,
             sha256: None,
+        workspace: None,
         });
     };
     let cache_dir = home.join(MEDIA_PREVIEW_CACHE_DIR);
@@ -11334,7 +11348,8 @@ fn image_preview_encode(
         base64: encode_base64(&encoded),
         verified,
         sha256: None,
-    })
+    workspace: None,
+        })
 }
 
 /// 读取 agent 工作区内的媒体文件（相对 `agent/` 的路径，如 `media/x.png`），
@@ -11363,7 +11378,8 @@ pub async fn media_base64(
                     base64: encode_base64(&bytes),
                     verified: true,
                     sha256: None,
-                });
+                workspace: None,
+        });
             }
             rclaw_sync::AttachmentBytes::TooLarge => {
                 return Err(format!(
@@ -11450,7 +11466,8 @@ fn media_base64_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayl
         base64: encode_base64(&bytes),
         verified: false,
         sha256: None,
-    })
+    workspace: None,
+        })
 }
 
 /// 标准库没有 base64：手写编码（3 字节 → 4 字符）。
@@ -11501,15 +11518,105 @@ fn doc_mime(path: &str) -> Result<&'static str, String> {
     })
 }
 
+/// 文档卡候选工作区根（项目工作目录的读侧对齐，v2.8.82 真机实测修复）：turn
+/// 侧在会话归属配置了工作目录的项目时把整个 turn 切到项目目录——agent 写的
+/// `reports/…` 落在那棵树；读侧若仍锚存储根，项目会话的文档卡全部「文件不
+/// 存在」（os error 2）。与 turn 同口径解析（`rclaw_runtime::turn::
+/// validate_workspace_hint` 同一把校验），返回按优先序的候选根：
+/// - 归属项目且目录有效：[项目根, 存储根]——项目会话的卡可能同时引用两棵树
+///   （turn 写进项目目录的报告，与存储沙箱的 media/… 附件）；
+/// - 未归属 / 纯分组 / 已存目录值非法（turn 侧落存储）：[存储根]；
+/// - 归属项目但目录失效：明确报错——turn 侧此时是 Unavailable（工具被禁写），
+///   两棵树都没有文件，静默回落只会给出误导性 ENOENT；
+/// - DB 错误：明确报错（fail-closed，与 runtime 把 Err 归一 Unavailable 同哲学）；
+/// - 无会话上下文 / agent 未启动：[存储根]（升级前行为）。
+/// DB 查询与目录物理校验（canonicalize / is_dir）都在阻塞池——断开的网络盘
+/// 不得占住 worker（与 turn 侧 R3-P3-05 同理由）。
+async fn doc_workspace_roots(
+    state: &AppState,
+    chat_id: Option<&str>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let storage_root = storage_workspace_root(&state.home);
+    let Some(chat_id) = chat_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(vec![storage_root]);
+    };
+    let Some(session) = state.session() else {
+        // agent 未启动：无从查归属，按存储根（与升级前行为一致）。
+        return Ok(vec![storage_root]);
+    };
+    // P2-06（codex R5）：Layout::base 全项目语义 = agent 根（存储根），不是
+    // 数据根 home——回退构造传存储根（canonical），否则合法项目目录会被误判
+    // 为「在存储子树内」而拒绝。
+    let layout = state
+        .layout()
+        .unwrap_or_else(|| rclaw_store::fs::Layout::new(&storage_root));
+    let chat_id = chat_id.to_string();
+    let source = tauri::async_runtime::spawn_blocking(move || {
+        session
+            .projects()
+            .project_dir_source(CHANNEL_DESKTOP, &chat_id)
+    })
+    .await
+    .map_err(|e| format!("读取项目归属任务失败: {e}"))?;
+    match source {
+        Ok(rclaw_store::project::DirSource::Project(dir)) => {
+            let physical = tauri::async_runtime::spawn_blocking(move || {
+                rclaw_runtime::turn::validate_workspace_hint(&dir, &layout)
+            })
+            .await
+            .map_err(|e| format!("校验项目目录任务失败: {e}"))?;
+            match physical {
+                Some(project_root) => Ok(vec![project_root, storage_root]),
+                None => Err(
+                    "项目目录配置非法或已失效，无法读取该项目会话的文档".into(),
+                ),
+            }
+        }
+        Ok(rclaw_store::project::DirSource::None)
+        | Ok(rclaw_store::project::DirSource::MemberWithoutDir) => Ok(vec![storage_root]),
+        // 已存目录值非法（store 归一）：turn 侧显式转 Unavailable（工具拒绝读写，
+        // access.rs）——文件哪儿都没有，明确报错不降格存储根（codex R1 P1-01）。
+        Ok(rclaw_store::project::DirSource::Unavailable(reason)) => {
+            Err(format!("项目目录不可用（{reason}），无法读取该项目会话的文档"))
+        }
+        Err(e) => Err(format!("读取项目归属失败: {e}")),
+    }
+}
+
+/// 在候选根里解析工作区相对路径（读/写共用）：按序尝试，第一个命中
+/// （canonicalize 存在 + containment 通过）的根胜出；全败返回最后一个错误
+/// （候选序 [项目根, 存储根] 时即存储根的报错，与升级前口径一致）。
+/// 桌面目标下唯一调用方在 android-gated 的 doc_task_open 里，允许 dead_code。
+#[cfg_attr(
+    not(all(target_os = "android", feature = "apk-host")),
+    allow(dead_code)
+)]
+fn resolve_doc_in_roots(
+    roots: &[std::path::PathBuf],
+    path: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let mut last_err = String::new();
+    for root in roots {
+        match resolve_workspace_doc_path(root, path) {
+            Ok(full) => return Ok((root.clone(), full)),
+            // P1-01（codex R2）：只有「该树没有此文件」才试下一根；守卫拒绝/
+            // 越界/权限/根失效立即返回，不静默换树。
+            Err(DocResolveError::Missing(e)) => last_err = e,
+            Err(DocResolveError::Denied(e)) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
 /// 读内置阅读器文档原始字节：同步附件登记（`chat_id`+`blob`）先按对象核对再读
-/// （与 media_base64 同一纪律）；普通路径按工作区守卫读文件。返回 (字节, verified)。
+/// （与 media_base64 同一纪律）；普通路径按候选根序守卫读文件。返回 (字节, verified)。
 async fn read_doc_bytes(
-    home: &std::path::Path,
+    roots: &[std::path::PathBuf],
     sync: Option<rclaw_sync::SyncEngine>,
     path: &str,
     chat_id: Option<&str>,
     blob: Option<&str>,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<(Vec<u8>, bool, std::path::PathBuf), String> {
     // 提前判一次扩展名：同步分支与本地分支都要拒绝不支持的类型。
     doc_mime(path)?;
     // 同步附件：读到内存里、核对过的那份字节直接用（同一次读里算的摘要）。
@@ -11523,7 +11630,10 @@ async fn read_doc_bytes(
         .await
         .map_err(|e| format!("读取文档任务失败: {e}"))?;
         match outcome {
-            rclaw_sync::AttachmentBytes::Bytes(bytes) => return Ok((bytes, true)),
+            rclaw_sync::AttachmentBytes::Bytes(bytes) => {
+                // 对象核对的字节不落任何一棵工作区树，根身份返回 None。
+                return Ok((bytes, true, std::path::PathBuf::new()));
+            }
             rclaw_sync::AttachmentBytes::TooLarge => {
                 return Err(format!(
                     "文档超过大小上限（{} MB）",
@@ -11540,13 +11650,32 @@ async fn read_doc_bytes(
             rclaw_sync::AttachmentBytes::Unverifiable => {}
         }
     }
-    let home = home.to_path_buf();
+    let roots = roots.to_vec();
     let path = path.to_string();
-    let bytes =
-        tauri::async_runtime::spawn_blocking(move || read_workspace_doc_bytes(&home, &path))
-            .await
-            .map_err(|e| format!("读取文档任务失败: {e}"))??;
-    Ok((bytes, false))
+    // P2-01（codex R1）：按根「先解析后读」——解析失败（该树无此文件）才试下
+    // 一棵树；解析命中后的读取错误（超限/权限/非普通文件）立即返回，绝不落到
+    // 另一棵树的同名文件上（否则项目树 25MB 超限会被存储树小同名顶替）。
+    let (bytes, root_used) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut last_err = String::new();
+            for root in &roots {
+                let full = match resolve_workspace_doc_path(root, &path) {
+                    Ok(full) => full,
+                    // P1-01（codex R2）：仅缺文件才换树；守卫拒绝/权限立即返回。
+                    Err(DocResolveError::Missing(e)) => {
+                        last_err = e;
+                        continue;
+                    }
+                    Err(DocResolveError::Denied(e)) => return Err(e),
+                };
+                let bytes = read_regular_file_capped(&full)?;
+                return Ok((bytes, root.clone()));
+            }
+            Err(last_err)
+        })
+        .await
+        .map_err(|e| format!("读取文档任务失败: {e}"))??;
+    Ok((bytes, false, root_used))
 }
 
 /// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
@@ -11558,11 +11687,20 @@ pub async fn media_doc_read(
     path: String,
     chat_id: Option<String>,
     blob: Option<String>,
+    storage_only: Option<bool>,
 ) -> Result<MediaPayload, String> {
-    let home = state.home.clone();
+    // P1-02（codex R1）：同步附件卡的对象分流先行于项目归属查询——blob 卡的
+    // 字节按对象核对取得，不落工作区树，项目目录失效不得挡住核对成功的读取。
+    // blob 卡（含核对不了时的路径兜底）按定义锚存储根，恒单根。P2-04：媒体
+    // 回执卡（runtime 校验字节在存储沙箱）也钉存储根，防项目目录同名顶替。
+    let roots = if blob.is_some() || storage_only == Some(true) {
+        vec![storage_workspace_root(&state.home)]
+    } else {
+        doc_workspace_roots(&state, chat_id.as_deref()).await?
+    };
     let sync = state.sync();
-    let (bytes, verified) =
-        read_doc_bytes(&home, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
+    let (bytes, verified, root_used) =
+        read_doc_bytes(&roots, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
     let mime = doc_mime(&path)?;
     Ok(MediaPayload {
         mime: mime.into(),
@@ -11570,6 +11708,12 @@ pub async fn media_doc_read(
         verified,
         // 读时哈希：内置阅读器 md 编辑保存时的并发写校验基线。
         sha256: Some(doc_sha256_hex(&bytes)),
+        // P1-03：命中的工作区根随载荷返回，保存时回传钉死同一棵树。
+        workspace: if root_used.as_os_str().is_empty() {
+            None
+        } else {
+            Some(root_used.to_string_lossy().into_owned())
+        },
     })
 }
 
@@ -11631,27 +11775,83 @@ fn is_markdown_doc(path: &str) -> bool {
     extension == "md" || extension == "markdown"
 }
 
-/// 解析工作区文档的绝对路径（读/写共用守卫：拒穿越与反斜杠，canonicalize 后
-/// 必须仍落在 agent/ 工作区内且文件存在）。
-fn resolve_workspace_doc_path(
-    home: &std::path::Path,
-    path: &str,
-) -> Result<std::path::PathBuf, String> {
-    if path.contains("..") || path.contains('\\') || path.starts_with('/') {
-        return Err("非法文档路径".into());
-    }
-    doc_mime(path)?;
+/// 存储工作区根（canonical 形态）：`home/agent` 的 canonicalize 结果。文档卡
+/// 双根解析的候选根一律以 canonical 形态参与——resolve 时「重新 canonicalize
+/// 的根 == 候选根字符串」即身份未变的判据（codex R4 P1-02：候选根形成后目录
+/// 被换成指向存储的链接时，canonicalize 会重解释身份，字符串直比才能识破）。
+/// canonicalize 失败（目录不存在）保持原样，由 resolve 侧按「工作区不可用」
+/// fail-closed。
+pub(crate) fn storage_workspace_root(home: &std::path::Path) -> std::path::PathBuf {
     let root = home.join("agent");
+    root.canonicalize().unwrap_or(root)
+}
+
+/// 双根解析错误分类（codex R2 P1-01）：/// 双根解析错误分类（codex R2 P1-01）：只有 `Missing`（该树没有这个文件）允许
+/// 尝试下一根；路径非法/守卫拒绝/越界/权限/根失效一律立即返回——静默换树会把
+/// 守卫拒绝的项目文件顶成存储同名文件。
+#[derive(Debug)]
+enum DocResolveError {
+    /// 该树没有此文件（canonicalize NotFound）：双根可试下一根。
+    Missing(String),
+    /// 路径非法 / 守卫拒绝 / 越界 / 权限 / 根失效：立即返回，不换树。
+    Denied(String),
+}
+
+impl std::fmt::Display for DocResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DocResolveError::Missing(m) | DocResolveError::Denied(m) => f.write_str(m),
+        }
+    }
+}
+
+/// canonicalize 的 io 错误分类：NotFound = 该树没有；其余（权限/网络/I-O）拒绝。
+fn canonicalize_classified(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<std::path::PathBuf, DocResolveError> {
+    path.canonicalize().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DocResolveError::Missing(format!("{what}: {e}"))
+        } else {
+            DocResolveError::Denied(format!("{what}: {e}"))
+        }
+    })
+}
+
+/// 解析工作区文档的绝对路径（读/写共用守卫：拒穿越与反斜杠，canonicalize 后
+/// 必须仍落在工作区内且文件存在）。`base` 即工作区根本身（存储根或项目工作
+/// 目录——双根解析由调用方按序尝试，见 [`doc_workspace_roots`]）。
+fn resolve_workspace_doc_path(
+    base: &std::path::Path,
+    path: &str,
+) -> Result<std::path::PathBuf, DocResolveError> {
+    if path.contains("..") || path.contains('\\') || path.starts_with('/') {
+        return Err(DocResolveError::Denied("非法文档路径".into()));
+    }
+    doc_mime(path).map_err(DocResolveError::Denied)?;
+    let root = base;
+    // P1-04（codex R3）：**先复核根**——根消失（项目目录被删/网络盘断开）时
+    // 文件路径的 canonicalize 也会 NotFound，若先查文件会把「根失效」误分类成
+    // Missing 而跨树回退，命中存储同名文件。根复核失败一律 Denied。
+    let root_canon = match canonicalize_classified(root, "工作区不可用") {
+        Ok(canon) => canon,
+        Err(DocResolveError::Missing(m)) => return Err(DocResolveError::Denied(m)),
+        Err(other) => return Err(other),
+    };
+    // 身份一致性（codex R4 P1-02）：候选根本身已是 canonical 形态——重新
+    // canonicalize 后若与候选根字符串不等，说明目录在候选形成后被换成指向
+    // 其它树的链接（身份被重解释），拒绝而非沿用新身份做 containment。
+    if root_canon != root {
+        return Err(DocResolveError::Denied(
+            "工作区根身份已改变，请重新打开文档".into(),
+        ));
+    }
     let full = root.join(path);
+    let full = canonicalize_classified(&full, "文档文件不存在")?;
     // 归一后必须在 agent/ 之内（防符号链接/相对段逃逸）。
-    let full = full
-        .canonicalize()
-        .map_err(|e| format!("文档文件不存在: {e}"))?;
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("工作区不可用: {e}"))?;
     if !full.starts_with(&root_canon) {
-        return Err("文档路径越出工作区".into());
+        return Err(DocResolveError::Denied("文档路径越出工作区".into()));
     }
     Ok(full)
 }
@@ -11691,6 +11891,11 @@ fn resolve_workspace_doc_save_path(
     let root_canon = root
         .canonicalize()
         .map_err(|e| format!("工作区不可用: {e}"))?;
+    // 身份一致性（codex R4 P1-02，同读侧）：候选根是 canonical 形态，重新
+    // canonicalize 不等 = 目录被重定向（如换成指向存储的链接），拒绝。
+    if root_canon != root {
+        return Err("工作区根身份已改变，请重新打开文档".into());
+    }
     if !full.starts_with(&root_canon) {
         return Err("文档路径越出工作区".into());
     }
@@ -11721,11 +11926,6 @@ fn resolve_workspace_doc_save_path(
 }
 
 /// 读工作区文档文件（路径守卫 + 大小上限），返回原始字节。
-fn read_workspace_doc_bytes(home: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
-    let full = resolve_workspace_doc_path(home, path)?;
-    read_regular_file_capped(&full)
-}
-
 /// 内置阅读器 Markdown 保存核心（调用方必须已持有该规范路径的
 /// [`rclaw_tools::files::workspace_file_mutation_lock`]，与 agent 的 write/edit
 /// 工具同一把锁——重读→哈希校验→原子替换整个临界区串行化，codex 方案评审
@@ -11764,24 +11964,75 @@ fn save_workspace_doc_locked(
 /// 与 agent 写工具同一把规范路径锁 + [`save_workspace_doc_locked`]。返回新内容
 /// 的 SHA-256 hex。
 async fn save_workspace_doc_with_lock(
-    base: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    workspace: Option<String>,
     path: &str,
     content: &[u8],
     expected_sha256: &str,
 ) -> Result<String, String> {
-    let full = resolve_workspace_doc_save_path(base, path)?;
-    let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
-    // 与 agent 的 write/edit 工具同一纪律：锁内直接做文件操作（读写 ≤25MB，
-    // 数十毫秒级），不跨 spawn_blocking——guard 借用锁本体，挪进 'static 闭包
-    // 会连整个 Arc 所有权一起复杂化，而既有写工具就是这么做的。
-    let _guard = lock.lock().await;
-    // 锁内复核（codex R1 P1-5）：等锁期间父目录别名/链接可能被换——重新解析
-    // 并确认仍解析到同一真实文件，否则拒绝重试。
-    let full_now = resolve_workspace_doc_save_path(base, path)?;
-    if full_now != full {
-        return Err("保存目标在等待期间被移动，已取消（请重试）".into());
-    }
-    save_workspace_doc_locked(&full, content, expected_sha256)
+    // P2-03（codex R1）+ P2-04（codex R2）：绑定校验、选根、锁内复核、原子落盘
+    // 整体在阻塞池——项目工作目录可能是网络盘，同步 canonicalize/读写不得占住
+    // async worker。tokio Mutex 的 blocking_lock 不依赖 runtime，阻塞池内取锁与
+    // async 写者互斥，锁序不变（本函数只取规范路径锁）。
+    let roots = roots.to_vec();
+    let path = path.to_string();
+    let content = content.to_vec();
+    let expected_sha256 = expected_sha256.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        // P1-03（codex R1）+ P1-02（codex R2）：绑定根 = 读取时命中的根身份，
+        // 与候选根按**原始字符串直比**（同会话内同一构造方产出，值稳定）——
+        // 禁止通过重新解析旧路径改变身份（项目目录被换成指向存储的链接时，
+        // canonicalize 会把记录值重解释成存储根，身份即被偷换）。
+        let bound_root = match workspace.as_deref() {
+            Some(w) if !w.is_empty() => {
+                let hit = roots.iter().find(|candidate| {
+                    candidate.to_string_lossy() == w
+                });
+                Some(hit.ok_or("文档所在工作区已变化，请重新打开文档后再保存")?.clone())
+            }
+            // 空串/None：见下方多根拒绝。
+            _ => None,
+        };
+        // P2-01（codex R2）：多根（项目会话）且无有效绑定时直接拒绝——双根
+        // 同名同内容时哈希无法区分，无绑定的遍历保存就是「读 A 树写 B 树」。
+        // 正常前端恒回传 workspace；缺绑定 = 客户端过期或异常，重开即可。
+        if bound_root.is_none() && roots.len() > 1 {
+            return Err("文档所在工作区待确认，请重新打开文档后再保存".into());
+        }
+        // 双根选树：文件在哪棵树就写哪棵。绑定根唯一——守卫拒绝就报错，
+        // 绝不静默换树（codex R1 P1-03）。
+        let order: &[std::path::PathBuf] = match &bound_root {
+            Some(bound) => std::slice::from_ref(bound),
+            None => &roots,
+        };
+        let mut chosen_base = None;
+        let mut chosen_full = None;
+        let mut last_err = String::new();
+        for base in order {
+            match resolve_workspace_doc_save_path(base, &path) {
+                Ok(full) => {
+                    chosen_base = Some(base.clone());
+                    chosen_full = Some(full);
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        let (Some(base), Some(full)) = (chosen_base, chosen_full) else {
+            return Err(last_err);
+        };
+        let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
+        let _guard = lock.blocking_lock();
+        // 锁内复核（codex R1 P1-5）：等锁期间父目录别名/链接可能被换——重新解析
+        // 并确认仍解析到同一真实文件，否则拒绝重试。
+        let full_now = resolve_workspace_doc_save_path(&base, &path)?;
+        if full_now != full {
+            return Err("保存目标在等待期间被移动，已取消（请重试）".into());
+        }
+        save_workspace_doc_locked(&full, &content, &expected_sha256)
+    })
+    .await
+    .map_err(|e| format!("保存文档任务失败: {e}"))?
 }
 
 /// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：见
@@ -11793,19 +12044,33 @@ pub async fn media_doc_write(
     content: String,
     expected_sha256: String,
     blob: Option<String>,
+    chat_id: Option<String>,
+    workspace: Option<String>,
+    storage_only: Option<bool>,
 ) -> Result<String, String> {
     // 来源绑定（codex R3 P1-5）：同步附件引用（blob）的文档只读——读写两侧
     // 同政策，不给绕过 UI 的调用留口子。磁盘哈希校验保持不变。
     if blob.is_some() {
         return Err("本文档为同步附件引用（只读），无法保存".into());
     }
-    // 保存树根与读/浏览/agent 写工具同源（codex R4 P1-3）：`state.home/agent`
-    // 是文件面板与 agent 文件工具的既定树根（R17/R20/R21：面板根管访问范围，
-    // runtime_base 只管保留对象）——R3 P1-4 曾把保存根错挪到 runtime_base，
-    // 分叉配置下会「读 A 树、写 B 树」。保留对象保护仍在解析函数内（锚保存根；
-    // runtime_base 分叉时 contained-in-root 守卫已拦住一切树外落点）。
-    let base = state.home.join("agent");
-    save_workspace_doc_with_lock(&base, &path, content.as_bytes(), &expected_sha256).await
+    // P2-03（codex R2）：媒体回执卡（storageOnly）钉存储根——不查项目归属，
+    // 项目目录失效不影响已打开的存储来源文档保存。
+    let roots = if storage_only == Some(true) {
+        vec![storage_workspace_root(&state.home)]
+    } else {
+        doc_workspace_roots(&state, chat_id.as_deref()).await?
+    };
+    // P1-03（codex R1）+ P2-04（codex R2）：读取时命中的根身份（MediaPayload
+    // .workspace，Rust 产出）回传钉死同一棵树；绑定校验（canonicalize 对比）在
+    // 保存阻塞闭包内做，不占 async worker。
+    save_workspace_doc_with_lock(
+        &roots,
+        workspace,
+        &path,
+        content.as_bytes(),
+        &expected_sha256,
+    )
+    .await
 }
 
 /// 任务窗 JNI 保存（`NativeBridge.saveDocContent`）用：DOC_TASK_OPEN_LOCK 句柄。
@@ -11830,11 +12095,15 @@ pub(crate) fn save_workspace_doc_with_lock_blocking(
     content: &[u8],
     expected_sha256: &str,
 ) -> Result<String, String> {
+    // 身份检查要求调用方传入 **canonical** 候选根（JNI：meta.base / validate
+    // 返回值 / canonical 存储根；测试传 canonical 化后的临时目录根）。入口不再
+    // canonicalize——项目根被换成指向存储的链接时，入口重解释会绕过身份检查
+    // （codex R5 P1-01）。
     let full = resolve_workspace_doc_save_path(base, path)?;
     let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
     let _guard = lock.blocking_lock();
     // 锁内复核（同上）：等锁期间目标身份可能变化。
-    let full_now = resolve_workspace_doc_save_path(base, path)?;
+    let full_now = resolve_workspace_doc_save_path(&base, path)?;
     if full_now != full {
         return Err("保存目标在等待期间被移动，已取消（请重试）".into());
     }
@@ -11873,16 +12142,38 @@ pub(crate) struct PublishedDocTask {
     pub prev_pointer: Option<String>,
 }
 
-/// 文档身份串哈希：`path|chatId|blob` 身份串的 SHA-256 前 12 字节 hex（与桌面
-/// readerId 同口径，JSON 数组序列化避免分隔符歧义）。同一篇（同路径同来源）再点
-/// 复用原任务卡，不同文档（哪怕内容相同）各自一张卡、各自一份 meta。
+/// 文档身份串哈希：`path|chatId|blob|workspace` 身份串的 SHA-256 前 12 字节 hex
+/// （与桌面 readerId 同口径，JSON 数组序列化避免分隔符歧义）。同一篇（同路径同
+/// 来源同树）再点复用原任务卡，不同文档（哪怕内容相同）各自一张卡、各自一份
+/// meta。workspace 是选中的工作区根（canonical 绝对路径串，codex R1 P1-05）——
+/// 双根下两树同名文档必须各自成卡，否则存储旧代的脏稿保存会按最新 meta 写进
+/// 另一棵树。`workspace` None 仅兼容测试路径。
 #[cfg(all(target_os = "android", feature = "apk-host"))]
-pub(crate) fn doc_task_doc_key(path: &str, chat_id: Option<&str>, blob: Option<&str>) -> String {
+pub(crate) fn doc_task_doc_key(
+    path: &str,
+    chat_id: Option<&str>,
+    blob: Option<&str>,
+    workspace: Option<&std::path::Path>,
+) -> String {
     use sha2::{Digest, Sha256};
-    let identity = serde_json::to_vec(&(path, chat_id.unwrap_or(""), blob.unwrap_or("")))
-        .unwrap_or_else(|_| {
-            format!("{path}|{}|{}", chat_id.unwrap_or(""), blob.unwrap_or(""),).into_bytes()
-        });
+    let workspace_str = workspace
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let identity = serde_json::to_vec(&(
+        path,
+        chat_id.unwrap_or(""),
+        blob.unwrap_or(""),
+        workspace_str.as_str(),
+    ))
+    .unwrap_or_else(|_| {
+        format!(
+            "{path}|{}|{}|{}",
+            chat_id.unwrap_or(""),
+            blob.unwrap_or(""),
+            workspace_str,
+        )
+        .into_bytes()
+    });
     Sha256::digest(&identity)
         .iter()
         .take(12)
@@ -12062,6 +12353,7 @@ pub(crate) fn publish_doc_task_generation(
     bytes: &[u8],
     extension: &str,
     writable: bool,
+    workspace_base: &std::path::Path,
 ) -> Result<PublishedDocTask, String> {
     let payload_dir = home.join("doc_task");
     std::fs::create_dir_all(&payload_dir).map_err(|e| format!("创建文档任务目录失败: {e}"))?;
@@ -12168,6 +12460,11 @@ pub(crate) fn publish_doc_task_generation(
         "sha256": content_sha256.as_str(),
         "writable": writable,
         "docKey": doc_key,
+        // 文档卡工作区根（v2.8.82 项目工作目录读侧对齐）：本篇在打开时命中的
+        // 那棵树（项目工作目录或存储根）。任务窗编辑保存（JNI saveDocContent）
+        // 凭它把改动写回同一棵树——否则项目会话的文档会写错树。v2.8.81 及更早
+        // 的 meta 无此字段 = 存储根（JNI 侧按缺省回退，保持旧行为）。
+        "base": workspace_base.to_string_lossy(),
     });
     let meta_tmp = payload_dir.join(format!("meta-{doc_key}-{gen}.json.tmp"));
     std::fs::write(&meta_tmp, meta_json.to_string())
@@ -12241,14 +12538,23 @@ pub async fn doc_task_open(
     chat_id: Option<String>,
     blob: Option<String>,
     theme: Option<String>,
+    storage_only: Option<bool>,
 ) -> Result<DocTaskOpenResult, String> {
     doc_mime(&path)?;
     #[cfg(all(target_os = "android", feature = "apk-host"))]
     {
         let home = state.home.clone();
+        // P1-02（codex R1）：blob 卡先走对象分流（read_doc_bytes 内），且候选根
+        // 恒为存储根——blob 引用的文档按定义在存储侧，项目目录失效不得挡住核对
+        // 成功的读取；普通工作区文档才查询双根（项目目录优先）。
+        let roots = if blob.is_some() || storage_only == Some(true) {
+            vec![storage_workspace_root(&home)]
+        } else {
+            doc_workspace_roots(&state, chat_id.as_deref()).await?
+        };
         let sync = state.sync();
-        let (bytes, verified) =
-            read_doc_bytes(&home, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
+        let (bytes, verified, _) =
+            read_doc_bytes(&roots, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
         let extension = path.rsplit('.').next().unwrap_or("md").to_ascii_lowercase();
         let theme = theme
             .filter(|t| {
@@ -12260,81 +12566,117 @@ pub async fn doc_task_open(
             .unwrap_or_else(|| "dark".to_string());
         let display = display.chars().take(160).collect::<String>();
 
-        // 同步文件段：锁内不 await，不会把锁跨挂起点持有。
-        let _guard = DOC_TASK_OPEN_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 可写性：只有「无同步附件引用」的普通工作区文档可编辑（chatId/blob 引用
-        // 的文档被原地改写后，原消息按内容寻址的校验会永久失配，卡片再也打不开
-        // ——codex 方案评审 P1-2，与 agent 写工具的冻结副本禁令同一政策）。
-        // 可写性（codex R1 P0-5 修正）：只有「无同步附件引用（blob）」的普通工作
-        // 区文档可编辑——blob 是消息按内容寻址的附件对象名，原地改写后原消息校验
-        // 永久失配（与 agent 写工具的冻结副本禁令同一政策）。chatId 只是会话上下
-        // 文（聊天卡片恒带 sessionKey），不影响可写性，仍参与 docKey 身份。
-        let writable = blob.is_none();
-        // P1-3：取数（锁外）与发布（锁内）之间，可写文档可能已被编辑保存——
-        // 锁内重读发布，保证发布的代次不比磁盘旧。
-        let bytes = if writable {
-            read_regular_file_capped(&resolve_workspace_doc_path(&home, &path)?)?
-        } else {
-            bytes
-        };
-        let doc_key = doc_task_doc_key(&path, chat_id.as_deref(), blob.as_deref());
-        let published = publish_doc_task_generation(
-            &home, &doc_key, &display, &path, &theme, &bytes, &extension, writable,
-        )?;
-        // 注意：打开成功 ≠ 旧代可退役——Activity 可能因脏稿拒收新代仍指向旧代
-        // （codex R1 P1-1）。旧代退役只在任务窗编辑保存（页面确认接管）后发生。
-        let meta = published.meta_path.to_string_lossy().to_string();
-        rclaw_android::start_doc_task(&display, &path, &published.payload, &theme, &doc_key, &meta)
-            .map_err(|e| {
-                // 任务窗拉起失败：本代 meta 没有对应任务，回滚 meta（删除失败
-                // 重试一次；仍删不掉改名为 failed- 前缀 tombstone——Activity
-                // 扫描与 GC 引用收集都不再把它当 meta，其载荷成为孤儿由下轮
-                // 回收）并把指针原子恢复到打开前的内容——恢复失败则删除指针，
-                // 不留悬空指向已删 meta（Activity 有本篇最新代扫描兜底）。
-                let payload_dir = home.join("doc_task");
-                if std::fs::remove_file(&published.meta_path).is_err() {
-                    let failed =
-                        payload_dir.join(format!("failed-{}-{}.json", doc_key, published.gen));
-                    if std::fs::rename(&published.meta_path, &failed).is_err() {
-                        let _ = std::fs::remove_file(&published.meta_path);
-                        // 删除/隔离均失败：meta 仍是 meta- 前缀（会被 Activity
-                        // 与 JNI 的代次扫描命中）——打 revoked 标记排除之
-                        // （codex R1 P2-8）。
-                        let revoked =
-                            payload_dir.join(format!("revoked-{}-{}.json", doc_key, published.gen));
-                        let _ = std::fs::write(&revoked, b"");
+        // P2-03（codex R1）：锁内整段（重读/发布/回滚/回收）全是同步文件 I/O，
+        // 项目工作目录可能是网络盘——整体移入阻塞池，锁也在闭包内自取，不跨
+        // await 持有 std 锁。锁序不变：OPEN_LOCK 内不取路径锁。
+        let roots = roots.clone();
+        let chat_id_clone = chat_id.clone();
+        let blob_clone = blob.clone();
+        let path_for_task = path.clone();
+        let (verified, doc_key) =
+            tauri::async_runtime::spawn_blocking(move || -> Result<(bool, String), String> {
+                let _guard = DOC_TASK_OPEN_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // 可写性：只有「无同步附件引用」的普通工作区文档可编辑（chatId/blob 引用
+                // 的文档被原地改写后，原消息按内容寻址的校验会永久失配，卡片再也打不开
+                // ——codex 方案评审 P1-2，与 agent 写工具的冻结副本禁令同一政策）。
+                // chatId 只是会话上下文（聊天卡片恒带 sessionKey），不影响可写性。
+                let writable = blob_clone.is_none();
+                // P1-3：取数（锁外）与发布（锁内）之间，可写文档可能已被编辑保存——
+                // 锁内重读发布，保证发布的代次不比磁盘旧。按候选根序解析，选中的根
+                // 一并交给发布（meta.base），任务窗保存凭它同树回写。
+                let workspace_base;
+                let bytes = if writable {
+                    let (chosen_base, full) = resolve_doc_in_roots(&roots, &path_for_task)?;
+                    let fresh = read_regular_file_capped(&full)?;
+                    workspace_base = chosen_base;
+                    fresh
+                } else {
+                    // 只读（同步附件引用）：附件字节已核对，工作区根不参与保存；发布
+                    // 记存储根（canonical，与候选根形态一致）。
+                    workspace_base = storage_workspace_root(&home);
+                    bytes
+                };
+                // P1-05（codex R1）：文档身份纳入选中根——双根下两树同名文档
+                // 各自一张任务卡、各自一份 meta；否则存储旧代的脏稿保存会按
+                // 最新 meta（项目树）写进另一棵树。canonical base 字符串入哈希，
+                // 旧版任务卡（无根身份）随升级自然换代。
+                let doc_key = doc_task_doc_key(
+                    &path_for_task,
+                    chat_id_clone.as_deref(),
+                    blob_clone.as_deref(),
+                    Some(&workspace_base),
+                );
+                let published = publish_doc_task_generation(
+                    &home, &doc_key, &display, &path_for_task, &theme, &bytes, &extension,
+                    writable, &workspace_base,
+                )?;
+                // 注意：打开成功 ≠ 旧代可退役——Activity 可能因脏稿拒收新代仍指向旧代
+                // （codex R1 P1-1）。旧代退役只在任务窗编辑保存（页面确认接管）后发生。
+                let meta = published.meta_path.to_string_lossy().to_string();
+                rclaw_android::start_doc_task(
+                    &display,
+                    &path_for_task,
+                    &published.payload,
+                    &theme,
+                    &doc_key,
+                    &meta,
+                )
+                .map_err(|e| {
+                    // 任务窗拉起失败：本代 meta 没有对应任务，回滚 meta（删除失败
+                    // 重试一次；仍删不掉改名为 failed- 前缀 tombstone——Activity
+                    // 扫描与 GC 引用收集都不再把它当 meta，其载荷成为孤儿由下轮
+                    // 回收）并把指针原子恢复到打开前的内容——恢复失败则删除指针，
+                    // 不留悬空指向已删 meta（Activity 有本篇最新代扫描兜底）。
+                    let payload_dir = home.join("doc_task");
+                    if std::fs::remove_file(&published.meta_path).is_err() {
+                        let failed =
+                            payload_dir.join(format!("failed-{}-{}.json", doc_key, published.gen));
+                        if std::fs::rename(&published.meta_path, &failed).is_err() {
+                            let _ = std::fs::remove_file(&published.meta_path);
+                            // 删除/隔离均失败：meta 仍是 meta- 前缀（会被 Activity
+                            // 与 JNI 的代次扫描命中）——打 revoked 标记排除之
+                            // （codex R1 P2-8）。
+                            let revoked = payload_dir
+                                .join(format!("revoked-{}-{}.json", doc_key, published.gen));
+                            let _ = std::fs::write(&revoked, b"");
+                        }
                     }
-                }
-                if published.pointer_written {
-                    match published.prev_pointer.clone() {
-                        Some(prev) if !prev.trim().is_empty() => {
-                            let restore_tmp =
-                                payload_dir.join(format!("latest-{doc_key}.restore.tmp"));
-                            let restored = std::fs::write(&restore_tmp, prev).is_ok()
-                                && std::fs::rename(&restore_tmp, &published.pointer_path).is_ok();
-                            if !restored {
-                                let _ = std::fs::remove_file(&restore_tmp);
+                    if published.pointer_written {
+                        match published.prev_pointer.clone() {
+                            Some(prev) if !prev.trim().is_empty() => {
+                                let restore_tmp =
+                                    payload_dir.join(format!("latest-{doc_key}.restore.tmp"));
+                                let restored = std::fs::write(&restore_tmp, prev).is_ok()
+                                    && std::fs::rename(&restore_tmp, &published.pointer_path)
+                                        .is_ok();
+                                if !restored {
+                                    let _ = std::fs::remove_file(&restore_tmp);
+                                    let _ = std::fs::remove_file(&published.pointer_path);
+                                }
+                            }
+                            _ => {
                                 let _ = std::fs::remove_file(&published.pointer_path);
                             }
                         }
-                        _ => {
-                            let _ = std::fs::remove_file(&published.pointer_path);
-                        }
                     }
-                }
-                format!("打开文档任务窗失败: {e}")
-            })?;
-        // 载荷孤儿回收（单写者、锁内；无时限 GC，用户口径「由用户自己关闭」）：
-        // 删除不被任何现存 meta 引用的 payload-*（覆盖崩溃残留、写 meta 失败
-        // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。
-        crate::commands::reclaim_doc_task_orphans(&home);
+                    format!("打开文档任务窗失败: {e}")
+                })?;
+                // 载荷孤儿回收（单写者、锁内；无时限 GC，用户口径「由用户自己关闭」）：
+                // 删除不被任何现存 meta 引用的 payload-*（覆盖崩溃残留、写 meta 失败
+                // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。
+                crate::commands::reclaim_doc_task_orphans(&home);
+                Ok((verified, doc_key))
+            })
+            .await
+            .map_err(|e| format!("打开文档任务失败: {e}"))??;
+        let _ = doc_key;
         Ok(DocTaskOpenResult { verified })
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
     {
-        let _ = (state, display, chat_id, blob, theme);
+        let _ = (state, display, chat_id, blob, theme, storage_only);
         Err("独立文档任务窗仅 Android 可用".into())
     }
 }
@@ -12531,20 +12873,116 @@ pub async fn skill_config_write(path: String, content: String) -> Result<(), Str
 
 /// 校验并解析工作区相对媒体路径 → 绝对路径（open/save/share 共用：拒穿越与
 /// 反斜杠，canonicalize 后必须仍落在 agent/ 工作区内且文件存在）。
-fn resolve_media_file(home: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
-    if rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
-        return Err("非法媒体路径".into());
+/// 双根版 [`resolve_media_file`]（v2.8.82 项目工作目录读侧对齐）：按候选根序
+/// 尝试，第一个命中胜出，返回 (命中下标, 绝对路径)；全败返回最后一个错误
+/// （候选序 [项目根, 存储根] 时即存储根的报错，与升级前口径一致）。
+fn resolve_media_in_roots(
+    roots: &[std::path::PathBuf],
+    rel: &str,
+) -> Result<(usize, std::path::PathBuf), String> {
+    let mut last_err = String::new();
+    for (index, root) in roots.iter().enumerate() {
+        match resolve_media_file(root, rel) {
+            Ok(abs) => return Ok((index, abs)),
+            // P1-01（codex R2）：仅缺文件才换树；守卫拒绝/越界/权限立即返回。
+            Err(DocResolveError::Missing(e)) => last_err = e,
+            Err(DocResolveError::Denied(e)) => return Err(e),
+        }
     }
-    let root = home.join("agent");
-    let full = root
-        .join(rel)
-        .canonicalize()
-        .map_err(|e| format!("媒体文件不存在: {e}"))?;
-    let root_canon = root
-        .canonicalize()
-        .map_err(|e| format!("工作区不可用: {e}"))?;
+    Err(last_err)
+}
+
+/// 校验并解析工作区相对媒体路径 → 绝对路径。`base` 即工作区根本身（存储根或
+/// 项目工作目录——双根解析由调用方按序尝试，见 [`doc_workspace_roots`]；存储
+/// 沙箱副本入口传 `home/agent`，见 `commands/sync.rs`）。
+/// 项目工作目录文件交给系统打开/转发前的**暂存副本**（v2.8.82）：FileProvider
+/// 只声明了应用私有 files 目录（config_root "."），项目目录（在 files 之外）无法
+/// 直接出 URI——把字节复制到 `files/.media_share/<rand>/<名>`，交给
+/// openMediaUnderFiles / shareFileUnderFiles 打开/转发这份副本。返回 rel-under-files。
+/// 顺带清理 24h 前的旧副本（外部应用通常当场读取；读不走的极长尾接受失效）。
+/// 阻塞 I/O（调用方负责放入阻塞池）。文件不存在时返回 Err（消息透传）。
+#[cfg(target_os = "android")]
+fn stage_media_share_copy(
+    home: &std::path::Path,
+    full: &std::path::Path,
+) -> Result<String, String> {
+    let share_dir = home.join(".media_share");
+    // 24h 前的旧副本清掉（按子目录 mtime；失败容忍——只是泄漏几个暂存文件）。
+    if let Ok(entries) = std::fs::read_dir(&share_dir) {
+        let cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_sub(24 * 3600);
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() < cutoff)
+                .unwrap_or(false);
+            if stale {
+                if entry.path().is_dir() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                } else {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    let rand = rclaw_sync::ids::random_hex::<6>();
+    let name = full
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "share.bin".into());
+    let dest_dir = share_dir.join(&rand);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
+    let dest = dest_dir.join(&name);
+    std::fs::copy(full, &dest).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        format!("暂存副本失败: {e}")
+    })?;
+    Ok(format!(
+        ".media_share/{rand}/{name}",
+    ))
+}
+
+/// `full`（canonical）是否落在存储工作区（`home/agent`）内：Android 打开/转发
+/// 分流用——在内走既有 agent 相对路径，在外（项目工作目录）走暂存副本。
+#[cfg(target_os = "android")]
+fn in_storage_workspace(home: &std::path::Path, full: &std::path::Path) -> bool {
+    let agent = home.join("agent");
+    match agent.canonicalize() {
+        Ok(agent_canon) => full.starts_with(&agent_canon),
+        // 存储根不可用：full 不可能在其内。
+        Err(_) => false,
+    }
+}
+
+fn resolve_media_file(base: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, DocResolveError> {
+    if rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+        return Err(DocResolveError::Denied("非法媒体路径".into()));
+    }
+    let root = base;
+    // P1-04（codex R3）：先复核根（同 resolve_workspace_doc_path）——根失效
+    // 不是「该树没有此文件」，禁止跨树回退。
+    let root_canon = match canonicalize_classified(root, "工作区不可用") {
+        Ok(canon) => canon,
+        Err(DocResolveError::Missing(m)) => return Err(DocResolveError::Denied(m)),
+        Err(other) => return Err(other),
+    };
+    // 身份一致性（codex R4 P1-02，同 resolve_workspace_doc_path）：候选根是
+    // canonical 形态，重新 canonicalize 不等 = 目录被重定向，拒绝。
+    if root_canon != root {
+        return Err(DocResolveError::Denied(
+            "工作区根身份已改变，请重新打开文档".into(),
+        ));
+    }
+    let full = root.join(rel);
+    let full = canonicalize_classified(&full, "媒体文件不存在")?;
     if !full.starts_with(&root_canon) {
-        return Err("媒体路径越出工作区".into());
+        return Err(DocResolveError::Denied("媒体路径越出工作区".into()));
     }
     Ok(full)
 }
@@ -12626,16 +13064,106 @@ pub async fn browser_toggle_visible() -> Result<bool, String> {
 }
 
 /// 会话内点开工作区媒体：安卓经 FileProvider 拉起系统播放器/查看器，
-/// 桌面用系统默认程序打开（路径校验同 media_base64）。
+/// 桌面用系统默认程序打开（路径校验同 media_base64）。路径按文档卡候选根
+/// （项目工作目录优先、存储根兜底）解析——项目会话的系统打开与阅读器同根
+/// （v2.8.82；安卓侧 FileProvider 只覆盖应用私有存储，项目目录文件的系统
+/// 打开仍会失败并如实报错，阅读器内打开不受影响）。
 #[tauri::command]
-pub async fn open_media(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    open_media_path(&state.home, &path)
+pub async fn open_media(
+    state: State<'_, AppState>,
+    path: String,
+    chat_id: Option<String>,
+    storage_only: Option<bool>,
+    workspace: Option<String>,
+) -> Result<(), String> {
+    let roots = if storage_only == Some(true) {
+        vec![storage_workspace_root(&state.home)]
+    } else {
+        doc_workspace_roots(&state, chat_id.as_deref()).await?
+    };
+    // P2-06（codex R2）：阅读器系统打开回传读取时命中的根（workspace），按保存
+    // 侧同规则绑定（字符串直比候选根集）——系统打开与阅读器当前内容同树；聊天
+    // 卡首次打开无 workspace，仍按候选根顺序。解析在阻塞池（P2-04）。
+    // P2-01（codex R3）：绑定单根解析返回的下标是**绑定子列表**的下标（恒 0），
+    // 换算回原始候选根集的下标再交 Android 守卫——否则仅存储根存在时绑定存储
+    // 根会被误报「项目文件不支持系统打开」。
+    let (index, full) = tauri::async_runtime::spawn_blocking({
+        let roots = roots.clone();
+        let path = path.clone();
+        let workspace = workspace.clone();
+        move || -> Result<(usize, std::path::PathBuf), String> {
+            let (order, base_index) = match workspace.as_deref() {
+                Some(w) if !w.is_empty() => {
+                    let pos = roots
+                        .iter()
+                        .position(|c| c.to_string_lossy() == w)
+                        .ok_or("文档所在工作区已变化，请重新打开文档后再打开")?;
+                    (vec![roots[pos].clone()], pos)
+                }
+                _ => (roots.clone(), 0),
+            };
+            let (index_in_order, full) = resolve_media_in_roots(&order, &path)?;
+            Ok((base_index + index_in_order, full))
+        }
+    })
+    .await
+    .map_err(|e| format!("打开媒体任务失败: {e}"))??;
+    #[cfg(not(target_os = "android"))]
+    let _ = index;
+
+    #[cfg(target_os = "android")]
+    {
+        // FileProvider 的 URI 需要调用方包名上下文，转交 Java 侧执行。Java 侧
+        // 按相对路径在应用私有 agent/ 下解析：
+        // - 存储根命中 → 既有 agent 相对路径直开；
+        // - 项目根命中 → R4 起不再拒绝（用户要求支持），复制暂存副本到
+        //   files/.media_share 后交 openMediaUnderFiles 打开副本（FileProvider
+        //   config_root 覆盖整个 files 目录）。
+        if in_storage_workspace(&state.home, &full) {
+            rclaw_android::open_media(&path).map_err(|e| format!("打开媒体失败: {e}"))
+        } else {
+            let rel = run_blocking("暂存副本", {
+                let home = state.home.clone();
+                let full = full.clone();
+                move || stage_media_share_copy(&home, &full)
+            })
+            .await?;
+            // Java 侧拒绝（无可用应用等）时清掉刚建的暂存副本（codex 方案评审：
+            // 连续失败会残留成堆副本）。rel = .media_share/<rand>/<名>。
+            if let Err(e) = rclaw_android::open_media_under_files(&rel) {
+                let home = state.home.clone();
+                let rel_cleanup = rel.clone();
+                let _ = run_blocking("清理暂存", move || -> Result<(), String> {
+                    let mut comps = std::path::Path::new(&rel_cleanup).components();
+                    let _ = comps.next(); // .media_share
+                    if let Some(rand) = comps.next() {
+                        let _ = std::fs::remove_dir_all(home.join(".media_share").join(rand));
+                    }
+                    Ok(())
+                })
+                .await;
+                return Err(format!("打开媒体失败: {e}"));
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // 同 open_url：文件名（来自模型/技能输出）可能含 & 等字符，不走 cmd。
+        let shell_path = full.to_string_lossy().to_string();
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &shell_path])
+            .spawn()
+            .map_err(|e| format!("打开媒体失败: {e}"))?;
+        Ok(())
+    }
 }
 
-/// `open_media` 的实现（路径校验 + 交系统 / 安卓打开）：同步附件卡点开前要先核对
-/// 内容，核对通过后走同一套打开逻辑。
+/// 同步附件点开的暂存副本打开（`commands/sync.rs` 专用）：副本恒在存储沙箱
+/// （media/cache/…），按存储根解析后走系统打开——与卡片工作区文档的双根
+/// 路径（[`open_media`]）无关。
 pub(crate) fn open_media_path(home: &std::path::Path, path: &str) -> Result<(), String> {
-    let full = resolve_media_file(home, path)?;
+    let full = resolve_media_file(home, path).map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "android")]
     {
@@ -12664,6 +13192,7 @@ pub async fn save_media(
     path: String,
     chat_id: Option<String>,
     blob: Option<String>,
+    storage_only: Option<bool>,
 ) -> Result<String, String> {
     let kind = media_kind_of(&path);
     // 同步附件：保存的必须是核对过的那份内容——先把它按对象核对并复制成暂存副本
@@ -12721,23 +13250,41 @@ pub async fn save_media(
     }
     if kind != "file" {
         // 会话媒体（agent 生成的 media/out/…、文件面板里的图片/视频）不限于 uploads/，
-        // 与 open/share 同一口径按工作区解析后再进相册；uploads/ 限制只属于采集入口
-        // （`save_to_gallery` / `discard_capture`）。
+        // 与 open/share 同一口径按候选根（项目工作目录优先、存储根兜底）解析后
+        // 再进相册；uploads/ 限制只属于采集入口（`save_to_gallery` / `discard_capture`）。
+        // P1-02（codex R1）+ P1-03（codex R3）：blob 卡与媒体回执卡
+        // （storageOnly）恒锚存储根。
+        let roots = if blob.is_some() || storage_only == Some(true) {
+            vec![storage_workspace_root(&state.home)]
+        } else {
+            doc_workspace_roots(&state, chat_id.as_deref()).await?
+        };
         let home = state.home.clone();
         let kind = kind.to_string();
         return run_blocking("保存到相册", move || {
-            let abs = resolve_media_file(&home, &path)?;
+            let abs = resolve_media_in_roots(&roots, &path)?.1;
             save_to_gallery_abs(&home, &abs, &kind)
         })
         .await;
     }
     // 主配置虚拟条目：导出 home 根的实体（配置备份到下载目录）。
-    let abs = if is_config_virtual(&state.home.join("agent"), &path) {
-        state.home.join(CONFIG_NAME)
+    let roots = if blob.is_some() || storage_only == Some(true) {
+        vec![storage_workspace_root(&state.home)]
     } else {
-        resolve_media_file(&state.home, &path)?
+        doc_workspace_roots(&state, chat_id.as_deref()).await?
     };
-    save_document(&state.home, &abs)
+    // P2-04（codex R2）：路径解析与导出复制入阻塞池（项目目录可能是网络盘）。
+    let home = state.home.clone();
+    let is_virtual = is_config_virtual(&state.home.join("agent"), &path);
+    return run_blocking("保存到本地", move || {
+        let abs = if is_virtual {
+            home.join(CONFIG_NAME)
+        } else {
+            resolve_media_in_roots(&roots, &path)?.1
+        };
+        save_document(&home, &abs)
+    })
+    .await;
 }
 
 /// 文档存到「下载/RClaw」（安卓走 MediaStore.Downloads）。
@@ -12930,6 +13477,7 @@ pub async fn share_media(
     path: String,
     chat_id: Option<String>,
     blob: Option<String>,
+    storage_only: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -12975,11 +13523,55 @@ pub async fn share_media(
                 rclaw_sync::AttachmentStage::Unverifiable => {}
             }
         }
-        return rclaw_android::share_file(&share_path).map_err(|e| format!("转发失败: {e}"));
+        // P1-04（codex R1）：项目根命中时 Java 会按相对路径在应用私有 agent/ 下
+        // 解析——静默转发存储树同名文件不可接受，明确拒绝（暂存副本后续再补）。
+        // P2-02（codex R2）：blob 卡（含暂存副本与核对不了回退）恒锚存储根，项目
+        // 目录失效不得挡住已核对成功的转发。解析+守卫一起入阻塞池
+        // （P0-01 codex R3：roots 移入闭包后外借是 E0382 编译错）。
+        let roots = if blob.is_some() || storage_only == Some(true) {
+            vec![storage_workspace_root(&state.home)]
+        } else {
+            doc_workspace_roots(&state, chat_id.as_deref()).await?
+        };
+        let (index, share_full) = tauri::async_runtime::spawn_blocking({
+            let roots = roots.clone();
+            let share_for_check = share_path.clone();
+            move || resolve_media_in_roots(&roots, &share_for_check)
+        })
+        .await
+        .map_err(|e| format!("转发任务失败: {e}"))??;
+        // P1-04（codex R1）→ R4 用户要求支持：存储命中直走既有 share_file；
+        // 项目根命中复制暂存副本后转交 shareFileUnderFiles（防静默转发另一棵树
+        // 的同名文件，同时让项目文件真正可转发）。
+        if in_storage_workspace(&state.home, &share_full) {
+            return rclaw_android::share_file(&share_path)
+                .map_err(|e| format!("转发失败: {e}"));
+        }
+        let rel = run_blocking("暂存副本", {
+            let home = state.home.clone();
+            move || stage_media_share_copy(&home, &share_full)
+        })
+        .await?;
+        // Java 侧拒绝时清掉刚建的暂存副本（同 open_media）。
+        if let Err(e) = rclaw_android::share_file_under_files(&rel) {
+            let home = state.home.clone();
+            let rel_cleanup = rel.clone();
+            let _ = run_blocking("清理暂存", move || -> Result<(), String> {
+                let mut comps = std::path::Path::new(&rel_cleanup).components();
+                let _ = comps.next(); // .media_share
+                if let Some(rand) = comps.next() {
+                    let _ = std::fs::remove_dir_all(home.join(".media_share").join(rand));
+                }
+                Ok(())
+            })
+            .await;
+            return Err(format!("转发失败: {e}"));
+        }
+        return Ok(());
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (chat_id, blob);
+        let _ = (chat_id, blob, storage_only);
         verify_media_read(&state, None, None, &path, true).await?;
         Err("转发到其它应用仅安卓支持".into())
     }
@@ -16366,6 +16958,13 @@ mod doc_save_tests {
         (dir, home)
     }
 
+    /// 阻塞保存要求候选根为 canonical 形态（身份检查 `root_canon != root`）：
+    /// 测试同样传 canonical 根（与生产调用方 JNI meta.base / validate 返回值
+    /// 同口径）。
+    fn canonical_agent_root(home: &std::path::Path) -> std::path::PathBuf {
+        super::storage_workspace_root(home)
+    }
+
     fn sha_of(path: &std::path::Path) -> String {
         doc_sha256_hex(&std::fs::read(path).expect("读取文件"))
     }
@@ -16391,7 +16990,7 @@ mod doc_save_tests {
             "a/.hidden/report.md",
         ] {
             let error = super::save_workspace_doc_with_lock_blocking(
-                &home.join("agent"),
+                &canonical_agent_root(&home),
                 path,
                 b"content",
                 &"0".repeat(64),
@@ -16407,7 +17006,7 @@ mod doc_save_tests {
         std::fs::write(home.join("agent").join("a.md"), "old").expect("写文件");
         for expected in ["", "short", &"g".repeat(64)] {
             let error = super::save_workspace_doc_with_lock_blocking(
-                &home.join("agent"),
+                &canonical_agent_root(&home),
                 "a.md",
                 b"new",
                 expected,
@@ -16425,7 +17024,7 @@ mod doc_save_tests {
         let stale = sha_of(&path);
         std::fs::write(&path, "rewritten by agent").expect("改写");
         let error = super::save_workspace_doc_with_lock_blocking(
-            &home.join("agent"),
+            &canonical_agent_root(&home),
             "a.md",
             b"mine",
             &stale,
@@ -16446,7 +17045,7 @@ mod doc_save_tests {
         std::fs::write(&path, "old").expect("写文件");
         let expected = sha_of(&path);
         let new_sha = super::save_workspace_doc_with_lock_blocking(
-            &home.join("agent"),
+            &canonical_agent_root(&home),
             "a.md",
             b"# new\ncontent\n",
             &expected,
@@ -16468,7 +17067,7 @@ mod doc_save_tests {
         file.set_len(super::MEDIA_MAX_BYTES + 1).expect("set_len");
         drop(file);
         let error = super::save_workspace_doc_with_lock_blocking(
-            &home.join("agent"),
+            &canonical_agent_root(&home),
             "big.md",
             b"x",
             &"0".repeat(64),
@@ -16483,7 +17082,7 @@ mod doc_save_tests {
         // 真实目标是 txt：请求名再合法也要被真实扩展名检查拦下（P0-1）。
         std::fs::write(home.join("agent").join("real.txt"), "x").expect("写文件");
         let error = super::save_workspace_doc_with_lock_blocking(
-            &home.join("agent"),
+            &canonical_agent_root(&home),
             "real.txt",
             b"x",
             &"0".repeat(64),
@@ -16506,7 +17105,7 @@ mod doc_save_tests {
         let expected_a = expected.clone();
         let expected_b = expected.clone();
         let barrier = Arc::new(Barrier::new(2));
-        let home_a = home.join("agent");
+        let home_a = canonical_agent_root(&home);
         let barrier_a = Arc::clone(&barrier);
         let handle_a = std::thread::spawn(move || {
             barrier_a.wait();
@@ -16518,7 +17117,7 @@ mod doc_save_tests {
             )
             .map(|sha| ("a", sha))
         });
-        let home_b = home.join("agent");
+        let home_b = canonical_agent_root(&home);
         let barrier_b = Arc::clone(&barrier);
         let handle_b = std::thread::spawn(move || {
             barrier_b.wait();
@@ -16555,7 +17154,7 @@ mod doc_save_tests {
         std::os::unix::fs::symlink("real.md", home.join("agent").join("alias.md"))
             .expect("建符号链接");
         let error = super::save_workspace_doc_with_lock_blocking(
-            &home,
+            &canonical_agent_root(&home),
             "alias.md",
             b"attacker content",
             &baseline,
@@ -16578,7 +17177,7 @@ mod doc_save_tests {
         std::os::unix::fs::symlink("evil.txt", home.join("agent").join("alias.md"))
             .expect("建符号链接");
         let error = super::save_workspace_doc_with_lock_blocking(
-            &home.join("agent"),
+            &canonical_agent_root(&home),
             "alias.md",
             b"x",
             &"0".repeat(64),

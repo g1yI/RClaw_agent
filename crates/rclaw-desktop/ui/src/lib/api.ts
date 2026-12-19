@@ -1132,6 +1132,10 @@ export interface MediaPayload {
   /** 字节 SHA-256（64 位小写 hex）。只有 media_doc_read 返回：md 编辑保存时
    *  回传做并发写校验（读时哈希）；其它载荷不携带。 */
   sha256?: string;
+  /** 本次读取命中的工作区根（绝对路径，Rust 产出）。只有 media_doc_read 返回：
+   *  md 编辑保存时回传 docWrite，把写回钉死在同一棵树（项目工作目录读侧对齐，
+   *  防双根同名文件「读 A 树写 B 树」）。 */
+  workspace?: string;
 }
 
 export interface UpdateInfo {
@@ -2183,15 +2187,35 @@ export const api = {
     invoke<MediaPayload>("media_base64", { path, chatId, blob }),
 
   /** 工作区文档原文（内置 md / xlsx 阅读器取数，字节 base64、前端解码）。
-   *  `chatId`/`blob` 给定时先按对象核对，读到的才是核对过的那个版本。 */
-  docRead: (path: string, chatId?: string, blob?: string) =>
-    invoke<MediaPayload>("media_doc_read", { path, chatId, blob }),
+   *  `chatId`/`blob` 给定时先按对象核对，读到的才是核对过的那个版本。
+   *  `storageOnly` = 媒体回执卡（存储沙箱来源）：钉死存储根，不参与项目
+   *  目录优先的双根解析。 */
+  docRead: (path: string, chatId?: string, blob?: string, storageOnly?: boolean) =>
+    invoke<MediaPayload>("media_doc_read", { path, chatId, blob, storageOnly }),
 
   /** 内置 md 阅读器保存（写回侧）：expectedSha256 是读取时的内容哈希——编辑
    *  期间文件被 agent/其它程序改写会拒绝并报错，绝不静默覆盖。返回新内容的
-   *  SHA-256（前端更新基线，连续保存不需要重读文件）。 */
-  docWrite: (path: string, content: string, expectedSha256: string, blob?: string) =>
-    invoke<string>("media_doc_write", { path, content, expectedSha256, blob }),
+   *  SHA-256（前端更新基线，连续保存不需要重读文件）。`chatId` 用于项目工作
+   *  目录会话的同树回写；`workspace` 是读取时后端返回的根身份（钉死同一棵树，
+   *  防双根同名文件读 A 写 B）；`storageOnly` 同 docRead。 */
+  docWrite: (
+    path: string,
+    content: string,
+    expectedSha256: string,
+    blob?: string,
+    chatId?: string,
+    workspace?: string,
+    storageOnly?: boolean,
+  ) =>
+    invoke<string>("media_doc_write", {
+      path,
+      content,
+      expectedSha256,
+      blob,
+      chatId,
+      workspace,
+      storageOnly,
+    }),
 
   /** Android 独立文档任务窗：读文档（同样先核对同步附件）写入私有载荷并拉起
    *  DocTaskActivity（独立 task，最近任务里像另一个 app 一样与 RClaw 切换）。
@@ -2202,6 +2226,7 @@ export const api = {
     chatId?: string,
     blob?: string | null,
     theme?: string,
+    storageOnly?: boolean,
   ) =>
     invoke<{ verified: boolean }>("doc_task_open", {
       path,
@@ -2209,6 +2234,7 @@ export const api = {
       chatId,
       blob,
       theme,
+      storageOnly,
     }),
 
   /** 媒体的屏幕级预览图（大图缩到长边 1440 缓存于 media/cache/preview）。
@@ -2229,7 +2255,12 @@ export const api = {
       fresh,
     }),
 
-  openMedia: (path: string) => invoke<void>("open_media", { path }),
+  /** 系统打开工作区媒体/文档。`chatId` 用于项目工作目录会话的同根解析
+   *  （项目会话的文档在项目目录树里）；`storageOnly` 同 docRead（媒体回执卡
+   *  钉存储根）；`workspace` 为阅读器读取时命中的根身份（绑定同一棵树）。
+   *  安卓项目目录文件走暂存副本（FileProvider 只覆盖应用私有存储）。 */
+  openMedia: (path: string, chatId?: string, storageOnly?: boolean, workspace?: string) =>
+    invoke<void>("open_media", { path, chatId, storageOnly, workspace }),
 
   /** 浏览器快捷入口：桌面 = 无头 ↔ 可见浏览器窗口切换（与助手共用会话）；
    *  安卓 = 展开应用内浏览器面板（手动上网/过码）。返回可见模式状态。 */
@@ -2237,12 +2268,12 @@ export const api = {
 
   /** 会话媒体保存到本地：图片/视频/音频进相册（桌面 Pictures/RClaw），
    *  文档进下载目录（安卓 MediaStore.Downloads / 桌面「下载/RClaw」）。 */
-  saveMedia: (path: string, chatId?: string, blob?: string) =>
-    invoke<string>("save_media", { path, chatId, blob }),
+  saveMedia: (path: string, chatId?: string, blob?: string, storageOnly?: boolean) =>
+    invoke<string>("save_media", { path, chatId, blob, storageOnly }),
 
   /** 转发工作区媒体到其它应用（安卓系统分享面板：微信/QQ 等）。 */
-  shareMedia: (path: string, chatId?: string, blob?: string) =>
-    invoke<void>("share_media", { path, chatId, blob }),
+  shareMedia: (path: string, chatId?: string, blob?: string, storageOnly?: boolean) =>
+    invoke<void>("share_media", { path, chatId, blob, storageOnly }),
 
   /** 把纯文本分享到其它应用（安卓 ACTION_SEND：微信/QQ 收为聊天文字）。 */
   shareText: (title: string, text: string) =>

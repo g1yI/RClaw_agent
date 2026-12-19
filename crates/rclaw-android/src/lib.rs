@@ -596,6 +596,34 @@ pub fn share_file(relative_path: &str) -> Result<()> {
     }
 }
 
+/// 项目工作目录文件的系统打开（v2.8.82）：Rust 已把文件复制到 filesDir 下的
+/// 暂存目录，`rel_under_files` 相对 files 目录（FileProvider 的 config_root "."
+/// 覆盖整个 files 目录）。
+pub fn open_media_under_files(rel_under_files: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::open_media_under_files(rel_under_files)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = rel_under_files;
+        Err(anyhow!("open_media_under_files 仅 Android 宿主支持"))
+    }
+}
+
+/// 项目工作目录文件的系统转发（暂存副本同上）。
+pub fn share_file_under_files(rel_under_files: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::share_file_under_files(rel_under_files)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = rel_under_files;
+        Err(anyhow!("share_file_under_files 仅 Android 宿主支持"))
+    }
+}
+
 /// 把纯文本分享到其它应用（ACTION_SEND text/plain：微信/QQ 收为聊天文字）。
 pub fn share_text(title: &str, text: &str) -> Result<()> {
     #[cfg(target_os = "android")]
@@ -4563,6 +4591,59 @@ pub mod jni_bridge {
             })?;
         if !result.z().unwrap_or(false) {
             return Err(anyhow!("系统未受理转发请求（文件不存在或无可用应用）"));
+        }
+        Ok(())
+    }
+
+    /// 项目工作目录文件的系统打开：暂存副本在 files 目录下
+    /// （NativeBridge.openMediaUnderFiles，FileProvider config_root 覆盖）。
+    pub(super) fn open_media_under_files(rel_under_files: &str) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加打开媒体线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jpath = env.new_string(rel_under_files)?;
+        let result = env
+            .call_static_method(
+                class,
+                "openMediaUnderFiles",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&JObject::from(jpath))],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.openMediaUnderFiles 失败: {error}")
+            })?;
+        if !result.z().unwrap_or(false) {
+            return Err(anyhow!("系统未受理打开请求（暂存副本不存在或无可用应用）"));
+        }
+        Ok(())
+    }
+
+    /// 项目工作目录文件的系统转发（NativeBridge.shareFileUnderFiles）。
+    pub(super) fn share_file_under_files(rel_under_files: &str) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加转发线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jpath = env.new_string(rel_under_files)?;
+        let result = env
+            .call_static_method(
+                class,
+                "shareFileUnderFiles",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&JObject::from(jpath))],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.shareFileUnderFiles 失败: {error}")
+            })?;
+        if !result.z().unwrap_or(false) {
+            return Err(anyhow!("系统未受理转发请求（暂存副本不存在或无可用应用）"));
         }
         Ok(())
     }

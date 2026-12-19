@@ -152,8 +152,40 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_saveDocContent(
             return Err("文档身份不匹配（旧元数据或来源不明），已拒绝".into());
         }
 
-        // 保存（同一核心 + 同一规范路径锁）。
-        let base = home.join("agent");
+        // 保存（同一核心 + 同一规范路径锁）。工作区根以 meta.base 为准
+        // （v2.8.82 项目工作目录：打开时命中的那棵树——项目工作目录或存储根；
+        // 项目会话的文档在项目目录里，回写必须同树，否则读 A 树写 B 树）。
+        // P1-06/P1-03（codex R1/R2）：字段按类型严格分派——不存在（≤v2.8.81
+        // 旧 meta）回退存储根；非字符串（null/数字等损坏）明确拒绝，绝不静默
+        // 回退；字符串走身份校验。P1-02：记录值与存储根按**字符串直比**（同一
+        // 构造方产出，会话内稳定），禁止通过重新解析旧路径改变身份——项目目录
+        // 被换成指向存储的链接时，canonicalize 会把记录值重解释成存储根，身份
+        // 即被偷换；项目记录值保存前重过 validate_workspace_hint（目录可能失效/
+        // 被植入 sync 保护区/物理重定向）。
+        // P1-01（codex R5）：阻塞保存要求 **canonical** 候选根——所有分支
+        // （旧 meta 回退 / 存储等价 / 项目校验）统一产出 canonical 形态，入口
+        // 不做任何重解释（目录被换成链接时 canonicalize 会偷换身份）。
+        let storage_canonical = {
+            let storage_root = home.join("agent");
+            storage_root.canonicalize().unwrap_or_else(|_| storage_root.clone())
+        };
+        let base = match meta_value.get("base") {
+            None => storage_canonical,
+            Some(serde_json::Value::String(raw)) => {
+                if raw.as_str() == storage_canonical.to_string_lossy() {
+                    storage_canonical
+                } else {
+                    let layout = rclaw_store::fs::Layout::new(&storage_canonical);
+                    rclaw_runtime::turn::validate_workspace_hint(raw, &layout)
+                        .ok_or_else(|| {
+                            "文档工作区根已失效，请重新打开文档后再保存".to_string()
+                        })?
+                }
+            }
+            Some(_) => {
+                return Err("文档工作区元数据损坏，请重新打开文档后再保存".into());
+            }
+        };
         let new_sha256 = crate::commands::save_workspace_doc_with_lock_blocking(
             &base,
             &rel_path,
@@ -177,6 +209,7 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_saveDocContent(
             content.as_bytes(),
             &extension,
             true,
+            &base,
         ) {
             Ok(published) => published,
             // P1-5：工作区已落盘——不能回滚工作区（那才是真丢稿）。返回 ok+新基线

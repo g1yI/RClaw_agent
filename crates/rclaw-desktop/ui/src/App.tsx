@@ -427,11 +427,18 @@ export default function App() {
      *  脏稿保护判据（codex R1 P1-10）。 */
     hasUnsaved: boolean;
   }>>([]);
-  /** 阅读器实例身份：路径 + 会话 + 附件对象（同一文档不同来源算不同实例）。
-   *  JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。 */
+  /** 阅读器实例身份：路径 + 会话 + 附件对象 + 存储来源（同一文档不同来源算不同
+   *  实例）。JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。
+   *  P1-05（codex R2）：storageOnly 入身份——双根下同会话「项目文档」与「同路径
+   *  存储回执」必须各自实例，否则 upsert 复用旧实例会展示/保存另一棵树的文件。 */
   const readerId = useCallback(
     (target: DocTarget) =>
-      JSON.stringify([target.path, target.chatId ?? "", target.blob ?? ""]),
+      JSON.stringify([
+        target.path,
+        target.chatId ?? "",
+        target.blob ?? "",
+        target.storageOnly === true,
+      ]),
     [],
   );
   /** 阅读器有全屏可见篇（非最小化）。 */
@@ -471,12 +478,10 @@ export default function App() {
    *  每篇文档单独一张卡，能与 RClaw 像多个 app 一样来回切换；任务窗拉不起来时
    *  回退应用内阅读器。桌面走应用内阅读器：同一篇再点切回（置顶并取消收起），
    *  新篇追加到最上（旧可见篇由渲染层 forceMinimize 快照后收起）。 */
-  const openDocReader = useCallback(
-    (target: DocTarget) => {
-      // 触发元素在点击当下同步记录（Android 分支异步回退时也不丢原焦点）。
-      const active = document.activeElement;
-      const trigger =
-        active instanceof HTMLElement && active !== document.body ? active : null;
+  /** openDocReader 的实际实现（P2-05 守卫拆分出的内层）：原同步逻辑原样搬入，
+   *  trigger 由外层守卫（可能异步）传入。 */
+  const openDocReaderImpl = useCallback(
+    (target: DocTarget, trigger: HTMLElement | null) => {
       if (isAndroidDevice()) {
         if (docTaskOpeningRef.current) return;
         // 脏稿优先恢复（codex R3 P1-3）：本篇已有应用内实例且有未保存修改
@@ -511,6 +516,7 @@ export default function App() {
               target.chatId,
               target.blob ?? null,
               storedTheme,
+              target.storageOnly,
             ),
           )
           .then((r) => {
@@ -554,6 +560,103 @@ export default function App() {
     },
     [readerId, upsertDocReader, docReaders],
   );
+
+  const workspaceHintFor = useCallback(
+    (
+      chatId: string,
+    ): { dir: string; projectId: number; version: number } | undefined => {
+      const entry = pendingProjectRef.current.get(chatId);
+      if (!entry) return undefined;
+      // R4-P1-01 + R7-P2-01：与面板同一纯函数判定（挂起、目标失效、纯分组 →
+      // 不携带；version 是条目登记时冻结值，非发送时刻 live 缓存）。仅自动
+      // 提交本意图在途（inflight）不禁——hint 与该提交同向，正是「首轮结束→
+      // 归属写库」空窗需要继续携带的场景（r1 P1-08）。
+      const target = projectsRef.current.find((p) => p.id === entry.projectId);
+      return workspaceHintOf(entry, !!target && target.deleted_at === null);
+    },
+    [],
+  );
+
+  /** P2-04（codex R3）：菜单动作/直接打开的归属窗口守卫谓词（Chat 与
+   *  MediaPreviews 消费）。 */
+  /** P2-02/P2-03（codex R6）：带目录归属提交失败的结论是否仍适用——按当前行
+   *  身份匹配 + 目标项目仍活跃（软删/换目标后 turn 已回落存储，旧失败结论不再
+   *  拦截）。归属重新确认（成功覆盖）、手动移动、换代时既有清理点删除条目。 */
+  const dirCommitFailedFor = useCallback(
+    (chatId: string): boolean => {
+      const settled = settledCommits.current.get(chatId);
+      if (!settled || settled.ok || !settled.hasDir) return false;
+      const currentRecordId = chatsRef.current
+        .find((c) => c.chat_id === chatId)
+        ?.record_id;
+      if (settled.recordId !== currentRecordId) return false;
+      const target = projectsRef.current.find((p) => p.id === settled.projectId);
+      return !!target && target.deleted_at === null;
+    },
+    [],
+  );
+  /** P2-02（codex R6）：归属窗口或带目录归属失败统一谓词——文档卡打开、菜单
+   *  动作、直接打开共用，防止「守卫拦了文档卡、菜单仍开存储旧同名文件」。 */
+  const workspacePendingFor = useCallback(
+    (chatId: string) =>
+      workspaceHintFor(chatId) !== undefined || dirCommitFailedFor(chatId),
+    [workspaceHintFor, dirCommitFailedFor],
+  );
+
+
+  const openDocReader = useCallback(
+    (target: DocTarget) => {
+      // 触发元素在点击当下同步记录（Android 分支异步回退时也不丢原焦点）。
+      const active = document.activeElement;
+      const trigger =
+        active instanceof HTMLElement && active !== document.body ? active : null;
+      // P2-05（codex R2）：首轮归属提交窗口守卫——带目录的 pending 会话，turn
+      // 已把报告写进项目目录，但归属还没落库，双根查询只看存储会开到旧文件
+      // （根绑定还会把这份错误选择钉死在编辑期）。普通工作区卡在此等待在途提交
+      // 落库；无在途提交（失败/未开始）提示稍后重试。blob 与明确存储来源的卡
+      // 恒锚存储根，不受窗口影响，直接放行。
+      const chatKey = target.chatId ?? "";
+      if (!target.blob && !target.storageOnly) {
+        // P2-03（codex R3）：有效性判定与发送侧同口径（workspaceHintOf 纯函数：
+        // 挂起/目标软删失效/纯分组 → undefined，turn 已回落存储，无窗口直接放行）。
+        const hint = workspaceHintFor(chatKey);
+        if (!hint) {
+          // P2-04（codex R4/R5）+ P2-03（codex R6）：pending 三次失败被删除后
+          // hint 归零，但 settledCommits 保留了「带目录归属提交失败」的结论——
+          // 按共享判定（行身份 + 目标项目仍活跃）拒绝；软删/换目标后回落放行。
+          if (dirCommitFailedFor(chatKey)) {
+            setErrorToast("项目归属确认失败，请稍后重试打开该文档");
+            return;
+          }
+        }
+        if (hint) {
+          const job = pendingCommitJobs.current.get(chatKey);
+          if (!job) {
+            setErrorToast("项目归属正在确认，请稍后重试打开该文档");
+            return;
+          }
+          // 在途提交：等它结算。
+          // P2-02（codex R3）：以结算结果为准——提交三次失败会**删除条目**，
+          // 「条目消失」不等于成功；只有 job.ok === true（归属已落库，双根查询
+          // 能看到项目目录）才放行。
+          void job.job
+            .catch(() => {})
+            .then(() => {
+              if (job.ok !== true) {
+                setErrorToast("项目归属正在确认，请稍后重试打开该文档");
+                return;
+              }
+              openDocReaderImpl(target, trigger);
+            });
+          return;
+        }
+      }
+      openDocReaderImpl(target, trigger);
+    },
+    [openDocReaderImpl, workspaceHintFor, dirCommitFailedFor],
+  );
+  /** openDocReader 的实际实现（P2-05 守卫拆分出的内层）：原同步逻辑原样搬入，
+   *  trigger 由外层守卫（可能异步）传入。 */
   /** 收起指定篇（保留在后台；再点同一文档卡片即可切回原阅读位置）。 */
   const minimizeDocReader = useCallback((id: string) => {
     setDocReaders((prev) =>
@@ -1617,7 +1720,10 @@ ${event.payload.command}
   /** 已结算的提交结果（按 chat_id，保留最后一条）：补偿方据此判断「提交已写库」
    *  ——不依赖 pendingCommitJobs 的登记（finally 会清理，r5-2）。换代时清除。 */
   const settledCommits = useRef<
-    Map<string, { recordId: number; projectId: number; ok: boolean }>
+    Map<
+      string,
+      { recordId: number; projectId: number; ok: boolean; hasDir: boolean }
+    >
   >(new Map());
   /** 手动移动的按行串行锁（r11-P2）：连续两次快速移动同会话时，后一次等前一次
    *  结算并用其已核实来源发起，避免两个手动 IPC 并发、归属取决于事务先后。 */
@@ -1964,6 +2070,9 @@ ${event.payload.command}
                 recordId: rowId,
                 projectId: entry.projectId,
                 ok: true,
+                // P2-04（codex R5）：登记时冻结目录非空 = 带目录归属——失败结论
+                // 供阅读器守卫区分「确认失败的带目录归属」与「正常无归属」。
+                hasDir: entry.dirSnapshot !== null,
               });
               // R3-P2-06：提交回执同步写成员缓存 + 已确认归属——占位首次正式
               // 入组后目录行（resolveChatSource/nextWorkspaceDir）在下一次
@@ -2002,6 +2111,7 @@ ${event.payload.command}
                 recordId: rowId,
                 projectId: entry.projectId,
                 ok: false,
+                hasDir: entry.dirSnapshot !== null,
               });
               const cur = pendingMap.get(chatId);
               if (!cur || cur.token !== token) return; // 旧回执不消费新意图
@@ -3276,22 +3386,6 @@ ${event.payload.command}
    *  （派生 None 且无 hint → Storage，与「软删回落」语义一致）。R3-P1-05：
    *  hint 成对携带目标项目 id——运行时消费前复核项目仍活跃，软删目标项目的
    *  在途消息不再落到原目录。 */
-  const workspaceHintFor = useCallback(
-    (
-      chatId: string,
-    ): { dir: string; projectId: number; version: number } | undefined => {
-      const entry = pendingProjectRef.current.get(chatId);
-      if (!entry) return undefined;
-      // R4-P1-01 + R7-P2-01：与面板同一纯函数判定（挂起、目标失效、纯分组 →
-      // 不携带；version 是条目登记时冻结值，非发送时刻 live 缓存）。仅自动
-      // 提交本意图在途（inflight）不禁——hint 与该提交同向，正是「首轮结束→
-      // 归属写库」空窗需要继续携带的场景（r1 P1-08）。
-      const target = projectsRef.current.find((p) => p.id === entry.projectId);
-      return workspaceHintOf(entry, !!target && target.deleted_at === null);
-    },
-    [],
-  );
-
   const activeWorkspaceDir = useMemo(
     () => (activeId ? nextWorkspaceDir(activeId) : null),
     // resolveChatSource 还会读 chatsRef（随 chats 同步）与 askStateRef 的
@@ -7464,6 +7558,7 @@ ${event.payload.command}
                 onCancel={handleCancel}
                 onError={setErrorToast}
                 onOpenDoc={openDocReader}
+              workspacePendingFor={workspacePendingFor}
                 draft={chatDraft}
                 onDraftChange={setChatDraft}
                 onCapture={isAndroidDevice() ? handleCaptureAction : undefined}

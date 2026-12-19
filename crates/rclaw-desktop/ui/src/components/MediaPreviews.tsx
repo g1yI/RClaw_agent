@@ -37,6 +37,11 @@ export interface PreviewItem {
   /** true = 正文里只有裸文件名、按惯例猜成 `media/<名字>` 的条目（不是正文明确写出的
    *  路径）。同名登记存在时这种猜测要让位。 */
   inferred?: boolean;
+  /** true = 媒体回执（publish_media 发布凭据）产出的条目：runtime 校验过字节落在
+   *  **存储沙箱**（layout.base/media），与项目工作目录无关。双根解析（项目根优先）
+   *  时这类条目必须钉死存储根，否则项目目录同名路径会顶替真正发布过的那份
+   *  （codex R1 P2-04）。 */
+  storageOrigin?: boolean;
 }
 
 /** 上抛给 Chat 统一菜单的媒体引用。 */
@@ -44,6 +49,11 @@ export interface MediaMenuPayload {
   path: string;
   display: string;
   kind: "image" | "open";
+  /** 媒体回执卡：读/写/转发钉死存储根（codex R2 P1-04）。 */
+  storageOrigin?: boolean;
+  /** P2-05（codex R5）：图片预览加载失败（urls=""）——放大查看（media_preview
+   *  只认存储沙箱）必然失败，菜单隐藏该项；降级「点开」卡保留双根打开。 */
+  previewFailed?: boolean;
 }
 
 /** 媒体回执 marker 里的 path（设备绝对路径，或 agent/ 相对路径）→ 相对 agent 根
@@ -120,6 +130,7 @@ export function parseMediaItems(content: string): PreviewItem[] {
     display: string,
     kind?: "image" | "open",
     inferred?: boolean,
+    storageOrigin?: boolean,
   ) => {
     if (seen.has(path)) return;
     seen.add(path);
@@ -130,12 +141,14 @@ export function parseMediaItems(content: string): PreviewItem[] {
       display,
       kind: kind ?? (isImg ? "image" : "open"),
       inferred,
+      storageOrigin,
     });
   };
 
   let m: RegExpExecArray | null;
   // 1) 媒体回执行：agent 发布图片 / 文档 / 视频成功的凭据，取 path 渲染，
-  //    name 作为卡片文件名（比沙箱路径友好）。
+  //    name 作为卡片文件名（比沙箱路径友好）。回执经 runtime 校验落在存储
+  //    沙箱——storageOrigin 钉存储根（codex R1 P2-04）。
   const reMarker = /\[:[\w-]+-media\s+([^\]]*)\]/g;
   while ((m = reMarker.exec(content)) !== null) {
     const attrs = m[1];
@@ -148,6 +161,8 @@ export function parseMediaItems(content: string): PreviewItem[] {
       path,
       nameMatch?.[1] ?? path.split("/").pop() ?? path,
       typeMatch?.[1] === "voice" ? "open" : undefined,
+      undefined,
+      true,
     );
   }
 
@@ -212,6 +227,7 @@ export default function MediaPreviews({
   onViewImage,
   onOpenVideo,
   onOpenDoc,
+  workspacePendingFor,
 }: {
   content: string;
   /** 会话（多端同步的附件清单按它取）。没有就不查清单，全部按工作区路径出卡。 */
@@ -246,7 +262,15 @@ export default function MediaPreviews({
   }) => void;
   /** 文档（md/xlsx）：内置阅读器（Chat 层挂全屏 DocViewer）。缺省 = 按老行为
    *  交系统应用打开。 */
-  onOpenDoc?: (payload: { path: string; display: string; blob: string | null }) => void;
+  onOpenDoc?: (payload: {
+    path: string;
+    display: string;
+    blob: string | null;
+    /** 媒体回执卡：读/写钉死存储根（codex R1 P2-04）。 */
+    storageOnly?: boolean;
+  }) => void;
+  /** P2-04（codex R3）：首轮归属提交窗口守卫（普通工作区卡拒绝，blob/回执豁免）。 */
+  workspacePendingFor?: (chatId: string) => boolean;
 }) {
   const [urls, setUrls] = useState<Record<string, string>>({});
   const requested = useRef<Set<string>>(new Set());
@@ -470,7 +494,26 @@ export default function MediaPreviews({
   };
   const startPress = (item: PreviewItem, el: Element, x: number, y: number) => {
     if (selectMode || !onMediaMenu) return;
-    pressItemRef.current = { path: item.path, display: item.display, kind: item.kind };
+    // P1-05（codex R3）+ P2-04（codex R4）：图片/视频仅在预览/流播**实际加载
+    // 成功**时钉存储根（加载成功 = 字节确认来自存储沙箱）；预览失败降级卡保留
+    // 双根解析。回执卡恒定存储来源。
+    // ""=预览加载失败（非存储沙箱确认）；仅非空 data URL 才算「字节来自存储」。
+    const previewUrl = urls[keyFor(item)];
+    const pressStorageOrigin =
+      item.storageOrigin === true ||
+      (previewUrl !== undefined &&
+        previewUrl !== "" &&
+        /\.(?:png|jpe?g|webp|gif)$/i.test(item.path)) ||
+      (videoUrls[keyFor(item)] !== undefined &&
+        videoUrls[keyFor(item)] !== "" &&
+        /\.(?:mp4|webm|m4v|mov)$/i.test(item.path));
+    pressItemRef.current = {
+      path: item.path,
+      display: item.display,
+      kind: item.kind,
+      storageOrigin: pressStorageOrigin,
+      previewFailed: previewUrl === "" && item.kind === "image",
+    };
     pressListElRef.current = el.closest(".chat-msg-list");
     pressPointerRef.current = getLastPointerDown();
     getPressGuard().start(x, y);
@@ -487,16 +530,27 @@ export default function MediaPreviews({
         path: item.path,
         display: item.display || item.path,
         blob: mine.get(item.path)?.blob ?? null,
+        storageOnly: item.storageOrigin,
       });
       return;
     }
     // 这条消息登记过的附件：带上对象名打开，后端先核对内容——清单核过之后文件仍可能
     // 被改写，这是不让用户看到另一个版本的最后一道关。
     const attachment = mine.get(item.path);
+    // P2-04（codex R3）：首轮归属提交窗口守卫（blob 核对与回执豁免）。
+    if (
+      !attachment &&
+      !item.storageOrigin &&
+      chatId !== undefined &&
+      workspacePendingFor?.(chatId)
+    ) {
+      onError?.("项目归属正在确认，请稍后重试");
+      return;
+    }
     const open =
       attachment && chatId
         ? api.syncOpenAttachment(chatId, attachment.blob, item.path)
-        : api.openMedia(item.path);
+        : api.openMedia(item.path, chatId, item.storageOrigin);
     void open.then((verified) => {
       // 打开的是核对过的副本才算这次读通过（核不了时按老行为打开原路径）。
       if (verified && attachment) clearAttachmentChanged(attachment);
@@ -611,8 +665,25 @@ export default function MediaPreviews({
               return;
             }
             if (!selectMode && onMediaMenu) {
+              // P1-05（codex R3）+ P2-04（codex R4）：图片/视频仅在预览/流播实际
+              // 加载成功时钉存储根（防「看到 A 导出 B」）；降级卡保留双根解析。
+              const previewUrl = urls[keyFor(it)];
+              const isMediaFile =
+                it.storageOrigin === true ||
+                (previewUrl !== undefined &&
+                  previewUrl !== "" &&
+                  /\.(?:png|jpe?g|webp|gif)$/i.test(it.path)) ||
+                (videoUrls[keyFor(it)] !== undefined &&
+                  videoUrls[keyFor(it)] !== "" &&
+                  /\.(?:mp4|webm|m4v|mov)$/i.test(it.path));
               onMediaMenu(
-                { path: it.path, display: it.display, kind: it.kind },
+                {
+                  path: it.path,
+                  display: it.display,
+                  kind: it.kind,
+                  storageOrigin: isMediaFile,
+                  previewFailed: previewUrl === "" && it.kind === "image",
+                },
                 e.clientX,
                 e.clientY,
                 false,

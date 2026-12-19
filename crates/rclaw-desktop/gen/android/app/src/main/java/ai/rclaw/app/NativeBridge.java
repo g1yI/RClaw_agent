@@ -348,11 +348,35 @@ public final class NativeBridge {
      *  relativePath 是相对 agent/ 的路径（如 media/skilltest_fish.mp4）。 */
     static boolean openMedia(String relativePath) {
         android.content.Context context = appContext;
-        if (context == null || relativePath == null || relativePath.isEmpty()) {
+        if (context == null) {
+            return false;
+        }
+        // 工作区媒体恒在 agent/ 下（Rust resolve 已守卫）。
+        return openOrShareIn(context, new java.io.File(context.getFilesDir(), "agent"),
+                relativePath, false);
+    }
+
+    /** 项目工作目录文件的系统打开（v2.8.82）：Rust 已把文件复制到 filesDir 下的
+     *  暂存目录（FileProvider 的 config_root "." 覆盖整个 files 目录），rel 相对
+     *  files 目录（如 .media_share/<rand>/report.md）。 */
+    static boolean openMediaUnderFiles(String relativePath) {
+        android.content.Context context = appContext;
+        if (context == null) {
+            return false;
+        }
+        return openOrShareIn(context, context.getFilesDir(), relativePath, false);
+    }
+
+    /** 在给定根内解析 rel → FileProvider 只读 URI → ACTION_VIEW / ACTION_SEND。
+     *  openMedia / openMediaUnderFiles / shareFile / shareFileUnderFiles 四个入口
+     *  共用；containment（canonical 落在 root 内）与 isFile 在此统一守卫。 */
+    private static boolean openOrShareIn(
+            android.content.Context context, java.io.File root, String relativePath,
+            boolean share) {
+        if (relativePath == null || relativePath.isEmpty()) {
             return false;
         }
         try {
-            java.io.File root = new java.io.File(context.getFilesDir(), "agent");
             java.io.File file = new java.io.File(root, relativePath);
             if (!file.getCanonicalPath().startsWith(root.getCanonicalPath() + java.io.File.separator)
                     || !file.isFile()) {
@@ -361,15 +385,31 @@ public final class NativeBridge {
             android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
                     context, context.getPackageName() + ".fileprovider", file);
             String mime = sharedMime(context, file, uri);
-            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW);
-            intent.setDataAndType(uri, mime != null ? mime : "application/octet-stream");
-            intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(intent);
+            if (share) {
+                android.content.Intent send =
+                        new android.content.Intent(android.content.Intent.ACTION_SEND);
+                send.setType(mime != null ? mime : "application/octet-stream");
+                send.putExtra(android.content.Intent.EXTRA_STREAM, uri);
+                // clipData 让接收方（chooser 转发后）同样拿到读授权。
+                send.setClipData(android.content.ClipData.newRawUri("", uri));
+                send.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                android.content.Intent chooser =
+                        android.content.Intent.createChooser(send, "转发到其它应用");
+                chooser.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(chooser);
+            } else {
+                android.content.Intent intent =
+                        new android.content.Intent(android.content.Intent.ACTION_VIEW);
+                intent.setDataAndType(uri, mime != null ? mime : "application/octet-stream");
+                intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+            }
             return true;
         } catch (Exception error) {
             // getCanonicalPath 抛受检 IOException；统一按失败处理
-            android.util.Log.e("NativeBridge", "openMedia failed", error);
+            android.util.Log.e("NativeBridge", "openOrShareIn failed", error);
             return false;
         }
     }
@@ -600,35 +640,22 @@ public final class NativeBridge {
      *  URI，拉起系统分享面板（Rust share_media 的 JNI 入口）。 */
     static boolean shareFile(String relativePath) {
         android.content.Context context = appContext;
-        if (context == null || relativePath == null || relativePath.isEmpty()) {
+        if (context == null) {
             return false;
         }
-        try {
-            java.io.File root = new java.io.File(context.getFilesDir(), "agent");
-            java.io.File file = new java.io.File(root, relativePath);
-            if (!file.getCanonicalPath().startsWith(root.getCanonicalPath() + java.io.File.separator)
-                    || !file.isFile()) {
-                return false;
-            }
-            android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
-                    context, context.getPackageName() + ".fileprovider", file);
-            String mime = sharedMime(context, file, uri);
-            android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND);
-            send.setType(mime != null ? mime : "application/octet-stream");
-            send.putExtra(android.content.Intent.EXTRA_STREAM, uri);
-            // clipData 让接收方（chooser 转发后）同样拿到读授权。
-            send.setClipData(android.content.ClipData.newRawUri("", uri));
-            send.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            android.content.Intent chooser =
-                    android.content.Intent.createChooser(send, "转发到其它应用");
-            chooser.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(chooser);
-            return true;
-        } catch (Exception error) {
-            android.util.Log.e("NativeBridge", "shareFile failed", error);
+        // 工作区媒体恒在 agent/ 下（Rust resolve 已守卫）。
+        return openOrShareIn(context, new java.io.File(context.getFilesDir(), "agent"),
+                relativePath, true);
+    }
+
+    /** 项目工作目录文件的系统转发（v2.8.82）：暂存副本在 files 目录下（同
+     *  openMediaUnderFiles）。 */
+    static boolean shareFileUnderFiles(String relativePath) {
+        android.content.Context context = appContext;
+        if (context == null) {
             return false;
         }
+        return openOrShareIn(context, context.getFilesDir(), relativePath, true);
     }
 
     /** 把纯文本分享到其它应用（微信/QQ 收为聊天文字；Rust share_text 的 JNI 入口）。 */

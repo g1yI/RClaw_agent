@@ -1020,7 +1020,7 @@ pub async fn sync_open_attachment(
                 Ok(super::stage_bytes_for_export(&home, &original, &bytes))
             })
             .await??;
-            super::open_media_path(&state.home, &rel)?;
+            super::open_media_path(&super::storage_workspace_root(&state.home), &rel)?;
             Ok(true)
         }
         rclaw_sync::AttachmentBytes::TooLarge => {
@@ -1047,7 +1047,7 @@ pub async fn sync_open_attachment(
             .await?;
             match staged {
                 rclaw_sync::AttachmentStage::Staged(rel) => {
-                    super::open_media_path(&state.home, &rel)?;
+                    super::open_media_path(&super::storage_workspace_root(&state.home), &rel)?;
                     Ok(true)
                 }
                 rclaw_sync::AttachmentStage::Rejected => Err(
@@ -1063,7 +1063,7 @@ pub async fn sync_open_attachment(
                     if strict {
                         return Err(STRICT_UNVERIFIABLE.into());
                     }
-                    super::open_media_path(&state.home, &path)?;
+                    super::open_media_path(&super::storage_workspace_root(&state.home), &path)?;
                     Ok(false)
                 }
             }
@@ -1079,7 +1079,7 @@ pub async fn sync_open_attachment(
             if strict {
                 return Err(STRICT_UNVERIFIABLE.into());
             }
-            super::open_media_path(&state.home, &path)?;
+            super::open_media_path(&super::storage_workspace_root(&state.home), &path)?;
             Ok(false)
         }
     }

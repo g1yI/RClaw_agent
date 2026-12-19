@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api } from "../lib/api";
 import { AssistantMarkdown } from "./Markdown";
@@ -37,6 +37,9 @@ export interface DocTarget {
   chatId?: string;
   /** 这条消息引用的附件对象名：读取前按它核对内容。 */
   blob?: string | null;
+  /** true = 媒体回执产出的卡（runtime 校验字节落在存储沙箱）：读/写钉死存储根，
+   *  不参与项目目录优先的双根解析（codex R1 P2-04）。 */
+  storageOnly?: boolean;
 }
 
 /** 缩放档位界与吸附步长（与会话文字缩放同一口径的 ±5%）。 */
@@ -195,6 +198,9 @@ export default function DocViewer({
   /** 读时哈希基线：media_doc_read 响应或任务窗 meta 带出；保存成功后更新为
    *  后端返回的新哈希（连续保存不重读文件）。null = 无基线，md 只读。 */
   const [baselineSha, setBaselineSha] = useState<string | null>(null);
+  // P1-03（codex R1）：读取命中的工作区根（后端产出）。保存时回传 docWrite 钉死
+  // 同一棵树——双根下两树同名同内容，哈希无法区分，只有根身份能防读 A 写 B。
+  const [docWorkspace, setDocWorkspace] = useState<string | null>(null);
   /** md 字节不是严格 UTF-8（或读的是二进制伪装）：只读。 */
   const [mdDecodeFailed, setMdDecodeFailed] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -222,6 +228,9 @@ export default function DocViewer({
   // 内容寻址的附件对象名，带 blob 的文档原地改写会让原消息校验永久失配；
   // chatId 只是会话上下文，普通工作区文档从卡片打开也带 chatId，不能作为
   // 只读依据。其余硬前提：严格 UTF-8 可解码 + 拿到读时哈希 + meta 可写。
+  // P1-03（codex R4）：重新激活复核失败标记——旧树内容保留展示，但暂停编辑
+  // 与旧绑定系统打开（防「复核被拒后继续编辑存储旧文件」），重试入口沿用顶栏。
+  const [recheckFailed, setRecheckFailed] = useState(false);
   const editingAllowed =
     md &&
     !loading &&
@@ -229,7 +238,15 @@ export default function DocViewer({
     !mdDecodeFailed &&
     !doc.blob &&
     writable &&
-    baselineSha !== null;
+    baselineSha !== null &&
+    !recheckFailed;
+  // P1-01（codex R4）：编辑/保存/确认中的实时快照——后台复核落地前再核对，
+  // 防复核结果清掉刚输入的草稿。
+  const busyRef = useRef(false);
+  busyRef.current = editing || saving || confirmDiscard !== null;
+  // P2-03（codex R4）：读取哈希统一记录（md/xlsx 都有）——重新激活复核的
+  // 内容变化判定用它；xlsx 的 baselineSha 恒为 null 不再误判「内容变了」。
+  const lastShaRef = useRef<string | null>(null);
   /** xlsx：工作表名列表 + 当前表 + 当前行。工作簿与已加载的 xlsx 模块挂 ref
    *  （切表不重读文件；模块动态 import，不进主包）。 */
   const [sheetNames, setSheetNames] = useState<string[]>([]);
@@ -369,6 +386,12 @@ export default function DocViewer({
   /** 保存：单飞序号防迟到回执；成功才推进基线/savedText/预览（codex P1-6）。 */
   const doSave = async () => {
     if (!editing || saving || draft === savedText || baselineSha === null) return;
+    // P2-02（codex R5）：复核在途时进入的编辑，落地时复核失败——保留草稿但
+    // 暂停保存（绑定可信度存疑），退出编辑后按只读+重试口径处理。
+    if (recheckFailed) {
+      setSaveErrorHint("工作区状态待复核，保存暂停；请重试后再保存");
+      return;
+    }
     const seq = ++saveSeqRef.current;
     const submitted = draft;
     setSaving(true);
@@ -377,10 +400,21 @@ export default function DocViewer({
       const save =
         saveContent ??
         ((text: string, expected: string) =>
-          api.docWrite(doc.path, text, expected, doc.blob ?? undefined));
+          api.docWrite(
+            doc.path,
+            text,
+            expected,
+            doc.blob ?? undefined,
+            doc.chatId,
+            docWorkspace ?? undefined,
+            doc.storageOnly,
+          ));
       const newSha = await save(submitted, baselineSha);
       if (seq !== saveSeqRef.current) return;
       setBaselineSha(newSha);
+      // P2-01（codex R5）：同步复核哈希——否则保存后最小化恢复时复核读到
+      // 新哈希 ≠ 旧 lastShaRef，误判「内容变了」触发整卡重载。
+      lastShaRef.current = newSha;
       setSavedText(submitted);
       setMdText(submitted);
     } catch (e) {
@@ -482,6 +516,8 @@ export default function DocViewer({
   // 复用同一取数流。
   const [retryNonce, setRetryNonce] = useState(0);
   useEffect(() => {
+    // 整卡重载开始：作废在途静默复核（其结论针对旧读取，不得写入新卡）。
+    recheckSeqRef.current += 1;
     let alive = true;
     setLoading(true);
     setLoadError(null);
@@ -499,6 +535,7 @@ export default function DocViewer({
     setSaving(false);
     setConfirmDiscard(null);
     setBaselineSha(null);
+    setDocWorkspace(null);
     setMdDecodeFailed(false);
     saveSeqRef.current += 1;
     // 换文档 / 重试：回到顶部并作废旧文档的滚动位置。
@@ -506,14 +543,29 @@ export default function DocViewer({
     savedHorizontalRef.current = [];
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     const load = loadBytes
-      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256 })
+      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256, workspace: null })
       : async () => {
-          const r = await api.docRead(doc.path, doc.chatId, doc.blob ?? undefined);
-          return { bytes: base64ToBytes(r.base64), verified: r.verified, sha256: r.sha256 };
+          const r = await api.docRead(
+            doc.path,
+            doc.chatId,
+            doc.blob ?? undefined,
+            doc.storageOnly,
+          );
+          return {
+            bytes: base64ToBytes(r.base64),
+            verified: r.verified,
+            sha256: r.sha256,
+            workspace: r.workspace ?? null,
+          };
         };
     load()
-      .then(async ({ bytes, verified, sha256 }) => {
+      .then(async ({ bytes, verified, sha256, workspace }) => {
         if (!alive) return;
+        lastShaRef.current = sha256 ?? null;
+        setRecheckFailed(false);
+        // P1-03（codex R5）：读取命中的根身份必须落状态——保存绑定/重新激活
+        // 复核/系统打开绑定全部依赖它；缺失会导致项目会话保存被拒、恢复必重载。
+        setDocWorkspace(workspace);
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
         if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
         if (md) {
@@ -573,6 +625,66 @@ export default function DocViewer({
       alive = false;
     };
   }, [doc.path, doc.blob, doc.chatId, md, retryNonce, loadBytes]);
+
+  // P2-05（codex R3）：后台保留实例重新激活（最小化 → 可见）时**静默复核**双根
+  // 命中——普通卡首次打开可能回退存储根，项目树随后出现同名报告，沿用旧实例会
+  // 持续展示/绑定旧树。根身份或内容哈希有变才整卡重载（阅读位置可能重置，但
+  // 相比「看 A 存 B」是正确取舍）；无变化不打扰。编辑/保存中与任务窗（loadBytes
+  // 走原生桥，不受双根影响）不参与。
+  /** P2-04（codex R6）：静默复核（不整卡重载）。成功且根/内容未变 → 清失败
+   *  结论（**在 busy 早退之前**，编辑态的失败标记必须可被成功复核清除，否则
+   *  草稿进入不可保存死锁）；有变且空闲 → 整卡重载；有变但 busy → 保留失败
+   *  结论（绑定存疑，保存暂停），待退出编辑后再复核；被拒 → 置失败结论。
+   *  编辑态工具栏与非编辑态提示条的重试按钮都走这里。
+   *  P2-01（codex R7）：recheckSeqRef 请求序号——迟到响应/并发重复请求直接
+   *  作废（旧复核不得覆盖较新结论）；整卡重载与卸载同样递增序号作废在途。 */
+  const recheckSeqRef = useRef(0);
+  const recheckAliveRef = useRef(true);
+  // setup 先复位 true（StrictMode 开发态 setup→cleanup→setup 二次执行后
+  // 仍为 true，复核保护不被永久关闭）。
+  useEffect(() => {
+    recheckAliveRef.current = true;
+    return () => {
+      recheckAliveRef.current = false;
+    };
+  }, []);
+  const runSilentRecheck = useCallback(async () => {
+    const seq = ++recheckSeqRef.current;
+    try {
+      const r = await api.docRead(
+        doc.path,
+        doc.chatId,
+        doc.blob ?? undefined,
+        doc.storageOnly,
+      );
+      const unchanged =
+        (r.workspace ?? null) === (docWorkspace ?? null) &&
+        (doc.blob || r.sha256 === lastShaRef.current);
+      // 编辑/保存/确认中：只更新失败结论，绝不整卡重载（保护草稿）。
+      if (busyRef.current) {
+        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
+        if (unchanged) setRecheckFailed(false);
+        else setRecheckFailed(true);
+        return;
+      }
+      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
+      if (!unchanged) setRetryNonce((n) => n + 1);
+      else setRecheckFailed(false);
+    } catch {
+      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
+      setRecheckFailed(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.path, doc.chatId, doc.blob, doc.storageOnly, docWorkspace]);
+
+  const prevMinimizedRef = useRef(minimized);
+  useEffect(() => {
+    const was = prevMinimizedRef.current;
+    prevMinimizedRef.current = minimized;
+    if (!was || minimized || loadBytes !== undefined) return;
+    void runSilentRecheck();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [minimized, runSilentRecheck]);
 
   // 切换工作表：从已解析的工作簿直接取（模块已加载，无重复解析成本）。
   const switchSheet = (name: string) => {
@@ -706,10 +818,15 @@ export default function DocViewer({
       }
       return;
     }
+    // P1-03（codex R4）：复核失败 = 旧绑定可信度存疑，拒绝旧绑定系统打开。
+    if (recheckFailed && !doc.blob) {
+      onError?.("文档工作区状态待复核，请点重试后再操作");
+      return;
+    }
     const open =
       doc.blob && doc.chatId
         ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
-        : api.openMedia(doc.path);
+        : api.openMedia(doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
     void open.catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
   };
 
@@ -754,6 +871,16 @@ export default function DocViewer({
               <span className="max-w-40 truncate text-[11px] text-red-400" title={saveErrorHint}>
                 {saveErrorHint}
               </span>
+            )}
+            {recheckFailed && (
+              <button
+                className={headerBtn}
+                aria-label="重试复核"
+                title="工作区状态待复核，点此重试（复核通过后可继续保存）"
+                onClick={() => void runSilentRecheck()}
+              >
+                重试复核
+              </button>
             )}
             <button
               className={headerBtn}
@@ -926,6 +1053,17 @@ export default function DocViewer({
             <span className="block h-8 w-8 animate-spin rounded-full border-2 border-gray-500 border-t-transparent" />
           </div>
         )}
+        {!loading && loadError === null && recheckFailed && (
+          <div className="flex flex-col items-center gap-3 py-4 text-center">
+            <p className="text-sm text-amber-300">工作区状态待复核（项目目录可能已变化）。</p>
+            <button
+              onClick={() => void runSilentRecheck()}
+              className="rounded-lg border border-[#2a2f3a] px-4 py-1.5 text-sm text-gray-200 transition hover:border-indigo-500/50"
+            >
+              重试
+            </button>
+          </div>
+        )}
         {!loading && loadError !== null && (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-gray-400">
             <span>文档加载失败</span>
@@ -952,9 +1090,11 @@ export default function DocViewer({
                   ? "文件不是有效的 UTF-8 文本，只读。"
                   : doc.blob
                     ? "同步附件引用的文档在阅读器中只读（原地编辑会破坏消息内容校验）；长按可选择复制。"
-                    : writable
-                      ? "缺少读时哈希基线，只读。"
-                      : "当前来源不可编辑（任务窗 meta 标记只读）。"}
+                    : recheckFailed
+                      ? "工作区状态待复核，编辑暂停；点上方重试复核后可继续编辑。"
+                      : writable
+                        ? "缺少读时哈希基线，只读。"
+                        : "当前来源不可编辑（任务窗 meta 标记只读）。"}
               </p>
             )}
             {mdMentionsRelativeImages(mdText) && (

@@ -151,6 +151,10 @@ interface Props {
   /** 前景覆盖层（设置/活动/群聊）打开：关闭并注销所有内部弹层，避免返回键先关
    *  被遮住的弹层；由 App 传入。 */
   suspended?: boolean;
+  /** P2-04（codex R3）：该会话是否处于「首轮归属提交窗口」（带目录的 pending
+   *  未落库）——普通工作区卡的菜单动作/直接打开在此期间拒绝，防开到/导出存储
+   *  旧同名文件。blob 与媒体回执卡不受影响。 */
+  workspacePendingFor?: (chatId: string) => boolean;
 }
 
 /** 排队消息条目（App 级状态，按会话分桶存放——Chat 随页面切换会卸载，组件内
@@ -187,6 +191,10 @@ interface MenuMedia {
   path: string;
   display: string;
   kind: "image" | "open";
+  /** 媒体回执卡：读/写/转发钉死存储根（codex R2 P1-04）。 */
+  storageOrigin?: boolean;
+  /** 图片预览失败：放大查看（media_preview 只认存储沙箱）必然失败，隐藏该项。 */
+  previewFailed?: boolean;
 }
 
 /** 把秒数格式化为「N 秒 / M 分 S 秒」。 */
@@ -697,6 +705,7 @@ export default function Chat({
   onFontScale,
   usage,
   onOpenDoc,
+  workspacePendingFor,
   suspended = false,
 }: Props) {
   const listRef = useRef<HTMLDivElement>(null);
@@ -2409,10 +2418,15 @@ export default function Chat({
 
   // 菜单媒体动作：保存 / 转发 / 系统打开 / 放大（放大按需拉 base64，媒体卡
   // 已加载的 data URL 不在 Chat 手里）。
-  const menuSaveMedia = (path: string, msgId?: number) => {
+  const menuSaveMedia = (path: string, msgId?: number, storageOrigin?: boolean) => {
     const ref = messageFileRefs(syncedAttachments, msgId).find((item) => item.path === path);
+    // P2-04（codex R3）：首轮归属提交窗口守卫（普通工作区卡拒绝；blob/回执豁免）。
+    if (!ref && !storageOrigin && workspacePendingFor?.(sessionKey)) {
+      onError?.("项目归属正在确认，请稍后重试");
+      return;
+    }
     api
-      .saveMedia(path, sessionKey, ref?.blob)
+      .saveMedia(path, sessionKey, ref?.blob, storageOrigin)
       .then((r) => {
         if (r === "permission_requested") {
           onError?.("请在系统授权弹窗允许后重试保存");
@@ -2422,17 +2436,25 @@ export default function Chat({
       })
       .catch((e) => onError?.(`保存失败: ${String(e)}`));
   };
-  const menuShareMedia = (path: string, msgId?: number) => {
+  const menuShareMedia = (path: string, msgId?: number, storageOrigin?: boolean) => {
     const ref = messageFileRefs(syncedAttachments, msgId).find((item) => item.path === path);
+    if (!ref && !storageOrigin && workspacePendingFor?.(sessionKey)) {
+      onError?.("项目归属正在确认，请稍后重试");
+      return;
+    }
     api
-      .shareMedia(path, sessionKey, ref?.blob)
+      .shareMedia(path, sessionKey, ref?.blob, storageOrigin)
       .catch((e) => onError?.(`转发失败: ${String(e)}`));
   };
-  const menuOpenMedia = (path: string, msgId?: number) => {
+  const menuOpenMedia = (path: string, msgId?: number, storageOrigin?: boolean) => {
     const ref = messageFileRefs(syncedAttachments, msgId).find((item) => item.path === path);
+    if (!ref && !storageOrigin && workspacePendingFor?.(sessionKey)) {
+      onError?.("项目归属正在确认，请稍后重试");
+      return;
+    }
     const open = ref
       ? api.syncOpenAttachment(sessionKey, ref.blob, path)
-      : api.openMedia(path).then(() => false);
+      : api.openMedia(path, sessionKey, storageOrigin).then(() => false);
     void open
       .then((verified) => {
         // 打开的是核对过的副本：这条「读出来对不上」的标记可以撤掉。
@@ -2711,10 +2733,10 @@ export default function Chat({
                   onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
                   onOpenDoc={
                     onOpenDoc
-                      ? ({ path, display, blob }) =>
-                          onOpenDoc({ path, display, blob, chatId: sessionKey })
+                      ? (payload) => onOpenDoc({ ...payload, chatId: sessionKey })
                       : undefined
                   }
+                  workspacePendingFor={workspacePendingFor}
                 />
                 {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
                     窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
@@ -2793,10 +2815,10 @@ export default function Chat({
                 onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
                 onOpenDoc={
                   onOpenDoc
-                    ? ({ path, display, blob }) =>
-                        onOpenDoc({ path, display, blob, chatId: sessionKey })
+                    ? (payload) => onOpenDoc({ ...payload, chatId: sessionKey })
                     : undefined
                 }
+                workspacePendingFor={workspacePendingFor}
               />
               {/* 操作行：复制 / 引用 / 分叉图标 + 时间 + 模型信息（时间之后），
                   单行排列；窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 →
@@ -4415,7 +4437,7 @@ export default function Chat({
                 >
                   {msgMenu.media.display || msgMenu.media.path}
                 </div>
-                {msgMenu.media.kind === "image" && (
+                {msgMenu.media.kind === "image" && !msgMenu.media.previewFailed && (
                   <button
                     className={MENU_ITEM}
                     onClick={closeMenuAnd((m) =>
@@ -4427,21 +4449,30 @@ export default function Chat({
                 )}
                 <button
                   className={MENU_ITEM}
-                  onClick={closeMenuAnd((m) => m.media && menuSaveMedia(m.media.path, m.entry.msgId))}
+                  onClick={closeMenuAnd((m) =>
+                    m.media &&
+                    menuSaveMedia(m.media.path, m.entry.msgId, m.media.storageOrigin),
+                  )}
                 >
                   保存到本地
                 </button>
                 {isAndroidDevice() && (
                   <button
                     className={MENU_ITEM}
-                    onClick={closeMenuAnd((m) => m.media && menuShareMedia(m.media.path, m.entry.msgId))}
+                    onClick={closeMenuAnd((m) =>
+                    m.media &&
+                    menuShareMedia(m.media.path, m.entry.msgId, m.media.storageOrigin),
+                  )}
                   >
                     转发到其它应用
                   </button>
                 )}
                 <button
                   className={MENU_ITEM}
-                  onClick={closeMenuAnd((m) => m.media && menuOpenMedia(m.media.path, m.entry.msgId))}
+                  onClick={closeMenuAnd((m) =>
+                    m.media &&
+                    menuOpenMedia(m.media.path, m.entry.msgId, m.media.storageOrigin),
+                  )}
                 >
                   用系统应用打开
                 </button>
