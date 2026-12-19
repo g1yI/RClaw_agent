@@ -63,6 +63,19 @@ class DocTaskActivity : ComponentActivity() {
     /** 内容哈希（仅来自 meta；onNewIntent 凭它判断同文档内容变化是否重载）。 */
     @Volatile private var contentId = ""
     @Volatile private var metaPath = ""
+    /** 全量 SHA-256（md 编辑保存的「读时哈希」基线；meta 缺失 = 旧代，只读）。 */
+    @Volatile private var docSha256 = ""
+    /** 是否可编辑（meta 由 Rust 侧定死：无同步附件引用的普通工作区文档才可写）。 */
+    @Volatile private var docWritable = false
+    /** 文档身份（Rust 侧签发，Intent extras + meta 双来源）：保存时回传给原生端
+     *  做同篇校验与发布定位，JS/页面层不得指定。 */
+    @Volatile private var docKey = ""
+    /** JS 侧上报的返回键消费状态（编辑态/确认框打开 = true）：原生返回键先交给
+     *  页面处理（退编辑/关确认），页面不消费才退后台。 */
+    @Volatile private var pageBackConsumed = false
+    /** JS 侧上报的脏稿状态（有未保存修改 = true）：新代 meta 采纳与重载前先看它，
+     *  脏稿时不重载（保稿优先，新版本等下次打开）。 */
+    @Volatile private var pageDirty = false
 
     private val assetLoader: WebViewAssetLoader by lazy {
         WebViewAssetLoader.Builder()
@@ -83,7 +96,16 @@ class DocTaskActivity : ComponentActivity() {
         // 真正关闭走阅读器顶栏 ✕（JS 桥 close()）或从最近任务划掉。
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                moveTaskToBack(true)
+                // 编辑态/确认框打开时（JS 上报 pageBackConsumed=true）先交给页面
+                // 处理（退编辑/取消确认），页面不消费才退后台。
+                if (pageBackConsumed) {
+                    webView?.evaluateJavascript(
+                        "window.__docBack && window.__docBack()",
+                        null,
+                    )
+                } else {
+                    moveTaskToBack(true)
+                }
             }
         })
         loadDocument()
@@ -93,7 +115,15 @@ class DocTaskActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                moveTaskToBack(true)
+                // 与系统返回键同一语义：页面消费优先（退编辑/关确认），否则退后台。
+                if (pageBackConsumed) {
+                    webView?.evaluateJavascript(
+                        "window.__docBack && window.__docBack()",
+                        null,
+                    )
+                } else {
+                    moveTaskToBack(true)
+                }
             }
             return true
         }
@@ -102,6 +132,17 @@ class DocTaskActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // 脏稿保护（codex 方案评审 P1-5）：有未保存修改时不采纳新代、不重载——
+        // 采纳/重载会清空编辑中的草稿。保留当前页面，新版本等用户保存/关闭后再开。
+        if (pageDirty) {
+            runOnUiThread {
+                webView?.evaluateJavascript(
+                    "window.__docNotice && window.__docNotice('文档有未保存的修改，新版本未加载')",
+                    null,
+                )
+            }
+            return
+        }
         val previousPath = path
         val previousDisplay = display
         val previousContent = contentId
@@ -140,6 +181,10 @@ class DocTaskActivity : ComponentActivity() {
         // 每个 Intent 先按 extras 重置状态；meta 权威字段（contentId）由
         // adoptPersistedMeta 再填充——adopt 失败时不得沿用上一轮的值。
         contentId = ""
+        // 可编辑基线同样重置：adopt 失败（旧 meta 无 sha256/writable）时只读。
+        docSha256 = ""
+        docWritable = false
+        docKey = intent.getStringExtra(EXTRA_DOC_KEY) ?: ""
         display = (intent.getStringExtra(EXTRA_DISPLAY) ?: "文档").ifBlank { "文档" }
         path = intent.getStringExtra(EXTRA_PATH) ?: "document.md"
         payloadPath = intent.getStringExtra(EXTRA_PAYLOAD) ?: ""
@@ -154,7 +199,7 @@ class DocTaskActivity : ComponentActivity() {
      *  （兜底：指针与 extras 都旧时也能找到磁盘最新有效代）、extras meta——
      *  按 gen 取更新的一代采用；全不可用则不采用（走加载失败 UI）。 */
     private fun adoptPersistedMeta() {
-        val docKey = intent?.getStringExtra(EXTRA_DOC_KEY) ?: ""
+        val intentDocKey = intent?.getStringExtra(EXTRA_DOC_KEY) ?: ""
         val baseDir = File(payloadPath.ifEmpty { metaPath }).parentFile
         val candidates = ArrayList<MetaCandidate>(3)
         if (docKey.isNotEmpty() && baseDir != null) {
@@ -164,19 +209,27 @@ class DocTaskActivity : ComponentActivity() {
             } catch (_: Exception) {
                 ""
             }
-            if (pointerMeta.isNotEmpty()) readMetaCandidate(pointerMeta)?.let { candidates.add(it) }
+            // 指针候选同样排除 revoked 标记（codex R3 P1-3：指针/extras 不得绕过）。
+            if (pointerMeta.isNotEmpty() && !isRevokedMeta(pointerMeta, baseDir)) {
+                readMetaCandidate(pointerMeta)?.let { candidates.add(it) }
+            }
             // 兜底扫描：本篇全部已发布代次 meta（指针滞留/失效时这里能找到
             // 最新代）。只认 .json 终稿——写 meta 中途被杀留下的 .tmp 是未
             // 提交代次，不进候选。
             baseDir
                 .listFiles { f ->
                     f.isFile &&
-                        f.name.startsWith("meta-$docKey-") &&
-                        f.name.endsWith(".json")
+                        f.name.startsWith("meta-$intentDocKey-") &&
+                        f.name.endsWith(".json") &&
+                        // 回滚删除/隔离均失败时 Rust 会打 revoked 标记（P2-8）：
+                        // 被标记的失效代不进候选，避免扫描采纳出旧内容。
+                        !File(baseDir, "revoked-" + f.name.removePrefix("meta-")).isFile
                 }
                 ?.forEach { f -> readMetaCandidate(f.path)?.let { candidates.add(it) } }
         }
-        if (metaPath.isNotEmpty()) readMetaCandidate(metaPath)?.let { candidates.add(it) }
+        if (metaPath.isNotEmpty() && baseDir != null && !isRevokedMeta(metaPath, baseDir)) {
+            readMetaCandidate(metaPath)?.let { candidates.add(it) }
+        }
         // gen 相同（如指针 = 扫描命中同一文件）取列表靠后者；extras 列在最后，
         // 与指针/扫描同代时以本代 Intent 为准。
         var best: MetaCandidate? = null
@@ -194,6 +247,11 @@ class DocTaskActivity : ComponentActivity() {
         payloadPath = adopted.payload
         theme = adopted.theme.ifBlank { theme }
         contentId = adopted.contentId.ifBlank { contentId }
+        docSha256 = adopted.sha256
+        docWritable = adopted.writable
+        // 旧 meta 缺 docKey 时保持空串 = 只读（不回退 extras，codex R2 P0-3/P1-6）
+        // docKey 保持 Intent extras 签发身份（不采纳 meta 值——保存时原生端凭
+        // extras 身份与 meta.docKey 交叉核对，codex R3 P1-2/P1-6）。
         // 关闭清理删除的是当前展示代次的 meta，与采用来源保持一致。
         metaPath = adopted.file
         updateTaskDescription()
@@ -234,7 +292,17 @@ class DocTaskActivity : ComponentActivity() {
         val path: String,
         val theme: String,
         val contentId: String,
+        val sha256: String,
+        val writable: Boolean,
+        val docKey: String,
     )
+
+    /** meta 是否被回滚打上 revoked 标记（指针/extras 候选同扫描一样排除）。 */
+    private fun isRevokedMeta(metaFilePath: String, baseDir: File): Boolean {
+        val name = File(metaFilePath).name
+        return name.startsWith("meta-") &&
+            File(baseDir, "revoked-" + name.removePrefix("meta-")).isFile
+    }
 
     /** 读一份 meta 为候选；文件缺失/损坏/payload 不存在返回 null。 */
     private fun readMetaCandidate(metaFilePath: String): MetaCandidate? {
@@ -250,6 +318,9 @@ class DocTaskActivity : ComponentActivity() {
                 path = meta.optString("path"),
                 theme = meta.optString("theme"),
                 contentId = meta.optString("contentId"),
+                sha256 = meta.optString("sha256"),
+                writable = meta.optBoolean("writable", false),
+                docKey = meta.optString("docKey"),
             )
         } catch (_: Exception) {
             null
@@ -480,10 +551,79 @@ class DocTaskActivity : ComponentActivity() {
                     .put("display", display)
                     .put("path", path)
                     .put("theme", theme)
+                    .put("sha256", docSha256)
+                    .put("writable", docWritable && NativeBridge.isHostContextReady())
                     .toString()
             } catch (_: Exception) {
                 "{}"
             }
+        }
+
+        /** JS 上报返回键消费状态（编辑态/确认框打开/保存中 = true）。volatile
+         *  字段直接写（JavaBridge 线程写、UI 线程读，volatile 保可见性）。 */
+        @JavascriptInterface
+        fun setBackConsumed(consumed: Boolean) {
+            pageBackConsumed = consumed
+        }
+
+        /** JS 上报脏稿状态（仅「有未保存修改」= true；保存中不算——保存落盘后
+         *  内容已安全，不阻止新代采纳）。onNewIntent 凭它保稿。 */
+        @JavascriptInterface
+        fun setPageDirty(dirty: Boolean) {
+            pageDirty = dirty
+        }
+
+        /** md 编辑保存：转调 Rust（与桌面 media_doc_write 同一保存核心 + 发布新
+         *  代次）。docKey 由页面回传（Activity 持有的 Rust 签发身份），原生端再
+         *  凭 latest 指针 meta 复核可写性/基线/同篇，不是 JS 说了算（codex
+         *  P1-6）。返回 Rust 给的 JSON 原文（成功含 ok/sha256/contentId/gen/
+         *  payload/meta，失败含 error）；成功时在当前线程同步更新 volatile 状态
+         *  （无跨线程竞态），「系统打开」与冷恢复随即读到新载荷。 */
+        @JavascriptInterface
+        fun writeContent(content: String, expectedSha256: String): String {
+            // 桥门禁（codex R1 P1-6）：meta 标记只读的文档，页面层按钮已隐藏，
+            // 这里再挡一道（防失效页面/绕过 UI 的调用）。
+            if (!docWritable) {
+                return JSONObject().put("error", "本文档为同步附件引用（只读），无法保存").toString()
+            }
+            // P2-7（codex R3）：保存转后台线程——JavaBridge 线程不再被文件锁、
+            // 写盘与回收阻塞；完成后回 UI 线程经 evaluateJavascript 回执给页面
+            // （window.__docSaveDone），volatile 状态在回执线程整组更新。
+            Thread {
+                val raw = try {
+                    NativeBridge.saveDocContent(
+                        path,
+                        content,
+                        expectedSha256,
+                        display,
+                        theme,
+                        docKey,
+                    )
+                } catch (t: Throwable) {
+                    JSONObject().put("error", "保存失败: ${t.message}").toString()
+                }
+                try {
+                    val obj = JSONObject(raw)
+                    // P1-2：只在快照发布成功时更新本任务卡状态；snapshotError
+                    // （工作区已写、快照刷新失败）时保留旧 payload/contentId/
+                    // meta/docSha256。
+                    if (obj.optBoolean("ok", false) && !obj.has("snapshotError")) {
+                        payloadPath = obj.optString("payload")
+                        contentId = obj.optString("contentId")
+                        metaPath = obj.optString("meta")
+                        docSha256 = obj.optString("sha256")
+                    }
+                } catch (_: Throwable) {
+                }
+                runOnUiThread {
+                    webView?.evaluateJavascript(
+                        "window.__docSaveDone && window.__docSaveDone(" + JSONObject.quote(raw) + ")",
+                        null,
+                    )
+                }
+            }.start()
+            // 同步返回受理标记；真正结果经 __docSaveDone 异步回执。
+            return JSONObject().put("accepted", true).toString()
         }
 
         @JavascriptInterface

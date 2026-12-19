@@ -423,6 +423,9 @@ export default function App() {
   const [docReaders, setDocReaders] = useState<Array<{
     target: DocTarget;
     minimized: boolean;
+    /** 本篇阅读器的编辑状态（DocViewer 上报）：任务窗接管/自动收起/移除的
+     *  脏稿保护判据（codex R1 P1-10）。 */
+    hasUnsaved: boolean;
   }>>([]);
   /** 阅读器实例身份：路径 + 会话 + 附件对象（同一文档不同来源算不同实例）。
    *  JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。 */
@@ -452,11 +455,14 @@ export default function App() {
       setDocReaders((prev) => {
         const id = readerId(target);
         const idx = prev.findIndex((r) => readerId(r.target) === id);
-        if (idx < 0) return [...prev, { target, minimized: false }];
+        if (idx < 0) return [...prev, { target, minimized: false, hasUnsaved: false }];
         const entry = prev[idx];
         if (!entry.minimized && idx === prev.length - 1) return prev;
         const rest = prev.filter((_, i) => i !== idx);
-        return [...rest, { target: entry.target, minimized: false }];
+        return [
+          ...rest,
+          { target: entry.target, minimized: false, hasUnsaved: entry.hasUnsaved },
+        ];
       });
     },
     [readerId],
@@ -473,6 +479,21 @@ export default function App() {
         active instanceof HTMLElement && active !== document.body ? active : null;
       if (isAndroidDevice()) {
         if (docTaskOpeningRef.current) return;
+        // 脏稿优先恢复（codex R3 P1-3）：本篇已有应用内实例且有未保存修改
+        // （或确认框开着）时，不再另起任务窗——直接切回实例保留草稿，否则
+        // 草稿会一直藏在最小化实例里取不回。
+        const id = readerId(target);
+        const dirtyInstance = docReaders.find(
+          (r) => readerId(r.target) === id && r.hasUnsaved,
+        );
+        if (dirtyInstance) {
+          setDocReaders((prev) =>
+            prev.map((r) =>
+              readerId(r.target) === id ? { ...r, minimized: false } : r,
+            ),
+          );
+          return;
+        }
         docTaskOpeningRef.current = true;
         let storedTheme = "dark";
         try {
@@ -496,10 +517,15 @@ export default function App() {
             if (r.verified && target.blob) {
               clearAttachmentChanged({ path: target.path, blob: target.blob });
             }
-            // 独立任务窗已接管本篇展示：只移除本篇的应用内实例（若有），
-            // 用户用回退阅读器保留的其它文档不受影响。
+            // 独立任务窗已接管本篇展示：无脏稿的实例直接移除；有脏稿（编辑
+            // 未保存）的实例转最小化保留草稿——任务窗显示的载荷可能是旧版，
+            // 直接丢弃会丢稿（codex R1 P1-10）。
             const id = readerId(target);
-            setDocReaders((prev) => prev.filter((r) => readerId(r.target) !== id));
+            setDocReaders((prev) =>
+              prev.map((r) =>
+                readerId(r.target) === id ? { ...r, minimized: true } : r,
+              ),
+            );
           })
           .catch((e) => {
             // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
@@ -526,7 +552,7 @@ export default function App() {
       docTriggerRef.current = trigger;
       upsertDocReader(target);
     },
-    [readerId, upsertDocReader],
+    [readerId, upsertDocReader, docReaders],
   );
   /** 收起指定篇（保留在后台；再点同一文档卡片即可切回原阅读位置）。 */
   const minimizeDocReader = useCallback((id: string) => {
@@ -7828,6 +7854,15 @@ ${event.payload.command}
                 otherOverlayOpen ||
                 (!entry.minimized && id !== newestVisibleReaderId)
               }
+              onEditingStateChange={(editing, dirty, confirmOpen) => {
+                setDocReaders((prev) =>
+                  prev.map((r) =>
+                    readerId(r.target) === id
+                      ? { ...r, hasUnsaved: editing || dirty || confirmOpen }
+                      : r,
+                  ),
+                );
+              }}
               onError={setErrorToast}
               onMinimize={() => minimizeDocReader(id)}
               onClose={() => closeDocReader(id)}

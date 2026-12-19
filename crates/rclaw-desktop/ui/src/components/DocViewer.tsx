@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api } from "../lib/api";
 import { AssistantMarkdown } from "./Markdown";
+import { SyncConfirm } from "./SyncBits";
 import { useBackClose } from "../lib/backNav";
 import { useFocusTrap } from "../lib/focusTrap";
 import {
@@ -12,7 +14,14 @@ import {
 
 /** 内置文档阅读器（agent 输出的 md / xlsx 点卡在应用内打开，不再跳系统应用）：
  * - md：AssistantMarkdown 同管线渲染（GFM 表格 / 代码块），支持缩放文字大小；
- * - xlsx/xls：SheetJS 解析，按工作表切换、表格展示（大表截断提示）；
+ *   顶栏「编辑」进入编辑态（等宽 textarea，Ctrl+S 保存 / Ctrl+E 切换 / Esc 退编辑）；
+ * - xlsx/xls：SheetJS 解析，按工作表切换、表格展示（大表截断提示）；只读——
+ *   预览解析有行数截断，且 SheetJS 社区版写回会丢全部单元格样式；
+ * - 选择复制：正文挂 text-selectable（安卓 app 全局禁选的例外，阅读器内没有
+ *   应用长按菜单，不存在与原生选择手势互抢）；
+ * - 保存安全：读时哈希并发写校验（编辑期间被 agent/其它程序改写 → 拒绝保存），
+ *   原子写；带同步附件引用（chatId+blob）的文档只读（原地改写会让原消息按内容
+ *   寻址的校验永久失配）；
  * - 缩放：桌面 Ctrl+滚轮、安卓双指捏合（与会话文字缩放同一交互，±5% 吸附）；
  *   顶栏另有 −/+ 按钮与百分比复位；
  * - 顶栏保留「系统打开」兜底（转发/保存等场景仍走系统应用）；
@@ -84,6 +93,12 @@ function sheetToRows(
   if (full.e.r > ref.e.r) {
     return { rows, truncated: true, beyondCap: null };
   }
+  // sheetRows=MAX_ROWS+1 截断不一定留下 !fullref 差异（恰好 1001 行的表：
+  // ref 与 full 相同但第 1001 行已被哨兵挤掉）——再按「解析出的行数」补判
+  // 一次（codex R1 P2-5）。
+  if (all.length > MAX_ROWS) {
+    return { rows, truncated: true, beyondCap: null };
+  }
   return { rows, truncated: false, beyondCap: null };
 }
 
@@ -123,6 +138,10 @@ export default function DocViewer({
   minimized = false,
   forceMinimize = false,
   loadBytes,
+  baselineSha256,
+  writable = true,
+  saveContent,
+  onEditingStateChange,
   onOpenExternal,
   onError,
   onMinimize,
@@ -138,6 +157,22 @@ export default function DocViewer({
   /** 文档字节加载器（Android 独立文档任务窗用：从原生载荷路由取字节，无 Tauri
    *  IPC）；缺省走 `api.docRead`（media_doc_read，含同步附件核对）。 */
   loadBytes?: () => Promise<Uint8Array>;
+  /** 读时哈希基线的任务窗替代来源（meta 带出；缺省用 media_doc_read 的
+   *  sha256）。缺省与任务窗两侧都没有哈希时 md 只读——并发保护是硬前提。 */
+  baselineSha256?: string;
+  /** 可写性总开关（任务窗由 meta 的 writable 带出，Rust 侧权威判定）。缺省
+   *  true；桌面实际可编辑还要看 blob/chatId 引用与哈希是否存在。 */
+  writable?: boolean;
+  /** 保存通道覆盖（任务窗走原生桥；缺省走 `api.docWrite`）。返回新内容的
+   *  SHA-256；抛错 = 保存失败（含并发写冲突）。 */
+  saveContent?: (content: string, expectedSha256: string) => Promise<string>;
+  /** 编辑状态上报（任务窗据此驱动原生返回键消费与脏稿保护）：
+   *  backConsumed = 编辑态/保存中/确认框打开；dirty 仅「有未保存修改」。 */
+  onEditingStateChange?: (
+    backConsumed: boolean,
+    dirty: boolean,
+    confirmOpen: boolean,
+  ) => void;
   /** 「系统打开」动作覆盖（任务窗用原生桥打开）；缺省走 `api.openMedia` /
    *  `api.syncOpenAttachment`。 */
   onOpenExternal?: () => void;
@@ -156,6 +191,45 @@ export default function DocViewer({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mdText, setMdText] = useState<string | null>(null);
+  // ---- md 编辑态（codex 方案评审修正后的设计）----
+  /** 读时哈希基线：media_doc_read 响应或任务窗 meta 带出；保存成功后更新为
+   *  后端返回的新哈希（连续保存不重读文件）。null = 无基线，md 只读。 */
+  const [baselineSha, setBaselineSha] = useState<string | null>(null);
+  /** md 字节不是严格 UTF-8（或读的是二进制伪装）：只读。 */
+  const [mdDecodeFailed, setMdDecodeFailed] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  /** 最近一次保存/载入的基线文本（LF 归一）：dirty = draft !== savedText。 */
+  const [savedText, setSavedText] = useState("");
+  const [saving, setSaving] = useState(false);
+  /** 内联保存错误提示（顶栏短句；完整原因走 onError toast）。 */
+  const [saveErrorHint, setSaveErrorHint] = useState<string | null>(null);
+  /** 未决的「放弃修改」确认（close/minimize/exitEdit 共用，文本按动作区分）。 */
+  const [confirmDiscard, setConfirmDiscard] = useState<
+    "close" | "minimize" | "exitEdit" | null
+  >(null);
+  /** 保存请求序号：迟到回执不推进基线/不清 dirty（codex P1-6）。 */
+  const saveSeqRef = useRef(0);
+  /** 编辑态引用（返回键栈回调读到最新值，不重挂监听）。 */
+  const editingRef = useRef(false);
+  editingRef.current = editing;
+  /** dirty/确认框引用（同上）。 */
+  const dirtyRef = useRef(false);
+  const confirmDiscardRef = useRef(confirmDiscard);
+  dirtyRef.current = editing && draft !== savedText;
+  confirmDiscardRef.current = confirmDiscard;
+  // 可编辑判据（codex R1 P0-2 修正）：只看「同步附件引用」——blob 是消息按
+  // 内容寻址的附件对象名，带 blob 的文档原地改写会让原消息校验永久失配；
+  // chatId 只是会话上下文，普通工作区文档从卡片打开也带 chatId，不能作为
+  // 只读依据。其余硬前提：严格 UTF-8 可解码 + 拿到读时哈希 + meta 可写。
+  const editingAllowed =
+    md &&
+    !loading &&
+    loadError === null &&
+    !mdDecodeFailed &&
+    !doc.blob &&
+    writable &&
+    baselineSha !== null;
   /** xlsx：工作表名列表 + 当前表 + 当前行。工作簿与已加载的 xlsx 模块挂 ref
    *  （切表不重读文件；模块动态 import，不进主包）。 */
   const [sheetNames, setSheetNames] = useState<string[]>([]);
@@ -265,8 +339,126 @@ export default function DocViewer({
   };
   // 可见时视作全屏模态层：焦点限制在阅读器内（最小化时卸载 trap 并归还焦点）。
   const trapRef = useFocusTrap<HTMLDivElement>(minimized ? "hidden" : "visible");
-  // 返回键 / Esc：可见时收起（保留在后台，可再切回），最小化时不再占返回栈。
-  useBackClose(!minimized, onMinimize ? minimizeNow : onClose);
+  // ---- md 编辑：进入/退出/保存/放弃确认 ----
+  const normalizeLF = (text: string) => text.replace(/\r\n?/g, "\n");
+  const isDirty = editing && draft !== savedText;
+  const dirtyNow = () => editingRef.current && draft !== savedText;
+  const enterEdit = () => {
+    if (!editingAllowed || mdText === null) return;
+    // textarea 会把 CRLF/CR 归一成 LF：基线文本先归一，避免「没改也 dirty」。
+    const normalized = normalizeLF(mdText);
+    setSavedText(normalized);
+    setDraft(normalized);
+    setEditing(true);
+  };
+  const exitEdit = () => {
+    // 作废在途保存回执：放弃编辑后再收到成功回执也不推进预览/基线
+    // （codex R1 P1-9「确认放弃后迟到回执又切成已提交内容」）。
+    saveSeqRef.current += 1;
+    setSaving(false);
+    setEditing(false);
+    setDraft("");
+  };
+  /** 退编辑：有未保存修改先弹确认（确认里选放弃才真正退出）。 */
+  const requestExitEdit = () => {
+    // 保存中禁止退编辑（等结果落定再离开，codex R1 P1-9）。
+    if (saving) return;
+    if (dirtyNow()) setConfirmDiscard("exitEdit");
+    else exitEdit();
+  };
+  /** 保存：单飞序号防迟到回执；成功才推进基线/savedText/预览（codex P1-6）。 */
+  const doSave = async () => {
+    if (!editing || saving || draft === savedText || baselineSha === null) return;
+    const seq = ++saveSeqRef.current;
+    const submitted = draft;
+    setSaving(true);
+    setSaveErrorHint(null);
+    try {
+      const save =
+        saveContent ??
+        ((text: string, expected: string) =>
+          api.docWrite(doc.path, text, expected, doc.blob ?? undefined));
+      const newSha = await save(submitted, baselineSha);
+      if (seq !== saveSeqRef.current) return;
+      setBaselineSha(newSha);
+      setSavedText(submitted);
+      setMdText(submitted);
+    } catch (e) {
+      if (seq === saveSeqRef.current) {
+        const message = String(e);
+        setSaveErrorHint(message.length > 40 ? message.slice(0, 40) + "…" : message);
+        onError?.(`保存失败：${message}`);
+      }
+    } finally {
+      if (seq === saveSeqRef.current) setSaving(false);
+    }
+  };
+  /** 确认框「放弃修改」后的落地动作。 */
+  const runDiscardAction = () => {
+    const action = confirmDiscard;
+    setConfirmDiscard(null);
+    if (action === "exitEdit") exitEdit();
+    else if (action === "close") onClose();
+  };
+  /** 脏稿守卫只拦「✕ 关闭」（会卸载实例丢草稿）；「← 返回会话」最小化保稿
+   *  （实例挂载、草稿与阅读位置都在），直接收起即可（codex R1 P2-3）。 */
+  const requestLeave = (mode: "close" | "minimize") => {
+    if (saving) return;
+    if (mode === "minimize") {
+      minimizeNow();
+      return;
+    }
+    if (dirtyNow()) {
+      setConfirmDiscard(mode);
+      return;
+    }
+    onClose();
+  };
+  // 编辑状态上报（任务窗）：backConsumed = 编辑态/保存中/确认框（返回键先给
+  // 页面）；dirty 仅「有未保存修改」——干净编辑态不能算脏（否则无修改时再点卡
+  // 会误报「新版本未加载」，codex R1 P2-2）。桌面宿主不传回调，无副作用。
+  useEffect(() => {
+    onEditingStateChange?.(
+      editing || saving || confirmDiscard !== null,
+      isDirty,
+      confirmDiscard !== null,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, isDirty, saving, confirmDiscard]);
+  // 快捷键：Ctrl+E 切换编辑（md 且可编辑）；编辑态 Ctrl+S / Ctrl+Enter 保存。
+  // 只处理本阅读器可见时的按键；输入法组合中的按键跳过。
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if (minimized || e.nativeEvent.isComposing || confirmDiscard !== null) return;
+    if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+      if (!editing) return;
+      e.preventDefault();
+      void doSave();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      if (!editing) return;
+      e.preventDefault();
+      void doSave();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === "e" || e.key === "E")) {
+      if (!editingAllowed) return;
+      e.preventDefault();
+      if (editing) requestExitEdit();
+      else enterEdit();
+    }
+  };
+  // 返回键 / Esc：确认框打开 → 由确认框自己的 useBackClose 取消；编辑态 →
+  // 退编辑（脏稿先确认）；阅读态 → 收起（保留在后台，可再切回）。
+  useBackClose(!minimized, () => {
+    if (confirmDiscardRef.current) return;
+    if (editingRef.current) {
+      requestExitEdit();
+      return;
+    }
+    if (onMinimize) minimizeNow();
+    else onClose();
+  });
   // 从后台切回时恢复滚动位置（内容一直挂载，scrollHeight 已就绪）。
   useLayoutEffect(() => {
     if (minimized) return;
@@ -277,7 +469,7 @@ export default function DocViewer({
     }
     syncPosBar();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [minimized, loading]);
+  }, [minimized, loading, editing]);
   // 其它全屏层打开时自动收到后台：走同一 minimizeNow（先快照滚动位置再上报）。
   // minimizeNow / onMinimize 是每次渲染的新闭包，触发只跟这两个状态有关。
   useEffect(() => {
@@ -300,23 +492,49 @@ export default function DocViewer({
     setSheetPreview({ truncated: false, beyondCap: null });
     workbookRef.current = null;
     setScale(100);
+    // 编辑态随文档切换/重试一并退出（新内容与新基线）。
+    setEditing(false);
+    setDraft("");
+    setSavedText("");
+    setSaving(false);
+    setConfirmDiscard(null);
+    setBaselineSha(null);
+    setMdDecodeFailed(false);
+    saveSeqRef.current += 1;
     // 换文档 / 重试：回到顶部并作废旧文档的滚动位置。
     savedScrollTop.current = 0;
     savedHorizontalRef.current = [];
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     const load = loadBytes
-      ? async () => ({ bytes: await loadBytes(), verified: false })
+      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256 })
       : async () => {
           const r = await api.docRead(doc.path, doc.chatId, doc.blob ?? undefined);
-          return { bytes: base64ToBytes(r.base64), verified: r.verified };
+          return { bytes: base64ToBytes(r.base64), verified: r.verified, sha256: r.sha256 };
         };
     load()
-      .then(async ({ bytes, verified }) => {
+      .then(async ({ bytes, verified, sha256 }) => {
         if (!alive) return;
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
         if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
         if (md) {
-          setMdText(new TextDecoder().decode(bytes));
+          // 严格解码（codex P1-6）：BOM 保留（ignoreBOM）；无效 UTF-8 → 只读，
+          // 正文仍按 lossy 展示（阅读不受影响）。
+          try {
+            const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+            const decoded = strict.decode(bytes);
+            // NUL 与写侧同一策略（codex R3 P2-5）：正文含 NUL 疑似二进制，只读。
+            if (decoded.includes("\u0000")) {
+              setMdText(decoded);
+              setMdDecodeFailed(true);
+            } else {
+              setMdText(decoded);
+              setMdDecodeFailed(false);
+            }
+          } catch {
+            setMdText(new TextDecoder().decode(bytes));
+            setMdDecodeFailed(true);
+          }
+          setBaselineSha(sha256 ?? null);
           return;
         }
         const XLSX = xlsxModuleRef.current ?? (await import("xlsx"));
@@ -368,6 +586,8 @@ export default function DocViewer({
   };
 
   // 缩放：桌面 Ctrl+滚轮、安卓双指捏合（与会话文字缩放同一实现）。
+  // 编辑态会把滚动容器换成 textarea（卸载重挂）：退出编辑后这里随 editing
+  // 依赖重绑监听（codex R1 P2-4）。
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -411,7 +631,7 @@ export default function DocViewer({
       el.removeEventListener("touchend", onTouchEnd);
       el.removeEventListener("touchcancel", onTouchEnd);
     };
-  }, [loading, loadError]);
+  }, [loading, loadError, editing]);
 
   // 内容渲染 / 缩放 / 换工作表 / 转屏后同步位置条（等一帧让布局落地再量高度）；
   // 同时观察滚动内容的子元素尺寸（图片解码/异步布局撑高文档时滑块比例跟随）。
@@ -426,7 +646,7 @@ export default function DocViewer({
       ro.disconnect();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, loadError, mdText, rows, activeSheet, scale, minimized]);
+  }, [loading, loadError, mdText, rows, activeSheet, scale, minimized, editing]);
   // 窗口尺寸变化（转屏 / 分屏）时重新量滑块。
   useEffect(() => {
     const onResize = () => syncPosBar();
@@ -503,9 +723,11 @@ export default function DocViewer({
       role="dialog"
       aria-modal="true"
       aria-label={`文档阅读器：${doc.display}`}
+      onKeyDown={onKeyDown}
       className={minimized ? "hidden" : "fixed inset-0 z-[60] flex flex-col bg-[#0b0e14]"}
     >
-      {/* 顶栏：返回（保留在后台） + 文件名 + 缩放控制 + 系统打开 + 关闭。 */}
+      {/* 顶栏：返回（保留在后台） + 文件名 + [编辑切换/保存完成] + 缩放控制 +
+          系统打开 + 关闭。编辑态隐藏缩放（只作用于渲染区字号）并换成保存/完成。 */}
       <div
         className="flex shrink-0 items-center gap-1 border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1.5 text-xs"
         style={{ paddingTop: "calc(env(safe-area-inset-top) + 0.375rem)" }}
@@ -515,7 +737,7 @@ export default function DocViewer({
             className={headerBtn}
             aria-label="返回会话（文档保留在后台）"
             title="返回会话（文档保留在后台）"
-            onClick={minimizeNow}
+            onClick={() => requestLeave("minimize")}
           >
             ←
           </button>
@@ -526,28 +748,67 @@ export default function DocViewer({
         >
           {doc.display}
         </span>
-        <button
-          className={headerBtn}
-          aria-label="缩小"
-          onClick={() => setScale((s) => Math.max(SCALE_MIN, s - SCALE_STEP))}
-        >
-          A−
-        </button>
-        <button
-          className={headerBtn}
-          aria-label="重置缩放"
-          title="重置缩放"
-          onClick={() => setScale(100)}
-        >
-          {scale}%
-        </button>
-        <button
-          className={headerBtn}
-          aria-label="放大"
-          onClick={() => setScale((s) => Math.min(SCALE_MAX, s + SCALE_STEP))}
-        >
-          A+
-        </button>
+        {editing ? (
+          <>
+            {saveErrorHint && (
+              <span className="max-w-40 truncate text-[11px] text-red-400" title={saveErrorHint}>
+                {saveErrorHint}
+              </span>
+            )}
+            <button
+              className={headerBtn}
+              aria-label="保存"
+              title="保存（Ctrl+S）"
+              disabled={!isDirty || saving}
+              onClick={() => void doSave()}
+            >
+              {saving ? "保存中…" : "保存"}
+            </button>
+            <button
+              className={headerBtn}
+              aria-label="完成编辑"
+              title="完成编辑（回到预览）"
+              onClick={requestExitEdit}
+            >
+              ✓ 完成
+            </button>
+          </>
+        ) : (
+          <>
+            {md && editingAllowed && (
+              <button
+                className={headerBtn}
+                aria-label="编辑"
+                title="编辑（Ctrl+E）"
+                onClick={enterEdit}
+              >
+                ✎ 编辑
+              </button>
+            )}
+            <button
+              className={headerBtn}
+              aria-label="缩小"
+              onClick={() => setScale((s) => Math.max(SCALE_MIN, s - SCALE_STEP))}
+            >
+              A−
+            </button>
+            <button
+              className={headerBtn}
+              aria-label="重置缩放"
+              title="重置缩放"
+              onClick={() => setScale(100)}
+            >
+              {scale}%
+            </button>
+            <button
+              className={headerBtn}
+              aria-label="放大"
+              onClick={() => setScale((s) => Math.min(SCALE_MAX, s + SCALE_STEP))}
+            >
+              A+
+            </button>
+          </>
+        )}
         <button
           className={headerBtn}
           aria-label="用系统应用打开"
@@ -557,7 +818,7 @@ export default function DocViewer({
           ↗
         </button>
         <button
-          onClick={onClose}
+          onClick={() => requestLeave("close")}
           aria-label="关闭文档"
           title="关闭文档"
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-base text-gray-300 transition hover:bg-white/10 active:bg-white/20"
@@ -589,6 +850,7 @@ export default function DocViewer({
       {/* 内容区：滚动容器 + 右缘阅读位置条（原生滚动条在安卓 WebView 上几乎
           不可见，用它标示当前读到哪；点按/拖动滑块可跳转）。 */}
       <div className="relative min-h-0 flex-1">
+        {!editing && (
         <div
           ref={posBarRef}
           aria-hidden="true"
@@ -638,6 +900,18 @@ export default function DocViewer({
             />
           </div>
         </div>
+        )}
+        {editing ? (
+          <textarea
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            spellCheck={false}
+            aria-label="编辑 Markdown 内容"
+            className="h-full w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed text-gray-200 outline-none"
+            style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 0.75rem)" }}
+          />
+        ) : (
         <div
           ref={scrollRef}
           onScroll={(e) => {
@@ -668,10 +942,21 @@ export default function DocViewer({
         )}
         {!loading && loadError === null && md && mdText !== null && (
           <div
-            className="mx-auto max-w-3xl text-gray-200"
+            className="doc-reader-select text-selectable mx-auto max-w-3xl text-gray-200"
             style={{ fontSize: `${(14 * scale) / 100}px` }}
           >
             <AssistantMarkdown content={mdText} />
+            {!editingAllowed && (
+              <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
+                {mdDecodeFailed
+                  ? "文件不是有效的 UTF-8 文本，只读。"
+                  : doc.blob
+                    ? "同步附件引用的文档在阅读器中只读（原地编辑会破坏消息内容校验）；长按可选择复制。"
+                    : writable
+                      ? "缺少读时哈希基线，只读。"
+                      : "当前来源不可编辑（任务窗 meta 标记只读）。"}
+              </p>
+            )}
             {mdMentionsRelativeImages(mdText) && (
               <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
                 文中引用了本地/相对路径的图片，内置阅读器不加载；带图完整版请用顶栏
@@ -700,7 +985,7 @@ export default function DocViewer({
               <>
                 {/* .table-scroll 的横向滚动规则定义在 .md-body 之下，xlsx 表格
                     不在 .md-body 里，这里直接自带 overflow-x-auto。 */}
-                <div className="table-scroll overflow-x-auto">
+                <div className="table-scroll doc-reader-select text-selectable overflow-x-auto">
                   <table className="w-max min-w-full border-collapse text-left">
                     <tbody>
                       {rows.map((row, i) => (
@@ -732,7 +1017,20 @@ export default function DocViewer({
           </div>
         )}
         </div>
+        )}
       </div>
+      {confirmDiscard !== null && !minimized && (
+        <SyncConfirm
+          title="有未保存的修改"
+          confirmText="放弃修改"
+          danger
+          onConfirm={runDiscardAction}
+          onCancel={() => setConfirmDiscard(null)}
+        >
+          文档有未保存的修改。选择「放弃修改」将丢弃本次编辑；选择取消可以继续
+          编辑或保存。
+        </SyncConfirm>
+      )}
     </div>
   );
 }

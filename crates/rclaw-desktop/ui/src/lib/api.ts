@@ -1129,6 +1129,9 @@ export interface MediaPayload {
   /** 数据是不是「按对象核对过的字节」。核不了时按老行为读路径出图，这里是 false：
    *  调用方不能把「读到了」当成「核对通过」（别撤掉「内容对不上」的标记）。 */
   verified: boolean;
+  /** 字节 SHA-256（64 位小写 hex）。只有 media_doc_read 返回：md 编辑保存时
+   *  回传做并发写校验（读时哈希）；其它载荷不携带。 */
+  sha256?: string;
 }
 
 export interface UpdateInfo {
@@ -2183,6 +2186,12 @@ export const api = {
    *  `chatId`/`blob` 给定时先按对象核对，读到的才是核对过的那个版本。 */
   docRead: (path: string, chatId?: string, blob?: string) =>
     invoke<MediaPayload>("media_doc_read", { path, chatId, blob }),
+
+  /** 内置 md 阅读器保存（写回侧）：expectedSha256 是读取时的内容哈希——编辑
+   *  期间文件被 agent/其它程序改写会拒绝并报错，绝不静默覆盖。返回新内容的
+   *  SHA-256（前端更新基线，连续保存不需要重读文件）。 */
+  docWrite: (path: string, content: string, expectedSha256: string, blob?: string) =>
+    invoke<string>("media_doc_write", { path, content, expectedSha256, blob }),
 
   /** Android 独立文档任务窗：读文档（同样先核对同步附件）写入私有载荷并拉起
    *  DocTaskActivity（独立 task，最近任务里像另一个 app 一样与 RClaw 切换）。

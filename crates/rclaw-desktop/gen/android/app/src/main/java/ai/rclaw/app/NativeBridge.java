@@ -18,6 +18,21 @@ public final class NativeBridge {
     /** C2：文件名配对码检查（去全部空白、无前置词边界）。 */
     static native boolean containsPairingCodeInFilename(String name);
 
+    /** 宿主上下文就绪探测（apk_home = RCLAW_HOME 或 filesDir 可解析）：任务窗
+     *  可写性展示的门槛之一（冷启动宿主未登记时只读）。实现在 android_host.rs。 */
+    static native boolean isHostContextReady();
+
+    /** 文档任务窗 md 编辑保存（Rust android_host.rs）：与桌面 media_doc_write 同一
+     *  保存核心（路径守卫/路径锁/读时哈希并发校验/原子写），保存成功后发布新代次。
+     *  返回 JSON：成功 {ok,sha256,contentId,gen,payload,meta}，失败 {error}。 */
+    static native String saveDocContent(
+            String path,
+            String content,
+            String expectedSha256,
+            String display,
+            String theme,
+            String docKey);
+
     /** 用系统浏览器打开外部链接（Rust open_url 的 JNI 入口）。 */
     /** 启动 `:weblogin` 进程的独立登录 WebView（每次会话独立数据目录）。 */
     static String startWebLogin(

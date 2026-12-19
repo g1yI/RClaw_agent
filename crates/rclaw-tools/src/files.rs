@@ -95,6 +95,16 @@ pub(crate) mod helpers;
 use helpers::*;
 pub use helpers::{is_dos_device_name, open_regular_file};
 
+/// 按「规范路径」取工作区文件变更锁（与 write/edit 工具同一把锁）。
+///
+/// 内置文档阅读器保存（rclaw-desktop 的 media_doc_write / Android 任务窗 JNI 保存）
+/// 用它把「重读→哈希校验→原子替换」整个临界区与 agent 的写工具串行化：两边共享
+/// 同一把 per-path 锁后，相同旧哈希的并发写至多一个成功，不会互相静默覆盖
+/// （codex 方案评审 P0-2）。
+pub fn workspace_file_mutation_lock(path: &str) -> Arc<tokio::sync::Mutex<()>> {
+    file_mutation_lock(path)
+}
+
 mod pdf;
 pub mod trusted_dir;
 // ===========================================================================

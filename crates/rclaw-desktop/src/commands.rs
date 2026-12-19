@@ -10843,6 +10843,11 @@ pub struct MediaPayload {
     /// 这份数据是不是「按对象核对过的字节」。核不了时按老行为读路径出图，这时是
     /// `false`——界面不能把「读到了」当成「核对通过」（别撤掉「内容对不上」的标记）。
     pub verified: bool,
+    /// 字节 SHA-256（64 位 hex，小写）。只有内置文档阅读器的 `media_doc_read`
+    /// 返回：作为「读时哈希」交给前端，保存（`media_doc_write`）时回传做并发
+    /// 写校验——编辑期间文件被 agent/其它程序改写就拒绝落盘。其它载荷不携带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 const MEDIA_MAX_BYTES: u64 = 25 * 1024 * 1024;
@@ -11086,6 +11091,7 @@ fn image_preview_bytes(
             mime: mime.into(),
             base64: encode_base64(bytes),
             verified: true,
+            sha256: None,
         });
     }
     let key: String = {
@@ -11106,6 +11112,7 @@ fn image_preview_bytes(
             mime: cache_mime.into(),
             base64: encode_base64(&cached),
             verified: true,
+            sha256: None,
         });
     }
     let (encoded, out_mime) = match encode_preview(bytes)? {
@@ -11116,6 +11123,7 @@ fn image_preview_bytes(
                 mime: mime.into(),
                 base64: encode_base64(bytes),
                 verified: true,
+                sha256: None,
             })
         }
         Some((encoded, out_mime)) => (encoded, out_mime),
@@ -11125,6 +11133,7 @@ fn image_preview_bytes(
         mime: out_mime.into(),
         base64: encode_base64(&encoded),
         verified: true,
+        sha256: None,
     })
 }
 
@@ -11158,6 +11167,7 @@ fn image_preview_payload(
             mime: mime.into(),
             base64: encode_base64(&original),
             verified: false,
+            sha256: None,
         });
     }
 
@@ -11188,6 +11198,7 @@ fn image_preview_payload(
             mime: cache_mime.into(),
             base64: encode_base64(&cached),
             verified: false,
+            sha256: None,
         });
     }
 
@@ -11305,6 +11316,7 @@ fn image_preview_encode(
             mime: mime.into(),
             base64: encode_base64(original),
             verified,
+            sha256: None,
         });
     };
     let cache_dir = home.join(MEDIA_PREVIEW_CACHE_DIR);
@@ -11321,6 +11333,7 @@ fn image_preview_encode(
         mime: out_mime.into(),
         base64: encode_base64(&encoded),
         verified,
+        sha256: None,
     })
 }
 
@@ -11349,6 +11362,7 @@ pub async fn media_base64(
                     mime: mime.into(),
                     base64: encode_base64(&bytes),
                     verified: true,
+                    sha256: None,
                 });
             }
             rclaw_sync::AttachmentBytes::TooLarge => {
@@ -11435,6 +11449,7 @@ fn media_base64_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayl
         mime: mime.into(),
         base64: encode_base64(&bytes),
         verified: false,
+        sha256: None,
     })
 }
 
@@ -11527,9 +11542,10 @@ async fn read_doc_bytes(
     }
     let home = home.to_path_buf();
     let path = path.to_string();
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_workspace_doc_bytes(&home, &path))
-        .await
-        .map_err(|e| format!("读取文档任务失败: {e}"))??;
+    let bytes =
+        tauri::async_runtime::spawn_blocking(move || read_workspace_doc_bytes(&home, &path))
+            .await
+            .map_err(|e| format!("读取文档任务失败: {e}"))??;
     Ok((bytes, false))
 }
 
@@ -11545,24 +11561,82 @@ pub async fn media_doc_read(
 ) -> Result<MediaPayload, String> {
     let home = state.home.clone();
     let sync = state.sync();
-    let (bytes, verified) = read_doc_bytes(
-        &home,
-        sync,
-        &path,
-        chat_id.as_deref(),
-        blob.as_deref(),
-    )
-    .await?;
+    let (bytes, verified) =
+        read_doc_bytes(&home, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
     let mime = doc_mime(&path)?;
     Ok(MediaPayload {
         mime: mime.into(),
         base64: encode_base64(&bytes),
         verified,
+        // 读时哈希：内置阅读器 md 编辑保存时的并发写校验基线。
+        sha256: Some(doc_sha256_hex(&bytes)),
     })
 }
 
-/// 读工作区文档文件（路径守卫 + 大小上限），返回原始字节。
-fn read_workspace_doc_bytes(home: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
+/// 限量读取普通文件（codex P1-2）：打开后按句柄元数据核对仍是普通文件且未超
+/// 上限，再按「上限+1」截断读取——读到的字节数超过上限即拒绝，文件在
+/// metadata 与读取之间增长也逃不过；目录/FIFO/设备文件在 `open_regular_file`
+/// 等价的句柄检查处被拒（Windows 上 `metadata().is_file()` + Unix 上
+/// `file_type().is_file()`，不跟随到目录阻塞读）。
+fn read_regular_file_capped(full: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    // open_regular_file：O_NONBLOCK（Unix，FIFO 不挂死）+ 普通文件核对
+    // （codex R1 P1-6；JNI 保存持打开锁期间尤其不能卡）。
+    let file =
+        rclaw_tools::files::open_regular_file(full).map_err(|e| format!("读取文档失败: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("读取文档失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("文档路径不是普通文件".into());
+    }
+    if meta.len() > MEDIA_MAX_BYTES {
+        return Err(format!(
+            "文档超过大小上限（{} MB）",
+            MEDIA_MAX_BYTES / 1024 / 1024
+        ));
+    }
+    let mut reader = file.take(MEDIA_MAX_BYTES + 1);
+    let mut out = Vec::new();
+    reader
+        .read_to_end(&mut out)
+        .map_err(|e| format!("读取文档失败: {e}"))?;
+    if out.len() as u64 > MEDIA_MAX_BYTES {
+        return Err(format!(
+            "文档超过大小上限（{} MB）",
+            MEDIA_MAX_BYTES / 1024 / 1024
+        ));
+    }
+    Ok(out)
+}
+
+/// 字节 SHA-256 的完整小写 hex（内置文档阅读器读/写两侧的并发写校验共用）。
+fn doc_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// 内置阅读器可编辑的文档类型：只有 Markdown（xlsx/xls 解析已按预览上限截断，
+/// 允许写回会静默清掉截断后的数据，绝不开放）。
+fn is_markdown_doc(path: &str) -> bool {
+    let extension = match path.rsplit('.').next() {
+        // 无扩展名（整体就是一个不含点的名字）不算扩展名匹配：`md` 这个文件名
+        // 不能因为 rsplit 把自己当扩展名而通过（codex 方案评审 P0-1）。
+        Some(extension) if path.contains('.') => extension.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    extension == "md" || extension == "markdown"
+}
+
+/// 解析工作区文档的绝对路径（读/写共用守卫：拒穿越与反斜杠，canonicalize 后
+/// 必须仍落在 agent/ 工作区内且文件存在）。
+fn resolve_workspace_doc_path(
+    home: &std::path::Path,
+    path: &str,
+) -> Result<std::path::PathBuf, String> {
     if path.contains("..") || path.contains('\\') || path.starts_with('/') {
         return Err("非法文档路径".into());
     }
@@ -11579,14 +11653,192 @@ fn read_workspace_doc_bytes(home: &std::path::Path, path: &str) -> Result<Vec<u8
     if !full.starts_with(&root_canon) {
         return Err("文档路径越出工作区".into());
     }
-    let meta = std::fs::metadata(&full).map_err(|e| format!("读取文档失败: {e}"))?;
-    if meta.len() > MEDIA_MAX_BYTES {
+    Ok(full)
+}
+
+/// 保存侧的更严路径解析（codex 方案评审 P0-1）：读侧守卫之外，再要求——
+/// 逐段普通分量（复用新建/重命名同源的 `validate_workspace_rel_path`，拦 Windows
+/// 备用数据流 / DOS 设备名 / 尾点等）；请求名必须是 Markdown；任何段不以点开头
+/// （`.attachments` 冻结副本等运行时目录不可写，与 agent 写工具同一政策）；叶子
+/// 不是符号链接；**跟随链接后的真实目标**扩展名也必须是 Markdown（别名落到
+/// 非 Markdown 文件/运行时保留文件上一律拒绝——哈希相符只说明字节一致，不说明
+/// 目标合法）。
+fn resolve_workspace_doc_save_path(
+    base: &std::path::Path,
+    path: &str,
+) -> Result<std::path::PathBuf, String> {
+    validate_workspace_rel_path(path).map_err(|e| format!("非法文档路径: {e}"))?;
+    if !is_markdown_doc(path) {
+        return Err("只支持保存 Markdown 文档（xlsx 请用系统应用编辑）".into());
+    }
+    if path.split('/').any(|segment| segment.starts_with('.')) {
+        return Err("不允许保存到点开头的运行时目录（如 .attachments）".into());
+    }
+    let root = base;
+    let joined = root.join(path);
+    // 叶子是符号链接 → 拒绝：canonicalize 会把链接解到真身，真身即使合法，
+    // 「链接名被换成别的文件」也是用户不可见的重定向，fail-closed。
+    if joined
+        .symlink_metadata()
+        .map(|meta| meta.is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("不支持通过符号链接保存文档".into());
+    }
+    let full = joined
+        .canonicalize()
+        .map_err(|e| format!("文档文件不存在: {e}"))?;
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("工作区不可用: {e}"))?;
+    if !full.starts_with(&root_canon) {
+        return Err("文档路径越出工作区".into());
+    }
+    // 解析后（跟随一切链接/别名到真身）再核对：真实相对路径不得落入点开头的
+    // 运行时目录（父目录别名把保存引到 .attachments 内也算命中，codex P1-1）。
+    let rel_from_root = full
+        .strip_prefix(&root_canon)
+        .map_err(|_| "文档路径越出工作区".to_string())?;
+    if rel_from_root
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return Err("不允许保存到点开头的运行时目录（如 .attachments）".into());
+    }
+    let real_name = full
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_markdown_doc(&real_name) {
+        return Err("保存目标不是 Markdown 文档（路径别名被拒绝）".into());
+    }
+    // 运行时保留对象（codex R1 P1-5）：真实落点命中 state.sqlite 族或
+    // bots/groups 群房间子树一律拒绝（别名落点也要拦，复用既有判定）。
+    if is_state_db_target(&root, &full) || is_room_state_target(&root, &full) {
+        return Err("保存目标命中运行时保留文件，已拒绝".into());
+    }
+    Ok(full)
+}
+
+/// 读工作区文档文件（路径守卫 + 大小上限），返回原始字节。
+fn read_workspace_doc_bytes(home: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
+    let full = resolve_workspace_doc_path(home, path)?;
+    read_regular_file_capped(&full)
+}
+
+/// 内置阅读器 Markdown 保存核心（调用方必须已持有该规范路径的
+/// [`rclaw_tools::files::workspace_file_mutation_lock`]，与 agent 的 write/edit
+/// 工具同一把锁——重读→哈希校验→原子替换整个临界区串行化，codex 方案评审
+/// P0-2）。以「读时哈希」做并发写校验：当前磁盘字节与前端持有的基线哈希不一致
+/// （编辑期间被 agent/其它程序改写）就拒绝覆盖。原子写，返回新内容的 SHA-256 hex。
+fn save_workspace_doc_locked(
+    full: &std::path::Path,
+    content: &[u8],
+    expected_sha256: &str,
+) -> Result<String, String> {
+    // NUL 与读侧「疑似二进制只读」同一策略（codex R1 P2-5）：md 正文不该有 NUL。
+    if content.contains(&0u8) {
+        return Err("内容包含 NUL 字符（疑似二进制），无法保存".into());
+    }
+    if content.len() as u64 > MEDIA_MAX_BYTES {
         return Err(format!(
-            "文档超过大小上限（{} MB）",
+            "内容超过大小上限（{} MB）",
             MEDIA_MAX_BYTES / 1024 / 1024
         ));
     }
-    std::fs::read(&full).map_err(|e| format!("读取文档失败: {e}"))
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("缺少有效的读时哈希，无法安全保存（请重新打开文档）".into());
+    }
+    // 旧文件也限量读（P1-2）：metadata 与读取之间增长逃不过「上限+1」截断。
+    let current = read_regular_file_capped(full)?;
+    if doc_sha256_hex(&current) != expected {
+        return Err("文档已被其它程序（或 agent）改写，保存被拒绝；请关闭后重新打开再编辑".into());
+    }
+    // 原子写：md 是 agent 工作区文件，截断窗口内被杀会整份归零。
+    rclaw_store::atomic_write(full, content).map_err(|e| format!("保存文档失败: {e}"))?;
+    Ok(doc_sha256_hex(content))
+}
+
+/// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：更严路径解析 +
+/// 与 agent 写工具同一把规范路径锁 + [`save_workspace_doc_locked`]。返回新内容
+/// 的 SHA-256 hex。
+async fn save_workspace_doc_with_lock(
+    base: &std::path::Path,
+    path: &str,
+    content: &[u8],
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let full = resolve_workspace_doc_save_path(base, path)?;
+    let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
+    // 与 agent 的 write/edit 工具同一纪律：锁内直接做文件操作（读写 ≤25MB，
+    // 数十毫秒级），不跨 spawn_blocking——guard 借用锁本体，挪进 'static 闭包
+    // 会连整个 Arc 所有权一起复杂化，而既有写工具就是这么做的。
+    let _guard = lock.lock().await;
+    // 锁内复核（codex R1 P1-5）：等锁期间父目录别名/链接可能被换——重新解析
+    // 并确认仍解析到同一真实文件，否则拒绝重试。
+    let full_now = resolve_workspace_doc_save_path(base, path)?;
+    if full_now != full {
+        return Err("保存目标在等待期间被移动，已取消（请重试）".into());
+    }
+    save_workspace_doc_locked(&full, content, expected_sha256)
+}
+
+/// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：见
+/// [`save_workspace_doc_with_lock`]。返回新内容的 SHA-256 hex。
+#[tauri::command]
+pub async fn media_doc_write(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+    expected_sha256: String,
+    blob: Option<String>,
+) -> Result<String, String> {
+    // 来源绑定（codex R3 P1-5）：同步附件引用（blob）的文档只读——读写两侧
+    // 同政策，不给绕过 UI 的调用留口子。磁盘哈希校验保持不变。
+    if blob.is_some() {
+        return Err("本文档为同步附件引用（只读），无法保存".into());
+    }
+    // 保存树根与读/浏览/agent 写工具同源（codex R4 P1-3）：`state.home/agent`
+    // 是文件面板与 agent 文件工具的既定树根（R17/R20/R21：面板根管访问范围，
+    // runtime_base 只管保留对象）——R3 P1-4 曾把保存根错挪到 runtime_base，
+    // 分叉配置下会「读 A 树、写 B 树」。保留对象保护仍在解析函数内（锚保存根；
+    // runtime_base 分叉时 contained-in-root 守卫已拦住一切树外落点）。
+    let base = state.home.join("agent");
+    save_workspace_doc_with_lock(&base, &path, content.as_bytes(), &expected_sha256).await
+}
+
+/// 任务窗 JNI 保存（`NativeBridge.saveDocContent`）用：DOC_TASK_OPEN_LOCK 句柄。
+/// JNI 保存取它的顺序是 OPEN_LOCK → 规范路径锁，与 doc_task_open（OPEN_LOCK，
+/// 不碰路径锁）、media_doc_write（只有路径锁）无环，不会死锁。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn doc_task_open_lock() -> &'static std::sync::Mutex<()> {
+    &DOC_TASK_OPEN_LOCK
+}
+
+/// JNI 线程（JavaBridge）上的阻塞版保存：与 async 版同一核心与同一把规范路径
+/// 锁（tokio Mutex 的 blocking_lock 不依赖 runtime，能正确与 async 写者互斥）。
+/// 桌面目标下唯一调用方是 doc_save 并发测试（android-gated 的 JNI 保存是
+/// 安卓构建里的调用方）：非安卓目标允许 dead_code。
+#[cfg_attr(
+    not(all(target_os = "android", feature = "apk-host")),
+    allow(dead_code)
+)]
+pub(crate) fn save_workspace_doc_with_lock_blocking(
+    base: &std::path::Path,
+    path: &str,
+    content: &[u8],
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let full = resolve_workspace_doc_save_path(base, path)?;
+    let lock = rclaw_tools::files::workspace_file_mutation_lock(&full.to_string_lossy());
+    let _guard = lock.blocking_lock();
+    // 锁内复核（同上）：等锁期间目标身份可能变化。
+    let full_now = resolve_workspace_doc_save_path(base, path)?;
+    if full_now != full {
+        return Err("保存目标在等待期间被移动，已取消（请重试）".into());
+    }
+    save_workspace_doc_locked(&full, content, expected_sha256)
 }
 
 /// Android 独立文档任务窗打开结果（verified = 字节通过同步附件核对）。
@@ -11600,6 +11852,372 @@ pub struct DocTaskOpenResult {
 /// meta/Intent 与载荷内容错配。
 #[cfg(all(target_os = "android", feature = "apk-host"))]
 static DOC_TASK_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 一份已发布的文档任务代次（载荷/meta/指针全部原子落盘后的产物）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) struct PublishedDocTask {
+    /// 内容标识（字节 SHA-256 前 12 字节 hex）：载荷文件按它寻址。
+    pub content_id: String,
+    /// 全量 SHA-256（md 编辑保存的「读时哈希」基线）。
+    pub content_sha256: String,
+    /// 文档身份（path|chatId|blob 哈希）：回滚与 JNI 保存方定位同篇文件用。
+    pub doc_key: String,
+    /// 代次串（与指针/meta 文件名一致）。
+    pub gen: String,
+    pub payload: String,
+    pub meta_path: std::path::PathBuf,
+    pub pointer_path: std::path::PathBuf,
+    /// latest 指针本轮是否被重写（false = 指针滞留/不可读被跳过，Activity 有
+    /// 本篇最新代扫描兜底）。回滚路径用。
+    pub pointer_written: bool,
+    pub prev_pointer: Option<String>,
+}
+
+/// 文档身份串哈希：`path|chatId|blob` 身份串的 SHA-256 前 12 字节 hex（与桌面
+/// readerId 同口径，JSON 数组序列化避免分隔符歧义）。同一篇（同路径同来源）再点
+/// 复用原任务卡，不同文档（哪怕内容相同）各自一张卡、各自一份 meta。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn doc_task_doc_key(path: &str, chat_id: Option<&str>, blob: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_vec(&(path, chat_id.unwrap_or(""), blob.unwrap_or("")))
+        .unwrap_or_else(|_| {
+            format!("{path}|{}|{}", chat_id.unwrap_or(""), blob.unwrap_or(""),).into_bytes()
+        });
+    Sha256::digest(&identity)
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// meta gen 代次串（`nanos-pid-seq` 十六进制三元组）→ 可比较值；解析失败的份
+/// 当作最旧（不参与最新代竞选）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn doc_task_gen_key(gen: &str) -> (u64, u64, u64) {
+    let parts: Vec<u64> = gen
+        .split('-')
+        .map(|part| u64::from_str_radix(part, 16).unwrap_or(0))
+        .collect();
+    (
+        *parts.first().unwrap_or(&0),
+        *parts.get(1).unwrap_or(&0),
+        *parts.get(2).unwrap_or(&0),
+    )
+}
+
+/// gen 串 → 可比较三元组（android_host 退役旧代用，pub(crate) 供 JNI 侧调用）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn doc_task_gen_key_of(gen: &str) -> (u64, u64, u64) {
+    doc_task_gen_key(gen)
+}
+
+/// 定位本篇文档最新有效代的 meta 路径：latest 指针 + 本篇全部代次扫描两路
+/// 候选（均核对 revoked 标记、meta 可读、JSON 合法、payload 在盘——悬空指针/
+/// 无载荷/失效代跳过），按 gen 取最新有效代；全部无效返回 None（保存侧
+/// fail-closed）。任务窗编辑保存（JNI）凭它做同篇/可写复核（codex R3 P1-2）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn doc_task_latest_meta_path(
+    home: &std::path::Path,
+    doc_key: &str,
+) -> Option<std::path::PathBuf> {
+    let payload_dir = home.join("doc_task");
+    let prefix = format!("meta-{doc_key}-");
+    let mut candidates: Vec<((u64, u64, u64), std::path::PathBuf)> = Vec::new();
+    let mut push_candidate = |meta_path: std::path::PathBuf| {
+        let name = match meta_path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => name.to_string(),
+            None => return,
+        };
+        let gen = match name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".json"))
+        {
+            Some(gen) => gen.to_string(),
+            None => return,
+        };
+        // revoked 标记的失效代不参与（Rust 回滚写、Activity 扫描同规则；命名
+        // `revoked-{doc_key}-{gen}.json` 三方一致——codex R4 P1-1）。
+        if payload_dir
+            .join(format!("revoked-{doc_key}-{gen}.json"))
+            .is_file()
+        {
+            return;
+        }
+        candidates.push((doc_task_gen_key(&gen), meta_path));
+    };
+    // ① latest 指针（内容为最新代 meta 路径，单写者原子重写）。
+    let pointer_path = payload_dir.join(format!("latest-{doc_key}.json"));
+    if let Ok(pointer_text) = std::fs::read_to_string(&pointer_path) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&pointer_text) {
+            if let Some(meta_path) = value.get("meta").and_then(|x| x.as_str()) {
+                push_candidate(std::path::PathBuf::from(meta_path));
+            }
+        }
+    }
+    // ② 本篇全部代次扫描（指针滞留/失效时的兜底）。
+    if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+        for entry in entries.flatten() {
+            // DirEntry::file_name 返回 OsString（非 Option），走 lossy 转换
+            // （codex R4 P0-2：OsString 没有 and_then，android 块 E0599）。
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && name.ends_with(".json") {
+                push_candidate(payload_dir.join(&name));
+            }
+        }
+    }
+    // 候选有效性（codex R1 P1-3 / R3 P1-2）：meta 可读、JSON 合法、payload 在盘，
+    // 按 gen 取最新有效代；全部无效才返回 None（保存侧 fail-closed）。
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.dedup_by(|a, b| a.1 == b.1);
+    for (_, path) in candidates {
+        let valid = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("payload")
+                    .and_then(|x| x.as_str())
+                    .map(std::path::PathBuf::from)
+            })
+            .map(|payload| payload.is_file())
+            .unwrap_or(false);
+        if valid {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// 载荷孤儿回收（必须在 DOC_TASK_OPEN_LOCK 锁内调用）：删除不被任何现存 meta
+/// 引用的 payload-*。引用扫描 fail-safe——任何读取/解析失败放弃整轮回收。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+pub(crate) fn reclaim_doc_task_orphans(home: &std::path::Path) {
+    let payload_dir = home.join("doc_task");
+    let mut referenced_payloads: Vec<std::path::PathBuf> = Vec::new();
+    let mut scan_failed = false;
+    if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    scan_failed = true;
+                    break;
+                }
+            };
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_meta = p.is_file() && (name.starts_with("meta-") || name == "meta.json");
+            if !is_meta {
+                continue;
+            }
+            let referenced = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("payload")
+                        .and_then(|x| x.as_str())
+                        .map(std::path::PathBuf::from)
+                });
+            match referenced {
+                Some(referenced) => referenced_payloads.push(referenced),
+                None => {
+                    scan_failed = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        scan_failed = true;
+    }
+    if scan_failed {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_payload = p.is_file() && name.starts_with("payload-") && !name.ends_with(".tmp");
+            if !is_payload {
+                continue;
+            }
+            if !referenced_payloads.iter().any(|r| r == &p) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// 发布一份文档任务代次（载荷内容寻址落盘 + meta 原子写 + latest 指针原子重写 +
+/// .tmp 残片清理）。调用方必须已持有 [`DOC_TASK_OPEN_LOCK`]——指针「只由锁内
+/// 单写者写」的不变量靠它维持；任务窗编辑保存（JNI saveDocContent）发布新代时
+/// 同样先取这把锁。返回的 [`PublishedDocTask`] 携带回滚与 Activity 状态同步所需
+/// 的全部句柄。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_doc_task_generation(
+    home: &std::path::Path,
+    doc_key: &str,
+    display: &str,
+    path: &str,
+    theme: &str,
+    bytes: &[u8],
+    extension: &str,
+    writable: bool,
+) -> Result<PublishedDocTask, String> {
+    let payload_dir = home.join("doc_task");
+    std::fs::create_dir_all(&payload_dir).map_err(|e| format!("创建文档任务目录失败: {e}"))?;
+    // 两类标识分离：
+    // - 内容标识 content_id = 文档字节 SHA-256 前 12 字节 hex：载荷文件按它
+    //   寻址（同内容复用同一文件）；meta 里带回给 Activity，onNewIntent 凭
+    //   它判断同文档内容变化是否重载。
+    let content_id: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .take(12)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    // 全量 SHA-256：md 编辑保存（任务窗 writeContent 桥）的「读时哈希」基线。
+    let content_sha256 = doc_sha256_hex(bytes);
+    let payload_path = payload_dir.join(format!("payload-{content_id}.{extension}"));
+    if !payload_path.is_file() {
+        let tmp_path = payload_dir.join(format!("payload-{content_id}.{extension}.tmp"));
+        std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入文档载荷失败: {e}"));
+        }
+    }
+    let payload = payload_path.to_string_lossy().to_string();
+    // latest 指针路径与旧内容备份（先于 gen 计算：gen 取「now 与上一代
+    // nanos+1」较大者，系统时钟回拨不会让代次排序反向）。
+    let pointer_path = payload_dir.join(format!("latest-{doc_key}.json"));
+    let pointer_exists = pointer_path.exists();
+    let prev_pointer: Option<String> = if pointer_exists {
+        std::fs::read_to_string(&pointer_path).ok()
+    } else {
+        None
+    };
+    // 指针存在但读不到：本轮跳过指针更新（绝不覆盖未知内容）；Activity
+    // 冷重建有「扫描本篇最新有效 meta」兜底，不依赖指针。
+    let pointer_unreadable = pointer_exists && prev_pointer.is_none();
+    let prev_gen_nanos: u64 = prev_pointer
+        .as_deref()
+        .and_then(|prev| serde_json::from_str::<serde_json::Value>(prev).ok())
+        .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
+        .and_then(|g| {
+            g.split('-')
+                .next()
+                .and_then(|n| u64::from_str_radix(n, 16).ok())
+        })
+        .unwrap_or(0);
+    // gen 高水位不只看指针：指针写失败滞留/读取失败时，磁盘上本篇现存
+    // meta 的最大 gen 仍是事实高水位（读失败的份当作缺席，残余窗口极窄）。
+    let mut high_water = prev_gen_nanos;
+    let meta_prefix = format!("meta-{doc_key}-");
+    if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !p.is_file() || !name.starts_with(&meta_prefix) || !name.ends_with(".json") {
+                continue;
+            }
+            let nanos = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
+                .and_then(|g| {
+                    g.split('-')
+                        .next()
+                        .and_then(|n| u64::from_str_radix(n, 16).ok())
+                });
+            if let Some(n) = nanos {
+                high_water = high_water.max(n);
+            }
+        }
+    }
+    // 每篇每代一份 meta 原子落盘（文件名 = 文档身份 + 代次，永不重写已有
+    // 文件——并发下 Activity/Rust 各持有各自代次路径，无同一文件竞争）：
+    // 最近任务冷重建时 DocTaskActivity 按 EXTRA_META 指向的这份恢复显示
+    // 信息；contentId 供 onNewIntent 判断同文档内容变化是否重载。sha256 与
+    // writable 供任务窗 md 编辑保存（读时哈希基线 + 可写性判定，都是 Rust
+    // 侧权威产出，JS 不得指定）。
+    let gen = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // as u64：nanos 自 1970 起到 2554 年才溢出 64 位，届时需换排序口径。
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let base = now_nanos.max(high_water.saturating_add(1));
+        format!(
+            "{base:x}-{:x}-{:x}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+        )
+    };
+    let meta_path = payload_dir.join(format!("meta-{doc_key}-{gen}.json"));
+    let meta_json = serde_json::json!({
+        "display": display,
+        "path": path,
+        "payload": payload.as_str(),
+        "theme": theme,
+        "contentId": content_id.as_str(),
+        "gen": gen.as_str(),
+        "sha256": content_sha256.as_str(),
+        "writable": writable,
+        "docKey": doc_key,
+    });
+    let meta_tmp = payload_dir.join(format!("meta-{doc_key}-{gen}.json.tmp"));
+    std::fs::write(&meta_tmp, meta_json.to_string())
+        .map_err(|e| format!("写入文档任务元数据失败: {e}"))?;
+    if let Err(e) = std::fs::rename(&meta_tmp, &meta_path) {
+        let _ = std::fs::remove_file(&meta_tmp);
+        return Err(format!("写入文档任务元数据失败: {e}"));
+    }
+    // latest 指针原子重写（每篇一份、只由锁内单写者写，内容含 meta 路径与
+    // 代次）：冷重建时 Activity 在指针与 extras 之外还会扫描本篇全部代次
+    // 取最新有效代，指针滞留/失效不再导致恢复旧代。
+    let pointer_written = if pointer_unreadable {
+        false
+    } else {
+        let pointer_tmp = payload_dir.join(format!("latest-{doc_key}.json.tmp"));
+        let pointer_json = serde_json::json!({
+            "meta": meta_path.to_string_lossy(),
+            "gen": gen.as_str(),
+        });
+        let ok = std::fs::write(&pointer_tmp, pointer_json.to_string()).is_ok()
+            && std::fs::rename(&pointer_tmp, &pointer_path).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&pointer_tmp);
+        }
+        ok
+    };
+    // 只清理中断写入留下的 .tmp 残片；载荷/meta 的生命周期归用户管——
+    // 顶栏 ✕ 关闭任务窗时由 Activity 删本篇 meta（代次独占），这里不做
+    // 时限回收。
+    if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_file() && name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    Ok(PublishedDocTask {
+        content_id,
+        content_sha256,
+        doc_key: doc_key.to_string(),
+        gen,
+        payload,
+        meta_path,
+        pointer_path,
+        pointer_written,
+        prev_pointer,
+    })
+}
 
 /// Android 独立文档任务窗：读文档（与 media_doc_read 同一核对口径）写入私有
 /// 载荷 `doc_task/payload-<内容哈希>.<ext>`（内容寻址：同内容复用同一文件，
@@ -11629,19 +12247,9 @@ pub async fn doc_task_open(
     {
         let home = state.home.clone();
         let sync = state.sync();
-        let (bytes, verified) = read_doc_bytes(
-            &home,
-            sync,
-            &path,
-            chat_id.as_deref(),
-            blob.as_deref(),
-        )
-        .await?;
-        let extension = path
-            .rsplit('.')
-            .next()
-            .unwrap_or("md")
-            .to_ascii_lowercase();
+        let (bytes, verified) =
+            read_doc_bytes(&home, sync, &path, chat_id.as_deref(), blob.as_deref()).await?;
+        let extension = path.rsplit('.').next().unwrap_or("md").to_ascii_lowercase();
         let theme = theme
             .filter(|t| {
                 matches!(
@@ -11656,188 +12264,63 @@ pub async fn doc_task_open(
         let _guard = DOC_TASK_OPEN_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let payload_dir = home.join("doc_task");
-        std::fs::create_dir_all(&payload_dir)
-            .map_err(|e| format!("创建文档任务目录失败: {e}"))?;
-        // 两类标识分离：
-        // - 内容标识 content_id = 文档字节 SHA-256 前 12 字节 hex：载荷文件按它
-        //   寻址（同内容复用同一文件）；meta 里带回给 Activity，onNewIntent 凭
-        //   它判断同文档内容变化是否重载。
-        // - 文档身份 doc_key = `path|chatId|blob` 身份串的哈希（与桌面 readerId
-        //   同口径，JSON 数组序列化避免分隔符歧义）：Intent data 主体与 meta
-        //   文件名——同一篇（同路径同来源）再点复用原任务卡，不同文档（哪怕
-        //   内容相同）各自一张卡、各自一份 meta。
-        let content_id: String = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(&bytes)
-                .iter()
-                .take(12)
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
-        let doc_key: String = {
-            use sha2::{Digest, Sha256};
-            let identity = serde_json::to_vec(&(
-                path.as_str(),
-                chat_id.as_deref().unwrap_or(""),
-                blob.as_deref().unwrap_or(""),
-            ))
-            .unwrap_or_else(|_| {
-                format!(
-                    "{path}|{}|{}",
-                    chat_id.as_deref().unwrap_or(""),
-                    blob.as_deref().unwrap_or(""),
-                )
-                .into_bytes()
-            });
-            Sha256::digest(&identity)
-                .iter()
-                .take(12)
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
-        let payload_path = payload_dir.join(format!("payload-{content_id}.{extension}"));
-        if !payload_path.is_file() {
-            let tmp_path = payload_dir.join(format!("payload-{content_id}.{extension}.tmp"));
-            std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
-            if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("写入文档载荷失败: {e}"));
-            }
-        }
-        let payload = payload_path.to_string_lossy().to_string();
-        // latest 指针路径与旧内容备份（先于 gen 计算：gen 取「now 与上一代
-        // nanos+1」较大者，系统时钟回拨不会让代次排序反向）。
-        let pointer_path = payload_dir.join(format!("latest-{doc_key}.json"));
-        let pointer_exists = pointer_path.exists();
-        let prev_pointer: Option<String> = if pointer_exists {
-            std::fs::read_to_string(&pointer_path).ok()
+        // 可写性：只有「无同步附件引用」的普通工作区文档可编辑（chatId/blob 引用
+        // 的文档被原地改写后，原消息按内容寻址的校验会永久失配，卡片再也打不开
+        // ——codex 方案评审 P1-2，与 agent 写工具的冻结副本禁令同一政策）。
+        // 可写性（codex R1 P0-5 修正）：只有「无同步附件引用（blob）」的普通工作
+        // 区文档可编辑——blob 是消息按内容寻址的附件对象名，原地改写后原消息校验
+        // 永久失配（与 agent 写工具的冻结副本禁令同一政策）。chatId 只是会话上下
+        // 文（聊天卡片恒带 sessionKey），不影响可写性，仍参与 docKey 身份。
+        let writable = blob.is_none();
+        // P1-3：取数（锁外）与发布（锁内）之间，可写文档可能已被编辑保存——
+        // 锁内重读发布，保证发布的代次不比磁盘旧。
+        let bytes = if writable {
+            read_regular_file_capped(&resolve_workspace_doc_path(&home, &path)?)?
         } else {
-            None
+            bytes
         };
-        // 指针存在但读不到：本轮跳过指针更新（绝不覆盖未知内容）；Activity
-        // 冷重建有「扫描本篇最新有效 meta」兜底，不依赖指针。
-        let pointer_unreadable = pointer_exists && prev_pointer.is_none();
-        let prev_gen_nanos: u64 = prev_pointer
-            .as_deref()
-            .and_then(|prev| serde_json::from_str::<serde_json::Value>(prev).ok())
-            .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
-            .and_then(|g| g.split('-').next().and_then(|n| u64::from_str_radix(n, 16).ok()))
-            .unwrap_or(0);
-        // gen 高水位不只看指针：指针写失败滞留/读取失败时，磁盘上本篇现存
-        // meta 的最大 gen 仍是事实高水位（读失败的份当作缺席，残余窗口极窄）。
-        let mut high_water = prev_gen_nanos;
-        let meta_prefix = format!("meta-{doc_key}-");
-        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !p.is_file() || !name.starts_with(&meta_prefix) || !name.ends_with(".json") {
-                    continue;
-                }
-                let nanos = std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| v.get("gen").and_then(|x| x.as_str()).map(String::from))
-                    .and_then(|g| g.split('-').next().and_then(|n| u64::from_str_radix(n, 16).ok()));
-                if let Some(n) = nanos {
-                    high_water = high_water.max(n);
-                }
-            }
-        }
-        // 每篇每代一份 meta 原子落盘（文件名 = 文档身份 + 代次，永不重写已有
-        // 文件——并发下 Activity/Rust 各持有各自代次路径，无同一文件竞争）：
-        // 最近任务冷重建时 DocTaskActivity 按 EXTRA_META 指向的这份恢复显示
-        // 信息；contentId 供 onNewIntent 判断同文档内容变化是否重载。
-        let gen = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            // as u64：nanos 自 1970 起到 2554 年才溢出 64 位，届时需换排序口径。
-            let now_nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            let base = now_nanos.max(high_water.saturating_add(1));
-            format!(
-                "{base:x}-{:x}-{:x}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed),
-            )
-        };
-        let meta_path = payload_dir.join(format!("meta-{doc_key}-{gen}.json"));
-        let meta_json = serde_json::json!({
-            "display": display.as_str(),
-            "path": path.as_str(),
-            "payload": payload.as_str(),
-            "theme": theme.as_str(),
-            "contentId": content_id.as_str(),
-            "gen": gen.as_str(),
-        });
-        let meta_tmp = payload_dir.join(format!("meta-{doc_key}-{gen}.json.tmp"));
-        std::fs::write(&meta_tmp, meta_json.to_string())
-            .map_err(|e| format!("写入文档任务元数据失败: {e}"))?;
-        if let Err(e) = std::fs::rename(&meta_tmp, &meta_path) {
-            let _ = std::fs::remove_file(&meta_tmp);
-            return Err(format!("写入文档任务元数据失败: {e}"));
-        }
-        // latest 指针原子重写（每篇一份、只由本命令写，内容含 meta 路径与
-        // 代次）：冷重建时 Activity 在指针与 extras 之外还会扫描本篇全部代次
-        // 取最新有效代，指针滞留/失效不再导致恢复旧代。
-        let pointer_written = if pointer_unreadable {
-            false
-        } else {
-            let pointer_tmp = payload_dir.join(format!("latest-{doc_key}.json.tmp"));
-            let pointer_json = serde_json::json!({
-                "meta": meta_path.to_string_lossy(),
-                "gen": gen.as_str(),
-            });
-            let ok = std::fs::write(&pointer_tmp, pointer_json.to_string()).is_ok()
-                && std::fs::rename(&pointer_tmp, &pointer_path).is_ok();
-            if !ok {
-                let _ = std::fs::remove_file(&pointer_tmp);
-            }
-            ok
-        };
-        // 只清理中断写入留下的 .tmp 残片；载荷/meta 的生命周期归用户管——
-        // 顶栏 ✕ 关闭任务窗时由 Activity 删本篇 meta（代次独占），这里不做
-        // 时限回收。
-        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if p.is_file() && name.ends_with(".tmp") {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-        let meta = meta_path.to_string_lossy().to_string();
-        rclaw_android::start_doc_task(&display, &path, &payload, &theme, &doc_key, &meta)
+        let doc_key = doc_task_doc_key(&path, chat_id.as_deref(), blob.as_deref());
+        let published = publish_doc_task_generation(
+            &home, &doc_key, &display, &path, &theme, &bytes, &extension, writable,
+        )?;
+        // 注意：打开成功 ≠ 旧代可退役——Activity 可能因脏稿拒收新代仍指向旧代
+        // （codex R1 P1-1）。旧代退役只在任务窗编辑保存（页面确认接管）后发生。
+        let meta = published.meta_path.to_string_lossy().to_string();
+        rclaw_android::start_doc_task(&display, &path, &published.payload, &theme, &doc_key, &meta)
             .map_err(|e| {
                 // 任务窗拉起失败：本代 meta 没有对应任务，回滚 meta（删除失败
                 // 重试一次；仍删不掉改名为 failed- 前缀 tombstone——Activity
                 // 扫描与 GC 引用收集都不再把它当 meta，其载荷成为孤儿由下轮
                 // 回收）并把指针原子恢复到打开前的内容——恢复失败则删除指针，
                 // 不留悬空指向已删 meta（Activity 有本篇最新代扫描兜底）。
-                if std::fs::remove_file(&meta_path).is_err() {
-                    let failed = payload_dir.join(format!("failed-{doc_key}-{gen}.json"));
-                    if std::fs::rename(&meta_path, &failed).is_err() {
-                        let _ = std::fs::remove_file(&meta_path);
+                let payload_dir = home.join("doc_task");
+                if std::fs::remove_file(&published.meta_path).is_err() {
+                    let failed =
+                        payload_dir.join(format!("failed-{}-{}.json", doc_key, published.gen));
+                    if std::fs::rename(&published.meta_path, &failed).is_err() {
+                        let _ = std::fs::remove_file(&published.meta_path);
+                        // 删除/隔离均失败：meta 仍是 meta- 前缀（会被 Activity
+                        // 与 JNI 的代次扫描命中）——打 revoked 标记排除之
+                        // （codex R1 P2-8）。
+                        let revoked =
+                            payload_dir.join(format!("revoked-{}-{}.json", doc_key, published.gen));
+                        let _ = std::fs::write(&revoked, b"");
                     }
                 }
-                if pointer_written {
-                    match prev_pointer {
+                if published.pointer_written {
+                    match published.prev_pointer.clone() {
                         Some(prev) if !prev.trim().is_empty() => {
                             let restore_tmp =
                                 payload_dir.join(format!("latest-{doc_key}.restore.tmp"));
                             let restored = std::fs::write(&restore_tmp, prev).is_ok()
-                                && std::fs::rename(&restore_tmp, &pointer_path).is_ok();
+                                && std::fs::rename(&restore_tmp, &published.pointer_path).is_ok();
                             if !restored {
                                 let _ = std::fs::remove_file(&restore_tmp);
-                                let _ = std::fs::remove_file(&pointer_path);
+                                let _ = std::fs::remove_file(&published.pointer_path);
                             }
                         }
                         _ => {
-                            let _ = std::fs::remove_file(&pointer_path);
+                            let _ = std::fs::remove_file(&published.pointer_path);
                         }
                     }
                 }
@@ -11845,68 +12328,8 @@ pub async fn doc_task_open(
             })?;
         // 载荷孤儿回收（单写者、锁内；无时限 GC，用户口径「由用户自己关闭」）：
         // 删除不被任何现存 meta 引用的 payload-*（覆盖崩溃残留、写 meta 失败
-        // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。引用
-        // 集合兼容旧版 v2.8.78 的 meta.json（升级残留的旧载荷据此保留）。任何
-        // 读取/解析失败都放弃整轮回收（fail-safe：宁可留孤儿不误删）。
-        let mut referenced_payloads: Vec<std::path::PathBuf> = Vec::new();
-        let mut scan_failed = false;
-        if let Ok(entries) = std::fs::read_dir(&payload_dir) {
-            for entry in entries {
-                // 迭代中个别条目出错也不能当「无引用」继续删（fail-safe）。
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        scan_failed = true;
-                        break;
-                    }
-                };
-                let p = entry.path();
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_meta = p.is_file() && (name.starts_with("meta-") || name == "meta.json");
-                if !is_meta {
-                    continue;
-                }
-                let referenced = std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .and_then(|v| {
-                        v.get("payload")
-                            .and_then(|x| x.as_str())
-                            .map(std::path::PathBuf::from)
-                    });
-                match referenced {
-                    Some(referenced) => referenced_payloads.push(referenced),
-                    // meta 读失败/损坏：本轮不删任何载荷（下轮打开再试）。
-                    None => {
-                        scan_failed = true;
-                        break;
-                    }
-                }
-            }
-        } else {
-            scan_failed = true;
-        }
-        if !scan_failed {
-            if let Ok(entries) = std::fs::read_dir(&payload_dir) {
-                for entry in entries {
-                    let entry = match entry {
-                        Ok(entry) => entry,
-                        // 删除轮遇到迭代错误：保守中止本轮删除。
-                        Err(_) => break,
-                    };
-                    let p = entry.path();
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    let is_payload =
-                        p.is_file() && name.starts_with("payload-") && !name.ends_with(".tmp");
-                    if !is_payload || p == payload_path {
-                        continue;
-                    }
-                    if !referenced_payloads.iter().any(|r| r == &p) {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-            }
-        }
+        // 的孤儿；仍被引用的——含旧代次 meta 指向的旧载荷——一律保留）。
+        crate::commands::reclaim_doc_task_orphans(&home);
         Ok(DocTaskOpenResult { verified })
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
@@ -15923,6 +16346,247 @@ mod chat_record_id_tests {
                 .await
                 .unwrap(),
             Some(row)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 内置阅读器 md 保存核心的守卫测试（codex 方案评审 P0-1/P0-2 回归）。
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod doc_save_tests {
+    use super::doc_sha256_hex;
+    use std::sync::Arc;
+
+    /// 搭一个 home/agent 工作区，返回 (home, agent 根的绝对路径)。
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("agent")).expect("创建 agent 根");
+        (dir, home)
+    }
+
+    fn sha_of(path: &std::path::Path) -> String {
+        doc_sha256_hex(&std::fs::read(path).expect("读取文件"))
+    }
+
+    #[test]
+    fn is_markdown_doc_rejects_extensionless_md_name() {
+        // codex P0-1：`md` 这个文件名没有扩展名，rsplit 会把自己当扩展名。
+        assert!(super::is_markdown_doc("报告.md"));
+        assert!(super::is_markdown_doc("notes.markdown"));
+        assert!(!super::is_markdown_doc("md"));
+        assert!(!super::is_markdown_doc("表格.xlsx"));
+        assert!(!super::is_markdown_doc("noext"));
+    }
+
+    #[test]
+    fn save_rejects_traversal_and_windows_hostile_paths() {
+        let (_dir, home) = workspace();
+        for path in [
+            "../escape.md",
+            "a\\b.md",
+            "/abs.md",
+            ".attachments/copy.md",
+            "a/.hidden/report.md",
+        ] {
+            let error = super::save_workspace_doc_with_lock_blocking(
+                &home.join("agent"),
+                path,
+                b"content",
+                &"0".repeat(64),
+            )
+            .expect_err(path);
+            assert!(!error.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn save_rejects_missing_or_invalid_expected_hash() {
+        let (_dir, home) = workspace();
+        std::fs::write(home.join("agent").join("a.md"), "old").expect("写文件");
+        for expected in ["", "short", &"g".repeat(64)] {
+            let error = super::save_workspace_doc_with_lock_blocking(
+                &home.join("agent"),
+                "a.md",
+                b"new",
+                expected,
+            )
+            .expect_err(expected);
+            assert!(error.contains("读时哈希"), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn save_rejects_when_file_rewritten_since_read() {
+        let (_dir, home) = workspace();
+        let path = home.join("agent").join("a.md");
+        std::fs::write(&path, "old").expect("写文件");
+        let stale = sha_of(&path);
+        std::fs::write(&path, "rewritten by agent").expect("改写");
+        let error = super::save_workspace_doc_with_lock_blocking(
+            &home.join("agent"),
+            "a.md",
+            b"mine",
+            &stale,
+        )
+        .expect_err("应拒绝");
+        assert!(error.contains("改写"), "{error}");
+        // 原文件内容保持不被覆盖。
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回"),
+            "rewritten by agent"
+        );
+    }
+
+    #[test]
+    fn save_success_roundtrip_updates_content_and_returns_new_hash() {
+        let (_dir, home) = workspace();
+        let path = home.join("agent").join("a.md");
+        std::fs::write(&path, "old").expect("写文件");
+        let expected = sha_of(&path);
+        let new_sha = super::save_workspace_doc_with_lock_blocking(
+            &home.join("agent"),
+            "a.md",
+            b"# new\ncontent\n",
+            &expected,
+        )
+        .expect("保存成功");
+        assert_eq!(new_sha, doc_sha256_hex(b"# new\ncontent\n"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("读回"),
+            "# new\ncontent\n"
+        );
+    }
+
+    #[test]
+    fn save_rejects_oversized_current_file_without_reading_it_all() {
+        let (_dir, home) = workspace();
+        let path = home.join("agent").join("big.md");
+        // 稀疏文件：set_len 直接把 metadata 撑过上限，不实际占盘。
+        let file = std::fs::File::create(&path).expect("创建");
+        file.set_len(super::MEDIA_MAX_BYTES + 1).expect("set_len");
+        drop(file);
+        let error = super::save_workspace_doc_with_lock_blocking(
+            &home.join("agent"),
+            "big.md",
+            b"x",
+            &"0".repeat(64),
+        )
+        .expect_err("应拒绝");
+        assert!(error.contains("大小上限"), "{error}");
+    }
+
+    #[test]
+    fn save_rejects_non_markdown_real_target() {
+        let (_dir, home) = workspace();
+        // 真实目标是 txt：请求名再合法也要被真实扩展名检查拦下（P0-1）。
+        std::fs::write(home.join("agent").join("real.txt"), "x").expect("写文件");
+        let error = super::save_workspace_doc_with_lock_blocking(
+            &home.join("agent"),
+            "real.txt",
+            b"x",
+            &"0".repeat(64),
+        )
+        .expect_err("应拒绝");
+        assert!(error.contains("Markdown"), "{error}");
+    }
+
+    /// P0-2：同一把规范路径锁下，两个写者持相同旧哈希、不同新内容并发保存，
+    /// 至多一个成功（后到的读到新内容 → 哈希失配 → 拒绝），不会互相静默覆盖。
+    /// 真双线程 + 屏障同步起跑（单线程 join! 会顺序拿锁，测不出竞争，codex
+    /// R1 P2-6）。
+    #[test]
+    fn concurrent_saves_with_same_baseline_allow_exactly_one_winner() {
+        use std::sync::Barrier;
+        let (_dir, home) = workspace();
+        let path = home.join("agent").join("race.md");
+        std::fs::write(&path, "old").expect("写文件");
+        let expected = sha_of(&path);
+        let expected_a = expected.clone();
+        let expected_b = expected.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let home_a = home.join("agent");
+        let barrier_a = Arc::clone(&barrier);
+        let handle_a = std::thread::spawn(move || {
+            barrier_a.wait();
+            super::save_workspace_doc_with_lock_blocking(
+                &home_a,
+                "race.md",
+                b"content-a",
+                &expected_a,
+            )
+            .map(|sha| ("a", sha))
+        });
+        let home_b = home.join("agent");
+        let barrier_b = Arc::clone(&barrier);
+        let handle_b = std::thread::spawn(move || {
+            barrier_b.wait();
+            super::save_workspace_doc_with_lock_blocking(
+                &home_b,
+                "race.md",
+                b"content-b",
+                &expected_b,
+            )
+            .map(|sha| ("b", sha))
+        });
+        let results = vec![
+            handle_a.join().expect("线程a"),
+            handle_b.join().expect("线程b"),
+        ];
+        let winners: Vec<_> = results.into_iter().filter_map(|r| r.ok()).collect();
+        assert_eq!(winners.len(), 1, "恰一个胜出：{winners:?}");
+        let content = std::fs::read_to_string(&path).expect("读回");
+        assert!(
+            content == "content-a" || content == "content-b",
+            "落盘内容是某个胜者的完整内容：{content}"
+        );
+    }
+
+    /// P0-1/P2-6（unix）：已存在的 md 目标 + 正确基线 → 符号链接别名必须被拒，
+    /// 且真实文件内容不变（不是任意错误都算通过）。
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_symlink_alias_with_correct_baseline_and_keeps_target() {
+        let (_dir, home) = workspace();
+        let real = home.join("agent").join("real.md");
+        std::fs::write(&real, "real content").expect("写文件");
+        let baseline = sha_of(&real);
+        std::os::unix::fs::symlink("real.md", home.join("agent").join("alias.md"))
+            .expect("建符号链接");
+        let error = super::save_workspace_doc_with_lock_blocking(
+            &home,
+            "alias.md",
+            b"attacker content",
+            &baseline,
+        )
+        .expect_err("符号链接别名应被拒");
+        assert!(error.contains("符号链接"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&real).expect("读回"),
+            "real content",
+            "真实目标内容不得变化"
+        );
+    }
+
+    /// P0-1（unix）：叶子符号链接与「链接名合法但真身不是 md」都要被拒。
+    #[cfg(unix)]
+    #[test]
+    fn save_rejects_symlink_leaf_and_alias_to_non_markdown() {
+        let (_dir, home) = workspace();
+        std::fs::write(home.join("agent").join("evil.txt"), "x").expect("写文件");
+        std::os::unix::fs::symlink("evil.txt", home.join("agent").join("alias.md"))
+            .expect("建符号链接");
+        let error = super::save_workspace_doc_with_lock_blocking(
+            &home.join("agent"),
+            "alias.md",
+            b"x",
+            &"0".repeat(64),
+        )
+        .expect_err("符号链接叶子应被拒");
+        assert!(
+            error.contains("符号链接") || error.contains("Markdown"),
+            "{error}"
         );
     }
 }

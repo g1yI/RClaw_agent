@@ -8,6 +8,10 @@
 
 use std::sync::OnceLock;
 
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+
 use crate::state::RunningAgent;
 
 /// 共享运行时 + 无头期遗留的 desktop 通道 outbound 接收端（GUI 采用时接桥）。
@@ -24,13 +28,206 @@ pub(crate) fn apk_runtime_slot() -> &'static tokio::sync::Mutex<Option<ApkRuntim
     APK_RUNTIME.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+/// APK 宿主的工作区根（home）统一解析（codex R1 P1-8）：与 `home.rs` 同一顺序
+/// ——优先 `RCLAW_HOME` 环境变量，否则 `nativeInit` 登记的 filesDir。宿主上下文
+/// 未登记（冷启动极早窗口）返回 None，保存侧 fail-closed。
+pub(crate) fn apk_home() -> Option<std::path::PathBuf> {
+    if let Ok(home) = std::env::var("RCLAW_HOME") {
+        if !home.trim().is_empty() {
+            return Some(std::path::PathBuf::from(home));
+        }
+    }
+    rclaw_android::host_context().map(|context| context.files_dir)
+}
 
+/// JNI 字符串 → Rust String：走 jni crate 的 Java Modified-UTF-8 → UTF-16 →
+/// Rust String 转换（`to_string_lossy` 的 C-string 解码会把补充字符/编码后
+/// NUL 写成替换字符，codex R1 P1-7）。
+fn jstring_to_string(env: &mut JNIEnv<'_>, input: &JString<'_>) -> Result<String, String> {
+    // jni 0.21：按值 `String::from(JavaStr)` 才走库内的 Java Modified-UTF-8
+    // 正确转换；`String::try_from(&JavaStr)` 需要的 trait 在该版本不存在
+    // （codex R2 P0-1）。
+    let java_str = env
+        .get_string(input)
+        .map_err(|e| format!("读取字符串失败: {e}"))?;
+    Ok(String::from(java_str))
+}
+
+/// JNI Result<()> → 返回串（错误文案，成功为空串）。被 nativeInit/Start/Stop
+/// 等既有导出使用；new_string 失败（极罕见）返回 null 引用。
 fn result_string(env: JNIEnv<'_>, result: anyhow::Result<()>) -> jstring {
     let message = result.err().map(|e| e.to_string()).unwrap_or_default();
     env.new_string(message)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// 宿主上下文就绪探测（NativeBridge.isHostContextReady）：apk_home 可解析 = true。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_isHostContextReady(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jboolean {
+    if apk_home().is_some() {
+        jni::sys::JNI_TRUE
+    } else {
+        jni::sys::JNI_FALSE
+    }
+}
+
+/// 任务窗 md 编辑保存（JS 桥 writeContent 的原生侧）：与桌面 `media_doc_write`
+/// 调用**同一个** Rust 保存核心（更严路径守卫 + 与 agent 写工具同一把规范路径
+/// 锁 + 读时哈希并发校验 + 原子写），保存成功后发布新的文档任务代次（新载荷 +
+/// 新 meta + latest 指针），保证「系统打开」/冷恢复/同卡再点看到的是已保存的
+/// 新内容。docKey 由 Activity 回传（Rust 签发的文档身份），原生端凭 latest
+/// 指针 meta 复核「同篇 / 可写 / 基线一致」三件事后才落盘（codex R1 P1-6）——
+/// JS 只提交文本与读时哈希。
+///
+/// 返回 JSON：成功 `{"ok":true,"sha256":...,"contentId":...,"gen":...,"payload":...,"meta":...}`；
+/// 保存落盘但快照发布失败 `{"ok":true,"sha256":...,"snapshotError":...}`（工作区
+/// 已是最新内容，前端保留新基线并提示旧快照，codex R1 P1-5）；
+/// 失败 `{"error":"..."}`。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_saveDocContent(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    rel_path: JString<'_>,
+    content: JString<'_>,
+    expected_sha256: JString<'_>,
+    display: JString<'_>,
+    theme: JString<'_>,
+    doc_key: JString<'_>,
+) -> jstring {
+    let outcome = (|| -> Result<serde_json::Value, String> {
+        let rel_path = jstring_to_string(&mut env, &rel_path)?;
+        let content = jstring_to_string(&mut env, &content)?;
+        let expected_sha256 = jstring_to_string(&mut env, &expected_sha256)?;
+        let display = jstring_to_string(&mut env, &display)?;
+        let theme = jstring_to_string(&mut env, &theme)?;
+        let doc_key = jstring_to_string(&mut env, &doc_key)?;
+
+        // 内容里的 NUL 在保存链路（Java Modified UTF-8 ↔ 前端严格 UTF-8）两侧
+        // 都容易出错：直接拒绝（正文 md 不含 NUL 是合理前提，codex R1 P1-7）。
+        if content.contains('\u{0000}') {
+            return Err("内容包含 NUL 字符，无法保存".into());
+        }
+
+        // home 统一解析（P1-8）：RCLAW_HOME 优先，回退 filesDir；上下文缺失拒写。
+        let home = apk_home().ok_or_else(|| "宿主上下文未就绪，无法保存".to_string())?;
+
+        // 任务窗发布与打开共用同一把锁（指针单写者不变量）。
+        // 具名绑定保留到回收结束（仅编译器 unused 提示，codex R3 P0-1 附注）。
+        let _open_guard = crate::commands::doc_task_open_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // P1-6（codex R1）：原生端凭共享定位函数找本篇最新有效 meta（latest
+        // 指针优先 + 代次扫描兜底，排除 revoked/无载荷候选），复核——
+        // ① 同篇：meta.path 与请求路径一致；
+        // ② 可写：meta.writable == true（打开时无附件引用才签发）；
+        // ③ 身份：meta.docKey 与回传 docKey 一致（缺身份的旧 meta 拒写）。
+        // 基线一致性由保存核心的「重读磁盘哈希 == expected」承担（P1-2：发布
+        // 失败时 meta.sha256 停在旧值，若比对 meta 基线会把正常重存误判为
+        // 外部改写——磁盘哈希才是真正的并发写探测）。
+        let latest_meta =
+            crate::commands::doc_task_latest_meta_path(&home, &doc_key).ok_or_else(|| {
+                "找不到本文档的任务窗元数据（可能已被关闭清理），请重新打开后再保存".to_string()
+            })?;
+        let meta_value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&latest_meta)
+                .map_err(|e| format!("读取任务元数据失败: {e}"))?,
+        )
+        .map_err(|e| format!("任务元数据损坏: {e}"))?;
+        if meta_value.get("writable").and_then(|x| x.as_bool()) != Some(true) {
+            return Err("本文档为同步附件引用（只读），无法保存".into());
+        }
+        if meta_value.get("path").and_then(|x| x.as_str()) != Some(rel_path.as_str()) {
+            return Err("保存目标与打开时的文档不一致，已拒绝".into());
+        }
+        let meta_doc_key = meta_value
+            .get("docKey")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if meta_doc_key.is_empty() || meta_doc_key != doc_key {
+            return Err("文档身份不匹配（旧元数据或来源不明），已拒绝".into());
+        }
+
+        // 保存（同一核心 + 同一规范路径锁）。
+        let base = home.join("agent");
+        let new_sha256 = crate::commands::save_workspace_doc_with_lock_blocking(
+            &base,
+            &rel_path,
+            content.as_bytes(),
+            &expected_sha256,
+        )?;
+
+        // 发布新代：docKey 沿用打开时签发的身份（P0-2 修正——不能按 path 重算，
+        // 否则带 chatId 打开的文档会发布到另一张任务卡的命名空间）。
+        let extension = rel_path
+            .rsplit('.')
+            .next()
+            .unwrap_or("md")
+            .to_ascii_lowercase();
+        let published = match crate::commands::publish_doc_task_generation(
+            &home,
+            &doc_key,
+            display.trim(),
+            &rel_path,
+            theme.trim(),
+            content.as_bytes(),
+            &extension,
+            true,
+        ) {
+            Ok(published) => published,
+            // P1-5：工作区已落盘——不能回滚工作区（那才是真丢稿）。返回 ok+新基线
+            // +snapshotError，前端保留新基线并提示旧快照（系统打开读旧载荷）。
+            Err(publish_error) => {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "sha256": new_sha256,
+                    "snapshotError": format!("保存成功，但任务窗快照刷新失败: {publish_error}"),
+                }));
+            }
+        };
+        // P1-4（codex R1 P1-1 修正）：退役 + 回收都在打开锁内完成（先释放再删
+        // 会把并发发布的 meta 当孤儿误删）；只退役严格更旧（gen 三元组比较）的
+        // 本篇 meta，载荷交引用扫描统一回收。
+        {
+            let payload_dir = home.join("doc_task");
+            let keep_gen = crate::commands::doc_task_gen_key_of(&published.gen);
+            let prefix = format!("meta-{doc_key}-");
+            if let Ok(entries) = std::fs::read_dir(&payload_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !p.is_file() || !name.starts_with(&prefix) || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let gen = name
+                        .strip_prefix(&prefix)
+                        .and_then(|n| n.strip_suffix(".json"))
+                        .unwrap_or_default();
+                    if crate::commands::doc_task_gen_key_of(gen) < keep_gen {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            crate::commands::reclaim_doc_task_orphans(&home);
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "sha256": new_sha256,
+            "contentId": published.content_id,
+            "gen": published.gen,
+            "payload": published.payload,
+            "meta": published.meta_path.to_string_lossy(),
+        }))
+    })();
+    let json = match outcome {
+        Ok(value) => value.to_string(),
+        Err(error) => serde_json::json!({ "error": error }).to_string(),
+    };
+    env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
