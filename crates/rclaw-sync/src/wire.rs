@@ -398,6 +398,14 @@ pub fn row_to_wire(
             }
         }
     }
+    let mut goal_stage_gids = Vec::new();
+    for stage_id in raw::goal_stage_rows_for_aggregate(conn, row.session_id, row.id)? {
+        if let Some(stage_gid) = map::gid_of(conn, row.session_id, stage_id)? {
+            if !goal_stage_gids.contains(&stage_gid) {
+                goal_stage_gids.push(stage_gid);
+            }
+        }
+    }
     Ok(RowWire {
         message_id: row.id,
         channel: session.channel.clone(),
@@ -411,6 +419,16 @@ pub fn row_to_wire(
             meta: wire_meta,
             tools: raw::tool_call_metas(conn, row.session_id, row.id)?,
             model: raw::model_meta(conn, row.session_id, row.id)?,
+            goal_stage_of: match raw::message_goal_stage_of(conn, row.session_id, row.id)? {
+                Some(value) => match value.parse::<i64>() {
+                    Ok(aggregate_id) => map::gid_of(conn, row.session_id, aggregate_id)
+                        .ok()
+                        .flatten(),
+                    Err(_) => Some(value),
+                },
+                None => None,
+            },
+            goal_stage_gids,
             refs: stored
                 .as_ref()
                 .map(|stored| stored.files.clone())
@@ -935,6 +953,28 @@ pub fn land_msg(
     if let Some(model) = &msg.model {
         raw::insert_model_meta_for_message(conn, landing.session_id, message_id, model)?;
     }
+    if let Some(goal_stage_of) = msg.goal_stage_of.as_deref() {
+        let aggregate_ref = match map::message_of(conn, landing.session_id, goal_stage_of) {
+            Ok(Some(aggregate_id)) => aggregate_id.to_string(),
+            _ => goal_stage_of.to_string(),
+        };
+        raw::mark_message_goal_stage(conn, landing.session_id, message_id, &aggregate_ref)?;
+    }
+    if !msg.goal_stage_gids.is_empty() {
+        for stage_gid in &msg.goal_stage_gids {
+            if stage_gid == &msg.gid {
+                continue;
+            }
+            if let Some(stage_id) = map::message_of(conn, landing.session_id, stage_gid)? {
+                raw::mark_message_goal_stage(
+                    conn,
+                    landing.session_id,
+                    stage_id,
+                    &message_id.to_string(),
+                )?;
+            }
+        }
+    }
 
     let mut stored = StoredRefs {
         files: msg.refs.clone(),
@@ -989,6 +1029,7 @@ pub fn land_msg(
         msg.meta.as_ref().map(|meta| meta.to_string()).as_deref(),
     )?;
     map::set_tip(conn, landing.session_id, Some(&msg.gid))?;
+    raw::resolve_goal_stage_reference(conn, landing.session_id, &msg.gid, message_id)?;
     Ok(message_id)
 }
 

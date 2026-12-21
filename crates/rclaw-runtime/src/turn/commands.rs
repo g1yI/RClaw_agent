@@ -18,6 +18,19 @@ enum RuntimeCommand {
     Sync,
 }
 
+/// 是否是会把新目标写入 kv 并继续进入 turn 的 `/goal <目标>` 替换命令
+/// （与命令分发共用 canonical parser：支持 `/GOAL`、`/ GOAL` 等大小写/空白变体）。
+pub(super) fn is_goal_replacement_command(content: &str) -> bool {
+    let trimmed = content.trim();
+    if RuntimeCommand::parse(trimmed) != Some(RuntimeCommand::Goal) {
+        return false;
+    }
+    matches!(
+        super::parse_goal_command(trimmed),
+        super::GoalCommand::Set(objective) if objective.chars().count() <= 2000
+    )
+}
+
 /// 是否是运行时认识的**本地控制命令**（`/cancel`、`/context`、`/compact`…）。
 ///
 /// 只有这些命令允许不带发送票据进入：其它斜杠文本按普通正文处理，必须有票。

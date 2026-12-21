@@ -51,6 +51,28 @@ object CaptureBridge {
     private val scanLaunches = HashMap<Int, String>()
     private var nextScanCode = REQ_SCAN_BASE
 
+    /** Linux/Android 文件对象键（dev+inode）；取不到返回 null（调用方按不可核对处理）。 */
+    private fun fileKeyOf(file: File): Any? = try {
+        java.nio.file.Files.readAttributes(
+            file.toPath(),
+            java.nio.file.attribute.BasicFileAttributes::class.java
+        ).fileKey()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 仅在路径仍指向创建时同一对象时才删除临时文件（身份不符/不可核对则保留）。 */
+    private fun deleteIfOwned(file: File, expectedKey: Any?) {
+        if (expectedKey == null || !file.exists()) return
+        val currentKey = fileKeyOf(file)
+        if (currentKey != null && currentKey == expectedKey) {
+            try {
+                file.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // 拍照 / 拍视频
     // ------------------------------------------------------------------
@@ -518,9 +540,37 @@ object CaptureBridge {
                 }
                 val pub = File(Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS), "RClaw")
-                pub.mkdirs()
-                src.copyTo(File(pub, src.name), overwrite = true)
-                "ok"
+                if (!pub.exists() && !pub.mkdirs()) return "error:创建下载目录失败"
+                // 旧版系统（API<29）没有 MediaStore 自动编号：先在应用私有缓存目录写
+                // 随机临时文件（其他应用不可替换/篡改）；原生侧在目标目录内建 0700 隐藏
+                // 暂存目录，经句柄校验长度/摘要后 linkat 无覆盖发布（不支持硬链接则
+                // openat 独占创建并复制校验，并在 filesDir/download-journal 原子记录恢复
+                // 日志，失败/崩溃由对象守卫与冷启动恢复隔离残留）。临时文件始终由本侧按
+                // fileKey 清理，原生绝不按路径删除调用方临时文件。
+                val tmpDir = File(activity.cacheDir, "rclaw-download-tmp")
+                if (!tmpDir.exists() && !tmpDir.mkdirs()) {
+                    return "error:创建下载临时目录失败"
+                }
+                val tmp = File(tmpDir, "dl-${System.nanoTime()}-${System.nanoTime() % 100000}-${Thread.currentThread().id}.part")
+                var tmpCreated = false
+                var tmpKey: Any? = null
+                try {
+                    if (!tmp.createNewFile()) throw java.io.IOException("暂存文件创建失败")
+                    tmpCreated = true
+                    tmpKey = fileKeyOf(tmp)
+                    FileOutputStream(tmp).use { output ->
+                        src.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
+                        output.fd.sync()
+                    }
+                    val published = NativeBridge.publishDownloadNoReplace(
+                        tmp.absolutePath, pub.absolutePath, src.name)
+                    if (!published.startsWith("ok:")) {
+                        throw java.io.IOException(published.removePrefix("error:"))
+                    }
+                    "ok"
+                } finally {
+                    if (tmpCreated) deleteIfOwned(tmp, tmpKey)
+                }
             }
         } catch (e: Exception) {
             AppConfig.trace(activity, "save-downloads-error ${e.message}")

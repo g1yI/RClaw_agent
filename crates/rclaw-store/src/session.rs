@@ -121,6 +121,18 @@ pub fn session_goal_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal/{channel}/{chat_id}")
 }
 
+/// 会话目标的本地单调代次键（不参与多端同步）。目标值形状保持
+/// `{objective, created_at}`（同步协议按对象整体比较），同目标同毫秒重设靠这个
+/// 本地代次区分：旧轮次/旧快照看到的是旧代次，不能拿旧汇报去审新目标。
+pub fn session_goal_generation_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-gen/{channel}/{chat_id}")
+}
+
+/// 会话目标的「每阶段等待确认」持久要求（绑定目标快照，随目标/会话生命周期清理）。
+pub fn session_goal_confirm_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-confirm/{channel}/{chat_id}")
+}
+
 /// 会话独立模型选择的 kv 键（`{"model": "...", "effort": "..."}`）。
 pub fn session_model_key(channel: &str, chat_id: &str) -> String {
     format!("session-model/{channel}/{chat_id}")
@@ -320,6 +332,38 @@ impl ToolCallMetaRecord {
 ///
 /// 轮收尾才知道的事实（provider 快照 + 思考档位 + 是否用过联网搜索），消息行与
 /// `Message` 本身不携带。写失败只降级（面板不显示模型信息），不影响消息本身。
+/// 消息落库失败的待重试载荷（状态库私有表运行时数据）。
+#[derive(Debug, Clone)]
+pub struct PendingCommitRecord {
+    pub commit_key: String,
+    pub channel: String,
+    pub chat_id: String,
+    pub role: String,
+    pub message: Message,
+    pub payload_sha256: String,
+    pub record_id: Option<i64>,
+    pub require_absent: bool,
+    pub tail_message_id: i64,
+    pub meta_kind: Option<String>,
+    pub model_meta: Option<ModelMetaRecord>,
+    pub reason: String,
+    pub created_at: i64,
+    /// 抓取时的会话删除代次（delete_session_tx 递增）。
+    pub clear_epoch: i64,
+    /// 抓取时的全局全清代次（clear_all_sessions 递增）。
+    pub clear_generation: i64,
+    /// 最终聚合回复成功落库时需要隐藏的阶段进展行 id（与聚合行同事务提交，
+    /// 使崩溃/重试后阶段正文不会与聚合回复重复出现）。
+    pub stage_row_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingCommitPayload {
+    message: Message,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stage_row_ids: Vec<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelMetaRecord {
     /// provider 配置名（如 `deepseek`）；免费网页模型 = 厂商 id。
@@ -383,9 +427,23 @@ pub struct SearchRow {
 pub struct ChatSnapshot {
     pub messages: Vec<Message>,
     pub cursor: i64,
-    /// 窗口是否（可能）裁掉了更早的行：按条数拉满、或按字节裁过。拉满恰好等于全部时也
-    /// 按「裁过」报——调用方据此只做保守判断（例如首行是否一定是会话开头）。
+    /// 窗口是否裁掉了更早的行（与 `has_older` 同值；保留字段名兼容旧调用方）。
     pub truncated: bool,
+    /// 本页最早一条消息的行 id：向更早翻页时作为 `before_id` 传入。
+    pub oldest_id: i64,
+    /// 是否存在更早的可回放行（多读一行/存在性查询确认，不再把「恰好取满」误报为有）。
+    pub has_older: bool,
+    /// 读取时会话行主键（`session.id`）：前端旧页请求用它校验会话代次。
+    pub record_id: Option<i64>,
+}
+
+/// 向前翻页结果：更早的一页消息（升序）+ 本页下界 + 是否还有更早 + 会话代次。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatPage {
+    pub messages: Vec<Message>,
+    pub oldest_id: i64,
+    pub has_older: bool,
+    pub record_id: Option<i64>,
 }
 
 /// 会话历史行级增量：`after_id` 之后新落库的可回放行 + 消费游标。
@@ -400,6 +458,9 @@ pub struct ChatDelta {
     pub messages: Vec<Message>,
     pub cursor: i64,
     pub more: bool,
+    pub record_id: Option<i64>,
+    /// 已被聚合回复吸收并隐藏的阶段进展行 id（前端据此从已装转录中撤回）。
+    pub suppressed_ids: Vec<i64>,
 }
 
 /// compaction boundary 元数据（`message.meta` 列的 JSON 形态）。
@@ -517,6 +578,11 @@ impl SessionStore {
         crate::project::ProjectStore::new(self.db.clone())
     }
 
+    /// 内置文档浏览器索引门面（与本体共享同一连接；docs/document-browser-design.md）。
+    pub fn documents(&self) -> crate::document::DocumentStore {
+        crate::document::DocumentStore::new(self.db.clone())
+    }
+
     // ---------------------------------------------------------------------
     // 写入
     // ---------------------------------------------------------------------
@@ -527,6 +593,722 @@ impl SessionStore {
             let sid = ensure_session(tx, channel, chat_id)?;
             record_attachment_owners(tx, sid, message)?;
             insert_message(tx, sid, message, None)
+        })
+    }
+
+    /// 保存一条受保护的「未保存」待重试载荷（状态库私有表，工具/文件面板不可写）。
+    ///
+    /// 写入在同一事务内核验原会话记录与清空代次：失败重试登记与「清空/删除会话」
+    /// 竞争时，迟到的写回会被拒绝，不会在清理之后把可恢复载荷重新插回私有表。
+    pub fn save_pending_commit(&self, record: &PendingCommitRecord) -> Result<()> {
+        let payload = serde_json::to_string(&PendingCommitPayload {
+            message: record.message.clone(),
+            stage_row_ids: record.stage_row_ids.clone(),
+        })?;
+        let digest = crate::document::sha256_hex(payload.as_bytes());
+        let model_json = match &record.model_meta {
+            Some(model) => Some(serde_json::to_string(model)?),
+            None => None,
+        };
+        if record.record_id.is_none() && !record.require_absent {
+            return Err(StoreError::Other(
+                "未保存消息缺少会话身份条件，不能登记重试".into(),
+            ));
+        }
+        self.db.transaction(|tx| {
+            let current_epoch = raw::commit_epoch_get_tx(tx, &record.channel, &record.chat_id)?;
+            let current_generation = raw::pending_clear_generation_get_tx(tx)?;
+            if current_epoch != record.clear_epoch || current_generation != record.clear_generation {
+                return Err(StoreError::Other(
+                    "会话已清空或删除，未保存消息不再登记重试".into(),
+                ));
+            }
+            let current_record = session_id(tx, &record.channel, &record.chat_id)?;
+            if let Some(expected) = record.record_id {
+                if current_record != Some(expected) {
+                    return Err(StoreError::Other(
+                        "会话记录已变化，未保存消息不再登记重试".into(),
+                    ));
+                }
+            } else if record.require_absent && current_record.is_some() {
+                return Err(StoreError::Other(
+                    "会话记录已变化，未保存消息不再登记重试".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO pending_commit(commit_key, channel, chat_id, role, payload, \
+                 payload_sha256, record_id, require_absent, tail_message_id, meta_kind, \
+                 model_meta, reason, created_at, clear_epoch, clear_generation) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+                 ON CONFLICT(commit_key) DO UPDATE SET channel = excluded.channel, \
+                 chat_id = excluded.chat_id, role = excluded.role, payload = excluded.payload, \
+                 payload_sha256 = excluded.payload_sha256, record_id = excluded.record_id, \
+                 require_absent = excluded.require_absent, tail_message_id = excluded.tail_message_id, \
+                 meta_kind = excluded.meta_kind, model_meta = excluded.model_meta, \
+                 reason = excluded.reason, clear_epoch = excluded.clear_epoch, \
+                 clear_generation = excluded.clear_generation",
+                params![
+                    record.commit_key,
+                    record.channel,
+                    record.chat_id,
+                    record.role,
+                    payload,
+                    digest,
+                    record.record_id,
+                    record.require_absent as i64,
+                    record.tail_message_id,
+                    record.meta_kind,
+                    model_json,
+                    record.reason,
+                    record.created_at,
+                    record.clear_epoch,
+                    record.clear_generation
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 读取待重试载荷（校验载荷摘要与角色；不暴露给工作区文件系统）。
+    pub fn load_pending_commit(&self, commit_key: &str) -> Result<Option<PendingCommitRecord>> {
+        self.db.with(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT channel, chat_id, role, payload, payload_sha256, record_id, \
+                            require_absent, tail_message_id, meta_kind, model_meta, reason, created_at, \
+                            clear_epoch, clear_generation \
+                     FROM pending_commit WHERE commit_key = ?1",
+                    params![commit_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, Option<String>>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, i64>(11)?,
+                            row.get::<_, i64>(12)?,
+                            row.get::<_, i64>(13)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                channel,
+                chat_id,
+                role,
+                payload,
+                payload_sha256,
+                record_id,
+                require_absent,
+                tail_message_id,
+                meta_kind,
+                model_meta,
+                reason,
+                created_at,
+                clear_epoch,
+                clear_generation,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            if crate::document::sha256_hex(payload.as_bytes()) != payload_sha256 {
+                return Err(StoreError::Other("待重试载荷摘要不匹配".into()));
+            }
+            let (message, stage_row_ids): (Message, Vec<i64>) =
+                match serde_json::from_str::<PendingCommitPayload>(&payload) {
+                    Ok(parsed) => (parsed.message, parsed.stage_row_ids),
+                    Err(_) => (serde_json::from_str::<Message>(&payload)?, Vec::new()),
+                };
+            if role_name(&message.role) != role {
+                return Err(StoreError::Other("待重试载荷角色不匹配".into()));
+            }
+            let model_meta = match model_meta {
+                Some(json) => Some(serde_json::from_str::<ModelMetaRecord>(&json)?),
+                None => None,
+            };
+            Ok(Some(PendingCommitRecord {
+                commit_key: commit_key.to_string(),
+                channel,
+                chat_id,
+                role,
+                message,
+                payload_sha256,
+                record_id,
+                require_absent: require_absent != 0,
+                tail_message_id,
+                meta_kind,
+                model_meta,
+                reason,
+                created_at,
+                clear_epoch,
+                clear_generation,
+                stage_row_ids,
+            }))
+        })
+    }
+
+    /// 当前全局清空代次（与 `save_pending_commit` 抓取/核对同一来源）。
+    pub fn pending_clear_generation(&self) -> Result<i64> {
+        self.db
+            .with(|conn| raw::pending_clear_generation_get_tx(conn))
+    }
+
+    /// 追加消息并返回 `(会话行主键, 消息行主键)`，查找/创建会话行与插入消息在
+    /// 同一写事务内完成（无票面兜底路径用，避免事后另读绑定到重建后的会话）。
+    pub fn append_returning_record(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        message: &Message,
+        meta_kind: Option<&str>,
+    ) -> Result<(i64, i64)> {
+        self.db.transaction(|tx| {
+            let sid = ensure_session(tx, channel, chat_id)?;
+            record_attachment_owners(tx, sid, message)?;
+            let message_id = insert_message(tx, sid, message, None)?;
+            apply_message_meta_kind(tx, sid, message_id, meta_kind)?;
+            Ok((sid, message_id))
+        })
+    }
+
+    /// 查询已提交的幂等账本（丢失回执后重试不需要待重试载荷仍在）。账本绑定
+    /// 会话行身份：会话删除/重建后拒绝把旧 message_id 当成成功。
+    pub fn lookup_persisted_commit(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        commit_key: &str,
+    ) -> Result<Option<i64>> {
+        self.db.transaction(|tx| {
+            let row = tx
+                .query_row(
+                    "SELECT message_id, channel, chat_id, session_id FROM persisted_commit \
+                     WHERE commit_key = ?1",
+                    params![commit_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((message_id, row_channel, row_chat, row_session)) = row else {
+                return Ok(None);
+            };
+            if row_channel != channel || row_chat != chat_id {
+                return Err(StoreError::Other("提交身份不属于该会话".into()));
+            }
+            let current = session_id(tx, channel, chat_id)?;
+            if row_session.is_none() || current != row_session {
+                return Err(StoreError::Other(
+                    "会话记录已变化（删除或重建），旧提交不能写回".into(),
+                ));
+            }
+            Ok(Some(message_id))
+        })
+    }
+
+    /// 文档索引补录：按 id 分批读取 file_checkpoint（含会话 channel/chat/record_id）。
+    pub fn scan_file_checkpoint_batch(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<
+        Vec<(
+            i64,
+            String,
+            Option<String>,
+            Option<i64>,
+            String,
+            String,
+            i64,
+        )>,
+    > {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT fc.id, fc.path, fc.after_hash, fc.anchor_message_id, s.channel, s.chat_id, s.id                  FROM file_checkpoint fc JOIN session s ON s.id = fc.session_id                  WHERE fc.is_rewind = 0 AND fc.id > ?1 ORDER BY fc.id ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_id, limit.max(1) as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn checkpoint_path_key(path: &str) -> String {
+        #[cfg(windows)]
+        {
+            let mut text = path.replace('/', "\\");
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                text = format!(r"\\{rest}");
+            } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                text = rest.to_string();
+            }
+            text.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_string()
+        }
+    }
+
+    fn checkpoint_expected_key(root_key: &str, rel_path: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!(
+                "{}\\{}",
+                root_key.trim_end_matches('\\'),
+                rel_path.replace('/', "\\")
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            format!("{}/{}", root_key.trim_end_matches('/'), rel_path)
+        }
+    }
+
+    /// 哪个会话的 write/edit checkpoint 产生了指定版本（after_hash）的该文件：
+    /// 用于并发回合交付物补录时确认生产者，避免 A 抢绑 B 生成的文件来源。
+    /// 只认真实授权根 + 完整相对路径的精确匹配（不做 basename/后缀兜底）。
+    pub fn checkpoint_producer_for_version(
+        &self,
+        after_hash: &str,
+        root_key: &str,
+        rel_path: &str,
+        expected_session_row: Option<i64>,
+    ) -> Result<Option<(String, String)>> {
+        let hash = after_hash.trim().to_ascii_lowercase();
+        if hash.is_empty() {
+            return Ok(None);
+        }
+        let expected =
+            Self::checkpoint_path_key(&Self::checkpoint_expected_key(root_key, rel_path));
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT fc.path, s.channel, s.chat_id FROM file_checkpoint fc \
+                 JOIN session s ON s.id = fc.session_id \
+                 WHERE fc.is_rewind = 0 AND fc.after_hash = ?1 \
+                 AND (?2 IS NULL OR fc.session_id = ?2) \
+                 ORDER BY fc.id DESC LIMIT 64",
+            )?;
+            let rows = stmt.query_map(params![hash, expected_session_row], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, channel, chat_id) = row?;
+                if Self::checkpoint_path_key(&path) == expected {
+                    return Ok(Some((channel, chat_id)));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// 验证某会话里是否存在绑定该版本的已核对文件写入记录（历史来源必须由其背书）。
+    /// 精确匹配授权根 + 完整相对路径 + 会话行 ID。
+    pub fn checkpoint_verified_for_session(
+        &self,
+        session_row_id: i64,
+        version: &str,
+        root_key: &str,
+        rel_path: &str,
+    ) -> Result<bool> {
+        let expected =
+            Self::checkpoint_path_key(&Self::checkpoint_expected_key(root_key, rel_path));
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT fc.path FROM file_checkpoint fc \
+                 WHERE fc.session_id = ?1 AND fc.is_rewind = 0 AND fc.after_hash = ?2 \
+                 ORDER BY fc.id DESC LIMIT 64",
+            )?;
+            let rows = stmt.query_map(params![session_row_id, version], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                let path = row?;
+                if Self::checkpoint_path_key(&path) == expected {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// 文档索引补录：按消息行 id 分批读取助手消息（含会话身份）。
+    pub fn scan_assistant_messages_batch(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String, String, i64)>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.data, s.channel, s.chat_id, s.id                  FROM message m JOIN session s ON s.id = m.session_id                  WHERE m.id > ?1 AND m.role = 'assistant' ORDER BY m.id ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_id, limit.max(1) as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 文档索引补录：按会话行 id 分批读取会话身份（同步附件只读引用扫描）。
+    pub fn scan_sessions_batch(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, String)>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel, chat_id FROM session WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_id, limit.max(1) as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 单行消息的角色与时间（同步附件确认助手交付用）。
+    pub fn message_role_ts(&self, message_id: i64) -> Result<Option<(String, i64)>> {
+        self.db.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT role, ts FROM message WHERE id = ?1",
+                    params![message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// 当前会话尾消息行 id（不存在 / 空会话为 0）；用于拒绝会破坏逻辑顺序的迟到重试。
+    pub fn session_tail_message_id(&self, channel: &str, chat_id: &str) -> Result<i64> {
+        self.db.with(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(0);
+            };
+            let max: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| row.get(0),
+            )?;
+            Ok(max)
+        })
+    }
+
+    /// 按提交身份幂等追加一条消息（「未保存」重试写入用，docs/chat-history-replay.md）：
+    /// 同一 `commit_key` 只写一次；账本绑定会话行/通道/角色/载荷摘要；`expected_record_id`
+    /// 与 `require_absent` 在事务内强制，迟到恢复（会话已有新消息）直接拒绝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_idempotent_commit(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        message: &Message,
+        commit_key: &str,
+        expected_record_id: Option<i64>,
+        require_absent: bool,
+        meta_kind: Option<&str>,
+        model_meta: Option<&ModelMetaRecord>,
+        payload_sha256: &str,
+        tail_message_id: i64,
+        stage_row_ids: &[i64],
+    ) -> Result<i64> {
+        if expected_record_id.is_none() && !require_absent {
+            return Err(StoreError::Other(
+                "待重试提交缺少已验证的会话身份条件，已拒绝写回".into(),
+            ));
+        }
+        let role = role_name(&message.role).to_string();
+        self.db.transaction(|tx| {
+            if let Some((message_id, row_channel, row_chat, row_session, row_role, row_digest)) = tx
+                .query_row(
+                    "SELECT message_id, channel, chat_id, session_id, role, payload_sha256 \
+                     FROM persisted_commit WHERE commit_key = ?1",
+                    params![commit_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+            {
+                if row_channel != channel
+                    || row_chat != chat_id
+                    || row_role != role
+                    || row_digest != payload_sha256
+                {
+                    return Err(StoreError::Other("提交身份与已落库记录不一致".into()));
+                }
+                let current = session_id(tx, channel, chat_id)?;
+                if row_session.is_none() || current != row_session {
+                    return Err(StoreError::Other(
+                        "会话记录已变化（删除或重建），旧提交不能写回".into(),
+                    ));
+                }
+                // 同一 commit_key 已成功落库：幂等重试直接返回首次 message_id
+                // （require_absent 的首条消息提交正是由它自己创建会话行）。
+                if let Some(expected) = expected_record_id {
+                    if current != Some(expected) {
+                        return Err(StoreError::Other(
+                            "会话记录已变化（删除或重建），未保存的消息无法写回".into(),
+                        ));
+                    }
+                }
+                if let Some(session_id) = row_session {
+                    mark_goal_stage_rows_tx(tx, session_id, message_id, stage_row_ids)?;
+                }
+                return Ok(message_id);
+            }
+            // 待重试提交必须仍在受保护表里且参数一致：一键清空/删除会话会清除
+            // pending_commit，迟到的重试不得凭内存载荷复活已清空的会话。
+            let pending_row = tx
+                .query_row(
+                    "SELECT channel, chat_id, role, payload_sha256, record_id, \
+                            require_absent, tail_message_id, clear_epoch, clear_generation \
+                     FROM pending_commit WHERE commit_key = ?1",
+                    params![commit_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, i64>(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                pending_channel,
+                pending_chat,
+                pending_role,
+                pending_digest,
+                pending_record,
+                pending_absent,
+                pending_tail,
+                pending_clear_epoch,
+                pending_clear_generation,
+            )) = pending_row
+            else {
+                return Err(StoreError::Other(
+                    "待重试提交已不存在（可能已清除或已保存），不能写回".into(),
+                ));
+            };
+            if pending_channel != channel
+                || pending_chat != chat_id
+                || pending_role != role
+                || pending_digest != payload_sha256
+                || pending_record != expected_record_id
+                || (pending_absent != 0) != require_absent
+                || pending_tail != tail_message_id
+            {
+                return Err(StoreError::Other("待重试提交参数与受保护记录不一致".into()));
+            }
+            if pending_record.is_none() && pending_absent == 0 {
+                return Err(StoreError::Other(
+                    "待重试提交缺少会话身份条件，已拒绝写回".into(),
+                ));
+            }
+            if raw::commit_epoch_get_tx(tx, channel, chat_id)? != pending_clear_epoch
+                || raw::pending_clear_generation_get_tx(tx)? != pending_clear_generation
+            {
+                return Err(StoreError::Other(
+                    "会话已清空或删除，待重试提交已失效".into(),
+                ));
+            }
+            let actual = session_id(tx, channel, chat_id)?;
+            let sid = if require_absent {
+                if actual.is_some() {
+                    return Err(StoreError::Other(
+                        "会话已存在或记录已变化，未保存的消息无法写回".into(),
+                    ));
+                }
+                ensure_session(tx, channel, chat_id)?
+            } else if let Some(expected) = expected_record_id {
+                if actual != Some(expected) {
+                    return Err(StoreError::Other(
+                        "会话已变化（删除或重建），未保存的消息无法写回".into(),
+                    ));
+                }
+                expected
+            } else {
+                match actual {
+                    Some(sid) => sid,
+                    None => ensure_session(tx, channel, chat_id)?,
+                }
+            };
+            // 迟到重试：失败之后会话已有新的消息行，直接追加会颠倒问答逻辑顺序。
+            let current_tail: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM message WHERE session_id = ?1",
+                params![sid],
+                |row| row.get(0),
+            )?;
+            if current_tail > tail_message_id {
+                return Err(StoreError::Other(
+                    "会话已有后续消息，未保存的消息不能按原顺序写回；请复制内容后手动发送".into(),
+                ));
+            }
+            record_attachment_owners(tx, sid, message)?;
+            let message_id = insert_message(tx, sid, message, None)?;
+            apply_message_meta_kind(tx, sid, message_id, meta_kind)?;
+            touch_session(tx, sid)?;
+            if let Some(model) = model_meta {
+                insert_model_meta(tx, sid, message_id, model)?;
+            }
+            mark_goal_stage_rows_tx(tx, sid, message_id, stage_row_ids)?;
+            tx.execute(
+                "INSERT INTO persisted_commit(commit_key, message_id, channel, chat_id, \
+                 session_id, role, payload_sha256, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    commit_key,
+                    message_id,
+                    channel,
+                    chat_id,
+                    sid,
+                    role,
+                    payload_sha256,
+                    now_ms()
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_commit WHERE commit_key = ?1",
+                params![commit_key],
+            )?;
+            Ok(message_id)
+        })
+    }
+
+    /// 带会话行身份见证的追加（阶段进展/最终回复）。
+    pub fn append_conditioned_with_meta_model(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record: i64,
+        message: &Message,
+        meta_kind: Option<&str>,
+        model_meta: Option<&ModelMetaRecord>,
+    ) -> Result<i64> {
+        self.append_conditioned_with_meta_model_and_stage_rows(
+            channel,
+            chat_id,
+            expected_record,
+            message,
+            meta_kind,
+            model_meta,
+            &[],
+        )
+    }
+
+    /// 最终聚合回复与阶段进展行隐藏标记同事务提交：崩溃/重试都不会出现聚合
+    /// 已落库但阶段正文仍可见（或反过来）的重复交付。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_conditioned_with_meta_model_and_stage_rows(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record: i64,
+        message: &Message,
+        meta_kind: Option<&str>,
+        model_meta: Option<&ModelMetaRecord>,
+        stage_row_ids: &[i64],
+    ) -> Result<i64> {
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            if actual != Some(expected_record) {
+                return Err(StoreError::Other(
+                    "会话记录已变化（删除或重建），本轮内容不写入新会话".into(),
+                ));
+            }
+            let sid = expected_record;
+            record_attachment_owners(tx, sid, message)?;
+            let message_id = insert_message(tx, sid, message, None)?;
+            apply_message_meta_kind(tx, sid, message_id, meta_kind)?;
+            touch_session(tx, sid)?;
+            if let Some(model) = model_meta {
+                insert_model_meta(tx, sid, message_id, model)?;
+            }
+            mark_goal_stage_rows_tx(tx, sid, message_id, stage_row_ids)?;
+            Ok(message_id)
+        })
+    }
+
+    /// 阶段进展正文已并入最终聚合回复且聚合行成功落库：把对应的中间阶段行标记为
+    /// goal_stage（回放/导出隐藏），并记录对应聚合行 id。
+    pub fn mark_goal_stage_rows(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record: i64,
+        message_ids: &[i64],
+        aggregate_message_id: i64,
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            if actual != Some(expected_record) {
+                return Err(StoreError::Other(
+                    "会话记录已变化（删除或重建），阶段行隐藏标记不写入新会话".into(),
+                ));
+            }
+            mark_goal_stage_rows_tx(tx, expected_record, aggregate_message_id, message_ids)
         })
     }
 
@@ -587,6 +1369,36 @@ impl SessionStore {
             // 的事实源。
             insert_checkpoints(tx, sid, group_id, checkpoints, Some(t))?;
             insert_tool_call_metas(tx, sid, a, metas)?;
+            Ok((a, t))
+        })
+    }
+
+    /// 条件版工具链持久化：要求会话行仍是 `expected_record`（删除/重建后拒绝写入）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_tool_chain_full_conditioned(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record: i64,
+        asst: &Message,
+        tool_result: &Message,
+        group_id: i64,
+        checkpoints: &[FileCheckpointRecord],
+        metas: &[ToolCallMetaRecord],
+    ) -> Result<(i64, i64)> {
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            if actual != Some(expected_record) {
+                return Err(StoreError::Other(
+                    "会话记录已变化（删除或重建），本轮工具链不写入新会话".into(),
+                ));
+            }
+            let sid = expected_record;
+            let a = insert_message(tx, sid, asst, None)?;
+            let t = insert_message(tx, sid, tool_result, None)?;
+            insert_checkpoints(tx, sid, group_id, checkpoints, Some(t))?;
+            insert_tool_call_metas(tx, sid, a, metas)?;
+            touch_session(tx, sid)?;
             Ok((a, t))
         })
     }
@@ -1026,13 +1838,29 @@ impl SessionStore {
         max_msgs: usize,
         max_bytes: usize,
     ) -> Result<Vec<Message>> {
-        let raw = self.db.read_snapshot(|conn| {
+        Ok(self
+            .load_history_with_identity(channel, chat_id, max_msgs, max_bytes)?
+            .0)
+    }
+
+    /// 与 [`Self::load_history`] 同一读快照返回观察到的会话行身份（None = 确认
+    /// 会话行不存在）：非票面 turn 据此把首条用户行绑定到历史快照所属记录，防止
+    /// 加载后被删除重建仍把旧历史配到新记录。
+    pub fn load_history_with_identity(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        max_msgs: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Message>, Option<i64>)> {
+        let (raw, sid) = self.db.read_snapshot(|conn| {
             let Some(sid) = session_id(conn, channel, chat_id)? else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             };
-            load_active_raw(conn, sid, Some(max_msgs.max(1)))
+            let raw = load_active_raw(conn, sid, Some(max_msgs.max(1)))?;
+            Ok((raw, Some(sid)))
         })?;
-        Ok(trim_history(parse_rows(raw), max_msgs, max_bytes))
+        Ok((trim_history(parse_rows(raw), max_msgs, max_bytes), sid))
     }
 
     /// 完整 transcript：该会话全部行按 id 升序（含被摘要的中段与所有 boundary），不做修复。
@@ -1044,6 +1872,24 @@ impl SessionStore {
             query_messages(
                 conn,
                 "SELECT id, data FROM message WHERE session_id = ?1 ORDER BY id",
+                params![sid],
+            )
+        })
+    }
+
+    /// 完整 transcript（全量 GUI 导出用）：与 [`Self::load_transcript`] 相同，但排除
+    /// 目标阶段中间副本（`goal_stage` 已并入最终交付，导出不应重复出现）。
+    pub fn load_transcript_export(&self, channel: &str, chat_id: &str) -> Result<Vec<Message>> {
+        self.db.with(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(Vec::new());
+            };
+            query_messages(
+                conn,
+                "SELECT id, data FROM message WHERE session_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM message_meta mm WHERE mm.message_id = message.id \
+                   AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage') \
+                 ORDER BY id",
                 params![sid],
             )
         })
@@ -1095,19 +1941,86 @@ impl SessionStore {
                     messages: Vec::new(),
                     cursor: 0,
                     truncated: false,
+                    oldest_id: 0,
+                    has_older: false,
+                    record_id: None,
                 });
             };
-            let tail = transcript_tail_on(conn, sid, max_msgs)?;
-            let hit_rows = tail.len() >= max_msgs;
-            let tail_len = tail.len();
-            let messages = trim_tail_by_bytes(tail, max_bytes);
-            let truncated = hit_rows || messages.len() < tail_len;
+            let (messages, oldest_id, has_older) =
+                chat_page_before_on(conn, sid, i64::MAX, max_msgs, max_bytes)?;
             let cursor = max_message_id(conn, sid)?;
             Ok(ChatSnapshot {
+                truncated: has_older,
                 messages,
                 cursor,
-                truncated,
+                oldest_id,
+                has_older,
+                record_id: Some(sid),
             })
+        })
+    }
+
+    /// 向前翻页（`id < before_id` 的可回放行）：取最近一页（条数/字节限制后转升序），
+    /// 返回本页下界 `oldest_id` 与准确的 `has_older`。`expected_record_id` 给定时在
+    /// 同一读快照里校验会话行身份，失配返回 `Ok(None)`（旧页响应不得串到新会话）。
+    pub fn load_chat_page_before(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record_id: Option<i64>,
+        before_id: i64,
+        max_msgs: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ChatPage>> {
+        self.db.read_snapshot(|conn| {
+            let sid = session_id(conn, channel, chat_id)?;
+            if let Some(expected) = expected_record_id {
+                if sid != Some(expected) {
+                    return Ok(None);
+                }
+            }
+            let Some(sid) = sid else {
+                return Ok(Some(ChatPage {
+                    messages: Vec::new(),
+                    oldest_id: 0,
+                    has_older: false,
+                    record_id: None,
+                }));
+            };
+            let (messages, oldest_id, has_older) =
+                chat_page_before_on(conn, sid, before_id, max_msgs, max_bytes)?;
+            Ok(Some(ChatPage {
+                messages,
+                oldest_id,
+                has_older,
+                record_id: Some(sid),
+            }))
+        })
+    }
+
+    /// 是否存在 `id < before_id` 的可回放行（初始快照在命令层再裁 80 行后，用它给
+    /// 前端一个准确的「还有更早消息」判断）。
+    pub fn has_replayable_row_before(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        before_id: i64,
+    ) -> Result<bool> {
+        self.db.read_snapshot(|conn| {
+            let Some(sid) = session_id(conn, channel, chat_id)? else {
+                return Ok(false);
+            };
+            let exists: Option<i64> = conn
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM message WHERE session_id = ?1 AND id < ?2 AND \
+                         {REPLAYABLE_FILTER_SQL} LIMIT 1"
+                    ),
+                    params![sid, before_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
         })
     }
 
@@ -1125,18 +2038,45 @@ impl SessionStore {
         after_id: i64,
         limit: usize,
     ) -> Result<ChatDelta> {
+        Ok(self
+            .load_chat_delta_checked(channel, chat_id, None, after_id, limit)?
+            .unwrap_or(ChatDelta {
+                messages: Vec::new(),
+                cursor: 0,
+                more: false,
+                record_id: None,
+                suppressed_ids: Vec::new(),
+            }))
+    }
+
+    /// 带会话行身份见证的行级增量：同一读快照校验 `expected_record_id`，失配返回
+    /// `Ok(None)`（前端据此丢弃旧游标并重新加载，绝不能把新记录的行并入旧转录）。
+    pub fn load_chat_delta_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record_id: Option<i64>,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Option<ChatDelta>> {
         self.db.read_snapshot(|conn| {
-            let Some(sid) = session_id(conn, channel, chat_id)? else {
-                return Ok(ChatDelta {
+            let sid = session_id(conn, channel, chat_id)?;
+            if let Some(expected) = expected_record_id {
+                if sid != Some(expected) {
+                    return Ok(None);
+                }
+            }
+            let Some(sid) = sid else {
+                return Ok(Some(ChatDelta {
                     messages: Vec::new(),
                     cursor: 0,
                     more: false,
-                });
+                    record_id: None,
+                    suppressed_ids: Vec::new(),
+                }));
             };
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, data FROM message \
-                 WHERE session_id = ?1 AND id > ?2 AND {REPLAYABLE_FILTER_SQL} \
-                 ORDER BY id LIMIT ?3"
+                "SELECT id, data FROM message                  WHERE session_id = ?1 AND id > ?2 AND {REPLAYABLE_FILTER_SQL}                  ORDER BY id LIMIT ?3"
             ))?;
             let mut rows = stmt.query(params![sid, after_id, limit.max(1) as i64])?;
             let mut messages = Vec::new();
@@ -1153,17 +2093,27 @@ impl SessionStore {
             }
             let full = raw_count >= limit.max(1);
             let cursor = match raw_count {
-                // 批满：游标只能推进到本批最后一行（之后可能还有，`more` 让调用方续拉）；
-                // 不满：一次消费到头（含被过滤器筛掉的行），游标直达当前最大行 id。
                 0 => max_message_id(conn, sid)?,
                 _ if full => last_raw_id,
                 _ => max_message_id(conn, sid)?,
             };
-            Ok(ChatDelta {
+            let mut suppressed_ids = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT message_id FROM message_meta WHERE session_id = ?1                      AND source = 'internal' AND summary_provenance = 'goal_stage'                      ORDER BY message_id",
+                )?;
+                let rows = stmt.query_map(params![sid], |row| row.get::<_, i64>(0))?;
+                for row in rows {
+                    suppressed_ids.push(row?);
+                }
+            }
+            Ok(Some(ChatDelta {
                 messages,
                 cursor,
                 more: full,
-            })
+                record_id: Some(sid),
+                suppressed_ids,
+            }))
         })
     }
 
@@ -1424,6 +2374,11 @@ impl SessionStore {
             let new_sid = session_id(tx, channel, new_chat_id)?.ok_or_else(|| {
                 StoreError::Other(format!("会话行创建后不可见: {channel}/{new_chat_id}"))
             })?;
+            let prefix_ids: std::collections::HashSet<i64> =
+                prefix.iter().map(|(id, _)| *id).collect();
+            let mut id_map: std::collections::HashMap<i64, i64> =
+                std::collections::HashMap::new();
+            let mut pending_stage_links: Vec<(i64, i64)> = Vec::new();
             // role/ts/meta 从源行随取（data 里的 ts 是序列化冗余，列值才是事实源）。
             let mut stmt = tx.prepare_cached(
                 "SELECT role, ts, meta FROM message WHERE session_id = ?1 AND id = ?2",
@@ -1460,6 +2415,50 @@ impl SessionStore {
                      WHERE session_id = ?3 AND message_id = ?4",
                     params![new_sid, new_id, sid, id],
                 )?;
+                // 消息来源/阶段元数据随行复制（键随新 message_id 重映射）：goal_stage
+                // 隐藏标记只在分叉前缀同时包含它的聚合回复行时才复制——在阶段与
+                // 聚合之间分叉时若照搬标记，分叉里就只剩被隐藏的阶段正文（唯一副本）。
+                let source_meta: Option<(String, String, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT source, turn_kind, summary_provenance, goal_stage_of \
+                         FROM message_meta WHERE session_id = ?1 AND message_id = ?2",
+                        params![sid, id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((source, turn_kind, provenance, goal_stage_of)) = source_meta {
+                    let is_goal_stage = source == "internal"
+                        && provenance.as_deref() == Some("goal_stage");
+                    if is_goal_stage {
+                        let target_source_id = goal_stage_of
+                            .as_deref()
+                            .and_then(|value| value.parse::<i64>().ok());
+                        if let Some(target_id) =
+                            target_source_id.filter(|target| prefix_ids.contains(target))
+                        {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, \
+                                 turn_kind, summary_provenance, goal_stage_of) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    new_id,
+                                    new_sid,
+                                    source,
+                                    turn_kind,
+                                    provenance,
+                                    target_id.to_string()
+                                ],
+                            )?;
+                            pending_stage_links.push((new_id, target_id));
+                        }
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, \
+                             turn_kind, summary_provenance) VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![new_id, new_sid, source, turn_kind, provenance],
+                        )?;
+                    }
+                }
                 // 模型元数据随行复制：分叉出的历史段同样保留「这条回复出自哪个模型」。
                 // 列序是 (message_id, session_id)，而参数顺序是 [new_sid, new_id]：
                 // SELECT 必须写成 ?2, ?1，否则外键/message_id 全错位（dsh r9 P0）。
@@ -1469,6 +2468,16 @@ impl SessionStore {
                      WHERE session_id = ?3 AND message_id = ?4",
                     params![new_sid, new_id, sid, id],
                 )?;
+                id_map.insert(*id, new_id);
+            }
+            for (new_stage_id, source_aggregate_id) in pending_stage_links {
+                if let Some(new_aggregate_id) = id_map.get(&source_aggregate_id) {
+                    tx.execute(
+                        "UPDATE message_meta SET goal_stage_of = ?1 \
+                         WHERE session_id = ?2 AND message_id = ?3",
+                        params![new_aggregate_id.to_string(), new_sid, new_stage_id],
+                    )?;
+                }
             }
             let lineage = serde_json::json!({
                 "parent": chat_id,
@@ -1709,20 +2718,25 @@ impl SessionStore {
                     .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?;
                 rows
             };
+            raw::pending_clear_generation_bump_tx(tx)?;
             tx.execute_batch(
                 "DELETE FROM tool_call_meta; DELETE FROM file_checkpoint; DELETE FROM message; \
-                 DELETE FROM session; DELETE FROM usage_anchor; DELETE FROM project_member;",
+                 DELETE FROM session; DELETE FROM usage_anchor; DELETE FROM project_member; \
+                 DELETE FROM pending_commit; DELETE FROM persisted_commit;",
             )?;
             // 会话全清，会话级 kv（/goal 目标、fork 血缘、标题、会话模型选择、置顶）一并删除——否则 /clear 后旧
             // 目标还挂在 kv 里，goal reminder 会把它注进「全新」的会话；血缘行与标题会让
             // 复用 chat_id 的新会话被当成旧分叉 / 顶着旧标题。plan / workflow 等运行时
             // journal 与其 kv 不属会话，保留。
             tx.execute(
-                "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-fork/%' \
+                "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-goal-gen/%' \
+                 OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-fork/%' \
                  OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' \
                  OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%'",
                 [],
             )?;
+            // 全清会话同时解除所有文档来源关联（文档索引与星标保留，来源变为未知）。
+            tx.execute("DELETE FROM document_origin", [])?;
             // 与逐条删除（delete_session_tx）同一套级联（P1-6），但**按将被清空的
             // 会话作用域**：群聊房间的外发授权键走独立 `group` 通道（房间/转录
             // 存独立文件，不在 session 表）——全前缀清空会把幸存房间的已授权
@@ -2020,6 +3034,29 @@ impl SessionStore {
             let sid = ensure_session_untouched(tx, channel, chat_id)?;
             // 独立落库路径（cron / 取消清理的 flush）：无同事务消息可锚，anchor 为 None。
             insert_checkpoints(tx, sid, group_id, checkpoints, None)
+        })
+    }
+
+    /// 条件版 checkpoint 独立落库：会话行被删除/重建后拒绝写入新会话。
+    pub fn append_file_checkpoints_conditioned(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_record: i64,
+        group_id: i64,
+        checkpoints: &[FileCheckpointRecord],
+    ) -> Result<()> {
+        if checkpoints.is_empty() {
+            return Ok(());
+        }
+        self.db.transaction(|tx| {
+            let actual = session_id(tx, channel, chat_id)?;
+            if actual != Some(expected_record) {
+                return Err(StoreError::Other(
+                    "会话记录已变化（删除或重建），本轮 checkpoint 不写入新会话".into(),
+                ));
+            }
+            insert_checkpoints(tx, expected_record, group_id, checkpoints, None)
         })
     }
 
@@ -2458,6 +3495,78 @@ impl SessionStore {
     }
 }
 
+/// 在调用方事务内把阶段行标记为 goal_stage 并绑定聚合回复行 id。
+fn mark_goal_stage_rows_tx(
+    tx: &Connection,
+    session_id: i64,
+    aggregate_message_id: i64,
+    message_ids: &[i64],
+) -> Result<()> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    for message_id in message_ids {
+        tx.execute(
+            "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, \
+             summary_provenance, goal_stage_of) \
+             SELECT id, session_id, 'internal', 'tool', 'goal_stage', ?3 FROM message \
+             WHERE id = ?1 AND session_id = ?2 AND role = 'assistant'",
+            params![message_id, session_id, aggregate_message_id.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+/// 按元数据种类写入 message_meta（普通 conditioned 与重试幂等写入共用同一实现）。
+fn apply_message_meta_kind(
+    tx: &Connection,
+    sid: i64,
+    message_id: i64,
+    kind: Option<&str>,
+) -> Result<()> {
+    let Some(kind) = kind else {
+        return Ok(());
+    };
+    if kind == "goal_stage" {
+        tx.execute(
+            "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, summary_provenance) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![message_id, sid, "internal", "tool", Some("goal_stage")],
+        )?;
+        return Ok(());
+    }
+    let meta = match kind {
+        "user_chat" => Some(crate::web_store::MessageMeta::user_chat()),
+        "assistant_chat" => Some(crate::web_store::MessageMeta::assistant_chat()),
+        "assistant_internal" => Some(crate::web_store::MessageMeta::assistant_internal()),
+        _ => None,
+    };
+    if let Some(meta) = meta {
+        tx.execute(
+            "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, summary_provenance) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                message_id,
+                sid,
+                meta.source.as_str(),
+                meta.turn_kind.as_str(),
+                meta.summary_provenance.map(|value| value.as_str())
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// 成功写入消息后刷新会话活动时间（与 ensure_session 的 max 语义一致）。
+fn touch_session(conn: &Connection, sid: i64) -> Result<()> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE session SET updated_at = max(updated_at, ?1) WHERE id = ?2",
+        params![now, sid],
+    )?;
+    Ok(())
+}
+
 /// 取（或创建）会话行并刷新 `updated_at`（追加消息时使用）。
 ///
 /// `updated_at` 取 `max(旧值, now)`：时钟回拨不会让会话在列表里倒退（对齐 ZCode
@@ -2743,13 +3852,7 @@ fn parse_message(id: i64, data: &str) -> Option<Message> {
 /// 「可回放行」筛选（SQL 片段）：排除 compaction boundary（`meta IS NOT NULL`）、
 /// `role=tool` 与 tool_result 载体。回放 / 面板历史 / 快照 / 增量共用同一口径，
 /// 消费游标才成立——被它筛掉的行视为已消费，不进任何批次。
-const REPLAYABLE_FILTER_SQL: &str = "meta IS NULL \
-   AND role IN ('user', 'assistant') \
-   AND CASE WHEN json_valid(message.data) \
-            THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b \
-                             WHERE CASE WHEN b.type = 'object' \
-                                        THEN json_extract(b.value, '$.type') END = 'tool_result') \
-            ELSE 0 END";
+const REPLAYABLE_FILTER_SQL: &str = "meta IS NULL    AND role IN ('user', 'assistant')    AND NOT EXISTS (SELECT 1 FROM message_meta mm WHERE mm.message_id = message.id AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage')    AND CASE WHEN json_valid(message.data)             THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b                              WHERE CASE WHEN b.type = 'object'                                         THEN json_extract(b.value, '$.type') END = 'tool_result')             ELSE 0 END";
 
 /// 尾部窗口查询（连接上执行，不含字节裁剪）：最近 `max_msgs` 条可回放行，id 升序。
 fn transcript_tail_on(conn: &Connection, session_id: i64, max_msgs: usize) -> Result<Vec<Message>> {
@@ -2763,6 +3866,137 @@ fn transcript_tail_on(conn: &Connection, session_id: i64, max_msgs: usize) -> Re
         ),
         params![session_id, max_msgs.max(1) as i64],
     )
+}
+
+/// 向前翻页核心（连接上执行，调用方持同一读快照）：取 `id < before_id` 的可回放行
+/// 按 id 降序最多 `max_msgs` 条，从新到旧累计字节（至少保留一条），再转升序。
+/// `oldest_id` 是本页实际消费区间下界：有消息 = 本页最早一条的行 id；本页全被
+/// 坏行/空投影跳过 = 已扫描到的最旧原始行 id（让扫描边界前进、不空页循环）。
+/// `has_older` 用存在性查询确认（不把「恰好取满」误报为还有更早）。
+fn chat_page_before_on(
+    conn: &Connection,
+    session_id: i64,
+    before_id: i64,
+    max_msgs: usize,
+    max_bytes: usize,
+) -> Result<(Vec<Message>, i64, bool)> {
+    let limit = max_msgs.max(1) as i64;
+    let mut kept_desc: Vec<Message> = Vec::new();
+    let mut used = 0usize;
+    let mut scanned_min: Option<i64> = None;
+    let mut raw_count: i64 = 0;
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, data FROM message WHERE session_id = ?1 AND id < ?2 AND              {REPLAYABLE_FILTER_SQL} ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let mut rows = stmt.query(params![session_id, before_id, limit])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let data: String = row.get(1)?;
+            raw_count += 1;
+            scanned_min = Some(id);
+            let Some(message) = parse_message(id, &data) else {
+                if raw_count >= limit {
+                    break;
+                }
+                continue;
+            };
+            let size = serde_json::to_string(&message)
+                .map(|text| text.len())
+                .unwrap_or(usize::MAX);
+            let total = used.saturating_add(size);
+            if total > max_bytes && !kept_desc.is_empty() {
+                // 这一行留给下一页：不推进下界，避免预算外多读被跳过。
+                scanned_min = kept_desc.last().map(|m| m.id);
+                break;
+            }
+            used = total;
+            kept_desc.push(message);
+            if raw_count >= limit {
+                break;
+            }
+        }
+    }
+    // 轮次边界：切点落在助手/思考/工具行时，向前补齐同一轮的其余行直到用户
+    // 提问（受字节预算约束）；预算不足才允许从轮中分段，由前端提示。
+    let mut boundary_guard = 0usize;
+    loop {
+        boundary_guard += 1;
+        if boundary_guard > 400 {
+            break;
+        }
+        let Some(oldest) = kept_desc.last() else {
+            break;
+        };
+        if oldest.role == Role::User || oldest.id <= 0 {
+            break;
+        }
+        let candidate: Option<(i64, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT id, data FROM message WHERE session_id = ?1 AND id < ?2 AND \
+                     {REPLAYABLE_FILTER_SQL} ORDER BY id DESC LIMIT 1"
+                ),
+                params![session_id, oldest.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, data)) = candidate else {
+            break;
+        };
+        let Some(message) = parse_message(id, &data) else {
+            // 坏行无法构成边界；保留当前页，避免陷入空扫描。
+            break;
+        };
+        let size = serde_json::to_string(&message)
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        let total = used.saturating_add(size);
+        if total > max_bytes && !kept_desc.is_empty() {
+            break;
+        }
+        used = total;
+        kept_desc.push(message.clone());
+        if message.role == Role::User {
+            break;
+        }
+    }
+    // 本页最早一行若不是用户提问，说明字节/条数预算把最旧一轮截在中间；只要页内
+    // 还有更新的完整轮次，就把这段不完整旧轮留给下一页（下一页从该用户提问前
+    // 取），避免整轮明明能放进下一页却被拆开。页内无任何完整轮次时（该轮自身
+    // 超过预算）才允许从轮中分段。
+    if kept_desc
+        .last()
+        .is_some_and(|oldest| oldest.role != Role::User)
+    {
+        if let Some(last_user_idx) = kept_desc.iter().rposition(|m| m.role == Role::User) {
+            if last_user_idx + 1 < kept_desc.len() {
+                kept_desc.truncate(last_user_idx + 1);
+            }
+        }
+    }
+    let oldest_id = if let Some(oldest) = kept_desc.last() {
+        oldest.id
+    } else if let Some(min_scanned) = scanned_min {
+        min_scanned
+    } else {
+        0
+    };
+    let has_older: Option<i64> = if before_id <= 0 {
+        None
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT 1 FROM message WHERE session_id = ?1 AND id < ?2 AND                  {REPLAYABLE_FILTER_SQL} LIMIT 1"
+            ),
+            params![session_id, oldest_id],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let mut messages = kept_desc;
+    messages.reverse();
+    Ok((messages, oldest_id, has_older.is_some()))
 }
 
 /// 该会话当前最大消息行 id（无行返回 0）。

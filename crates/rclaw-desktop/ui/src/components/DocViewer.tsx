@@ -46,6 +46,27 @@ export interface DocTarget {
    *  （readerId / 脏稿恢复不受影响）。 */
   boundWorkspace?: string | null;
   boundResolvedPath?: string | null;
+  /** 文档浏览器打开（docs/document-browser-design.md）：按文档 ID 走
+   *  document_read / document_save / document_open_external（精确根+版本绑定）。 */
+  docId?: string;
+  /** 文档浏览器打开时后端给出的一次性打开事件与时刻（最近查看去重用）。 */
+  openId?: string;
+  openedAt?: number;
+  /** 文档浏览器打开时后端核对的版本：超大文本无法内置读取时系统打开仍可
+   *  带上已验证版本，不会因读不到 lastShaRef 被后端拒绝。 */
+  versionHint?: string;
+  /** 文档浏览器打开时后端给出的可编辑性提示。 */
+  editableHint?: boolean;
+  /** 文档浏览器打开时的收藏状态（收藏夹/全部文档共用同一状态）。 */
+  favoriteHint?: boolean;
+  /** 收藏状态变化后回报宿主（同步文档浏览器与后台实例）。 */
+  onFavoriteChanged?: (docId: string, favorite: boolean) => void;
+  /** 注册「保存未保存修改」句柄（文档浏览器操作前先保存再操作用）。 */
+  onRegisterSave?: (save: (() => Promise<boolean>) | null) => void;
+  /** 内容成功展示/重新激活（经复核通过）时回报宿主（统一记最近查看）。 */
+  onShown?: (info: { workspace: string | null; resolvedPath: string | null; openedAt?: number }) => void;
+  /** 兼容旧回调。 */
+  onLoaded?: () => void;
 }
 
 /** 缩放档位界与吸附步长（与会话文字缩放同一口径的 ±5%）。 */
@@ -155,6 +176,9 @@ export default function DocViewer({
   onError,
   onMinimize,
   onClose,
+  onFavoriteChanged,
+  onRegisterSave,
+  onShown,
 }: {
   doc: DocTarget;
   /** 后台保留（最小化）：按返回键/Esc 收起时只隐藏不卸载——已加载内容、缩放、
@@ -191,8 +215,22 @@ export default function DocViewer({
    *  缺省时退回 onClose。 */
   onMinimize?: () => void;
   onClose: () => void;
+  onFavoriteChanged?: (docId: string, favorite: boolean) => void;
+  onRegisterSave?: (save: (() => Promise<boolean>) | null) => void;
+  onShown?: (info: { workspace: string | null; resolvedPath: string | null; openedAt?: number }) => void;
 }) {
   const md = isMarkdown(doc.path);
+  const docIdMode = !!doc.docId;
+  const docIdPlainText =
+    docIdMode && /\.(?:txt|csv|tsv|json|jsonl|html|htm)$/i.test(doc.path);
+  const editableDoc = md || docIdPlainText;
+  const [favorite, setFavorite] = useState<boolean>(doc.favoriteHint ?? false);
+  const favoriteBusyRef = useRef(false);
+  useEffect(() => {
+    if (doc.favoriteHint !== undefined) setFavorite(doc.favoriteHint);
+  }, [doc.favoriteHint, doc.docId]);
+  const [docReadEditable, setDocReadEditable] = useState<boolean | null>(null);
+  const docEditableFlag = docReadEditable ?? doc.editableHint ?? true;
   /** 缩放百分比（100 = 阅读器基准字号）。 */
   const [scale, setScale] = useState(100);
   const scaleRef = useRef(scale);
@@ -202,6 +240,10 @@ export default function DocViewer({
   // 换绑+恢复可见的同一提交里恢复可见的 effect 读不到新 state，必须看这个 ref）。
   // 整卡加载开始时置 true，仅当前有效加载（alive）结束时清回 false。
   const loadingRef = useRef(true);
+  // 最近一次已经回报 onShown 的 openId（浏览器重复打开同一篇会颁发新 openId；
+  // 组件未卸载时必须据 openId 变化补一次查看记录，见下方激活 effect）。
+  const lastShownOpenIdRef = useRef<string>("");
+  const activationReportedOpenIdRef = useRef<string>("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mdText, setMdText] = useState<string | null>(null);
   // ---- md 编辑态（codex 方案评审修正后的设计）----
@@ -211,6 +253,8 @@ export default function DocViewer({
   // P1-03（codex R1）：读取命中的工作区根（后端产出）。保存时回传 docWrite 钉死
   // 同一棵树——双根下两树同名同内容，哈希无法区分，只有根身份能防读 A 写 B。
   const [docWorkspace, setDocWorkspace] = useState<string | null>(null);
+  const docWorkspaceRef = useRef<string | null>(null);
+  const docResolvedPathRef = useRef<string | null>(null);
   // v2.8.83（codex 方案评审 P1）：读取实际命中的完整工作区相对路径（后端产出，
   // 技能包短路径兜底命中时是 `skills/<技能>/<path>`）。保存 / 系统打开回传它，
   // 后端只做精确解析、不再重新搜索（防读后新增同名文件「读 A 写 B」）；复核
@@ -247,12 +291,11 @@ export default function DocViewer({
   // 与旧绑定系统打开（防「复核被拒后继续编辑存储旧文件」），重试入口沿用顶栏。
   const [recheckFailed, setRecheckFailed] = useState(false);
   const editingAllowed =
-    md &&
+    editableDoc &&
     !loading &&
     loadError === null &&
     !mdDecodeFailed &&
-    !doc.blob &&
-    writable &&
+    (docIdMode ? docEditableFlag : !doc.blob && writable && (docReadEditable ?? true)) &&
     baselineSha !== null &&
     !recheckFailed;
   // P1-01（codex R4）：编辑/保存/确认中的实时快照——后台复核落地前再核对，
@@ -261,7 +304,7 @@ export default function DocViewer({
   busyRef.current = editing || saving || confirmDiscard !== null;
   // P2-03（codex R4）：读取哈希统一记录（md/xlsx 都有）——重新激活复核的
   // 内容变化判定用它；xlsx 的 baselineSha 恒为 null 不再误判「内容变了」。
-  const lastShaRef = useRef<string | null>(null);
+  const lastShaRef = useRef<string | null>(doc.versionHint ?? null);
   /** xlsx：工作表名列表 + 当前表 + 当前行。工作簿与已加载的 xlsx 模块挂 ref
    *  （切表不重读文件；模块动态 import，不进主包）。 */
   const [sheetNames, setSheetNames] = useState<string[]>([]);
@@ -398,21 +441,24 @@ export default function DocViewer({
     if (dirtyNow()) setConfirmDiscard("exitEdit");
     else exitEdit();
   };
-  /** 保存：单飞序号防迟到回执；成功才推进基线/savedText/预览（codex P1-6）。 */
-  const doSave = async () => {
-    if (!editing || saving || draft === savedText || baselineSha === null) return;
+  /** 保存：单飞序号防迟到回执；成功才推进基线/savedText/预览（codex P1-6）。
+   *  返回是否已保存到最新（干净态也算成功）；供文档浏览器「先保存再操作」。 */
+  const doSave = async (): Promise<boolean> => {
+    if (!editing || saving || draft === savedText || baselineSha === null) {
+      return !saving && !(editing && draft !== savedText);
+    }
     // P2-02（codex R5）：复核在途时进入的编辑，落地时复核失败——保留草稿但
     // 暂停保存（绑定可信度存疑），退出编辑后按只读+重试口径处理。
     if (recheckFailed) {
       setSaveErrorHint("工作区状态待复核，保存暂停；请重试后再保存");
-      return;
+      return false;
     }
     // v2.8.83（codex R1 P0-01）：普通本地读取应同时带回根身份与解析路径——
     // 只有根没有路径（后端响应缺字段 / 旧版本）时暂停保存并提示重开：此时
     // path 可能仍是未展开的短路径，精确解析会失败或落到另一份文件。
     if (!loadBytes && docWorkspace !== null && docResolvedPath === null) {
       setSaveErrorHint("缺少文档解析路径，请重新打开文档后再保存");
-      return;
+      return false;
     }
     const seq = ++saveSeqRef.current;
     const submitted = draft;
@@ -421,32 +467,37 @@ export default function DocViewer({
     try {
       const save =
         saveContent ??
-        ((text: string, expected: string) =>
-          api.docWrite(
-            // v2.8.83：回传读取时实际命中的完整相对路径（技能包短路径兜底），
-            // 后端保存只做精确解析、不再重新搜索。
-            docResolvedPath ?? doc.path,
-            text,
-            expected,
-            doc.blob ?? undefined,
-            doc.chatId,
-            docWorkspace ?? undefined,
-            doc.storageOnly,
-          ));
+        (docIdMode && doc.docId
+          ? (text: string, expected: string) =>
+              api.documentSave(doc.docId as string, expected, text)
+          : (text: string, expected: string) =>
+              api.docWrite(
+                // v2.8.83：回传读取时实际命中的完整相对路径（技能包短路径兜底），
+                // 后端保存只做精确解析、不再重新搜索。
+                docResolvedPath ?? doc.path,
+                text,
+                expected,
+                doc.blob ?? undefined,
+                doc.chatId,
+                docWorkspace ?? undefined,
+                doc.storageOnly,
+              ));
       const newSha = await save(submitted, baselineSha);
-      if (seq !== saveSeqRef.current) return;
+      if (seq !== saveSeqRef.current) return false;
       setBaselineSha(newSha);
       // P2-01（codex R5）：同步复核哈希——否则保存后最小化恢复时复核读到
       // 新哈希 ≠ 旧 lastShaRef，误判「内容变了」触发整卡重载。
       lastShaRef.current = newSha;
       setSavedText(submitted);
       setMdText(submitted);
+      return true;
     } catch (e) {
       if (seq === saveSeqRef.current) {
         const message = String(e);
         setSaveErrorHint(message.length > 40 ? message.slice(0, 40) + "…" : message);
         onError?.(`保存失败：${message}`);
       }
+      return false;
     } finally {
       if (seq === saveSeqRef.current) setSaving(false);
     }
@@ -458,6 +509,36 @@ export default function DocViewer({
     if (action === "exitEdit") exitEdit();
     else if (action === "close") onClose();
   };
+  // 保存句柄供宿主在文档浏览器动作前调用（「先保存再操作」）。
+  const saveNowRef = useRef<() => Promise<boolean>>(async () => true);
+  saveNowRef.current = async () => {
+    if (!dirtyNow()) return !saving;
+    return await doSave();
+  };
+  const onRegisterSaveRef = useRef(onRegisterSave);
+  onRegisterSaveRef.current = onRegisterSave;
+  useEffect(() => {
+    if (!onRegisterSaveRef.current) return;
+    onRegisterSaveRef.current(() => saveNowRef.current());
+    return () => onRegisterSaveRef.current?.(null);
+  }, [docIdMode, doc.docId, doc.path, doc.chatId, doc.blob]);
+
+  const toggleFavorite = async () => {
+    if (!docIdMode || !doc.docId || favoriteBusyRef.current) return;
+    const next = !favorite;
+    favoriteBusyRef.current = true;
+    setFavorite(next);
+    try {
+      await api.documentFavorite(doc.docId, next);
+      onFavoriteChanged?.(doc.docId, next);
+    } catch (e) {
+      setFavorite(!next);
+      onError?.(`收藏操作失败：${String(e)}`);
+    } finally {
+      favoriteBusyRef.current = false;
+    }
+  };
+
   /** 脏稿守卫只拦「✕ 关闭」（会卸载实例丢草稿）；「← 返回会话」最小化保稿
    *  （实例挂载、草稿与阅读位置都在），直接收起即可（codex R1 P2-3）。 */
   const requestLeave = (mode: "close" | "minimize") => {
@@ -540,6 +621,8 @@ export default function DocViewer({
   // 复用同一取数流。
   const [retryNonce, setRetryNonce] = useState(0);
   useEffect(() => {
+    // 激活时刻在发起读取前捕获（慢哈希/解析的完成时间不得打乱最近查看顺序）。
+    const loadStartedAt = Date.now();
     // 整卡重载开始：作废在途静默复核（其结论针对旧读取，不得写入新卡）。
     recheckSeqRef.current += 1;
     loadingRef.current = true;
@@ -562,14 +645,34 @@ export default function DocViewer({
     setBaselineSha(null);
     setDocWorkspace(null);
     setDocResolvedPath(null);
+    setDocReadEditable(null);
     setMdDecodeFailed(false);
     saveSeqRef.current += 1;
     // 换文档 / 重试：回到顶部并作废旧文档的滚动位置。
     savedScrollTop.current = 0;
     savedHorizontalRef.current = [];
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-    const load = loadBytes
-      ? async () => ({ bytes: await loadBytes(), verified: false, sha256: baselineSha256, workspace: null, resolvedPath: null })
+    const load = docIdMode && doc.docId
+      ? async () => {
+          const r = await api.documentRead(doc.docId as string);
+          return {
+            bytes: base64ToBytes(r.base64),
+            verified: true,
+            sha256: r.version,
+            workspace: null,
+            resolvedPath: null,
+            editable: r.editable as boolean | null,
+          };
+        }
+      : loadBytes
+      ? async () => ({
+          bytes: await loadBytes(),
+          verified: false,
+          sha256: baselineSha256,
+          workspace: null,
+          resolvedPath: null,
+          editable: null,
+        })
       : async () => {
           const r = await api.docRead(
             doc.path,
@@ -587,22 +690,26 @@ export default function DocViewer({
             sha256: r.sha256,
             workspace: r.workspace ?? null,
             resolvedPath: r.resolvedPath ?? null,
+            editable: r.writable ?? null,
           };
         };
     load()
-      .then(async ({ bytes, verified, sha256, workspace, resolvedPath }) => {
+      .then(async ({ bytes, verified, sha256, workspace, resolvedPath, editable }) => {
         if (!alive) return;
         lastShaRef.current = sha256 ?? null;
         setRecheckFailed(false);
+        if (editable !== null) setDocReadEditable(editable);
         // P1-03（codex R5）：读取命中的根身份必须落状态——保存绑定/重新激活
         // 复核/系统打开绑定全部依赖它；缺失会导致项目会话保存被拒、恢复必重载。
         setDocWorkspace(workspace);
+        docWorkspaceRef.current = workspace;
         // v2.8.83：实际命中的完整工作区相对路径（技能包短路径兜底），保存与
         // 系统打开都用它；任务窗（loadBytes）走 meta.path（已是解析后路径）。
         setDocResolvedPath(resolvedPath);
+        docResolvedPathRef.current = resolvedPath;
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
         if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
-        if (md) {
+        if (editableDoc) {
           // 严格解码（codex P1-6）：BOM 保留（ignoreBOM）；无效 UTF-8 → 只读，
           // 正文仍按 lossy 展示（阅读不受影响）。
           try {
@@ -621,6 +728,9 @@ export default function DocViewer({
             setMdDecodeFailed(true);
           }
           setBaselineSha(sha256 ?? null);
+          doc.onLoaded?.();
+          lastShownOpenIdRef.current = doc.openId ?? "";
+          onShown?.({ workspace, resolvedPath, openedAt: loadStartedAt });
           return;
         }
         const XLSX = xlsxModuleRef.current ?? (await import("xlsx"));
@@ -642,6 +752,9 @@ export default function DocViewer({
             beyondCap: parsed.beyondCap,
           });
         }
+        doc.onLoaded?.();
+        lastShownOpenIdRef.current = doc.openId ?? "";
+        onShown?.({ workspace, resolvedPath, openedAt: loadStartedAt });
       })
       .catch((e) => {
         if (!alive) return;
@@ -664,6 +777,7 @@ export default function DocViewer({
     };
   }, [
     doc.path,
+    doc.docId,
     doc.blob,
     doc.chatId,
     doc.boundWorkspace,
@@ -672,6 +786,22 @@ export default function DocViewer({
     retryNonce,
     loadBytes,
   ]);
+
+  // P2（dsh R6）：同一篇干净文档在浏览器再次点击时，upsertDocReader 会换上新
+  // openId/openedAt，但内容依赖未变不会重载；openId 变化本身也要记一次最近查看。
+  useEffect(() => {
+    if (!doc.docId) return;
+    const openId = doc.openId ?? "";
+    if (!openId || loading || loadError !== null) return;
+    if (lastShownOpenIdRef.current === openId) return;
+    lastShownOpenIdRef.current = openId;
+    activationReportedOpenIdRef.current = openId;
+    onShown?.({
+      workspace: docWorkspaceRef.current,
+      resolvedPath: docResolvedPathRef.current,
+      openedAt: doc.openedAt ?? Date.now(),
+    });
+  }, [doc.docId, doc.openId, doc.openedAt, loading, loadError, onShown]);
 
   // P2-05（codex R3）：后台保留实例重新激活（最小化 → 可见）时**静默复核**双根
   // 命中——普通卡首次打开可能回退存储根，项目树随后出现同名报告，沿用旧实例会
@@ -695,40 +825,54 @@ export default function DocViewer({
       recheckAliveRef.current = false;
     };
   }, []);
-  const runSilentRecheck = useCallback(async () => {
+  const runSilentRecheck = useCallback(async (): Promise<boolean> => {
     const seq = ++recheckSeqRef.current;
     try {
-      const r = await api.docRead(
-        doc.path,
-        doc.chatId,
-        doc.blob ?? undefined,
-        doc.storageOnly,
-        // v2.8.83（codex R2 P1-02）：复核与首读同绑定——只在该根精确读绑定路径，
-        // 不得因二次搜索把实例静默绑到另一棵树/另一份文件上。
-        doc.boundWorkspace ?? undefined,
-        doc.boundResolvedPath ?? undefined,
-      );
-      const unchanged =
-        (r.workspace ?? null) === (docWorkspace ?? null) &&
-        (r.resolvedPath ?? null) === (docResolvedPath ?? null) &&
-        (doc.blob || r.sha256 === lastShaRef.current);
+      let unchanged: boolean;
+      if (docIdMode && doc.docId) {
+        const r = await api.documentRead(doc.docId);
+        unchanged = r.version === lastShaRef.current;
+      } else {
+        const r = await api.docRead(
+          doc.path,
+          doc.chatId,
+          doc.blob ?? undefined,
+          doc.storageOnly,
+          // v2.8.83（codex R2 P1-02）：复核与首读同绑定——只在该根精确读绑定路径，
+          // 不得因二次搜索把实例静默绑到另一棵树/另一份文件上。
+          doc.boundWorkspace ?? undefined,
+          doc.boundResolvedPath ?? undefined,
+        );
+        docWorkspaceRef.current = r.workspace ?? null;
+        docResolvedPathRef.current = r.resolvedPath ?? null;
+        unchanged =
+          (r.workspace ?? null) === (docWorkspace ?? null) &&
+          (r.resolvedPath ?? null) === (docResolvedPath ?? null) &&
+          (!!doc.blob || r.sha256 === lastShaRef.current);
+      }
       // 编辑/保存/确认中：只更新失败结论，绝不整卡重载（保护草稿）。
       if (busyRef.current) {
-        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
+        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return true;
         if (unchanged) setRecheckFailed(false);
         else setRecheckFailed(true);
-        return;
+        return unchanged;
       }
-      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
-      if (!unchanged) setRetryNonce((n) => n + 1);
-      else setRecheckFailed(false);
+      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return false;
+      if (!unchanged) {
+        setRetryNonce((n) => n + 1);
+        return false;
+      }
+      setRecheckFailed(false);
+      return true;
     } catch {
-      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return;
+      if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return false;
       setRecheckFailed(true);
+      return false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     doc.path,
+    doc.docId,
     doc.chatId,
     doc.blob,
     doc.storageOnly,
@@ -742,14 +886,35 @@ export default function DocViewer({
   useEffect(() => {
     const was = prevMinimizedRef.current;
     prevMinimizedRef.current = minimized;
-    if (!was || minimized || loadBytes !== undefined) return;
+    if (minimized) {
+      activationReportedOpenIdRef.current = "";
+      return;
+    }
+    if (!was || loadBytes !== undefined) return;
     // v2.8.83（codex R4 P2-02）：换绑与恢复可见在同一提交时，绑定变化已触发
     // 整卡加载——整卡正在加载就跳过这次自动复核（本渲染快照里的 docWorkspace /
     // docResolvedPath 仍是旧绑定的状态，复核会用旧状态比较新文件，误置
     // recheckFailed 或递增 retryNonce 再读一次）。手动重试与绑定未变的恢复复核
     // 不受影响。
     if (loadingRef.current) return;
-    void runSilentRecheck();
+    const recheckStartedAt = Date.now();
+    void runSilentRecheck().then((ok) => {
+      if (!ok || !recheckAliveRef.current) return;
+      if (
+        doc.docId &&
+        (doc.openId ?? "") !== "" &&
+        activationReportedOpenIdRef.current === doc.openId
+      ) {
+        activationReportedOpenIdRef.current = "";
+        return;
+      }
+      doc.onLoaded?.();
+      onShown?.({
+        workspace: docWorkspaceRef.current,
+        resolvedPath: docResolvedPathRef.current,
+        openedAt: recheckStartedAt,
+      });
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [minimized, runSilentRecheck]);
 
@@ -925,9 +1090,11 @@ export default function DocViewer({
       }
     }
     const open =
-      doc.blob && doc.chatId
-        ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
-        : api.openMedia(docResolvedPath ?? doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
+      docIdMode && doc.docId
+        ? api.documentOpenExternal(doc.docId, lastShaRef.current ?? undefined)
+        : doc.blob && doc.chatId
+          ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
+          : api.openMedia(docResolvedPath ?? doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
     void open.catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
   };
 
@@ -966,6 +1133,16 @@ export default function DocViewer({
         >
           {doc.display}
         </span>
+        {docIdMode && (
+          <button
+            className={`${headerBtn} ${favorite ? "text-amber-400" : "text-gray-500 hover:text-amber-300"}`}
+            aria-label={favorite ? "取消收藏" : "收藏"}
+            title={favorite ? "取消收藏" : "收藏"}
+            onClick={() => void toggleFavorite()}
+          >
+            {favorite ? "★" : "☆"}
+          </button>
+        )}
         {editing ? (
           <>
             {saveErrorHint && (
@@ -1003,7 +1180,7 @@ export default function DocViewer({
           </>
         ) : (
           <>
-            {md && editingAllowed && (
+            {editableDoc && editingAllowed && (
               <button
                 className={headerBtn}
                 aria-label="编辑"
@@ -1056,7 +1233,7 @@ export default function DocViewer({
         </button>
       </div>
       {/* xlsx 工作表切换条。 */}
-      {!md && sheetNames.length > 1 && (
+      {!editableDoc && sheetNames.length > 1 && (
         <div
           ref={sheetTabsRef}
           className="flex shrink-0 gap-1 overflow-x-auto border-b border-[#2a2f3a] bg-[#10141c] px-2 py-1"
@@ -1136,7 +1313,7 @@ export default function DocViewer({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             spellCheck={false}
-            aria-label="编辑 Markdown 内容"
+            aria-label="编辑文档内容"
             className="h-full w-full resize-none bg-transparent p-4 font-mono text-[13px] leading-relaxed text-gray-200 outline-none"
             style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 0.75rem)" }}
           />
@@ -1180,26 +1357,34 @@ export default function DocViewer({
             </button>
           </div>
         )}
-        {!loading && loadError === null && md && mdText !== null && (
+        {!loading && loadError === null && editableDoc && mdText !== null && (
           <div
             className="doc-reader-select text-selectable mx-auto max-w-3xl text-gray-200"
             style={{ fontSize: `${(14 * scale) / 100}px` }}
           >
-            <AssistantMarkdown content={mdText} />
+            {md ? (
+              <AssistantMarkdown content={mdText} />
+            ) : (
+              <pre className="whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed">
+                {mdText}
+              </pre>
+            )}
             {!editingAllowed && (
               <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
-                {mdDecodeFailed
+                {mdDecodeFailed || (docIdMode && !docEditableFlag)
                   ? "文件不是有效的 UTF-8 文本，只读。"
                   : doc.blob
                     ? "同步附件引用的文档在阅读器中只读（原地编辑会破坏消息内容校验）；长按可选择复制。"
-                    : recheckFailed
-                      ? "工作区状态待复核，编辑暂停；点上方重试复核后可继续编辑。"
-                      : writable
-                        ? "缺少读时哈希基线，只读。"
-                        : "当前来源不可编辑（任务窗 meta 标记只读）。"}
+                    : !docIdMode && docReadEditable === false
+                      ? "当前文件系统不支持安全的原子交换保存，编辑只读。"
+                      : recheckFailed
+                        ? "工作区状态待复核，编辑暂停；点上方重试复核后可继续编辑。"
+                        : writable
+                          ? "缺少读时哈希基线，只读。"
+                          : "当前来源不可编辑（任务窗 meta 标记只读）。"}
               </p>
             )}
-            {mdMentionsRelativeImages(mdText) && (
+            {md && mdMentionsRelativeImages(mdText) && (
               <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
                 文中引用了本地/相对路径的图片，内置阅读器不加载；带图完整版请用顶栏
                 「↗ 系统打开」查看。
@@ -1207,7 +1392,7 @@ export default function DocViewer({
             )}
           </div>
         )}
-        {!loading && loadError === null && !md && (
+        {!loading && loadError === null && !editableDoc && (
           <div style={{ fontSize: `${(13 * scale) / 100}px` }}>
             {sheetPreview.beyondCap !== null ? (
               <div className="py-10 text-center text-sm text-gray-500">

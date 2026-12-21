@@ -33,6 +33,11 @@ export interface BusPayload {
   /** 提交关联标识（可能缺省）：拒绝回执据此结算到对应提交——只在与当前提交
    *  匹配时才解除忙碌态并结算工具，否则按过程提示展示。 */
   client_ref?: string | null;
+  /** 消息未能落库（「未保存」标记）：content 保留可见可复制；有 persist_key 时可幂等重试写入。 */
+  persist_failed?: boolean;
+  persist_key?: string | null;
+  /** user / assistant：标记对应角色的条目。 */
+  persist_role?: string | null;
 }
 
 export interface AgentEvent {
@@ -577,6 +582,127 @@ export interface ChatHistorySnapshot {
   cursor: number;
   /** 首屏窗口（可能）裁掉了更早的行：entries 的首条不一定是会话开头。 */
   truncated?: boolean;
+  /** 本页最早一条消息行 id：向前翻页时作为 beforeId。 */
+  oldest_id?: number;
+  /** 是否还有更早的可回放行（准确存在性判断）。 */
+  has_older?: boolean;
+  /** 会话行主键（旧页请求校验会话代次）。 */
+  record_id?: number | null;
+}
+
+/** 向前翻页结果：更早的一页条目 + 本页下界 + 是否还有更早 + 会话代次。 */
+export interface ChatHistoryPage {
+  entries: HistoryMsg[];
+  oldest_id: number;
+  has_older: boolean;
+  record_id?: number | null;
+}
+
+// ---- 内置文档浏览器与收藏夹（docs/document-browser-design.md） ----
+
+export interface DocumentOrigin {
+  origin_type: string;
+  channel: string;
+  chat_id: string;
+  record_id?: number | null;
+  message_id?: number | null;
+  task_id?: string | null;
+  primary: boolean;
+  session_title?: string | null;
+  session_archived: boolean;
+  session_exists: boolean;
+  label: string;
+}
+
+export interface DocumentItem {
+  doc_id: string;
+  name: string;
+  ext: string;
+  kind: string;
+  size: number;
+  modified_at: number;
+  created_at: number;
+  last_viewed_at?: number | null;
+  favorite: boolean;
+  status: string;
+  version: string;
+  root_key: string;
+  rel_path: string;
+  origin_label: string;
+  session_label: string;
+  origin?: DocumentOrigin | null;
+  origins: DocumentOrigin[];
+  editable: boolean;
+  readonly: boolean;
+  reader_kind: "text" | "spreadsheet" | "external" | (string & {});
+  can_edit: boolean;
+  can_copy: boolean;
+  can_delete: boolean;
+  can_forward: boolean;
+  can_download: boolean;
+}
+
+export interface DocumentListPage {
+  items: DocumentItem[];
+  next_cursor?: string | null;
+  scanning?: boolean;
+}
+
+export interface DocumentScanResult {
+  scanned: number;
+  indexed: number;
+  unknown_origin: number;
+  missing: number;
+  skipped: number;
+  ambiguous?: number;
+  pending?: boolean;
+}
+
+export interface DocumentOpenTarget {
+  doc_id: string;
+  name: string;
+  ext: string;
+  kind: string;
+  size: number;
+  version: string;
+  editable: boolean;
+  readonly: boolean;
+  open_id: string;
+  rel_path: string;
+  root_key: string;
+  reader_kind: string;
+  origin_label: string;
+  favorite: boolean;
+}
+
+export interface DocumentReadResult {
+  doc_id: string;
+  name: string;
+  ext: string;
+  kind: string;
+  mime: string;
+  base64: string;
+  version: string;
+  size: number;
+  editable: boolean;
+  readonly: boolean;
+  text: boolean;
+  newline?: string | null;
+  open_id: string;
+  favorite: boolean;
+}
+
+export interface DocumentCopyResult {
+  doc_id: string;
+  name: string;
+}
+
+export interface DocumentForwardResult {
+  staged_rel: string;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
 }
 
 /** 行级增量：游标之后新落库的条目 + 新游标；more = 按条数截断，应立即续拉。 */
@@ -584,6 +710,9 @@ export interface ChatHistoryDelta {
   entries: HistoryMsg[];
   cursor: number;
   more: boolean;
+  record_id?: number | null;
+  /** 已被聚合回复吸收并隐藏的阶段进展行 id（前端从已装转录撤回）。 */
+  suppressed_ids?: number[];
 }
 
 /** chat_fork 结果：新会话 id、复制的历史条数与文件回滚结果。 */
@@ -1099,12 +1228,32 @@ export interface GroupWebMember {
 export interface GroupRoom {
   id: string;
   name: string;
+  /** 单调版本号（用于拒绝乱序返回的旧房间快照）。 */
+  version?: number;
   members: string[];
   web_members?: GroupWebMember[];
   running: boolean;
   created_ts: number;
   lines: GroupLine[];
   activities: GroupActivity[];
+  /** 房间实例身份（删除重建后变化）。 */
+  instance_id?: string;
+  /** 当前热窗口最早一条的 seq（0 = 无行）。 */
+  oldest_seq?: number;
+  /** 是否还有更早的归档发言可向前翻页。 */
+  has_older?: boolean;
+  /** 当前实例已知最早保留的 seq（>1 表示更早发言已不在保留范围）。 */
+  retained_from?: number;
+  /** 历史归档读取失败时的说明（界面显示重试而非假装历史完整）。 */
+  archive_error?: string | null;
+}
+
+/** 群聊历史向前翻页结果。 */
+export interface GroupHistoryPage {
+  lines: GroupLine[];
+  oldest_seq: number;
+  has_older: boolean;
+  retained_from: number;
 }
 
 /** 检查更新结果（update_check command）。 */
@@ -1136,6 +1285,9 @@ export interface MediaPayload {
    *  md 编辑保存时回传 docWrite，把写回钉死在同一棵树（项目工作目录读侧对齐，
    *  防双根同名文件「读 A 树写 B 树」）。 */
   workspace?: string;
+  /** 仅 media_doc_read 普通工作区文档返回：当前文件系统是否支持安全原子交换
+   *  保存；false 时阅读器应只读，避免进入编辑后保存必失败。 */
+  writable?: boolean;
   /** 本次读取实际命中的完整工作区相对路径（Rust 产出）。只有 media_doc_read
    *  的本地读取返回：精确命中 = 请求路径原样；技能包短路径兜底命中 =
    *  `skills/<技能>/<path>`。保存 / 系统打开回传它，后端只做精确解析、不再重新
@@ -1875,8 +2027,32 @@ export const api = {
 
   /** 行级增量：返回 last_seen_row_id 之后新落库的条目 + 新游标（turn 收尾 / 窗口
    *  恢复可见时续读，重连不重拉全量）。 */
-  chatHistorySince: (chatId: string, after: number) =>
-    invoke<ChatHistoryDelta>("chat_history_since", { chatId, after }),
+  chatHistorySince: (
+    chatId: string,
+    after: number,
+    expectedRecordId?: number | null,
+  ) =>
+    invoke<ChatHistoryDelta>("chat_history_since", {
+      chatId,
+      after,
+      expectedRecordId: expectedRecordId ?? null,
+    }),
+
+  /** 向前翻页：返回 beforeId 之前的一页历史条目（升序）；expectedRecordId 校验会话代次。 */
+  chatHistoryBefore: (
+    chatId: string,
+    expectedRecordId: number | null,
+    beforeId: number,
+  ) =>
+    invoke<ChatHistoryPage>("chat_history_before", {
+      chatId,
+      expectedRecordId,
+      beforeId,
+    }),
+
+  /** 「未保存」消息重试写入：按提交身份幂等，只补写消息行（不重放模型/工具）。 */
+  chatRetryPersist: (chatId: string, commitKey: string) =>
+    invoke<{ message_id: number }>("chat_retry_persist", { chatId, commitKey }),
 
   /** 工具调用行的展开详情（完整入参 + 结果正文 + 写入前快照）：按落库行 id 懒加载。 */
   chatToolDetail: (chatId: string, msgId: number) =>
@@ -2063,8 +2239,18 @@ export const api = {
    *  含图片）：后端读全量 transcript 落盘 output/exports/，返回工作区相对路径；
    *  保存/转发走 saveMedia / shareMedia（旧实现返回 Markdown 字符串经前端 Blob
    *  下载，安卓 WebView 静默 no-op 已废弃）。 */
-  chatExportFull: (chatId: string, title: string, fmt: "md" | "docx" | "html") =>
-    invoke<string>("chat_export_full", { chatId, title, fmt }),
+  chatExportFull: (
+    chatId: string,
+    title: string,
+    fmt: "md" | "docx" | "html",
+    expectedRecordId?: number | null,
+  ) =>
+    invoke<string>("chat_export_full", {
+      chatId,
+      title,
+      fmt,
+      expectedRecordId: expectedRecordId ?? null,
+    }),
 
   agentsList: () =>
     invoke<{ executions: AgentExecution[]; total: number; truncated?: boolean }>("agents_list"),
@@ -2280,6 +2466,81 @@ export const api = {
       storageOnly,
     }),
 
+  /** 文档浏览器：列表（元数据 + 来源摘要 + 操作能力 + 下一页游标）。 */
+  documentsList: (
+    view: "all" | "favorites" = "all",
+    sort: "viewed" | "modified" | "name" | "session" = "viewed",
+    direction: "asc" | "desc" | "" = "",
+    cursor?: string | null,
+    limit = 100,
+  ) =>
+    invoke<DocumentListPage>("documents_list", {
+      view,
+      sort,
+      direction,
+      cursor: cursor ?? null,
+      limit,
+    }),
+  /** 重新扫描：更新文件事实、标记缺失、补录输出目录。 */
+  documentsScan: () => invoke<DocumentScanResult>("documents_scan"),
+  /** 打开文档（绑定授权根/路径/版本），返回阅读目标与一次性打开事件 id。 */
+  documentOpen: (id: string) => invoke<DocumentOpenTarget>("document_open", { id }),
+  /** 读取文档内容。 */
+  documentRead: (id: string) => invoke<DocumentReadResult>("document_read", { id }),
+  /** 阅读器成功展示/重新激活后回报最近查看（按 openId 去重、不倒退顺序）。 */
+  documentViewed: (id: string, openId: string, openedAtMs?: number) =>
+    invoke<boolean>("document_viewed", { id, openId, openedAtMs }),
+  /** 聊天卡/路径入口成功展示文档后回报最近查看（后端按当前授权根解析已索引文档）。 */
+  documentViewedPath: (
+    workspace?: string | null,
+    resolvedPath?: string | null,
+    path?: string | null,
+    openedAtMs?: number | null,
+  ) =>
+    invoke<boolean>("document_viewed_path", {
+      workspace: workspace ?? null,
+      resolvedPath: resolvedPath ?? null,
+      path: path ?? null,
+      openedAtMs: openedAtMs ?? null,
+    }),
+  /** 保存文本类文档（精确版本校验 + 文件锁 + 原子写），返回新版本。 */
+  documentSave: (id: string, expectedVersion: string, content: string) =>
+    invoke<string>("document_save", { id, expectedVersion, content }),
+  /** 创建独立副本（新文档 ID，同名递增，不继承星标/查看时间）。 */
+  documentCopy: (id: string, expectedVersion: string) =>
+    invoke<DocumentCopyResult>("document_copy", { id, expectedVersion }),
+  /** 设置收藏状态（幂等）。 */
+  documentFavorite: (id: string, enabled: boolean) =>
+    invoke<boolean>("document_favorite", { id, enabled }),
+  /** 删除文档（确认后删除源文件并移除索引；只读引用仅移出列表）。 */
+  documentDelete: (id: string, expectedVersion: string, deleteSource = false) =>
+    invoke<boolean>("document_delete", { id, expectedVersion, deleteSource }),
+  /** 安卓系统分享：后端自行在应用私有区生成并校验快照后直接交给系统，不经可变工作区。 */
+  documentShareSystem: (id: string, expectedVersion: string) =>
+    invoke<void>("document_share_system", { id, expectedVersion }),
+  /** 准备转发快照（核验版本后流式复制到暂存区），返回可作附件/系统分享的路径。 */
+  documentForward: (id: string, expectedVersion: string, target?: "session" | "system") =>
+    invoke<DocumentForwardResult>("document_forward", {
+      id,
+      expectedVersion,
+      target: target ?? null,
+    }),
+  /** 下载到本地（同名单文件自动编号），返回实际落点。 */
+  documentDownload: (id: string, expectedVersion: string) =>
+    invoke<string>("document_download", { id, expectedVersion }),
+  /** 系统打开当前文档（桌面默认程序 / Android 受控副本）。 */
+  documentOpenExternal: (id: string, expectedVersion?: string | null) =>
+    invoke<void>("document_open_external", {
+      id,
+      expectedVersion: expectedVersion ?? null,
+    }),
+  /** 丢弃未使用/已取消的转发暂存快照。 */
+  documentDiscardStaged: (stagedRel: string) =>
+    invoke<void>("document_discard_staged", { stagedRel }),
+  /** 显式清理系统打开生成的过渡副本（media/cache/doc_open）。 */
+  documentsCleanupExternalSnapshots: () =>
+    invoke<number>("documents_cleanup_external_snapshots"),
+
   /** 媒体的屏幕级预览图（大图缩到长边 1440 缓存于 media/cache/preview）。
    *  卡片与查看器 1x 显示都用它，避免前端解码 12MP 原图。 */
   /** 图片预览。`chatId`/`blob` 给定时先按对象核对这个文件（内联卡与画廊按路径读的
@@ -2341,7 +2602,15 @@ export const api = {
       seg_complete: boolean;
       msg_id: number;
     }>,
-  ) => invoke<string>("export_messages", { chatId, title, fmt, messages }),
+    expectedRecordId?: number | null,
+  ) =>
+    invoke<string>("export_messages", {
+      chatId,
+      title,
+      fmt,
+      messages,
+      expectedRecordId: expectedRecordId ?? null,
+    }),
 
   /** 关于页的模块版本信息（应用/Agent 各子模块/Tauri/编译器/构建提交）。 */
   appVersions: () => invoke<AppVersions>("app_versions"),
@@ -2553,6 +2822,20 @@ export const api = {
 
   /** Bot Mode：群聊完整历史（转录 + 活动流）。 */
   groupHistory: (id: string) => invoke<GroupRoom>("group_history", { id }),
+
+  /** 群聊向前翻页：返回 beforeSeq 之前的归档旧发言（升序）；instanceId 校验房间实例。 */
+  groupHistoryBefore: (
+    id: string,
+    instanceId: string | null,
+    beforeSeq: number,
+    limit = 200,
+  ) =>
+    invoke<GroupHistoryPage>("group_history_before", {
+      id,
+      instanceId,
+      beforeSeq,
+      limit,
+    }),
 
   /** Bot Mode：发送群聊消息并触发一轮编排（结果经 group 事件推送）。 */
   /** 群聊：外发预览（绑定房间/厂商/实际范围/账号代际）。

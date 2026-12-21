@@ -85,6 +85,20 @@ impl InterjectWitness<'_> {
     }
 }
 
+pub(super) struct DrainedInterjections {
+    pub appended: Vec<String>,
+    /// 真实用户接管：即使插队消息未能落库（或预算耗尽被延后），旧候选与已验证
+    /// 媒体也必须作废；非用户消息（Agent 交接/heartbeat 等）不触发接管。
+    pub deferred_user_takeover: bool,
+}
+
+/// `/goal <目标>` 设定命令的显示文本判定（命令分发已把新目标落库并展开成
+/// StartTurn 消息；续轮期间这类输入必须整条延后给新 turn，不能并入旧轮）。
+fn is_goal_set_command_text(text: &str) -> bool {
+    super::commands::is_goal_replacement_command(text)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn drain_append_interjections(
     session: &SessionStore,
     messages: &mut Vec<Message>,
@@ -92,9 +106,33 @@ pub(super) async fn drain_append_interjections(
     deferred: &mut Vec<BusMessage>,
     turn_route_tag: Option<&str>,
     witness: Option<&InterjectWitness<'_>>,
-) -> Vec<String> {
+    persist_allowed: bool,
+    defer_goal_command: bool,
+) -> DrainedInterjections {
     let mut appended = Vec::new();
+    let mut deferred_user_takeover = false;
     while let Ok(Interjection::AppendMessage(extra)) = event_rx.try_recv() {
+        let is_real_user = extra.source() == MessageSource::User;
+        if defer_goal_command && is_real_user && is_goal_set_command_text(extra.display_content()) {
+            // 续轮期间替换/重设目标：目标 kv 已在命令分发时变更，旧续轮不得把它
+            // 消费进本轮上下文；该命令与其后所有插队按原顺序整体延后，绝不把
+            // 后续消息越过替换命令并进旧轮。当前轮收尾后由路由层重新路由。
+            deferred.push(extra);
+            deferred_user_takeover = true;
+            while let Ok(Interjection::AppendMessage(rest)) = event_rx.try_recv() {
+                deferred.push(rest);
+            }
+            break;
+        }
+        if !persist_allowed {
+            // 当前迭代已是最后一次推理：不消费成新的上下文轮，交回路由层后续处理；
+            // 只有真实用户输入才是接管信号（非用户消息不得吞掉有效交付）。
+            if is_real_user {
+                deferred_user_takeover = true;
+            }
+            deferred.push(extra);
+            continue;
+        }
         // 带 Web 发送票据的插队消息必须由 Web 轮处理：绝不能并入当前付费上下文，
         // 否则用户确认的正文会发给付费 provider（§16.1/§18.1）。
         // 提交路由身份（provider:model）与当前 turn 不同（含付费 A→B）也一律延期，
@@ -108,19 +146,29 @@ pub(super) async fn drain_append_interjections(
         let identity_ok = witness
             .map(|witness| witness.accepts(session, &extra))
             .unwrap_or(true);
-        if extra.source() == MessageSource::User
-            && extra.web_send_id().is_none()
-            && same_route
-            && identity_ok
-            && persist_and_push_user(session, messages, &extra, witness).await
-        {
-            appended.push(extra.display_content().to_string());
+        if is_real_user && extra.web_send_id().is_none() && same_route && identity_ok {
+            if persist_and_push_user(session, messages, &extra, witness).await {
+                appended.push(extra.display_content().to_string());
+            } else {
+                // 真实用户消息落库失败：不能静默丢掉用户意图（例如“不要发了”），
+                // 按接管作废旧交付/已验证媒体；失败消息之后的剩余插队一并按原顺序
+                // 延后（不让后续消息越过失败消息先进入本轮），已成功落库的前序消息
+                // 仍由本轮正常处理、不重复追加。
+                deferred_user_takeover = true;
+                deferred.push(extra);
+                while let Ok(Interjection::AppendMessage(rest)) = event_rx.try_recv() {
+                    deferred.push(rest);
+                }
+                break;
+            }
         } else {
-            // 落库失败/身份失配/被消费过：不注入本轮上下文，交给路由层重试（R7）。
             deferred.push(extra);
         }
     }
-    appended
+    DrainedInterjections {
+        appended,
+        deferred_user_takeover,
+    }
 }
 
 /// 把一条补充文本作为 user 消息：先持久化到 session 安全位置（tail），再追加进内存 messages。
@@ -234,6 +282,8 @@ pub(crate) struct ToolExecutionMessages {
     /// 同序；前台路径随工具链同事务写入 `tool_call_meta` 侧表并进面板直播载荷，
     /// 子代理路径忽略。
     pub(crate) call_metas: Vec<rclaw_store::ToolCallMetaRecord>,
+    /// 与 `tool_result` 块同序的内部结构化事实（文件工具写后身份/摘要等）。
+    pub(crate) tool_metadata: Vec<Option<serde_json::Value>>,
 }
 
 pub(super) fn multimodal_unsupported_message() -> Message {

@@ -418,6 +418,29 @@ impl Tool for Read {
 // write
 // ===========================================================================
 
+fn file_write_effect_metadata(path: &str, version: &str, before_identity: &str) -> Option<Value> {
+    let full = Path::new(path);
+    let meta = fs::metadata(full).ok()?;
+    let identity = rclaw_store::document::file_object_identity(full);
+    if identity.is_empty() {
+        return None;
+    }
+    let modified_at = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Some(serde_json::json!({
+        "path": path,
+        "version": version,
+        "size": meta.len(),
+        "modified_at": modified_at,
+        "identity": identity,
+        "before_identity": before_identity,
+    }))
+}
+
 pub struct WriteFile {
     base: PathBuf,
 }
@@ -495,14 +518,17 @@ impl Tool for WriteFile {
         if let Err(e) = rclaw_store::ensure_parent_dir(&path) {
             return ToolResult::err(format!("无法创建父目录: {e}"));
         }
+        let before_identity = rclaw_store::document::file_object_identity(Path::new(&path));
         match rclaw_store::atomic_write(&path, content.as_bytes()) {
             Ok(_) => {
                 crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
-                ToolResult::ok(format!(
-                    "OK: 已写入 {} 字节到 {path}; sha256={}",
+                let version = sha256_bytes(content.as_bytes());
+                let mut result = ToolResult::ok(format!(
+                    "OK: 已写入 {} 字节到 {path}; sha256={version}",
                     content.len(),
-                    sha256_bytes(content.as_bytes())
-                ))
+                ));
+                result.metadata = file_write_effect_metadata(&path, &version, &before_identity);
+                result
             }
             Err(StoreError::Io(e)) => ToolResult::err(format!("写入失败: {e}")),
             Err(e) => ToolResult::err(format!("写入失败: {e}")),
@@ -607,6 +633,11 @@ impl Tool for DeleteFile {
             ));
         }
         let path = path.to_string_lossy().into_owned();
+        let before_identity = if meta.is_dir() {
+            String::new()
+        } else {
+            rclaw_store::document::file_object_identity(Path::new(&path))
+        };
         let kind = if meta.is_dir() { "目录" } else { "文件" };
         let skill_scripts_before_remove = if meta.is_dir() {
             collect_skill_scripts_under(&path)
@@ -630,7 +661,14 @@ impl Tool for DeleteFile {
                 if !meta.is_dir() {
                     crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
                 }
-                ToolResult::ok(format!("OK: 已删除{kind} {path}"))
+                let mut ok = ToolResult::ok(format!("OK: 已删除{kind} {path}"));
+                if !meta.is_dir() && !before_identity.is_empty() {
+                    ok.metadata = Some(serde_json::json!({
+                        "path": path,
+                        "before_identity": before_identity,
+                    }));
+                }
+                ok
             }
             Err(e) => ToolResult::err(format!("删除失败：{e}")),
         }
@@ -719,16 +757,19 @@ impl Tool for EditFile {
             }
             r => r,
         };
+        let before_identity = rclaw_store::document::file_object_identity(Path::new(&path));
         if let Err(e) = rclaw_store::atomic_write(&path, result.as_bytes()) {
             return ToolResult::err(format!("写回失败: {e}"));
         }
         crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
-        ToolResult::ok(format!(
-            "OK: 已编辑 {path}（替换 {} 字节为 {} 字节）；sha256={}",
+        let version = sha256_bytes(result.as_bytes());
+        let mut ok = ToolResult::ok(format!(
+            "OK: 已编辑 {path}（替换 {} 字节为 {} 字节）；sha256={version}",
             old_str.len(),
             new_str.len(),
-            sha256_bytes(result.as_bytes())
-        ))
+        ));
+        ok.metadata = file_write_effect_metadata(&path, &version, &before_identity);
+        ok
     }
 }
 

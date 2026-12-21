@@ -1,0 +1,1177 @@
+//! 内置文档浏览器索引（`docs/document-browser-design.md`）。
+//!
+//! 本机数据，不参与多端同步：`document` 保存文件事实 + 收藏/最近查看，
+//! `document_origin` 保存来源会话/任务，`document_open_event` 给打开事件去重。
+//! 文件内容仍在原位置，本模块只读写元数据与文件版本（SHA-256）。
+
+use std::io::Read;
+use std::path::Path;
+
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+use crate::db::{now_ms, Db};
+use crate::{Result, StoreError};
+
+/// 文档索引记录（`document` 表的一行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentRecord {
+    pub doc_id: String,
+    pub root_key: String,
+    pub rel_path: String,
+    pub name: String,
+    pub ext: String,
+    /// `file`（工作区/项目目录文件）或 `sync_ref`（只读同步引用）。
+    pub kind: String,
+    pub size: i64,
+    /// 文件版本（SHA-256 hex；大文件/不可读时为 `meta:<size>:<mtime>`）。
+    pub version: String,
+    pub created_at: i64,
+    pub modified_at: i64,
+    pub last_viewed_at: Option<i64>,
+    pub favorite: bool,
+    /// `available` / `missing` / `unverified`。
+    pub status: String,
+    pub hidden: bool,
+    /// 只读同步引用：对象 blob、来源通道/会话与可核对的工作区路径。
+    pub sync_blob: Option<String>,
+    pub sync_channel: Option<String>,
+    pub sync_chat: Option<String>,
+    pub sync_path: Option<String>,
+    /// 文件系统对象身份：内容编辑不变、对象被替换时变化。不可取得时返回空串。
+    pub file_identity: String,
+}
+
+/// 新增来源（生成会话 / 任务 / 导出）。
+#[derive(Debug, Clone)]
+pub struct NewDocumentOrigin {
+    pub origin_type: String,
+    pub channel: String,
+    pub chat_id: String,
+    pub record_id: Option<i64>,
+    pub message_id: Option<i64>,
+    pub task_id: Option<String>,
+}
+
+impl NewDocumentOrigin {
+    pub fn conversation(
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+        message_id: Option<i64>,
+    ) -> Self {
+        Self {
+            origin_type: "conversation".to_string(),
+            channel: channel.to_string(),
+            chat_id: chat_id.to_string(),
+            record_id,
+            message_id,
+            task_id: None,
+        }
+    }
+}
+
+/// 来源视图（附带会话标题/归档/存在性，供列表展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentOriginView {
+    pub origin_type: String,
+    pub channel: String,
+    pub chat_id: String,
+    pub record_id: Option<i64>,
+    pub message_id: Option<i64>,
+    pub task_id: Option<String>,
+    pub primary: bool,
+    pub session_exists: bool,
+    pub session_archived: bool,
+    pub session_title: Option<String>,
+}
+
+/// 文档索引存储。
+#[derive(Debug, Clone)]
+pub struct DocumentStore {
+    db: Db,
+}
+
+/// 文件系统对象身份：内容编辑不变、对象被替换时变化。不可取得时返回空串
+/// （Windows 打开被共享冲突暂时拒绝时也返回空串——调用方必须按「无法核对、
+/// 稍后重试」处理，不能换用另一套身份表示把同一文件误判成被替换）。
+pub fn file_object_identity(full: &Path) -> String {
+    let Ok(meta) = std::fs::symlink_metadata(full) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return String::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(file) = std::fs::File::open(full) {
+            return file_object_identity_from_handle(&file);
+        }
+        String::new()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::new()
+    }
+}
+
+/// 已打开句柄的对象身份（Unix dev:ino；Windows volume:file_index）。
+pub fn file_object_identity_from_handle(file: &std::fs::File) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = file.metadata() else {
+            return String::new();
+        };
+        if !meta.is_file() {
+            return String::new();
+        }
+        format!("{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut core::ffi::c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandle(
+                file.as_raw_handle() as *mut core::ffi::c_void,
+                info.as_mut_ptr(),
+            )
+        };
+        if ok == 0 {
+            return String::new();
+        }
+        let info = unsafe { info.assume_init() };
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        format!("{}:{}", info.volume_serial_number, index)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        String::new()
+    }
+}
+
+/// 目录对象身份（用于把 staging/rename 绑定到可信目录；不可取得返回空串）。
+pub fn directory_object_identity(path: &Path) -> String {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return String::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::FromRawHandle as _;
+        extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000,
+                0x0000_0007,
+                std::ptr::null_mut(),
+                3,
+                0x0200_0000 | 0x0020_0000,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == (-1isize) as *mut core::ffi::c_void {
+            return String::new();
+        }
+        let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+        file_object_identity_from_handle(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        String::new()
+    }
+}
+
+/// 通用 SHA-256 hex（未保存重试载荷摘要等复用）。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 稳定文档 ID：root_key + 相对路径的 SHA-256 前 12 字节 hex。
+pub fn document_id(root_key: &str, rel_path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(root_key.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(rel_path.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 文件版本与事实：流式 SHA-256（`version`）+ 字节数 + 修改时间（UTC 毫秒）。
+/// 非普通文件/读失败返回错误；调用方负责先做路径与链接守卫。
+pub fn file_version_and_facts(full: &Path) -> Result<(String, i64, i64)> {
+    let meta = std::fs::symlink_metadata(full)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(StoreError::Other("文档路径不是普通文件".into()));
+    }
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let mut file = std::fs::File::open(full)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total: i64 = 0;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as i64);
+        hasher.update(&buffer[..read]);
+    }
+    let version = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((version, total, modified_ms))
+}
+
+impl DocumentStore {
+    pub fn new(db: Db) -> Self {
+        DocumentStore { db }
+    }
+
+    pub fn db(&self) -> Db {
+        self.db.clone()
+    }
+
+    pub fn find_by_path(&self, root_key: &str, rel_path: &str) -> Result<Option<DocumentRecord>> {
+        self.db.with(|conn| {
+            conn.query_row(
+                &format!(
+                    "{DOCUMENT_SELECT} WHERE root_key = ?1 AND rel_path = ?2 \
+                     ORDER BY CASE status WHEN 'available' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END, \
+                     created_at DESC LIMIT 1"
+                ),
+                params![root_key, rel_path],
+                row_to_document,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    /// 记录一份被删除文件的墓碑（旧链接不再指向同路径后来出现的新文件）。
+    pub fn add_tombstone(&self, record: &DocumentRecord) -> Result<()> {
+        self.db.with(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO document_tombstone(doc_id, root_key, rel_path, name, ext, \
+                 version, deleted_at, favorite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.doc_id,
+                    record.root_key,
+                    record.rel_path,
+                    record.name,
+                    record.ext,
+                    record.version,
+                    now_ms(),
+                    record.favorite as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn tombstone_for_doc_id(&self, doc_id: &str) -> Result<Option<String>> {
+        self.db.with(|conn| {
+            let row: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM document_tombstone WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// 某路径历史上是否有删除墓碑（即使同路径后来重建了新文档，旧路径链接也
+    /// 必须拒绝，不能静默指向替代文件）。
+    pub fn tombstone_any_for_path(&self, root_key: &str, rel_path: &str) -> Result<bool> {
+        self.db.with(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM document_tombstone WHERE root_key = ?1 AND rel_path = ?2 LIMIT 1",
+                    params![root_key, rel_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+
+    /// 某路径是否有墓碑（且当前没有活跃记录）。扫描据此不自动复活旧登记。
+    pub fn tombstone_exists_for_path(&self, root_key: &str, rel_path: &str) -> Result<bool> {
+        self.db.with(|conn| {
+            let active: i64 = conn.query_row(
+                "SELECT count(*) FROM document WHERE root_key = ?1 AND rel_path = ?2 \
+                 AND status = 'available'",
+                params![root_key, rel_path],
+                |row| row.get(0),
+            )?;
+            if active > 0 {
+                return Ok(false);
+            }
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM document_tombstone WHERE root_key = ?1 AND rel_path = ?2 LIMIT 1",
+                    params![root_key, rel_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+
+    /// 只读同步引用：按「来源身份（channel/chat/path）+ blob 对象」建键；不同会话
+    /// 中字节相同但来源不同的附件互不覆盖，隐藏一端不影响另一端。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_sync_ref(
+        &self,
+        blob: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        modified_at: i64,
+        sync_channel: &str,
+        sync_chat: &str,
+        sync_path: &str,
+        origin: Option<&NewDocumentOrigin>,
+    ) -> Result<DocumentRecord> {
+        let source_key = format!(
+            "sync:{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            sync_channel, sync_chat, sync_path, blob
+        );
+        let doc_id = document_id("sync", &source_key);
+        self.db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO document(doc_id, root_key, rel_path, name, ext, kind, size, version, \
+                 created_at, modified_at, status, hidden, sync_blob, sync_channel, sync_chat, sync_path) \
+                 VALUES (?1, 'sync', ?2, ?4, ?5, 'sync_ref', ?6, ?3, ?7, ?7, 'available', 0, ?3, ?8, ?9, ?10) \
+                 ON CONFLICT(doc_id) DO UPDATE SET name = excluded.name, ext = excluded.ext, \
+                 size = excluded.size, version = excluded.version, modified_at = excluded.modified_at, \
+                 status = 'available', sync_blob = excluded.sync_blob, \
+                 sync_channel = excluded.sync_channel, sync_chat = excluded.sync_chat, \
+                 sync_path = excluded.sync_path",
+                params![
+                    doc_id,
+                    source_key,
+                    blob,
+                    name,
+                    ext,
+                    size,
+                    modified_at,
+                    sync_channel,
+                    sync_chat,
+                    sync_path
+                ],
+            )?;
+            if let Some(origin) = origin {
+                insert_origin_tx(tx, &doc_id, origin)?;
+            }
+            tx.query_row(
+                &format!("{DOCUMENT_SELECT} WHERE doc_id = ?1"),
+                params![doc_id],
+                row_to_document,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>> {
+        self.db.with(|conn| {
+            conn.query_row(
+                &format!("{DOCUMENT_SELECT} WHERE doc_id = ?1"),
+                params![doc_id],
+                row_to_document,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    /// 记录/更新一份文件产物（按 `root_key + rel_path` 唯一，幂等）。
+    /// 保留既有收藏与最近查看时间；`allow_missing_revive=false` 时，已标记
+    /// `missing` 的旧登记不会因同路径后来出现的另一版本而被自动复活/指向。
+    pub fn upsert_file(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        origin: Option<&NewDocumentOrigin>,
+        allow_missing_revive: bool,
+    ) -> Result<DocumentRecord> {
+        self.upsert_file_inner(
+            root_key,
+            rel_path,
+            name,
+            ext,
+            size,
+            version,
+            modified_at,
+            origin,
+            allow_missing_revive,
+            None,
+            None,
+        )
+    }
+
+    /// 带已验证对象身份的登记（文件工具在持锁期间捕获的写后身份）：不再重新
+    /// 打开路径取值，避免并发写出后把别人的字节身份记到本 turn 名下。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_file_with_identity(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        file_identity: &str,
+        origin: Option<&NewDocumentOrigin>,
+        allow_missing_revive: bool,
+    ) -> Result<DocumentRecord> {
+        self.upsert_file_inner(
+            root_key,
+            rel_path,
+            name,
+            ext,
+            size,
+            version,
+            modified_at,
+            origin,
+            allow_missing_revive,
+            Some(file_identity),
+            None,
+        )
+    }
+
+    /// 带已验证对象身份且在同一事务内复制原文档来源的副本登记（复制失败不留下
+    /// 无来源副本记录）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_copy_with_identity(
+        &self,
+        source_doc_id: &str,
+        root_key: &str,
+        rel_path: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        file_identity: &str,
+        allow_missing_revive: bool,
+    ) -> Result<DocumentRecord> {
+        self.upsert_file_inner(
+            root_key,
+            rel_path,
+            name,
+            ext,
+            size,
+            version,
+            modified_at,
+            None,
+            allow_missing_revive,
+            Some(file_identity),
+            Some(source_doc_id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_file_inner(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        origin: Option<&NewDocumentOrigin>,
+        allow_missing_revive: bool,
+        explicit_identity: Option<&str>,
+        copy_origins_from: Option<&str>,
+    ) -> Result<DocumentRecord> {
+        let base_doc_id = document_id(root_key, rel_path);
+        let file_identity = if root_key == "sync" {
+            String::new()
+        } else if let Some(identity) = explicit_identity {
+            identity.to_string()
+        } else {
+            file_object_identity(&Path::new(root_key).join(rel_path))
+        };
+        self.db.transaction(|tx| {
+            // 先按 (root_key, rel_path) 取该路径现有记录（含 missing/unverified；
+            // 删除重建后文档 ID 是带 nonce 的新 ID，不能只查确定性 base id 或
+            // 只查 available，否则下一次 upsert 插入新 nonce ID 会撞 UNIQUE 约束）。
+            let existing: Option<DocumentRecord> = tx
+                .query_row(
+                    &format!(
+                        "{DOCUMENT_SELECT} WHERE root_key = ?1 AND rel_path = ?2                          ORDER BY CASE status WHEN 'available' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END,                          created_at DESC LIMIT 1"
+                    ),
+                    params![root_key, rel_path],
+                    row_to_document,
+                )
+                .optional()?;
+            let mut doc_id = existing
+                .as_ref()
+                .map(|record| record.doc_id.clone())
+                .unwrap_or_else(|| base_doc_id.clone());
+            let tombstone_path: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM document_tombstone WHERE root_key = ?1 AND rel_path = ?2 LIMIT 1",
+                    params![root_key, rel_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut needs_fresh_identity = false;
+            if let Some(current) = &existing {
+                if current.status == "missing" {
+                    if !allow_missing_revive {
+                        // 已删除文件的旧登记不得自动指向原路径后来出现的另一份文件。
+                        return Ok(current.clone());
+                    }
+                    needs_fresh_identity = true;
+                } else if current.kind == "file"
+                    && !current.file_identity.is_empty()
+                    && !file_identity.is_empty()
+                    && current.file_identity != file_identity
+                {
+                    // 同路径对象被外部替换：旧身份移入墓碑，新对象分配全新 ID，
+                    // 不继承收藏/来源/旧链接。
+                    needs_fresh_identity = true;
+                }
+            } else if tombstone_path.is_some() {
+                if !allow_missing_revive {
+                    return Err(StoreError::Other(
+                        "文件已被删除，旧登记不自动指向同路径新文件".into(),
+                    ));
+                }
+                needs_fresh_identity = true;
+            }
+            if needs_fresh_identity {
+                if let Some(current) = &existing {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO document_tombstone(doc_id, root_key, rel_path, name, ext, \
+                         version, deleted_at, favorite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            current.doc_id,
+                            current.root_key,
+                            current.rel_path,
+                            current.name,
+                            current.ext,
+                            current.version,
+                            now_ms(),
+                            current.favorite as i64
+                        ],
+                    )?;
+                    tx.execute("DELETE FROM document WHERE doc_id = ?1", params![current.doc_id])?;
+                }
+                let nonce = format!(
+                    "{}-{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    rand::random::<u64>()
+                );
+                doc_id = document_id(root_key, &format!("{rel_path}\u{0}{nonce}"));
+            }
+            tx.execute(
+                "INSERT INTO document(doc_id, root_key, rel_path, name, ext, kind, size, version, \
+                 created_at, modified_at, status, hidden, file_identity) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'file', ?6, ?7, ?8, ?8, 'available', 0, ?9) \
+                 ON CONFLICT(doc_id) DO UPDATE SET \
+                 name = excluded.name, ext = excluded.ext, size = excluded.size, \
+                 version = excluded.version, modified_at = excluded.modified_at, \
+                 status = 'available', file_identity = excluded.file_identity",
+                params![
+                    doc_id,
+                    root_key,
+                    rel_path,
+                    name,
+                    ext,
+                    size,
+                    version,
+                    modified_at,
+                    file_identity
+                ],
+            )?;
+            if let Some(origin) = origin {
+                insert_origin_tx(tx, &doc_id, origin)?;
+            }
+            if let Some(source_doc_id) = copy_origins_from {
+                tx.execute(
+                    "INSERT INTO document_origin(doc_id, origin_type, channel, chat_id, record_id, \
+                     message_id, task_id, primary_origin, created_at) \
+                     SELECT ?2, origin_type, channel, chat_id, record_id, message_id, task_id, \
+                     primary_origin, created_at FROM document_origin WHERE doc_id = ?1",
+                    params![source_doc_id, doc_id],
+                )?;
+            }
+            tx.query_row(
+                &format!("{DOCUMENT_SELECT} WHERE doc_id = ?1"),
+                params![doc_id],
+                row_to_document,
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// 追加来源（已存在重复来源则忽略；首个来源自动成为主来源）。
+    pub fn add_origin(&self, doc_id: &str, origin: &NewDocumentOrigin) -> Result<()> {
+        self.db.transaction(|tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM document WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::Other(format!("文档不存在: {doc_id}")));
+            }
+            insert_origin_tx(tx, doc_id, origin).map_err(Into::into)
+        })
+    }
+
+    /// 一次性取全部文档的来源视图（列表页批量装配，避免逐文档 N+1 查询）。
+    pub fn list_all_origins(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<DocumentOriginView>>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT o.doc_id, o.origin_type, o.channel, o.chat_id, o.record_id, o.message_id, \
+                 o.task_id, o.primary_origin, s.id, s.archived_at, \
+                 (SELECT value FROM kv WHERE key = 'session-title/' || o.channel || '/' || o.chat_id) \
+                 FROM document_origin o \
+                 LEFT JOIN session s ON s.channel = o.channel AND s.chat_id = o.chat_id \
+                   AND ((o.origin_type = 'export' AND o.record_id IS NOT NULL AND o.record_id = s.id) \
+                     OR (o.origin_type <> 'export' AND (o.record_id IS NULL OR o.record_id = s.id))) \
+                 ORDER BY o.doc_id, o.primary_origin DESC, o.created_at ASC, o.id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let doc_id: String = row.get(0)?;
+                let session_id: Option<i64> = row.get(8)?;
+                let archived_at: Option<i64> = row.get(9)?;
+                let title_raw: Option<String> = row.get(10)?;
+                let session_title = if session_id.is_some() {
+                    title_raw.and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                } else {
+                    None
+                };
+                Ok((
+                    doc_id,
+                    DocumentOriginView {
+                        origin_type: row.get(1)?,
+                        channel: row.get(2)?,
+                        chat_id: row.get(3)?,
+                        record_id: row.get(4)?,
+                        message_id: row.get(5)?,
+                        task_id: row.get(6)?,
+                        primary: row.get::<_, i64>(7)? != 0,
+                        session_exists: session_id.is_some(),
+                        session_archived: archived_at.is_some(),
+                        session_title,
+                    },
+                ))
+            })?;
+            let mut out: std::collections::HashMap<String, Vec<DocumentOriginView>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                let (doc_id, view) = row?;
+                out.entry(doc_id).or_default().push(view);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 复制原件来源到副本（保留主来源标记）。
+    pub fn copy_origins(&self, from_doc_id: &str, to_doc_id: &str) -> Result<()> {
+        self.db.with(|conn| {
+            conn.execute(
+                "INSERT INTO document_origin(doc_id, origin_type, channel, chat_id, record_id, \
+                 message_id, task_id, primary_origin, created_at) \
+                 SELECT ?2, origin_type, channel, chat_id, record_id, message_id, task_id, \
+                 primary_origin, created_at FROM document_origin WHERE doc_id = ?1",
+                params![from_doc_id, to_doc_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_origins(&self, doc_id: &str) -> Result<Vec<DocumentOriginView>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT o.origin_type, o.channel, o.chat_id, o.record_id, o.message_id, \
+                 o.task_id, o.primary_origin, s.id, s.archived_at, \
+                 (SELECT value FROM kv WHERE key = 'session-title/' || o.channel || '/' || o.chat_id) \
+                 FROM document_origin o \
+                 LEFT JOIN session s ON s.channel = o.channel AND s.chat_id = o.chat_id \
+                   AND ((o.origin_type = 'export' AND o.record_id IS NOT NULL AND o.record_id = s.id) \
+                     OR (o.origin_type <> 'export' AND (o.record_id IS NULL OR o.record_id = s.id))) \
+                 WHERE o.doc_id = ?1 \
+                 ORDER BY o.primary_origin DESC, o.created_at ASC, o.id ASC",
+            )?;
+            let rows = stmt.query_map(params![doc_id], |row| {
+                let session_id: Option<i64> = row.get(7)?;
+                let archived_at: Option<i64> = row.get(8)?;
+                let title_raw: Option<String> = row.get(9)?;
+                let session_title = if session_id.is_some() {
+                    title_raw.and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                } else {
+                    None
+                };
+                Ok(DocumentOriginView {
+                    origin_type: row.get(0)?,
+                    channel: row.get(1)?,
+                    chat_id: row.get(2)?,
+                    record_id: row.get(3)?,
+                    message_id: row.get(4)?,
+                    task_id: row.get(5)?,
+                    primary: row.get::<_, i64>(6)? != 0,
+                    session_exists: session_id.is_some(),
+                    session_archived: archived_at.is_some(),
+                    session_title,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 设置明确收藏状态（幂等）。返回文档是否存在。
+    pub fn set_favorite(&self, doc_id: &str, enabled: bool) -> Result<bool> {
+        self.db.with(|conn| {
+            let changed = conn.execute(
+                "UPDATE document SET favorite = ?2 WHERE doc_id = ?1",
+                params![doc_id, enabled as i64],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 记录一次打开（按 `open_id` 去重；`last_viewed_at` 只增不减，迟到回调不倒退）。
+    /// 返回是否首次记录该打开事件。
+    pub fn record_view(&self, doc_id: &str, open_id: &str, at_ms: i64) -> Result<bool> {
+        let at_ms = if at_ms > 0 { at_ms } else { now_ms() };
+        self.db.transaction(|tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM document WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::Other(format!("文档不存在: {doc_id}")));
+            }
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO document_open_event(open_id, doc_id, viewed_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![open_id, doc_id, at_ms],
+            )?;
+            if inserted > 0 {
+                tx.execute(
+                    "UPDATE document SET last_viewed_at = \
+                     CASE WHEN last_viewed_at IS NULL OR last_viewed_at < ?2 THEN ?2 \
+                     ELSE last_viewed_at END WHERE doc_id = ?1",
+                    params![doc_id, at_ms],
+                )?;
+            }
+            Ok(inserted > 0)
+        })
+    }
+
+    pub fn update_facts(
+        &self,
+        doc_id: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        observed_identity: &str,
+    ) -> Result<bool> {
+        let changed = self.db.with(|conn| {
+            Ok(conn.execute(
+                "UPDATE document SET size = ?2, version = ?3, modified_at = ?4,                  file_identity = CASE WHEN ?5 = '' THEN file_identity ELSE ?5 END,                  status = 'available' WHERE doc_id = ?1",
+                params![doc_id, size, version, modified_at, observed_identity],
+            )?)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// 可信保存路径（内置阅读器/任务窗/文件工具）刷新既有文档记录：同路径既有
+    /// 可用记录且写前对象身份确为该记录身份时，保留文档 ID/收藏/查看历史/来源并
+    /// 刷新文件事实与对象身份。缺失记录（删除后重建）或写前身份不匹配一律返回
+    /// false，由调用方分配全新身份，绝不复活已删除文档的 ID/收藏/来源。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_trusted_existing(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        previous_identity: &str,
+        new_identity: &str,
+        origin: Option<&NewDocumentOrigin>,
+    ) -> Result<bool> {
+        if previous_identity.trim().is_empty() {
+            return Ok(false);
+        }
+        let full = Path::new(root_key).join(rel_path);
+        let identity = if new_identity.trim().is_empty() {
+            file_object_identity(&full)
+        } else {
+            new_identity.to_string()
+        };
+        if identity.trim().is_empty() {
+            return Ok(false);
+        }
+        self.db.transaction(|tx| {
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT doc_id, status, file_identity FROM document \
+                     WHERE root_key = ?1 AND rel_path = ?2 AND kind = 'file' \
+                     ORDER BY CASE status WHEN 'available' THEN 0 WHEN 'unverified' THEN 1 ELSE 2 END, \
+                     created_at DESC LIMIT 1",
+                    params![root_key, rel_path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((doc_id, status, current_identity)) = existing else {
+                return Ok(false);
+            };
+            if status == "missing" || current_identity != previous_identity {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE document SET name = ?6, size = ?2, version = ?3, modified_at = ?4, \
+                 status = 'available', file_identity = ?5 WHERE doc_id = ?1",
+                params![
+                    doc_id,
+                    size,
+                    version,
+                    modified_at,
+                    identity,
+                    Path::new(rel_path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| rel_path.to_string())
+                ],
+            )?;
+            if let Some(origin) = origin {
+                insert_origin_tx(tx, &doc_id, origin)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// 条件更新文件事实：只有数据库里的对象身份仍等于扫描时观察到的身份才更新
+    /// （可信保存已刷新身份时让路，不覆盖新记录）。
+    pub fn update_facts_if_identity(
+        &self,
+        doc_id: &str,
+        expected_identity: &str,
+        observed_identity: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+    ) -> Result<bool> {
+        if expected_identity.is_empty()
+            || observed_identity.is_empty()
+            || observed_identity != expected_identity
+        {
+            // 观测更新绝不允许替换记录中的对象身份；身份变化交给墓碑/新 ID 流程。
+            return Ok(false);
+        }
+        let changed = self.db.with(|conn| {
+            Ok(conn.execute(
+                "UPDATE document SET size = ?2, version = ?3, modified_at = ?4,                  status = 'available' WHERE doc_id = ?1 AND file_identity = ?5",
+                params![doc_id, size, version, modified_at, expected_identity],
+            )?)
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// 条件墓碑化：只有数据库仍保存着本次观察到的同一文档 ID 与对象身份时才
+    /// 删除记录并写墓碑；可信保存已刷新身份/换 ID 时返回 false（绝不误删新记录）。
+    pub fn tombstone_if_identity(&self, record: &DocumentRecord) -> Result<bool> {
+        self.db.transaction(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM document WHERE doc_id = ?1 AND root_key = ?2 AND rel_path = ?3 \
+                 AND file_identity = ?4",
+                params![
+                    record.doc_id,
+                    record.root_key,
+                    record.rel_path,
+                    record.file_identity
+                ],
+            )?;
+            if deleted == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO document_tombstone(doc_id, root_key, rel_path, name, ext, \
+                 version, deleted_at, favorite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.doc_id,
+                    record.root_key,
+                    record.rel_path,
+                    record.name,
+                    record.ext,
+                    record.version,
+                    now_ms(),
+                    record.favorite as i64
+                ],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// 条件状态更新：只有数据库里的对象身份仍等于扫描观察值时改状态（避免覆盖
+    /// 可信保存刚刷新的记录）。
+    pub fn set_status_if_identity(
+        &self,
+        doc_id: &str,
+        expected_identity: &str,
+        status: &str,
+    ) -> Result<bool> {
+        let changed = self.db.with(|conn| {
+            Ok(conn.execute(
+                "UPDATE document SET status = ?3 WHERE doc_id = ?1 AND file_identity = ?2",
+                params![doc_id, expected_identity, status],
+            )?)
+        })?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_status(&self, doc_id: &str, status: &str) -> Result<bool> {
+        self.db.with(|conn| {
+            let changed = conn.execute(
+                "UPDATE document SET status = ?2 WHERE doc_id = ?1",
+                params![doc_id, status],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn set_hidden(&self, doc_id: &str, hidden: bool) -> Result<bool> {
+        self.db.with(|conn| {
+            let changed = conn.execute(
+                "UPDATE document SET hidden = ?2 WHERE doc_id = ?1",
+                params![doc_id, hidden as i64],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 删除索引行（origin 级联；不改源文件）。
+    pub fn remove(&self, doc_id: &str) -> Result<bool> {
+        self.db.with(|conn| {
+            let changed =
+                conn.execute("DELETE FROM document WHERE doc_id = ?1", params![doc_id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 全部记录（扫描维护/重扫用）：可按需包含 hidden/missing。
+    /// 按主键游标分页读取登记（扫描维护逐批核对文件事实用，避免每批重扫全库）。
+    pub fn list_records_page_after(
+        &self,
+        after_doc_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DocumentRecord>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "{DOCUMENT_SELECT} WHERE doc_id > ?1 ORDER BY doc_id ASC LIMIT ?2"
+            ))?;
+            let rows =
+                stmt.query_map(params![after_doc_id, limit.max(1) as i64], row_to_document)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_records(
+        &self,
+        include_hidden: bool,
+        include_missing: bool,
+    ) -> Result<Vec<DocumentRecord>> {
+        self.db.with(|conn| {
+            let mut sql = format!("{DOCUMENT_SELECT} WHERE 1 = 1");
+            if !include_hidden {
+                sql.push_str(" AND hidden = 0");
+            }
+            if !include_missing {
+                sql.push_str(" AND status = 'available'");
+            }
+            sql.push_str(" ORDER BY modified_at DESC, doc_id ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], row_to_document)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn insert_origin_tx(
+    tx: &rusqlite::Transaction<'_>,
+    doc_id: &str,
+    origin: &NewDocumentOrigin,
+) -> Result<()> {
+    let duplicate: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM document_origin WHERE doc_id = ?1 AND origin_type = ?2 \
+             AND channel = ?3 AND chat_id = ?4 \
+             AND COALESCE(record_id, 0) = COALESCE(?5, 0) \
+             AND COALESCE(message_id, 0) = COALESCE(?6, 0) \
+             AND COALESCE(task_id, '') = COALESCE(?7, '') LIMIT 1",
+            params![
+                doc_id,
+                origin.origin_type,
+                origin.channel,
+                origin.chat_id,
+                origin.record_id,
+                origin.message_id,
+                origin.task_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if duplicate.is_some() {
+        return Ok(());
+    }
+    let has_primary: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM document_origin WHERE doc_id = ?1 AND primary_origin = 1 LIMIT 1",
+            params![doc_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "INSERT INTO document_origin(doc_id, origin_type, channel, chat_id, record_id, \
+         message_id, task_id, primary_origin, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            doc_id,
+            origin.origin_type,
+            origin.channel,
+            origin.chat_id,
+            origin.record_id,
+            origin.message_id,
+            origin.task_id,
+            if has_primary.is_none() { 1 } else { 0 },
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+const DOCUMENT_SELECT: &str = "SELECT doc_id, root_key, rel_path, name, ext, kind, size, \
+    version, created_at, modified_at, last_viewed_at, favorite, status, hidden, \
+     sync_blob, sync_channel, sync_chat, sync_path, file_identity FROM document";
+
+fn row_to_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> {
+    Ok(DocumentRecord {
+        doc_id: row.get(0)?,
+        root_key: row.get(1)?,
+        rel_path: row.get(2)?,
+        name: row.get(3)?,
+        ext: row.get(4)?,
+        kind: row.get(5)?,
+        size: row.get(6)?,
+        version: row.get(7)?,
+        created_at: row.get(8)?,
+        modified_at: row.get(9)?,
+        last_viewed_at: row.get(10)?,
+        favorite: row.get::<_, i64>(11)? != 0,
+        status: row.get(12)?,
+        hidden: row.get::<_, i64>(13)? != 0,
+        sync_blob: row.get(14)?,
+        sync_channel: row.get(15)?,
+        sync_chat: row.get(16)?,
+        sync_path: row.get(17)?,
+        file_identity: row.get(18)?,
+    })
+}

@@ -72,6 +72,13 @@ pub struct WireMsg {
     ///（2026-12-16 dsh r2）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelMetaRecord>,
+    /// 阶段进展行对应的聚合回复行 gid（跨端保留 goal_stage 抑制关系）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_stage_of: Option<String>,
+    /// 本聚合回复行抑制的阶段进展行 gid 列表（跨端保留阶段隐藏关系；阶段行
+    /// 先于聚合行同步/封段时也能在落地聚合行时补齐抑制标记）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_stage_gids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<FileRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,6 +389,8 @@ mod tests {
                 meta: None,
                 tools: Vec::new(),
                 model: None,
+                goal_stage_of: None,
+                goal_stage_gids: Vec::new(),
                 refs: Vec::new(),
                 artifacts: Vec::new(),
             },

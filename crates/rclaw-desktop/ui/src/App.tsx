@@ -52,6 +52,7 @@ import { useAgentExecutionCounts } from "./lib/agentExecutions";
 import Wizard from "./components/Wizard";
 import Chat, { type Entry, type QueueItem } from "./components/Chat";
 import DocViewer, { type DocTarget } from "./components/DocViewer";
+import DocumentBrowser from "./components/DocumentBrowser";
 import AskUserCard from "./components/AskUserCard";
 import {
   applyAskEvent,
@@ -410,6 +411,8 @@ export default function App() {
   const [settings, setSettings] = useState<SettingsState | null>(null);
   const [activity, setActivity] = useState<ActivityState | null>(null);
   const [roomId, setRoomId] = useState<string | null>(null);
+  // 内置文档浏览器（顶部一级入口）：全屏覆盖层，阅读器打开时保留在下方不卸载。
+  const [docBrowserOpen, setDocBrowserOpen] = useState(false);
   // 多模型对比（全屏覆盖层）。
   const [multiOpen, setMultiOpen] = useState(false);
   const multiOpenRef = useRef(false);
@@ -434,6 +437,7 @@ export default function App() {
   const readerId = useCallback(
     (target: DocTarget) =>
       JSON.stringify([
+        target.docId ?? "",
         target.path,
         target.chatId ?? "",
         target.blob ?? "",
@@ -443,6 +447,185 @@ export default function App() {
   );
   /** 阅读器有全屏可见篇（非最小化）。 */
   const docReaderVisible = docReaders.some((r) => !r.minimized);
+  /** 文档阅读器的保存句柄（按阅读器实例 id 注册；路径卡/浏览器卡共用）。 */
+  const docSaveHandlersRef = useRef(new Map<string, () => Promise<boolean>>());
+  /** 路径阅读器成功展示后后端解析出的真实绑定（授权根 + 完整路径），用于
+   *  文档浏览器「先保存再操作」时与文档 ID/完整路径精确对位。 */
+  const docReaderResolvedRef = useRef(
+    new Map<string, { workspace: string | null; resolvedPath: string | null }>(),
+  );
+  const registerDocSave = useCallback(
+    (readerKey: string, save: (() => Promise<boolean>) | null) => {
+      if (save) docSaveHandlersRef.current.set(readerKey, save);
+      else docSaveHandlersRef.current.delete(readerKey);
+    },
+    [],
+  );
+  const docPathCaseInsensitive =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const normalizeDocPath = useCallback((value: string) => {
+    // 反斜杠只在 Windows 是分隔符；Unix 上它是合法文件名字符，不能折叠成 `/`，
+    // 否则 `reports/a\\b.md` 会与 `reports/a/b.md` 误匹配成同一份脏稿文档。
+    let normalized = docPathCaseInsensitive ? value.replace(/\\/g, "/") : value;
+    normalized = normalized.replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    return docPathCaseInsensitive ? normalized.toLowerCase() : normalized;
+  }, [docPathCaseInsensitive]);
+  const readerMatchesDoc = useCallback(
+    (
+      reader: (typeof docReaders)[number],
+      docId: string,
+      rootKey: string,
+      relPath: string,
+    ) => {
+      // 有文档 ID 的实例只按 ID 精确绑定；不能用同名/同 basename 猜。
+      if (docId && reader.target.docId) return reader.target.docId === docId;
+      if (reader.target.docId) return false;
+      const target = reader.target;
+      const docFull = normalizeDocPath(
+        `${rootKey.replace(/[\/]+$/, "")}/${relPath.replace(/^\/+/, "")}`,
+      );
+      // 路径阅读器按「解析后的完整路径」或「同一绑定根 + 相对路径」精确匹配，
+      // 不比较文件名；不同项目同名文件不会误命中，也不会把干净实例当脏稿保存。
+      const resolved = docReaderResolvedRef.current.get(readerId(reader.target));
+      const resolvedIsAbsolute = (value: string) => {
+        const raw = docPathCaseInsensitive ? value.replace(/\\/g, "/") : value;
+        return raw.startsWith("/") || /^[A-Za-z]:\//.test(raw);
+      };
+      if (resolved?.resolvedPath) {
+        if (resolvedIsAbsolute(resolved.resolvedPath)) {
+          return normalizeDocPath(resolved.resolvedPath) === docFull;
+        }
+        if (
+          resolved.workspace &&
+          normalizeDocPath(resolved.workspace) === normalizeDocPath(rootKey)
+        ) {
+          return normalizeDocPath(resolved.resolvedPath) === normalizeDocPath(relPath);
+        }
+        return false;
+      }
+      if (resolved?.workspace && normalizeDocPath(resolved.workspace) === normalizeDocPath(rootKey)) {
+        return normalizeDocPath(target.path) === normalizeDocPath(relPath);
+      }
+      if (target.boundResolvedPath) {
+        if (resolvedIsAbsolute(target.boundResolvedPath)) {
+          return normalizeDocPath(target.boundResolvedPath) === docFull;
+        }
+        if (
+          target.boundWorkspace &&
+          normalizeDocPath(target.boundWorkspace) === normalizeDocPath(rootKey)
+        ) {
+          return normalizeDocPath(target.boundResolvedPath) === normalizeDocPath(relPath);
+        }
+        return false;
+      }
+      if (target.boundWorkspace) {
+        if (normalizeDocPath(target.boundWorkspace) !== normalizeDocPath(rootKey)) {
+          return false;
+        }
+        return normalizeDocPath(target.path) === normalizeDocPath(relPath);
+      }
+      const rawPath = normalizeDocPath(target.path);
+      if (rawPath.startsWith("/") || /^[a-z]:\//i.test(rawPath)) {
+        return rawPath === docFull;
+      }
+      return false;
+    },
+    [docReaders, normalizeDocPath, readerId],
+  );
+  const hasUnsavedDoc = useCallback(
+    (docId: string, rootKey: string, relPath: string) =>
+      docReaders.some(
+        (reader) =>
+          reader.hasUnsaved && readerMatchesDoc(reader, docId, rootKey, relPath),
+      ),
+    [docReaders, readerMatchesDoc],
+  );
+  const saveUnsavedDoc = useCallback(
+    async (docId: string, rootKey: string, relPath: string) => {
+      const matches = docReaders.filter(
+        (candidate) =>
+          candidate.hasUnsaved &&
+          readerMatchesDoc(candidate, docId, rootKey, relPath),
+      );
+      if (matches.length === 0) return false;
+      let allSaved = true;
+      for (const reader of matches) {
+        const save = docSaveHandlersRef.current.get(readerId(reader.target));
+        if (!save) {
+          allSaved = false;
+          continue;
+        }
+        try {
+          if (!(await save())) allSaved = false;
+        } catch {
+          allSaved = false;
+        }
+      }
+      return allSaved;
+    },
+    [docReaders, readerMatchesDoc, readerId],
+  );
+  const updateDocFavorite = useCallback((docId: string, favorite: boolean) => {
+    setDocReaders((prev) =>
+      prev.map((entry) =>
+        entry.target.docId === docId
+          ? { ...entry, target: { ...entry.target, favoriteHint: favorite } }
+          : entry,
+      ),
+    );
+  }, []);
+  const handleDocDeleted = useCallback((docId: string) => {
+    setDocReaders((prev) => {
+      const removed = prev.filter((entry) => entry.target.docId === docId);
+      for (const entry of removed) {
+        const key = readerId(entry.target);
+        docSaveHandlersRef.current.delete(key);
+        docReaderResolvedRef.current.delete(key);
+      }
+      return prev.filter((entry) => entry.target.docId !== docId);
+    });
+  }, [readerId]);
+  const viewedOpenIdsRef = useRef<Set<string>>(new Set());
+  const docViewSeqRef = useRef(0);
+  const handleDocShown = useCallback(
+    (
+      target: DocTarget,
+      info: { workspace: string | null; resolvedPath: string | null; openedAt?: number },
+    ) => {
+      // 每次有意的展示/重新激活都使用新的激活 id 与激活时刻（最小化恢复不得复用
+      // 已经消费过的 open_id；时间戳取打开动作开始而非哈希/读取完成时刻）。
+      const infoOpenedAt = info.openedAt ?? Date.now();
+      const preferred = target.docId ? target.openId : undefined;
+      const freshPreferred =
+        !!preferred && !viewedOpenIdsRef.current.has(preferred);
+      const openId = freshPreferred
+        ? (preferred as string)
+        : `view-ui-${Date.now().toString(36)}-${++docViewSeqRef.current}`;
+      const openedAt = freshPreferred
+        ? target.openedAt ?? infoOpenedAt
+        : infoOpenedAt;
+      if (target.docId) {
+        viewedOpenIdsRef.current.add(openId);
+        void api.documentViewed(target.docId, openId, openedAt).catch(() => {});
+      } else {
+        if (info.workspace || info.resolvedPath) {
+          docReaderResolvedRef.current.set(readerId(target), {
+            workspace: info.workspace ?? target.boundWorkspace ?? null,
+            resolvedPath: info.resolvedPath ?? target.boundResolvedPath ?? null,
+          });
+        }
+        void api
+          .documentViewedPath(
+            info.workspace ?? target.boundWorkspace ?? null,
+            info.resolvedPath ?? target.boundResolvedPath ?? null,
+            target.path,
+            openedAt,
+          )
+          .catch(() => {});
+      }
+    },
+    [readerId],
+  );
   /** 其它全屏覆盖层（设置/活动/群聊/对比）是否打开：打开时阅读器自动收到后台。 */
   const otherOverlayOpen =
     settings !== null || activity !== null || roomId !== null || multiOpen;
@@ -468,13 +651,17 @@ export default function App() {
         // 干净实例接收新目标 / 新绑定（如任务窗宿主失败带回的已定位绑定）——目标
         // 换新后 DocViewer 的读依赖变化会触发重读；目标完全一致时保留原引用。
         const sameTarget =
+          (entry.target.docId ?? "") === (target.docId ?? "") &&
           entry.target.path === target.path &&
           entry.target.display === target.display &&
           (entry.target.chatId ?? null) === (target.chatId ?? null) &&
           (entry.target.blob ?? null) === (target.blob ?? null) &&
           entry.target.storageOnly === target.storageOnly &&
           (entry.target.boundWorkspace ?? null) === (target.boundWorkspace ?? null) &&
-          (entry.target.boundResolvedPath ?? null) === (target.boundResolvedPath ?? null);
+          (entry.target.boundResolvedPath ?? null) === (target.boundResolvedPath ?? null) &&
+          (entry.target.favoriteHint ?? false) === (target.favoriteHint ?? false) &&
+          (entry.target.openId ?? "") === (target.openId ?? "") &&
+          (entry.target.openedAt ?? 0) === (target.openedAt ?? 0);
         const nextTarget = entry.hasUnsaved || sameTarget ? entry.target : target;
         if (!entry.minimized && idx === prev.length - 1 && nextTarget === entry.target) {
           return prev;
@@ -496,7 +683,9 @@ export default function App() {
    *  trigger 由外层守卫（可能异步）传入。 */
   const openDocReaderImpl = useCallback(
     (target: DocTarget, trigger: HTMLElement | null) => {
-      if (isAndroidDevice()) {
+      // 文档浏览器打开的文档带 docId（精确根+版本绑定），走应用内阅读器
+      // （document_read/document_save），不走按路径解析的独立任务窗。
+      if (isAndroidDevice() && !target.docId) {
         if (docTaskOpeningRef.current) return;
         // 脏稿优先恢复（codex R3 P1-3）：本篇已有应用内实例且有未保存修改
         // （或确认框开着）时，不再另起任务窗——直接切回实例保留草稿，否则
@@ -522,6 +711,7 @@ export default function App() {
         }
         // 包进 Promise.resolve().then 统一成异步链：即使 invoke 同步抛错也会走
         // catch 回退，且链尾一定复位在途标记（不会永久锁死后续打开）。
+        const taskOpenedAt = Date.now();
         void Promise.resolve()
           .then(() =>
             api.docTaskOpen(
@@ -538,6 +728,19 @@ export default function App() {
               if (r.verified && target.blob) {
                 clearAttachmentChanged({ path: target.path, blob: target.blob });
               }
+              // 独立任务窗成功展示也是一次查看（与内置阅读器/系统打开同口径）。
+              void api
+                .documentViewedPath(
+                  (r as { workspace?: string | null }).workspace ??
+                    target.boundWorkspace ??
+                    null,
+                  (r as { resolvedPath?: string | null }).resolvedPath ??
+                    target.boundResolvedPath ??
+                    null,
+                  target.path,
+                  taskOpenedAt,
+                )
+                .catch(() => {});
               // 独立任务窗已接管本篇展示：无脏稿的实例直接移除；有脏稿（编辑
               // 未保存）的实例转最小化保留草稿——任务窗显示的载荷可能是旧版，
               // 直接丢弃会丢稿（codex R1 P1-10）。
@@ -1185,6 +1388,18 @@ ${event.payload.command}
     drawerViaBack.current = false;
     setDrawerOpen(false);
   }, []);
+  /** 侧栏「文档」一级入口：打开文档浏览器，先过设置文件脏稿守卫，再收起其它覆盖层。 */
+  const openDocumentsBrowser = useCallback(() => {
+    const open = () => {
+      setSettings(null);
+      setActivity(null);
+      setRoomId(null);
+      closeDrawer();
+      setDocBrowserOpen(true);
+    };
+    if (settingsRef.current) leaveSettingsRef.current(open);
+    else open();
+  }, [closeDrawer]);
 
   /** 活动详情返回列表：三条路径（详情按钮由 ExecutionPage 处理回焦、Esc、安卓
    *  返回）共用同一段回焦，避免键盘返回把焦点丢在已卸载的详情上。 */
@@ -1660,6 +1875,15 @@ ${event.payload.command}
   // 之后新到的思考块是否默认收起（按会话）：由用户最近一次手动折叠（true）/
   // 展开（false）决定，只作为新块的初始状态，不改动已在屏上的块。
   const [futureThinkingCollapsed, setFutureThinkingCollapsed] = useState<Record<string, boolean>>({});
+  // 长会话向前翻页（docs/chat-history-replay.md）：每会话是否还有更早消息、翻页
+  // 在途标记、旧页游标（before_id）与快照读到的会话行主键（校验代次）。
+  const [hasOlderByChat, setHasOlderByChat] = useState<Map<string, boolean>>(new Map());
+  const [olderLoadingByChat, setOlderLoadingByChat] = useState<Map<string, boolean>>(new Map());
+  const olderLoadingRef = useRef<Set<string>>(new Set());
+  const olderRequestSeqRef = useRef(0);
+  const olderRequestTokensRef = useRef<Map<string, number>>(new Map());
+  const oldestCursorByChat = useRef<Map<string, number>>(new Map());
+  const historyRecordIdByChat = useRef<Map<string, number | null>>(new Map());
   // 已从持久化历史恢复过转录的会话（避免重复拉取）。
   const restoredChats = useRef<Set<string>>(new Set());
   // 快照拉取进行中的会话：游标尚未落定，增量拉取必须等它完成（否则从 0 起步会把
@@ -1919,6 +2143,22 @@ ${event.payload.command}
     cursorByChat.current.delete(chatId);
     snapshotTokens.current.delete(chatId);
     draftByChat.current.delete(chatId);
+    // 旧记录的向前翻页游标/代次/进行中标记同样作废（新记录必须重新装载快照）。
+    oldestCursorByChat.current.delete(chatId);
+    historyRecordIdByChat.current.delete(chatId);
+    olderLoadingRef.current.delete(chatId);
+    setHasOlderByChat((prev) => {
+      if (!prev.has(chatId)) return prev;
+      const next = new Map(prev);
+      next.delete(chatId);
+      return next;
+    });
+    setOlderLoadingByChat((prev) => {
+      if (!prev.has(chatId)) return prev;
+      const next = new Map(prev);
+      next.delete(chatId);
+      return next;
+    });
     chatEpochLiveRef.current.set(chatId, (chatEpochLiveRef.current.get(chatId) ?? 0) + 1);
     // 打开中的菜单属于旧记录：即使 record id 未变（删除后重现），旧确认与旧占位快照也作废。
     setChatMenu((prev) => (prev && prev.chatId === chatId ? null : prev));
@@ -1932,7 +2172,18 @@ ${event.payload.command}
     // 代次登记【保留】（P1-3）：迟到回执靠它识别跨代。只做容量裁剪防泄漏。
     delete localTitles.current[chatId];
     delete renameWasLocal.current[chatId];
-    if (activeIdRef.current === chatId) setActiveRecordNonce((n) => n + 1);
+    if (activeIdRef.current === chatId) {
+      // 记录已删除/替换：当前编辑器里的私有草稿属于旧记录，不得带入新会话。
+      chatDraftRef.current = "";
+      setChatDraft("");
+      setActiveRecordNonce((n) => n + 1);
+    }
+    setPendingAttachmentsByChat((prev) => {
+      if (!prev.has(chatId)) return prev;
+      const next = new Map(prev);
+      next.delete(chatId);
+      return next;
+    });
     setEntriesByChat((prev) => {
       if (!prev.has(chatId)) return prev;
       const next = new Map(prev);
@@ -2451,6 +2702,7 @@ ${event.payload.command}
               i < to &&
               e.msgId === undefined &&
               !e.sendFailed &&
+              !e.unsaved &&
               e.role === "thinking" &&
               normalizeThinkingText(e.content) === target,
           );
@@ -2460,6 +2712,7 @@ ${event.payload.command}
             i >= from &&
             i < to &&
             e.msgId === undefined &&
+            !e.unsaved &&
             e.role === "status" &&
             !!e.tools?.some((t) => isUnsettled(t.status));
           let idx = next.findIndex(
@@ -2479,6 +2732,7 @@ ${event.payload.command}
               i < to &&
               e.msgId === undefined &&
               !e.sendFailed &&
+              !e.unsaved &&
               e.role === "assistant" &&
               e.content.trim() === m.content.trim(),
           );
@@ -2489,6 +2743,7 @@ ${event.payload.command}
             i < to &&
             e.msgId === undefined &&
             !e.sendFailed &&
+            !e.unsaved &&
             e.role === m.role &&
             e.content.trim() === m.content.trim(),
         );
@@ -2553,6 +2808,7 @@ ${event.payload.command}
             (e) =>
               e.msgId === undefined &&
               !e.sendFailed &&
+              !e.unsaved &&
               e.role === m.role &&
               userEntryMatches(e.content, m.content),
           );
@@ -2786,6 +3042,32 @@ ${event.payload.command}
   const resyncInflight = useRef<Record<string, Promise<void>>>({});
   const resyncPending = useRef<Record<string, boolean>>({});
   const snapshotReady = useRef<Map<string, Promise<void>>>(new Map());
+  const openChatRef = useRef<
+    ((chatId: string, opts?: { keepForeground?: boolean; preserveDraft?: boolean }) => unknown) | null
+  >(null);
+  /** 同键会话记录被删除/重建：整体作废旧记录作用域状态（代次、游标、旧页请求、
+   *  已装转录与就绪闸门），避免旧转录和新快照合并。返回新代次。 */
+  const resetRecordScopedChat = useCallback((chatId: string) => {
+    // 复用统一换代路径：同步递增 chatEpoch + chatEpochLiveRef，并清理草稿、
+    // 提交凭据/结算/忙碌态、队列、占位标题、快照标记与旧转录。
+    bumpChatEpoch(chatId);
+    const nextEpoch = chatEpoch.current.get(chatId) ?? 0;
+    snapshotReady.current.delete(chatId);
+    olderRequestTokensRef.current.delete(chatId);
+    return nextEpoch;
+  }, [bumpChatEpoch]);
+  /** 记录替换后的历史恢复：仅当该会话仍是当前会话且代次未再变化时，在当前前台
+   *  就地重载快照（keepForeground 不关闭设置，preserveDraft 不携带其他会话草稿）。 */
+  const scheduleLocalHistoryRecovery = useCallback((chatId: string, epoch: number) => {
+    window.setTimeout(() => {
+      if (activeIdRef.current !== chatId) return;
+      if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+      void openChatRef.current?.(chatId, {
+        keepForeground: true,
+        preserveDraft: true,
+      });
+    }, 0);
+  }, []);
   const resyncChat = useCallback(
     (chatId: string): Promise<void> => {
       // 会话键 + 代次：同键重建后的新记录不能搭旧代次的在飞请求/尾随标记。
@@ -2806,12 +3088,50 @@ ${event.payload.command}
           for (let page = 0; page < 20; page++) {
             let delta: ChatHistoryDelta;
             try {
-              delta = await api.chatHistorySince(chatId, after);
-            } catch {
+              delta = await api.chatHistorySince(
+                chatId,
+                after,
+                historyRecordIdByChat.current.get(chatId) ?? null,
+              );
+            } catch (error) {
+              // 旧代次的迟到错误不得重置已经恢复的新记录转录/队列。
+              if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+              if (String(error).includes("会话记录已变化")) {
+                const nextEpoch = resetRecordScopedChat(chatId);
+                scheduleLocalHistoryRecovery(chatId, nextEpoch);
+              }
               return; // agent 未启动等瞬时失败：下次收尾再补。
             }
             if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+            if (
+              delta.record_id != null &&
+              historyRecordIdByChat.current.get(chatId) != null &&
+              delta.record_id !== historyRecordIdByChat.current.get(chatId)
+            ) {
+              // 增量响应属于另一条会话记录：清空旧记录状态并提升代次，让在途
+              // 旧页/旧快照响应全部失效，再从干净快照恢复。
+              const nextEpoch = resetRecordScopedChat(chatId);
+              scheduleLocalHistoryRecovery(chatId, nextEpoch);
+              return;
+            }
+            if (delta.record_id != null) {
+              historyRecordIdByChat.current.set(chatId, delta.record_id);
+            }
             cursorByChat.current.set(chatId, Math.max(after, delta.cursor));
+            if (delta.suppressed_ids && delta.suppressed_ids.length > 0) {
+              const hidden = new Set(delta.suppressed_ids);
+              setEntriesByChat((prev) => {
+                const current = prev.get(chatId);
+                if (!current) return prev;
+                const filtered = current.filter(
+                  (e) => e.msgId === undefined || !hidden.has(e.msgId),
+                );
+                if (filtered.length === current.length) return prev;
+                const nextMap = new Map(prev);
+                nextMap.set(chatId, filtered);
+                return nextMap;
+              });
+            }
             if (delta.entries.length > 0) applyCommitted(chatId, delta.entries);
             if (!delta.more) break;
             after = delta.cursor;
@@ -2826,7 +3146,7 @@ ${event.payload.command}
       });
       return run;
     },
-    [applyCommitted],
+    [applyCommitted, resetRecordScopedChat, scheduleLocalHistoryRecovery],
   );
 
   // 由 get_status 结果推导界面状态（挂载查询与「启动中」轮询共用同一份逻辑）。
@@ -2961,9 +3281,77 @@ ${event.payload.command}
       // 跨代回执过滤（P1-3）之后才写转录：占位结算 → 代次过滤 → 写转录。
       // busy 结算由 turn_begun/turn_ended 权威事件负责，文本终态只做展示。
       if (!statusEntry && !payload.intermediate) {
-        // 正式回复走带已落库去重的追加：turn_ended 的补充同步可能先把同文已落库
-        // 助手条目并入，不能再追加一条无行 id 的直播副本。
-        appendBusFinalReply(payload.chat_id, payload.content);
+        if (payload.persist_failed) {
+          // 落库失败：保留内容并标记「未保存」；有 persist_key 时可幂等重试写入
+          // （不重放模型/工具，docs/chat-history-replay.md）。
+          const role = payload.persist_role === "user" ? "user" : "assistant";
+          const persistKey = payload.persist_key ?? undefined;
+          if (role === "assistant") {
+            appendBusFinalReply(payload.chat_id, payload.content);
+          } else {
+            setErrorToast("消息未能保存到会话记录；内容已保留，可重试保存");
+          }
+          setEntriesByChat((prev) => {
+            const existing = prev.get(payload.chat_id);
+            if (!existing) return prev;
+            const next = existing.slice();
+            let idx = -1;
+            if (role === "user") {
+              if (payload.client_ref) {
+                idx = next.findIndex(
+                  (entry) => entry.role === "user" && entry.clientRef === payload.client_ref,
+                );
+              }
+              if (idx < 0 && !payload.client_ref) {
+                for (let i = next.length - 1; i >= 0; i--) {
+                  if (next[i].role === "user" && !next[i].sendFailed && !next[i].unsaved) {
+                    idx = i;
+                    break;
+                  }
+                }
+              }
+            } else {
+              // 助手失败只绑定到对应提交之后的助手条目；优先精确文本，其次本轮最新助手。
+              let from = 0;
+              if (payload.client_ref) {
+                const userAt = next.findIndex(
+                  (entry) => entry.role === "user" && entry.clientRef === payload.client_ref,
+                );
+                if (userAt >= 0) from = userAt + 1;
+              }
+              for (let i = next.length - 1; i >= from; i--) {
+                if (
+                  next[i].role === "assistant" &&
+                  !next[i].sendFailed &&
+                  !next[i].unsaved &&
+                  next[i].content.trim() === payload.content.trim()
+                ) {
+                  idx = i;
+                  break;
+                }
+              }
+              if (idx < 0) {
+                for (let i = next.length - 1; i >= from; i--) {
+                  if (next[i].role === "assistant" && !next[i].sendFailed && !next[i].unsaved) {
+                    idx = i;
+                    break;
+                  }
+                }
+              }
+            }
+            if (idx < 0) return prev;
+            next[idx] = {
+              ...next[idx],
+              unsaved: true,
+              ...(persistKey ? { persistKey } : {}),
+            };
+            return new Map(prev).set(payload.chat_id, next);
+          });
+        } else {
+          // 正式回复走带已落库去重的追加：turn_ended 的补充同步可能先把同文已落库
+          // 助手条目并入，不能再追加一条无行 id 的直播副本。
+          appendBusFinalReply(payload.chat_id, payload.content);
+        }
       } else {
         appendEntries(payload.chat_id, [
           {
@@ -3231,6 +3619,7 @@ ${event.payload.command}
         setSettings(null);
         setActivity(null);
         setRoomId(null);
+        setDocBrowserOpen(false);
         setGroupCreateOpen(false);
         closeDrawer();
         // 前景导航已确立：撤销在途新建回执（codex r4 P2 App:2719 / r5 P2
@@ -3251,6 +3640,8 @@ ${event.payload.command}
       api.syncNotify("open_session", chatId).catch(() => {});
       if (restoredChats.current.has(chatId) || snapshotLoading.current.has(chatId)) return;
       snapshotLoading.current.add(chatId);
+      olderRequestTokensRef.current.delete(chatId);
+      olderLoadingRef.current.delete(chatId);
       const token = ++snapshotTokenSeq.current;
       snapshotTokens.current.set(chatId, token);
       // 快照就绪闸门：装完（成功或失败都算解除）前到达的增量拉取在这里等，
@@ -3281,6 +3672,19 @@ ${event.payload.command}
           return;
         }
         cursorByChat.current.set(chatId, history.cursor);
+        oldestCursorByChat.current.set(chatId, history.oldest_id ?? 0);
+        historyRecordIdByChat.current.set(chatId, history.record_id ?? null);
+        setHasOlderByChat((prev) => {
+          const next = new Map(prev);
+          next.set(chatId, !!(history.has_older ?? history.truncated));
+          return next;
+        });
+        setOlderLoadingByChat((prev) => {
+          if (!prev.has(chatId)) return prev;
+          const next = new Map(prev);
+          next.delete(chatId);
+          return next;
+        });
         snapshotLoading.current.delete(chatId);
         restoredChats.current.add(chatId);
         resolveReady();
@@ -3309,6 +3713,7 @@ ${event.payload.command}
               (e, i) =>
                 i >= searchFrom &&
                 !e.sendFailed &&
+                !e.unsaved &&
                 e.role === c.role &&
                 (c.role === "thinking"
                   ? normalizeThinkingText(e.content) === normalizeThinkingText(c.content)
@@ -3344,6 +3749,8 @@ ${event.payload.command}
     },
     [],
   );
+
+  openChatRef.current = openChat;
 
   // agent 就绪后拉取会话列表，并定位最近一个会话。
   useEffect(() => {
@@ -3568,10 +3975,13 @@ ${event.payload.command}
       // 运行的 turn 中间：标记软边界，旧 turn 之后追加的直播条目（落库行 owner 仍是
       // 插队前 user 行）仍能匹配（dsh r9 P1）。
       const interjecting = isBusyTrue(busyByChatRef.current, chatId);
+      const seq = (sendSeq.current.set(chatId, (sendSeq.current.get(chatId) ?? 0) + 1), sendSeq.current.get(chatId)!);
+      const clientRef = `${chatId}#${seq}`;
       const userEntry: Entry = {
         id: next_entry_id++,
         role: "user",
         content: display,
+        clientRef,
         ...(interjecting ? { liveInterjection: true } : {}),
       };
       appendEntries(chatId, [userEntry]);
@@ -3610,12 +4020,9 @@ ${event.payload.command}
       // 循环到「此刻」仍无在途改名：提交等待后用户可能又发起了一次改名。
       const pending = { chatId, cancelled: false };
       pendingSends.current.add(pending);
-      const seq = (sendSeq.current.set(chatId, (sendSeq.current.get(chatId) ?? 0) + 1), sendSeq.current.get(chatId)!);
       // 提交时的记录身份与代次：等待期间会话被删除/重建（同步合并）就不能再往旧身份投递。
       const epochAtSend = chatEpochLiveRef.current.get(chatId) ?? 0;
-      // 本条提交的关联标识：随消息带给运行时；这条消息被批量清理拒绝时，拒绝回执
-      // 原样带回——前端据此把「被拒」结算到当前提交，不清后到提交的忙碌态。
-      const clientRef = `${chatId}#${seq}`;
+      // 本条提交的关联标识已随 userEntry 记录；被拒回执据此结算到对应提交。
       pendingClientRef.current.set(chatId, clientRef);
       // 忙碌态归属登记（r8 P1）：终态回执按它精确结算。只在【此前空闲】时登记——
       // 忙碌中并入运行中 turn 的插队（队列「立即」/本地命令）不改归属，A 的终态
@@ -4164,6 +4571,7 @@ ${event.payload.command}
         setSettings(null);
         setActivity(null);
         setRoomId(null);
+        setDocBrowserOpen(false);
         closeDrawer();
         // 前景切会话统一撤销在途对比新建回执（codex r7 P2 App:2529）：
         // 覆盖删除末条后的空白工作会话（直接走 prepareChat）等入口。
@@ -5230,6 +5638,149 @@ ${event.payload.command}
     toastTimer.current = window.setTimeout(() => setToast(null), 4000);
   }, []);
 
+  // 向前加载更早消息（docs/chat-history-replay.md）：旧页按同一会话代次/过滤条件
+  // 取 `id < before_id`，按会话代次与消息 ID/角色合并前插（不按正文去重，同 ID 的
+  // think/正文/工具条目都保留），不改变新消息增量游标；过期响应丢弃、失败可重试。
+  const loadOlder = useCallback(
+    async (chatId: string): Promise<void> => {
+      if (olderLoadingRef.current.has(chatId)) return;
+      const before = oldestCursorByChat.current.get(chatId) ?? 0;
+      if (before <= 0) {
+        setHasOlderByChat((prev) => new Map(prev).set(chatId, false));
+        return;
+      }
+      const epoch = chatEpoch.current.get(chatId) ?? 0;
+      const token = ++olderRequestSeqRef.current;
+      olderRequestTokensRef.current.set(chatId, token);
+      olderLoadingRef.current.add(chatId);
+      setOlderLoadingByChat((prev) => new Map(prev).set(chatId, true));
+      try {
+        const expected = historyRecordIdByChat.current.get(chatId) ?? null;
+        const page = await api.chatHistoryBefore(chatId, expected, before);
+        if (
+          (chatEpoch.current.get(chatId) ?? 0) !== epoch ||
+          olderRequestTokensRef.current.get(chatId) !== token
+        ) {
+          return;
+        }
+        const roleRank = (role: Entry["role"]) =>
+          role === "thinking" ? 0 : role === "assistant" ? 1 : role === "status" ? 2 : 0;
+        const mapped: Entry[] = page.entries.map((m) => ({
+          id: next_entry_id++,
+          role: m.role,
+          content: m.content,
+          msgId: m.id,
+          ts: historyEntryTs(m.ts),
+          ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+          ...(m.model_info ? { modelInfo: m.model_info } : {}),
+        }));
+        setEntriesByChat((prev) => {
+          const existing = prev.get(chatId) ?? [];
+          const seen = new Set(
+            existing
+              .filter((e) => e.msgId !== undefined)
+              .map((e) => `${e.msgId}:${e.role}`),
+          );
+          const fresh = mapped
+            .filter((e) => e.msgId !== undefined && !seen.has(`${e.msgId}:${e.role}`))
+            .sort(
+              (a, b) =>
+                (a.msgId ?? 0) - (b.msgId ?? 0) ||
+                roleRank(a.role) - roleRank(b.role),
+            );
+          if (fresh.length === 0) return prev;
+          const next = existing.slice();
+          for (const entry of fresh) {
+            const pos = next.findIndex(
+              (e) =>
+                e.msgId !== undefined &&
+                (e.msgId > (entry.msgId ?? 0) ||
+                  (e.msgId === entry.msgId && roleRank(e.role) > roleRank(entry.role))),
+            );
+            next.splice(pos < 0 ? next.length : pos, 0, entry);
+          }
+          return new Map(prev).set(chatId, next);
+        });
+        oldestCursorByChat.current.set(chatId, page.oldest_id);
+        historyRecordIdByChat.current.set(chatId, page.record_id ?? null);
+        setHasOlderByChat((prev) => new Map(prev).set(chatId, page.has_older));
+      } catch (e) {
+        if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+        setErrorToast(`加载更早消息失败: ${String(e)}`);
+      } finally {
+        if (olderRequestTokensRef.current.get(chatId) === token) {
+          olderLoadingRef.current.delete(chatId);
+          olderRequestTokensRef.current.delete(chatId);
+          setOlderLoadingByChat((prev) => {
+            if (!prev.has(chatId)) return prev;
+            const next = new Map(prev);
+            next.delete(chatId);
+            return next;
+          });
+        }
+      }
+    },
+    [setErrorToast],
+  );
+
+  // 重试写入一条「未保存」消息：只补写消息行（后端按提交身份幂等、不重放模型/工具）；
+  // 成功后清除未保存标记并回填行 id（分叉锚点/模型信息随之后的增量补齐）。
+  const retryPersist = useCallback(
+    async (chatId: string, entryId: number) => {
+      const entry = entriesByChatRef.current
+        .get(chatId)
+        ?.find((candidate) => candidate.id === entryId);
+      const key = entry?.persistKey;
+      if (!key) return;
+      try {
+        const result = await api.chatRetryPersist(chatId, key);
+        setEntriesByChat((prev) => {
+          const existing = prev.get(chatId);
+          if (!existing) return prev;
+          const original = existing.find((candidate) => candidate.id === entryId);
+          if (!original) return prev;
+          // 增量历史可能先看到重试写入的行并插入同 (msgId, role) 副本：确认时
+          // 以提交后的行身份/元数据合并并移除重复条目，避免同一条消息显示两次。
+          const duplicate = existing.find(
+            (candidate) =>
+              candidate.id !== entryId &&
+              candidate.msgId === result.message_id &&
+              candidate.role === original.role,
+          );
+          const next: Entry[] = [];
+          for (const candidate of existing) {
+            if (
+              candidate.id !== entryId &&
+              candidate.msgId === result.message_id &&
+              candidate.role === original.role
+            ) {
+              continue;
+            }
+            if (candidate.id === entryId) {
+              next.push({
+                ...candidate,
+                ...(duplicate ?? {}),
+                id: candidate.id,
+                unsaved: false,
+                persistKey: undefined,
+                msgId: result.message_id,
+              });
+            } else {
+              next.push(candidate);
+            }
+          }
+          return new Map(prev).set(chatId, next);
+        });
+        // 重试可能首次创建会话行（占位会话首条消息落库失败后恢复）：刷新侧栏
+        // 列表把本地占位替换为带 record_id/派生标题的正式会话。
+        void refreshChats().catch(() => {});
+      } catch (e) {
+        setErrorToast(`重试保存失败: ${String(e)}`);
+      }
+    },
+    [setErrorToast, refreshChats],
+  );
+
   // 一键清空 / 归档全部会话（侧栏批量入口，入口先弹确认框）。后端按当场读的库内
   // 快照逐个执行（置顶默认不动——事务内还有一次权威核对、正在工作的会话跳过）并
   // 回报告；前端据报告清理被删会话的本地转录/游标/恢复标记（与 deleteChat /
@@ -5996,6 +6547,7 @@ ${event.payload.command}
   const [exportFmtTarget, setExportFmtTarget] = useState<{
     chatId: string;
     title: string;
+    recordId?: number;
   } | null>(null);
   const [exportFullBusy, setExportFullBusy] = useState(false);
   const [exportedFull, setExportedFull] = useState<string | null>(null);
@@ -6022,7 +6574,14 @@ ${event.payload.command}
     setExportFullBusy(true);
     // Promise.resolve().then 包一层：invoke 同步抛错时 finally 也能复位 busy。
     Promise.resolve()
-      .then(() => api.chatExportFull(exportFmtTarget.chatId, exportFmtTarget.title, fmt))
+      .then(() =>
+        api.chatExportFull(
+          exportFmtTarget.chatId,
+          exportFmtTarget.title,
+          fmt,
+          exportFmtTarget.recordId ?? null,
+        ),
+      )
       .then((rel) => {
         setExportFmtTarget(null);
         exportReturnFocusRef.current?.focus();
@@ -6429,29 +6988,81 @@ ${event.payload.command}
 
   // 消息选择「发送到会话」：与系统分享同款目标选择器；选中后把打包文本并入
   // 目标会话草稿（可检查/编辑后发送，不直接触发 turn）。
-  const [forwardQueue, setForwardQueue] = useState<Array<{ id: number; text: string }>>([]);
+  type ForwardAttachment = {
+    rel: string;
+    abs: string;
+    name: string;
+    identity: AttachmentInput;
+  };
+  const [forwardQueue, setForwardQueue] = useState<
+    Array<{ id: number; text: string; attachment?: ForwardAttachment }>
+  >([]);
   const forwardQueueRef = useRef(forwardQueue);
   forwardQueueRef.current = forwardQueue;
   const forwardSeq = useRef(0);
   const [forwardChooserPending, setForwardChooserPending] = useState(false);
   const forwardChooserIdsRef = useRef<Set<number>>(new Set());
+  // 文档浏览器/转发带来的待附加文件：按目标会话暂存，目标 Chat 挂载后并入附件条。
+  const [pendingAttachmentsByChat, setPendingAttachmentsByChat] = useState<
+    Map<string, ForwardAttachment[]>
+  >(new Map());
+  const queuePendingAttachments = useCallback(
+    (chatId: string, attachments: ForwardAttachment[]) => {
+      if (attachments.length === 0) return;
+      setPendingAttachmentsByChat((prev) => {
+        const next = new Map(prev);
+        const existing = next.get(chatId) ?? [];
+        const seen = new Set(existing.map((attachment) => attachment.rel));
+        const fresh = attachments.filter((attachment) => !seen.has(attachment.rel));
+        if (fresh.length > 0) next.set(chatId, [...existing, ...fresh]);
+        return next;
+      });
+    },
+    [],
+  );
+  const enqueueForward = useCallback(
+    (item: { text: string; attachment?: ForwardAttachment }) => {
+      const queued = { id: ++forwardSeq.current, ...item };
+      const next = [...forwardQueueRef.current, queued];
+      forwardQueueRef.current = next;
+      setForwardQueue(next);
+      if (
+        chooserOwnerRef.current !== null ||
+        permQueueRef.current.length > 0 ||
+        leaveHead.current
+      ) {
+        setForwardChooserPending(true);
+      } else {
+        chooserOwnerRef.current = "forward";
+        forwardChooserIdsRef.current = new Set(forwardQueueRef.current.map((q) => q.id));
+        setForwardChooserOpen(true);
+      }
+    },
+    [],
+  );
   const forwardToChat = useCallback((text: string) => {
-    const item = { id: ++forwardSeq.current, text };
-    const next = [...forwardQueueRef.current, item];
-    forwardQueueRef.current = next;
-    setForwardQueue(next);
-    if (
-      chooserOwnerRef.current !== null ||
-      permQueueRef.current.length > 0 ||
-      leaveHead.current
-    ) {
-      setForwardChooserPending(true);
-    } else {
-      chooserOwnerRef.current = "forward";
-      forwardChooserIdsRef.current = new Set(forwardQueueRef.current.map((q) => q.id));
-      setForwardChooserOpen(true);
-    }
-  }, []);
+    enqueueForward({ text });
+  }, [enqueueForward]);
+  const forwardFileToChat = useCallback(
+    (file: { rel_path: string; name: string; mime: string; size: number; sha256: string }) => {
+      enqueueForward({
+        text: "",
+        attachment: {
+          rel: file.rel_path,
+          abs: file.rel_path,
+          name: file.name,
+          identity: {
+            rel_path: file.rel_path,
+            name: file.name,
+            mime: file.mime,
+            size: file.size,
+            sha256: file.sha256,
+          },
+        },
+      });
+    },
+    [enqueueForward],
+  );
   const consumeForward = useCallback((ids: Set<number>) => {
     const next = forwardQueueRef.current.filter((q) => !ids.has(q.id));
     forwardQueueRef.current = next;
@@ -6460,6 +7071,12 @@ ${event.payload.command}
   }, []);
   const cancelForwardChooser = useCallback(() => {
     const ids = forwardChooserIdsRef.current;
+    const cancelled = forwardQueueRef.current.filter((q) => ids.has(q.id));
+    for (const item of cancelled) {
+      if (item.attachment?.rel?.startsWith("uploads/forward/")) {
+        void api.documentDiscardStaged(item.attachment.rel).catch(() => {});
+      }
+    }
     forwardChooserIdsRef.current = new Set();
     chooserOwnerRef.current = null;
     setForwardChooserOpen(false);
@@ -6534,7 +7151,10 @@ ${event.payload.command}
           claimed = true;
           return;
         }
-        const actualText = actual.map((q) => q.text).join("\n");
+        const actualText = actual.map((q) => q.text).filter(Boolean).join("\n");
+        const actualAttachments = actual
+          .map((q) => q.attachment)
+          .filter((attachment): attachment is ForwardAttachment => !!attachment);
         // 「新会话」：同分享路径（codex r1-r10）——许可与取消接纳都完成后
         // 再消费与建号。
         if (target === "new") {
@@ -6547,11 +7167,18 @@ ${event.payload.command}
             const latest = forwardQueueRef.current.filter((q) => ids.has(q.id));
             if (latest.length === 0) return;
             claimed = true;
-            const latestText = latest.map((q) => q.text).join("\n");
+            const latestText = latest.map((q) => q.text).filter(Boolean).join("\n");
+            const latestAttachments = latest
+              .map((q) => q.attachment)
+              .filter((attachment): attachment is ForwardAttachment => !!attachment);
             const remaining = consumeForward(new Set(latest.map((q) => q.id)));
             if (remaining > 0) setForwardChooserPending(true);
-            createChatPlain(freshChatId());
-            setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
+            const newId = freshChatId();
+            createChatPlain(newId);
+            queuePendingAttachments(newId, latestAttachments);
+            if (latestText) {
+              setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
+            }
           }, () => forwardQueueRef.current.some((q) => ids.has(q.id)), makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
             (admitted) => {
               if (!admitted) setForwardChooserPending(true);
@@ -6563,7 +7190,10 @@ ${event.payload.command}
         const remaining = consumeForward(new Set(actual.map((q) => q.id)));
         if (remaining > 0) setForwardChooserPending(true);
         void openChat(target, { preserveDraft: target === activeIdRef.current });
-        setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
+        queuePendingAttachments(target, actualAttachments);
+        if (actualText) {
+          setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
+        }
       };
       leaveSettingsRef.current(commit, () => setForwardChooserPending(true));
     },
@@ -6572,6 +7202,7 @@ ${event.payload.command}
       createChatPlain,
       makeFileLeaveGate,
       openChat,
+      queuePendingAttachments,
       refreshChats,
       requestMultiNav,
     ],
@@ -7438,6 +8069,7 @@ ${event.payload.command}
                 onRoomRenameRequestConsumed={() => setRoomRenameRequest(null)}
                 onManageBots={() => openSettings("bots")}
                 onOpenActivity={() => openActivity("tasks")}
+                onOpenDocuments={openDocumentsBrowser}
                 onOpenBrowser={() => {
                   void api.browserToggleVisible().catch(() => {});
                   closeDrawer();
@@ -7536,6 +8168,7 @@ ${event.payload.command}
               onRoomRenameRequestConsumed={() => setRoomRenameRequest(null)}
               onManageBots={() => openSettings("bots")}
               onOpenActivity={() => openActivity("tasks")}
+              onOpenDocuments={openDocumentsBrowser}
               loadBots={loadBots}
               projects={projects}
               pendingProjectByChat={pendingProjectByChat}
@@ -7593,8 +8226,25 @@ ${event.payload.command}
                 recordId={
                   chats.find((c) => c.chat_id === activeId)?.record_id
                 }
+                transcriptRecordId={
+                  historyRecordIdByChat.current.get(activeId) ??
+                  chats.find((c) => c.chat_id === activeId)?.record_id
+                }
                 entries={activeEntries}
                 busy={activeBusy}
+                hasOlder={hasOlderByChat.get(activeId) ?? false}
+                olderLoading={olderLoadingByChat.get(activeId) ?? false}
+                onLoadOlder={() => void loadOlder(activeId)}
+                onRetryPersist={(entry) => void retryPersist(activeId, entry.id)}
+                pendingAttachments={pendingAttachmentsByChat.get(activeId) ?? []}
+                onPendingAttachmentsConsumed={() =>
+                  setPendingAttachmentsByChat((prev) => {
+                    if (!prev.has(activeId)) return prev;
+                    const next = new Map(prev);
+                    next.delete(activeId);
+                    return next;
+                  })
+                }
                 onSend={handleSend}
                 onCancel={handleCancel}
                 onError={setErrorToast}
@@ -7643,6 +8293,21 @@ ${event.payload.command}
                 }
               />
             </div>
+            )}
+            {docBrowserOpen && (
+              <div className="absolute inset-0 z-40 flex flex-col bg-[#0f131b]">
+                <DocumentBrowser
+                  onClose={() => setDocBrowserOpen(false)}
+                  onOpenDoc={openDocReader}
+                  onForwardFile={forwardFileToChat}
+                  hasUnsavedDoc={hasUnsavedDoc}
+                  saveUnsavedDoc={saveUnsavedDoc}
+                  active={!docReaderVisible && !otherOverlayOpen && !settings && !activity && !roomId && !multiOpen}
+                  onFavoriteChanged={updateDocFavorite}
+                  onDocumentDeleted={handleDocDeleted}
+                  onError={setErrorToast}
+                />
+              </div>
             )}
             {roomId && (
               <div className="absolute top-0 right-0 bottom-0 left-0 z-40 flex flex-col bg-[#0f131b]">
@@ -7999,6 +8664,9 @@ ${event.payload.command}
                   ),
                 );
               }}
+              onFavoriteChanged={updateDocFavorite}
+              onRegisterSave={(save) => registerDocSave(id, save)}
+              onShown={(info) => handleDocShown(entry.target, info)}
               onError={setErrorToast}
               onMinimize={() => minimizeDocReader(id)}
               onClose={() => closeDocReader(id)}
@@ -8193,7 +8861,11 @@ ${event.payload.command}
               // 对它 focus() 是 no-op）。
               exportReturnFocusRef.current = m.trigger;
               setChatMenu(null);
-              setExportFmtTarget({ chatId: m.chatId, title: m.title });
+              setExportFmtTarget({
+                chatId: m.chatId,
+                title: m.title,
+                recordId: m.recordId,
+              });
             }}
           >
             导出完整聊天记录

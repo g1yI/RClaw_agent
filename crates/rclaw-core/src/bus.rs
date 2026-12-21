@@ -166,6 +166,13 @@ pub struct BusMessage {
     /// 收尾误清后到提交的忙碌态。私有字段 + [`BusMessage::with_client_ref`] /
     /// [`BusMessage::client_ref`]，默认 None。
     client_ref: Option<String>,
+    /// 消息是否未能落库（「未保存」提示，docs/chat-history-replay.md）：true 时前端保留
+    /// 内容供复制，并可凭 `persist_key` 调用幂等重试写入（不重放模型/工具）。
+    persist_failed: bool,
+    /// 未保存消息的提交身份键（重试写入的幂等键；None = 未生成/不可重试）。
+    persist_key: Option<String>,
+    /// 未保存消息的角色（"user" / "assistant"）：前端据此标记对应条目。
+    persist_role: Option<String>,
     /// 桌面发送携带的期望行主键（可选）：运行时在实际准入前对库复核——记录已
     /// 删除 / 同键换行（导入、恢复、同步建行）都会让身份失配，失配即丢弃并发
     /// 终止回执。停放重投带着同一身份反复过准入，守卫释放后的重投同样拦下。
@@ -219,6 +226,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -282,6 +292,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -324,6 +337,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -363,6 +379,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -407,6 +426,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -446,6 +468,9 @@ impl BusMessage {
             entry_ok: false,
             entry_generation: None,
             client_ref: None,
+            persist_failed: false,
+            persist_key: None,
+            persist_role: None,
             expected_record_id: None,
             workspace_hint: None,
             workspace_hint_project: None,
@@ -610,6 +635,26 @@ impl BusMessage {
     pub fn with_client_ref(mut self, client_ref: impl Into<String>) -> Self {
         self.client_ref = Some(client_ref.into());
         self
+    }
+
+    /// 标记本条回复对应的消息未能落库（附可选的幂等重试键与角色）。
+    pub fn with_persist_failure(mut self, key: Option<String>, role: &str) -> Self {
+        self.persist_failed = true;
+        self.persist_key = key;
+        self.persist_role = Some(role.to_string());
+        self
+    }
+
+    pub fn persist_failed(&self) -> bool {
+        self.persist_failed
+    }
+
+    pub fn persist_key(&self) -> Option<&str> {
+        self.persist_key.as_deref()
+    }
+
+    pub fn persist_role(&self) -> Option<&str> {
+        self.persist_role.as_deref()
     }
 
     /// 提交关联标识（见上；None = 无关联，消费方按会话级消息处理）。

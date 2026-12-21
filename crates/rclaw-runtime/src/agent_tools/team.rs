@@ -1439,34 +1439,53 @@ impl CollaborationState {
     /// 列表最多 100 条、每条都进上下文，UI 专用字段（名字 / 模型 / 起止时刻 / token /
     /// 来源会话……）不在这里重复。
     pub(super) async fn execution_list_payload(&self) -> Value {
-        self.execution_list_payload_with(|record| {
-            let snapshot = &record.snapshot;
-            json!({
-                "agent_id": snapshot.agent_id,
-                "state": snapshot.state,
-                "progress": snapshot.progress,
-                "goal": truncate_chars(&snapshot.spec.task, 240),
-                "isolation": snapshot.spec.isolation,
-                "created_at": snapshot.created_at,
-                "updated_at": snapshot.updated_at,
-                "recovered": snapshot.recovered,
-            })
-        })
+        // 模型可见列表只暴露当前会话（CURRENT_CHAT）发起/归属的执行；其他任务或
+        // 其他会话的后台 agent 不得进入本 turn 的 pending 账本阻塞目标推进。
+        let scope = crate::turn::rewind::current_chat();
+        self.execution_list_payload_with(
+            |record| {
+                let snapshot = &record.snapshot;
+                json!({
+                    "agent_id": snapshot.agent_id,
+                    "state": snapshot.state,
+                    "progress": snapshot.progress,
+                    "goal": truncate_chars(&snapshot.spec.task, 240),
+                    "isolation": snapshot.spec.isolation,
+                    "created_at": snapshot.created_at,
+                    "updated_at": snapshot.updated_at,
+                    "recovered": snapshot.recovered,
+                })
+            },
+            scope
+                .as_ref()
+                .map(|(channel, chat_id)| (channel.as_str(), chat_id.as_str())),
+        )
         .await
     }
 
     /// 执行列表的宿主 UI 载荷：条目与直播 `snapshot` 事件同形（[`execution_list_item`]）。
     pub(super) async fn execution_list_payload_ui(&self) -> Value {
-        self.execution_list_payload_with(|record| {
-            execution_list_item(&record.snapshot, record.live(), record.inbox.len())
-        })
+        self.execution_list_payload_with(
+            |record| execution_list_item(&record.snapshot, record.live(), record.inbox.len()),
+            None,
+        )
         .await
     }
 
-    async fn execution_list_payload_with(&self, item: impl Fn(&ExecutionRecord) -> Value) -> Value {
+    async fn execution_list_payload_with(
+        &self,
+        item: impl Fn(&ExecutionRecord) -> Value,
+        scope: Option<(&str, &str)>,
+    ) -> Value {
         let executions = self.executions.lock().await;
         let mut items = executions
             .values()
+            .filter(|record| {
+                scope.map_or(true, |(channel, chat_id)| {
+                    record.snapshot.spec.source_channel == channel
+                        && record.snapshot.spec.origin_chat_id == chat_id
+                })
+            })
             .map(|record| (record.snapshot.created_at.as_str(), record))
             .collect::<Vec<_>>();
         items.sort_by(|left, right| right.0.cmp(left.0));

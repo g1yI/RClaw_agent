@@ -130,15 +130,29 @@ impl Tool for Shell {
                 command.to_string(),
                 cmd,
             ) {
-                Ok(spawn) => ToolResult::ok(format!(
-                    "status: started\ncommand: {command}\ncwd: {}\njob_id: {}\noutput file: {}\n\n\
-                     后台任务已启动（stdout+stderr 合并落盘）。用 shell_poll(job_id=\"{}\") \
-                     查看输出头尾与最终退出码；终态轮询会自动移出进程表。",
-                    cwd.to_string_lossy().replace('\\', "/"),
-                    spawn.job_id,
-                    spawn.output_path.to_string_lossy().replace('\\', "/"),
-                    spawn.job_id
-                )),
+                Ok(spawn) => {
+                    // 头部字段必须单行：多行命令/含换行路径不能伪造额外的
+                    // status:/job_id: 头部行（换行转义为字面 \n/\r）。
+                    let command_label = command.replace('\r', "\\r").replace('\n', "\\n");
+                    let cwd_label = cwd
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .replace('\r', "\\r")
+                        .replace('\n', "\\n");
+                    let output_label = spawn
+                        .output_path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .replace('\r', "\\r")
+                        .replace('\n', "\\n");
+                    ToolResult::ok(format!(
+                        "status: started\ncommand: {command_label}\ncwd: {cwd_label}\njob_id: {}\noutput file: {output_label}\n\n\
+                         后台任务已启动（stdout+stderr 合并落盘）。用 shell_poll(job_id=\"{}\") \
+                         查看输出头尾与最终退出码；终态轮询会自动移出进程表。",
+                        spawn.job_id,
+                        spawn.job_id
+                    ))
+                }
                 Err(e) => ToolResult::err(e),
             };
         }

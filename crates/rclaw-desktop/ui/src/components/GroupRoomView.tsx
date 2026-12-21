@@ -2,8 +2,8 @@
  *
  * 从 BotsPanel 抽出：设置里的「智能体」管理与 App 级群聊前景共用同一个房间视图。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, effortLabel, type BotEntry, type GroupRoom, type LlmState, type WebVendorDto } from "../lib/api";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, effortLabel, type BotEntry, type GroupLine, type GroupRoom, type LlmState, type WebVendorDto } from "../lib/api";
 import ScrollingTitle from "./ScrollingTitle";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 
@@ -15,6 +15,40 @@ const BTN_PRIMARY =
   "rounded-lg bg-indigo-500/80 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40";
 const INPUT =
   "w-full rounded-lg border border-[#2a2f3a] bg-[#141821] px-3 py-1.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/60";
+
+function sortUniqueLines(lines: GroupLine[]): GroupLine[] {
+  const bySeq = new Map<number, GroupLine>();
+  for (const line of lines) bySeq.set(line.seq, line);
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function gapNextSeq(lines: GroupLine[]): { target: number; from: number; to: number } | null {
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].seq > lines[i - 1].seq + 1) {
+      return { target: lines[i].seq, from: lines[i - 1].seq + 1, to: lines[i].seq - 1 };
+    }
+  }
+  return null;
+}
+
+function activeGapInfo(
+  lines: GroupLine[],
+  skipped: Set<number>,
+): { target: number; from: number; to: number } | null {
+  for (let i = 1; i < lines.length; i++) {
+    if (
+      lines[i].seq > lines[i - 1].seq + 1 &&
+      !skipped.has(lines[i].seq)
+    ) {
+      return {
+        target: lines[i].seq,
+        from: lines[i - 1].seq + 1,
+        to: lines[i].seq - 1,
+      };
+    }
+  }
+  return null;
+}
 
 const ACTIVITY_LABEL: Record<string, string> = {
   queued: "已受理",
@@ -51,6 +85,23 @@ export default function GroupRoomView({
   const [failed, setFailed] = useState(false);
   const [text, setText] = useState("");
   const transcriptRef = useRef<HTMLDivElement>(null);
+  // 群聊历史向前翻页（docs/chat-history-replay.md）：归档旧行（按 seq 升序前插）
+  // + 分页元信息。房间实例变化（删除重建）时清空，不串旧实例记录。
+  const [olderLines, setOlderLines] = useState<GroupLine[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [retainedFrom, setRetainedFrom] = useState(0);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const roomRef = useRef<GroupRoom | null>(null);
+  roomRef.current = room;
+  const [olderLoading, setOlderLoading] = useState(false);
+  const instanceIdRef = useRef<string | null>(null);
+  // 已确认无法恢复的缺口右边界 seq：不再反复请求同一缺失区间，允许越过缺口继续
+  // 向前分页。实例更换时重置。
+  const skippedGapTargetsRef = useRef<Set<number>>(new Set());
+  const olderPrevHeightRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
   // 群房间的模型选择：每个成员的实际轮次是独立的 grp-<gid>-<member> 会话，
   // 这里按成员分别读写同一个会话级选择器。
   const [modelMember, setModelMember] = useState("");
@@ -68,19 +119,46 @@ export default function GroupRoomView({
   const activeMemberRef = useRef(memberChatId);
   activeMemberRef.current = memberChatId;
   const memberGen = useRef(0);
+  const refreshSeq = useRef(0);
+  const idRef = useRef(id);
+  idRef.current = id;
+
+  const acceptRoomSnapshot = useCallback(
+    (
+      prev: GroupRoom | null,
+      next: GroupRoom,
+      allowInstanceChange: boolean,
+    ): GroupRoom => {
+      if (!prev) return next;
+      const prevInst = prev.instance_id ?? "";
+      const nextInst = next.instance_id ?? "";
+      if (prevInst !== nextInst) {
+        return allowInstanceChange ? next : prev;
+      }
+      const prevVer = prev.version ?? 0;
+      const nextVer = next.version ?? 0;
+      return nextVer < prevVer ? prev : next;
+    },
+    [],
+  );
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeq.current;
     try {
-      setRoom(await api.groupHistory(id));
+      const next = await api.groupHistory(id);
+      // 并发/跨房间刷新按发起序号丢弃过期响应；同实例的旧版本快照也不得回滚。
+      if (seq !== refreshSeq.current || idRef.current !== id) return;
+      setRoom((prev) => acceptRoomSnapshot(prev, next, true));
       setFailed(false);
     } catch (e) {
+      if (seq !== refreshSeq.current || idRef.current !== id) return;
       // 首次加载失败必须可感知：room 保持 null 时界面只会停在「加载中」，
       // 记录失败态给出重试入口（运行期刷新失败仍走父级 toast）。
-      setFailed((prev) => prev || room === null);
+      setFailed((prev) => prev || roomRef.current === null);
       onError(String(e));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, onError]);
+  }, [id, onError, acceptRoomSnapshot]);
 
   useEffect(() => {
     void refresh();
@@ -91,6 +169,151 @@ export default function GroupRoomView({
       void un.then((fn) => fn());
     };
   }, [id, refresh]);
+
+  // 同实例刷新时跟踪房间窗口：热窗口前进时把被移出窗口的旧行并回 olderLines
+  // （按 seq 合并保留已加载页），不能清空旧页——否则用户已翻出的归档历史会消失；
+  // 缺口由这些“刚被移出热窗口的行”和后续翻页补齐。
+  const roomOldestRef = useRef(0);
+  const olderLinesRef = useRef<GroupLine[]>([]);
+  olderLinesRef.current = olderLines;
+  const prevRoomLinesRef = useRef<GroupLine[]>([]);
+  useEffect(() => {
+    if (!room) return;
+    const instance = room.instance_id ?? "";
+    const roomOldest = room.lines[0]?.seq ?? 0;
+    if (instanceIdRef.current !== instance) {
+      instanceIdRef.current = instance;
+      skippedGapTargetsRef.current = new Set();
+      olderLinesRef.current = [];
+      setOlderLines([]);
+      setHasOlder(!!room.has_older);
+      setRetainedFrom(room.retained_from ?? 0);
+      setArchiveError(room.archive_error ?? null);
+      roomOldestRef.current = roomOldest;
+      prevRoomLinesRef.current = room.lines;
+      return;
+    }
+    const prevOldest = roomOldestRef.current;
+    let merged = olderLinesRef.current;
+    if (roomOldest > prevOldest && prevOldest > 0) {
+      const bySeq = new Map<number, GroupLine>();
+      for (const line of merged) bySeq.set(line.seq, line);
+      for (const line of prevRoomLinesRef.current) {
+        if (line.seq < roomOldest && !bySeq.has(line.seq)) {
+          bySeq.set(line.seq, line);
+        }
+      }
+      merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      olderLinesRef.current = merged;
+      setOlderLines(merged);
+    }
+    const retained = room.retained_from ?? 0;
+    const combined = sortUniqueLines([...merged, ...room.lines]);
+    const oldestLoaded = combined[0]?.seq ?? roomOldest;
+    const gap = activeGapInfo(combined, skippedGapTargetsRef.current) !== null;
+    setHasOlder(
+      gap ||
+        (retained > 0 && oldestLoaded > 0
+          ? oldestLoaded > retained
+          : !!room.has_older),
+    );
+    if (retained > 0) setRetainedFrom(retained);
+    setArchiveError(room.archive_error ?? null);
+    roomOldestRef.current = roomOldest;
+    prevRoomLinesRef.current = room.lines;
+  }, [room]);
+
+  const displayLines = useMemo(() => {
+    if (!room) return [] as GroupLine[];
+    return sortUniqueLines([...olderLines, ...room.lines]);
+  }, [olderLines, room]);
+
+  const loadOlder = async () => {
+    if (!room || olderLoading) return;
+    const instance = room.instance_id ?? "";
+    const loaded = sortUniqueLines([...olderLinesRef.current, ...room.lines]);
+    // 热窗口跳变可能在已加载页与热窗口之间留下缺口：优先从缺口右边界向前
+    // 取缺失区间，而不是只看最老 seq 导致缺口永远补不上、还误报历史完整。
+    const skippedGaps = skippedGapTargetsRef.current;
+    const gapInfo = activeGapInfo(loaded, skippedGaps);
+    const gapTarget = gapInfo?.target ?? null;
+    const before = gapTarget ?? loaded[0]?.seq ?? 0;
+    if (before <= 0) {
+      setHasOlder(false);
+      return;
+    }
+    // 独立记录派发时的热窗口边界：翻到更早分页时 before 已进入归档区间，
+    // 不能用它判断热窗口是否前进（第九百行左右会被误判并发变化而丢弃分页）。
+    const hotOldestAtDispatch = room.lines[0]?.seq ?? 0;
+    setOlderLoading(true);
+    const el = transcriptRef.current;
+    olderPrevHeightRef.current = el
+      ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+      : null;
+    try {
+      let page = await api.groupHistoryBefore(id, instance, before, 200);
+      if (instanceIdRef.current !== instance) return;
+      const additional: GroupLine[] = [...page.lines];
+      // 只有热窗口边界相对派发时前进了才算并发推进（从当前边界重取，补齐缺口）；
+      // 普通归档翻页 before 本来就小于热窗口，不得当成并发变化。两次结果都保留，
+      // 不能丢弃第一次取回的更早页。
+      const currentOldest = roomRef.current?.lines[0]?.seq ?? 0;
+      const windowAdvanced =
+        hotOldestAtDispatch > 0 && currentOldest > hotOldestAtDispatch;
+      if (windowAdvanced) {
+        const gapPage = await api.groupHistoryBefore(id, instance, currentOldest, 200);
+        if (instanceIdRef.current !== instance) return;
+        additional.push(...gapPage.lines);
+        page = gapPage;
+      }
+      // 合并到已加载旧页（按 seq 保序去重），绝不在热窗口前进时清掉先前加载的页。
+      const previousCount = olderLinesRef.current.length;
+      const merged = sortUniqueLines([...olderLinesRef.current, ...additional]);
+      const added = merged.length - previousCount;
+      olderLinesRef.current = merged;
+      setOlderLines(merged);
+      const retained = page.retained_from ?? 0;
+      setRetainedFrom(retained);
+      const combined = sortUniqueLines([...(roomRef.current?.lines ?? room.lines), ...merged]);
+      const oldestLoaded = combined[0]?.seq ?? 0;
+      if (added === 0) {
+        if (gapTarget !== null) {
+          // 服务端对缺失归档段无进展：记录该缺口不可恢复，不再反复请求；下一次
+          // 翻页从当前最老已加载行继续向前，绝不让 hasOlder 永远卡住。
+          skippedGaps.add(gapTarget);
+          const detail = gapInfo
+            ? `seq ${gapInfo.from}–${gapInfo.to}`
+            : `seq ${gapTarget} 之前`;
+          setArchiveError(`历史归档存在缺失区间（${detail}），无法恢复；已跳过该缺口`);
+        } else if ((page.lines.length === 0 || !page.has_older) && oldestLoaded <= (retained || 1)) {
+          setHasOlder(false);
+        } else if (oldestLoaded <= 1) {
+          setHasOlder(false);
+        }
+      } else {
+        setArchiveError(null);
+      }
+      const gap = activeGapInfo(combined, skippedGaps) !== null;
+      setHasOlder(
+        gap ||
+          (retained > 0 && oldestLoaded > 0 ? oldestLoaded > retained : page.has_older),
+      );
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setOlderLoading(false);
+    }
+  };
+
+  useLayoutEffect(() => {
+    const pending = olderPrevHeightRef.current;
+    if (!pending) return;
+    olderPrevHeightRef.current = null;
+    const el = transcriptRef.current;
+    if (!el) return;
+    const delta = el.scrollHeight - pending.scrollHeight;
+    if (delta > 0) el.scrollTop = pending.scrollTop + delta;
+  }, [olderLines]);
 
   useEffect(() => {
     if (!room) return;
@@ -140,7 +363,7 @@ export default function GroupRoomView({
         patch.search,
         patch.label,
       );
-      setRoom(next);
+      setRoom((prev) => acceptRoomSnapshot(prev, next, false));
     } catch (error) {
       onError(String(error));
     }
@@ -263,11 +486,29 @@ export default function GroupRoomView({
     };
   }, [applyLlm, memberChatId, refreshLlm]);
 
-  // 新消息时滚动到底部。
+  // 自动跟随只在「新消息 seq 增长」且用户原本就在底部附近时发生；活动流/热窗口
+  // 等长替换不再把正在读旧消息的用户强行拉回底部，数组满后新消息也能触发跟随。
+  const newestSeq = useMemo(() => {
+    if (!room) return 0;
+    return room.lines.reduce((max, line) => Math.max(max, line.seq), 0);
+  }, [room]);
+  const nearBottomRef = useRef(true);
+  const lastFollowedRef = useRef<{ instance: string; seq: number } | null>(null);
   useEffect(() => {
     const el = transcriptRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [room?.lines.length, room?.activities.length]);
+    if (!el || !room) return;
+    const instance = room.instance_id ?? "";
+    const prev = lastFollowedRef.current;
+    lastFollowedRef.current = { instance, seq: newestSeq };
+    if (!prev || prev.instance !== instance) {
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      return;
+    }
+    if (newestSeq > prev.seq && nearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [newestSeq, room?.instance_id]);
 
   const send = useCallback(async () => {
     const body = text.trim();
@@ -550,13 +791,48 @@ export default function GroupRoomView({
         </div>
       )}
 
-      <div ref={transcriptRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3">
-        {room.lines.length === 0 && (
+      <div
+        ref={transcriptRef}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          nearBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3"
+      >
+        {hasOlder && (
+          <div className="flex justify-center py-1">
+            <button
+              onClick={() => void loadOlder()}
+              disabled={olderLoading}
+              className={BTN}
+            >
+              {olderLoading ? "加载中…" : "加载更早消息"}
+            </button>
+          </div>
+        )}
+        {archiveError && (
+          <div className="flex items-center justify-center gap-2 py-1 text-[11px] text-amber-300/80">
+            <span>历史归档暂时不可用：{archiveError}</span>
+            <button
+              onClick={() => void refresh()}
+              className="rounded border border-amber-400/30 px-1.5 py-0.5 text-[10px] text-amber-200 hover:bg-amber-400/10"
+            >
+              重试
+            </button>
+          </div>
+        )}
+        {retainedFrom > 1 && (
+          <div className="py-1 text-center text-[11px] text-gray-600">
+            更早的发言已不在保留范围内（当前保留自序号 {retainedFrom} 起）
+          </div>
+        )}
+        {displayLines.length === 0 && (
           <div className="py-6 text-center text-xs text-gray-600">
             还没有消息。发一条任务试试，比如「@researcher 先查资料，@critic 复核」。
           </div>
         )}
-        {room.lines.map((line) => {
+        {displayLines.map((line) => {
           if (line.who === "user") {
             return (
               <div key={line.seq} className="flex justify-end">

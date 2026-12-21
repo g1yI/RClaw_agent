@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -668,6 +668,120 @@ CREATE TABLE IF NOT EXISTS message_model_meta (
 CREATE INDEX IF NOT EXISTS message_model_meta_session_idx ON message_model_meta(session_id, message_id);
 "#;
 
+/// v17 → v18：消息落库失败的「未保存」重试写入幂等账本（docs/chat-history-replay.md）。
+/// 重试按提交身份去重：同一 commit_key 只写一次消息行，重试返回首次写入的 message_id。
+const SCHEMA_V18_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS persisted_commit (
+  commit_key TEXT PRIMARY KEY,
+  message_id INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+"#;
+
+/// v18 → v19：内置文档浏览器与收藏夹索引（docs/document-browser-design.md）。
+/// 本机数据，不参与多端同步；文件内容仍留在原位置。
+const SCHEMA_V19_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS document (
+  doc_id         TEXT PRIMARY KEY,
+  root_key       TEXT NOT NULL,
+  rel_path       TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  ext            TEXT NOT NULL DEFAULT '',
+  kind           TEXT NOT NULL DEFAULT 'file',
+  size           INTEGER NOT NULL DEFAULT 0,
+  version        TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL,
+  modified_at    INTEGER NOT NULL,
+  last_viewed_at INTEGER,
+  favorite       INTEGER NOT NULL DEFAULT 0,
+  status         TEXT NOT NULL DEFAULT 'available',
+  hidden         INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(root_key, rel_path)
+);
+CREATE INDEX IF NOT EXISTS document_active_idx ON document(status, hidden, favorite);
+CREATE INDEX IF NOT EXISTS document_modified_idx ON document(modified_at DESC, doc_id);
+CREATE INDEX IF NOT EXISTS document_viewed_idx ON document(last_viewed_at DESC, modified_at DESC, doc_id);
+CREATE TABLE IF NOT EXISTS document_origin (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id        TEXT NOT NULL REFERENCES document(doc_id) ON DELETE CASCADE,
+  origin_type   TEXT NOT NULL DEFAULT 'conversation',
+  channel       TEXT NOT NULL DEFAULT '',
+  chat_id       TEXT NOT NULL DEFAULT '',
+  record_id     INTEGER,
+  message_id    INTEGER,
+  task_id       TEXT,
+  primary_origin INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_origin_doc_idx ON document_origin(doc_id);
+CREATE INDEX IF NOT EXISTS document_origin_session_idx ON document_origin(channel, chat_id);
+CREATE TABLE IF NOT EXISTS document_open_event (
+  open_id   TEXT PRIMARY KEY,
+  doc_id    TEXT NOT NULL,
+  viewed_at INTEGER NOT NULL
+);
+"#;
+
+/// v20 → v21：文档索引记录文件系统对象身份（同路径被外部对象替换时不继承旧
+/// 文档 ID / 收藏 / 来源 / 旧链接；仅内容编辑保留身份）。
+const SCHEMA_V21_MIGRATION: &str = r#"
+ALTER TABLE document ADD COLUMN file_identity TEXT NOT NULL DEFAULT '';
+"#;
+
+/// v21 → v22：待重试载荷记录保存时的清空代次（全局全清代次 + 会话删除代次），
+/// 写入事务内复核，防止会话清空/删除后迟到的写回把载荷重新插回私有表。
+const SCHEMA_V22_MIGRATION: &str = r#"
+ALTER TABLE pending_commit ADD COLUMN clear_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending_commit ADD COLUMN clear_generation INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// v22 → v23：阶段进展行保存它与聚合回复行的关系（本地消息行 id 或跨端
+/// 同步 gid，落地后归一为本地行 id），供分叉只复制的对应关系与同步恢复使用。
+const SCHEMA_V23_MIGRATION: &str = r#"
+ALTER TABLE message_meta ADD COLUMN goal_stage_of TEXT;
+"#;
+
+/// v19 → v20：未保存重试的受保护载荷表 + 幂等账本的会话/载荷身份绑定。
+/// 旧文件落盘方案（agent/.pending_unsaved）可被工作区工具改写，改为状态库私有表
+/// 保存原消息与提交身份；账本同时记录 channel/chat_id/session_id/role/摘要。
+const SCHEMA_V20_MIGRATION: &str = r#"
+CREATE TABLE IF NOT EXISTS pending_commit (
+  commit_key TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  payload_sha256 TEXT NOT NULL,
+  record_id INTEGER,
+  require_absent INTEGER NOT NULL DEFAULT 0,
+  tail_message_id INTEGER NOT NULL DEFAULT 0,
+  meta_kind TEXT,
+  model_meta TEXT,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+ALTER TABLE persisted_commit ADD COLUMN channel TEXT NOT NULL DEFAULT '';
+ALTER TABLE persisted_commit ADD COLUMN chat_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE persisted_commit ADD COLUMN session_id INTEGER;
+ALTER TABLE persisted_commit ADD COLUMN role TEXT NOT NULL DEFAULT '';
+ALTER TABLE persisted_commit ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT '';
+ALTER TABLE document ADD COLUMN sync_blob TEXT;
+ALTER TABLE document ADD COLUMN sync_channel TEXT;
+ALTER TABLE document ADD COLUMN sync_chat TEXT;
+ALTER TABLE document ADD COLUMN sync_path TEXT;
+CREATE TABLE IF NOT EXISTS document_tombstone (
+  doc_id     TEXT PRIMARY KEY,
+  root_key   TEXT NOT NULL,
+  rel_path   TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  ext        TEXT NOT NULL DEFAULT '',
+  version    TEXT NOT NULL DEFAULT '',
+  deleted_at INTEGER NOT NULL,
+  favorite   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS document_tombstone_path_idx ON document_tombstone(root_key, rel_path);
+"#;
+
 const SCHEMA_V15_MIGRATION: &str = r#"
 CREATE TABLE project (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -829,6 +943,24 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 17 {
             conn.execute_batch(SCHEMA_V17_MIGRATION)?;
+        }
+        if version < 18 {
+            conn.execute_batch(SCHEMA_V18_MIGRATION)?;
+        }
+        if version < 19 {
+            conn.execute_batch(SCHEMA_V19_MIGRATION)?;
+        }
+        if version < 20 {
+            conn.execute_batch(SCHEMA_V20_MIGRATION)?;
+        }
+        if version < 21 {
+            conn.execute_batch(SCHEMA_V21_MIGRATION)?;
+        }
+        if version < 22 {
+            conn.execute_batch(SCHEMA_V22_MIGRATION)?;
+        }
+        if version < 23 {
+            conn.execute_batch(SCHEMA_V23_MIGRATION)?;
         }
 
         // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
@@ -1087,33 +1219,57 @@ mod tests {
 mod v2_migration_tests {
     use super::*;
 
+    /// 用真实历史迁移链把空库建到指定旧版本（不使用最新 schema 回删，避免重复列）。
+    fn migrate_through(conn: &Connection, target: i64) {
+        let steps: &[(i64, &str)] = &[
+            (1, SCHEMA_V1),
+            (2, SCHEMA_V2_MIGRATION),
+            (3, SCHEMA_V3),
+            (4, SCHEMA_V4),
+            (5, SCHEMA_V5_MIGRATION),
+            (6, SCHEMA_V6),
+            (7, SCHEMA_V7),
+            (8, SCHEMA_V8),
+            (9, SCHEMA_V9),
+            (10, SCHEMA_V10),
+            (11, SCHEMA_V11),
+            (12, SCHEMA_V12),
+            (13, SCHEMA_V13_MIGRATION),
+            (14, SCHEMA_V14_MIGRATION),
+            (15, SCHEMA_V15_MIGRATION),
+            (16, SCHEMA_V16_MIGRATION),
+        ];
+        for (version, sql) in steps {
+            if *version <= target {
+                conn.execute_batch(sql).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn v16_to_v17_creates_message_model_meta_and_preserves_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite");
-        // 手造 v16 库：正常 open（v17 全量）→ 建一条消息行 → 删掉 v17 新表、版本
-        // 回退到 16。重开时迁移要把表原样建回来，且不丢既有消息行。
+        // 手造真实 v16 库：用各版本迁移原样建到 v16，再插消息行；重开时迁移链
+        // 从 v16→v22 全部真实执行（不依赖最新 schema 回删列）。
         {
-            let db = Db::open(&path).unwrap();
-            db.transaction(|tx| {
-                tx.execute(
-                    "INSERT INTO session(channel, chat_id, created_at, updated_at)
-                     VALUES ('desktop','c1',1,1)",
-                    [],
-                )?;
-                tx.execute(
-                    "INSERT INTO message(session_id, role, ts, data)
-                     VALUES (1, 'assistant', 1, '{}')",
-                    [],
-                )?;
-                Ok(())
-            })
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            migrate_through(&conn, 16);
+            conn.execute(
+                "INSERT INTO session(channel, chat_id, created_at, updated_at)
+                 VALUES ('desktop','c1',1,1)",
+                [],
+            )
             .unwrap();
-            db.with(|conn| {
-                conn.execute_batch("DROP TABLE message_model_meta; PRAGMA user_version=16;")
-                    .map_err(crate::StoreError::from)
-            })
+            conn.execute(
+                "INSERT INTO message(session_id, role, ts, data)
+                 VALUES (1, 'assistant', 1, '{}')",
+                [],
+            )
             .unwrap();
+            conn.pragma_update(None, "user_version", 16_i64).unwrap();
+            conn.execute_batch("COMMIT").unwrap();
         }
         // 重新打开：迁移回 v17，message_model_meta 可写可读，旧消息行保留。
         let db = Db::open(&path).unwrap();
@@ -1146,31 +1302,28 @@ mod v2_migration_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite");
         {
-            let db = Db::open(&path).unwrap();
-            db.transaction(|tx| {
-                tx.execute(
-                    "INSERT INTO project(name, position, pinned, dir, created_at, updated_at)                      VALUES ('P', 0, 0, 'C:/proj', 1, 1)",
-                    [],
-                )?;
-                let pid: i64 = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO session(channel, chat_id, created_at, updated_at)                      VALUES ('desktop','c1',1,1)",
-                    [],
-                )?;
-                let sid: i64 = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO project_member(project_id, channel, chat_id, record_id, added_at)                      VALUES (?1,'desktop','c1',?2,1)",
-                    [pid, sid],
-                )?;
-                Ok(())
-            })
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            migrate_through(&conn, 15);
+            conn.execute(
+                "INSERT INTO project(name, position, pinned, created_at, updated_at)                  VALUES ('P', 0, 0, 1, 1)",
+                [],
+            )
             .unwrap();
-            // 模拟 v15：撤 dir 列、版本回退到 15。
-            db.with(|conn| {
-                conn.execute_batch("ALTER TABLE project DROP COLUMN dir; PRAGMA user_version=15;")
-                    .map_err(crate::StoreError::from)
-            })
+            let pid: i64 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO session(channel, chat_id, created_at, updated_at)                  VALUES ('desktop','c1',1,1)",
+                [],
+            )
             .unwrap();
+            let sid: i64 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO project_member(project_id, channel, chat_id, record_id, added_at)                  VALUES (?1,'desktop','c1',?2,1)",
+                [pid, sid],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 15_i64).unwrap();
+            conn.execute_batch("COMMIT").unwrap();
         }
         // 重新打开：迁移回 v16，project/member 保留，dir 归 NULL（不降格语义由
         // 读取侧处理）。

@@ -84,6 +84,9 @@ pub struct ToolResult {
     pub content: String,
     pub is_error: bool,
     pub attachments: Vec<rclaw_core::ContentBlock>,
+    /// 结构化执行事实（仅宿主内部使用，绝不进入模型上下文/持久化正文）。
+    /// 例如文件工具在持锁期间捕获的写后身份/摘要/大小与写前身份。
+    pub metadata: Option<serde_json::Value>,
 }
 
 impl ToolResult {
@@ -92,6 +95,7 @@ impl ToolResult {
             content: content.into(),
             is_error: false,
             attachments: Vec::new(),
+            metadata: None,
         }
     }
 
@@ -103,6 +107,7 @@ impl ToolResult {
             content: content.into(),
             is_error: false,
             attachments,
+            metadata: None,
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
@@ -110,6 +115,7 @@ impl ToolResult {
             content: content.into(),
             is_error: true,
             attachments: Vec::new(),
+            metadata: None,
         }
     }
 }

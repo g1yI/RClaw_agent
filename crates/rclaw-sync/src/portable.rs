@@ -305,6 +305,19 @@ pub fn check_wire_msg_with(msg: &WireMsg, artifact_inline_max: usize) -> Result<
     if let Some(meta) = &msg.meta {
         check_wire_meta(meta)?;
     }
+    if let Some(goal_stage_of) = &msg.goal_stage_of {
+        if !ids::is_gid(goal_stage_of) {
+            return Err(SyncError::invalid("阶段进展引用的聚合消息身份不合规"));
+        }
+    }
+    if msg.goal_stage_gids.len() > 1024
+        || msg
+            .goal_stage_gids
+            .iter()
+            .any(|gid| !ids::is_gid(gid) || gid == &msg.gid)
+    {
+        return Err(SyncError::invalid("阶段进展抑制列表不合规"));
+    }
     if let Some(model) = &msg.model {
         let clean = |text: &str, max: usize| {
             !text.chars().any(char::is_control) && text.chars().count() <= max
@@ -473,6 +486,8 @@ mod tests {
             meta: None,
             tools: Vec::new(),
             model: None,
+            goal_stage_of: None,
+            goal_stage_gids: Vec::new(),
             refs: Vec::new(),
             artifacts: Vec::new(),
         }

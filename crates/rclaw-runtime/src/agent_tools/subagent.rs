@@ -287,6 +287,7 @@ pub(super) async fn execute_subagent_tools(
                 supports_multimodal: context.supports_multimodal,
             },
             spill: crate::turn::artifact::ToolResultSpill::from_options(context.opts),
+            witness_guard: None,
         },
     )
     .await

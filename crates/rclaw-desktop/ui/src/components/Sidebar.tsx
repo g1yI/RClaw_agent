@@ -25,6 +25,26 @@ import ScrollingTitle from "./ScrollingTitle";
 import { ActivityIcon, BotIcon, FilterIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, SweepIcon, UsersIcon } from "./NavIcons";
 import SidebarProjects, { CHAT_DRAG_TYPE } from "./SidebarProjects";
 
+function DocIcon() {
+  return (
+    <svg
+      width={16}
+      height={16}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.3}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 1.8h5.2L12.4 5v9.2H4z" />
+      <path d="M9 1.8V5h3.4" />
+      <path d="M5.8 8h4.6M5.8 10.4h4.6" />
+    </svg>
+  );
+}
+
 export interface SidebarProps {
   compact: boolean;
   collapsed: boolean;
@@ -147,6 +167,8 @@ export interface SidebarProps {
   onManageBots: () => void;
   onOpenActivity: () => void;
   onOpenBrowser?: () => void;
+  /** 打开内置文档浏览器（docs/document-browser-design.md）。 */
+  onOpenDocuments?: () => void;
   loadBots: () => Promise<BotEntry[]>;
   // ---- 侧栏项目分组（docs/projects-sidebar-design.md）----
   projects: ProjectMeta[];
@@ -279,6 +301,7 @@ export default function Sidebar({
   onManageBots,
   onOpenActivity,
   onOpenBrowser,
+  onOpenDocuments,
   loadBots,
   projects,
   pendingProjectByChat,
@@ -1045,6 +1068,16 @@ export default function Sidebar({
         >
           <SweepIcon />
         </button>
+        {onOpenDocuments && (
+          <button
+            onClick={onOpenDocuments}
+            title="文档"
+            aria-label="文档"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
+          >
+            <DocIcon />
+          </button>
+        )}
         <button
           onClick={onOpenActivity}
           title="活动"
@@ -1146,6 +1179,17 @@ export default function Sidebar({
         >
           多模型对比…
         </button>
+        {onOpenDocuments && (
+          <button
+            className={item}
+            onClick={() => {
+              setNewMenuOpen(false);
+              onOpenDocuments();
+            }}
+          >
+            文档…
+          </button>
+        )}
         {bots.length > 0 && (
           <>
             <div className="px-3 py-1 text-[10px] uppercase tracking-wide text-gray-600">
@@ -1367,6 +1411,20 @@ export default function Sidebar({
               </button>
             ))}
           </div>
+        )}
+        {onOpenDocuments && (
+          <button
+            onClick={onOpenDocuments}
+            title="文档：全部文档与收藏夹"
+            aria-label="文档"
+            className={
+              compact
+                ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+                : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-indigo-300"
+            }
+          >
+            <DocIcon />
+          </button>
         )}
         <button
           onClick={onBulkCleanup}

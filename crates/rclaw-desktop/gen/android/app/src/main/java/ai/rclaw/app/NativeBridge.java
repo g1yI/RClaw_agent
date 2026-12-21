@@ -859,6 +859,11 @@ public final class NativeBridge {
         return CaptureBridge.saveToDownloads(absPath);
     }
 
+    /** 旧版 Android（API<29）下载发布：renameat2(RENAME_NOREPLACE)/hardlink 无覆盖地
+     *  把已写满的临时文件发布到 Downloads/RClaw 的唯一文件名。返回 "ok:<path>" 或
+     *  "error:<原因>"（实现在 android_host.rs）。 */
+    static native String publishDownloadNoReplace(String tmpPath, String destDir, String baseName);
+
     /** 解码音频为 16kHz 单声道 WAV（whisper 输入）。返回 "ok" 或 "error:<原因>"。 */
     static String decodeToWav(String audioAbs, String wavAbs) {
         return CaptureBridge.decodeToWav(audioAbs, wavAbs);

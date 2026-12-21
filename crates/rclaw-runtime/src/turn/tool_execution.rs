@@ -61,6 +61,9 @@ impl ToolExecutionPolicy<'_> {
     }
 }
 
+/// 续轮见证的即时复核闭包：每次工具 dispatch 前调用，false = 目标/路由/会话已变化。
+pub(crate) type WitnessGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub(crate) struct ToolExecutionContext<'a> {
     pub(crate) registry: &'a ToolRegistry,
     pub(crate) layout: &'a Layout,
@@ -71,6 +74,8 @@ pub(crate) struct ToolExecutionContext<'a> {
     /// 工具结果落盘配置（ZCode artifact 策略，第十二轮）：前台来自 turn 的 AgentOptions，
     /// 子代理来自 AgentToolRuntime 的同一份选项。
     pub(crate) spill: super::artifact::ToolResultSpill,
+    /// 续轮工具批次专用：每一条继续执行的工具调用前复核见证。
+    pub(crate) witness_guard: Option<WitnessGuard>,
 }
 
 /// 执行一整批工具调用，并生成下一次模型请求所需的规范消息。
@@ -86,8 +91,11 @@ pub(crate) async fn execute_tool_batch(
         catalog,
         policy,
         spill,
+        witness_guard,
     } = context;
     let mut slots: Vec<Option<ContentBlock>> =
+        (0..outcome.tool_calls.len()).map(|_| None).collect();
+    let mut metadata_slots: Vec<Option<serde_json::Value>> =
         (0..outcome.tool_calls.len()).map(|_| None).collect();
     // 每槽位的执行期事实（skill 归属 / 起止 / 耗时）；被拒绝的槽位保持默认（无耗时）。
     let mut timings: Vec<CallTiming> = (0..outcome.tool_calls.len())
@@ -158,7 +166,15 @@ pub(crate) async fn execute_tool_batch(
             .filter(|(index, _)| parsed_inputs[*index].is_some())
             .map(|(index, tc)| {
                 let input = parsed_inputs[index].clone().expect("上方已过滤被拒槽位");
+                let guard = witness_guard.clone();
                 async move {
+                    if guard.as_ref().is_some_and(|check| !check()) {
+                        return (
+                            index,
+                            ToolResult::err("目标或会话设置已变化，剩余工具调用已取消执行"),
+                            CallTiming::default(),
+                        );
+                    }
                     tracing::debug!(tool = %tc.name, "并发执行 parallel_safe 工具");
                     let timing = CallTiming::start();
                     let result = registry.execute(&tc.name, input).await;
@@ -183,6 +199,7 @@ pub(crate) async fn execute_tool_batch(
                 );
             }
             media_blocks.extend(result.attachments);
+            metadata_slots[index] = result.metadata.take();
             result.content = redact_sensitive_text(&result.content);
             super::artifact::spill_if_over_budget(
                 &spill,
@@ -214,9 +231,11 @@ pub(crate) async fn execute_tool_batch(
             &spill,
             &mut slots,
             &mut timings,
+            &mut metadata_slots,
             &mut media_blocks,
             &mut package_skill_contexts,
             &mut validated_media_markers,
+            witness_guard,
         )
         .await;
     }
@@ -274,6 +293,7 @@ pub(crate) async fn execute_tool_batch(
         media_message,
         validated_media_markers,
         call_metas,
+        tool_metadata: metadata_slots,
     }
 }
 
@@ -323,6 +343,7 @@ fn skill_invocation_label(invocations: &[SkillInvocation]) -> Option<String> {
 /// 串行执行路径（原 `execute_tool_batch` 主循环）：逐条处理，允许工具间的状态
 /// 副作用（Skill 激活 / 媒体门禁 / 熔断检查）影响同批后续调用。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool_batch_serial(
     outcome: &rclaw_core::ChatOutcome,
     registry: &ToolRegistry,
@@ -336,12 +357,23 @@ async fn execute_tool_batch_serial(
     spill: &super::artifact::ToolResultSpill,
     slots: &mut [Option<ContentBlock>],
     timings: &mut [CallTiming],
+    metadata_slots: &mut [Option<serde_json::Value>],
     media_blocks: &mut Vec<rclaw_core::ContentBlock>,
     package_skill_contexts: &mut Vec<String>,
     validated_media_markers: &mut Vec<String>,
+    witness_guard: Option<WitnessGuard>,
 ) {
     let mut index = 0;
     while index < outcome.tool_calls.len() {
+        if witness_guard.as_ref().is_some_and(|check| !check()) {
+            for rest in index..outcome.tool_calls.len() {
+                slots[rest] = Some(rejected_call(
+                    &outcome.tool_calls[rest],
+                    "目标或会话设置已变化，剩余工具调用已取消执行",
+                ));
+            }
+            break;
+        }
         let tc = &outcome.tool_calls[index];
         if state.skill_scope_changed {
             slots[index] = Some(rejected_call(
@@ -377,8 +409,22 @@ async fn execute_tool_batch_serial(
                     .map(|(offset, tc)| {
                         let source_channel = source_channel.clone();
                         let source_chat = source_chat.clone();
+                        let guard = witness_guard.clone();
                         async move {
                             let slot_index = start + offset;
+                            if guard.as_ref().is_some_and(|check| !check()) {
+                                return (
+                                    slot_index,
+                                    rejected_call(
+                                        tc,
+                                        "目标或会话设置已变化，剩余工具调用已取消执行",
+                                    ),
+                                    Vec::new(),
+                                    Vec::new(),
+                                    false,
+                                    CallTiming::default(),
+                                );
+                            }
                             let mut input: Value = match serde_json::from_str(&tc.input) {
                                 Ok(value) => value,
                                 Err(_) => {
@@ -571,6 +617,15 @@ async fn execute_tool_batch_serial(
         };
         // memory 失败上限：同一 turn 内连续失败 ≥3 次后不再执行，返回终态拒绝，
         // 防止记忆触顶/反复未命中把整个回复循环卡到预算耗尽。
+        if witness_guard.as_ref().is_some_and(|check| !check()) {
+            for rest in index..outcome.tool_calls.len() {
+                slots[rest] = Some(rejected_call(
+                    &outcome.tool_calls[rest],
+                    "目标或会话设置已变化，剩余工具调用已取消执行",
+                ));
+            }
+            break;
+        }
         let mut result = if let Some(replay) = workflow_write
             .as_ref()
             .and_then(|effect| effect.replay.clone())
@@ -600,6 +655,7 @@ async fn execute_tool_batch_serial(
         if let Some(effect) = &workflow_write {
             effect.finish(&result);
         }
+        metadata_slots[index] = result.metadata.take();
         timings[index] = timing.finish();
         tracing::debug!(tool = %tc.name, is_error = result.is_error, "工具返回");
         // Layer 5：执行成功且文件确有变化 → 入账待落盘（turn 循环持久化后 flush）。

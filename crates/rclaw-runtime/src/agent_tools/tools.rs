@@ -679,7 +679,13 @@ impl Tool for ClaudeAgentTool {
                 Ok(output) => output,
                 Err(error) => return ToolResult::err(error),
             };
-            return ToolResult::ok(output.to_string());
+            let rendered = output.to_string();
+            return with_agent_pending_metadata(
+                ToolResult::ok(rendered),
+                &self.name,
+                output,
+                false,
+            );
         }
 
         // Layer 2a（ZCode 移植）：前台自动转后台。任务从 t=0 起就是登记过的后台执行
@@ -748,15 +754,21 @@ impl Tool for ClaudeAgentTool {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                ToolResult::ok(
-                    json!({
+                {
+                    let payload = json!({
                         "status": "backgrounded",
                         "agentId": agent_id,
                         "note": "前台执行超过自动转后台预算，任务已在后台继续运行（父取消不再波及；完成通知将入团队邮箱并合批唤醒收集）。不要重复它的工作。",
                         "next": ["AgentStatus", "AgentWait", "AgentCancel"]
-                    })
-                    .to_string(),
-                )
+                    });
+                    let rendered = payload.to_string();
+                    with_agent_pending_metadata(
+                        ToolResult::ok(rendered),
+                        &self.name,
+                        payload,
+                        false,
+                    )
+                }
             }
         }
     }
@@ -780,6 +792,23 @@ impl ClaudeAgentTool {
             ToolResult::ok(rendered)
         }
     }
+}
+
+fn with_agent_pending_metadata(
+    mut result: ToolResult,
+    tool: &str,
+    payload: Value,
+    existing_only: bool,
+) -> ToolResult {
+    result.metadata = Some(json!({
+        "pending_work": {
+            "namespace": "agent",
+            "tool": tool,
+            "existing_only": existing_only,
+            "payload": payload,
+        }
+    }));
+    result
 }
 
 pub struct AgentStatusTool {
@@ -817,11 +846,21 @@ impl Tool for AgentStatusTool {
             .filter(|value| !value.is_empty())
         {
             return match self.runtime.execution_payload(agent_id).await {
-                Some(payload) => ToolResult::ok(render_execution_media_payload(payload)),
+                Some(payload) => {
+                    let rendered = render_execution_media_payload(payload.clone());
+                    with_agent_pending_metadata(
+                        ToolResult::ok(rendered),
+                        "AgentStatus",
+                        payload,
+                        false,
+                    )
+                }
                 None => ToolResult::err(format!("unknown agent execution: {agent_id}")),
             };
         }
-        ToolResult::ok(self.runtime.execution_list_payload().await.to_string())
+        let payload = self.runtime.execution_list_payload().await;
+        let rendered = payload.to_string();
+        with_agent_pending_metadata(ToolResult::ok(rendered), "AgentStatus", payload, true)
     }
 }
 
@@ -871,7 +910,10 @@ impl Tool for AgentCancelTool {
             )
             .await
         {
-            Ok(payload) => ToolResult::ok(payload.to_string()),
+            Ok(payload) => {
+                let rendered = payload.to_string();
+                with_agent_pending_metadata(ToolResult::ok(rendered), "AgentCancel", payload, false)
+            }
             Err(error) => ToolResult::err(error),
         }
     }
@@ -925,7 +967,10 @@ impl Tool for AgentWaitTool {
             },
         };
         match self.runtime.wait_execution(agent_id, timeout_ms).await {
-            Ok(payload) => ToolResult::ok(render_execution_media_payload(payload)),
+            Ok(payload) => {
+                let rendered = render_execution_media_payload(payload.clone());
+                with_agent_pending_metadata(ToolResult::ok(rendered), "AgentWait", payload, false)
+            }
             Err(error) => ToolResult::err(error),
         }
     }
@@ -969,7 +1014,10 @@ impl Tool for AgentResumeTool {
             return ToolResult::err("agent_id is required for AgentResume");
         };
         match self.runtime.resume_execution(agent_id).await {
-            Ok(payload) => ToolResult::ok(render_execution_media_payload(payload)),
+            Ok(payload) => {
+                let rendered = render_execution_media_payload(payload.clone());
+                with_agent_pending_metadata(ToolResult::ok(rendered), "AgentResume", payload, false)
+            }
             Err(error) => ToolResult::err(error),
         }
     }

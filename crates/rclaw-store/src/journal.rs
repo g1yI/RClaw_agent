@@ -667,6 +667,126 @@ impl JournalStore {
         })
     }
 
+    /// 单快照读取两个 kv（会话目标原值与本地代次必须来自同一读快照）。
+    pub fn kv_get_two(&self, key_a: &str, key_b: &str) -> Result<(Option<Value>, Option<Value>)> {
+        self.db.read_snapshot(|conn| {
+            let read = |key: &str| -> Result<Option<Value>> {
+                let text: Option<String> = conn
+                    .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+            };
+            Ok((read(key_a)?, read(key_b)?))
+        })
+    }
+
+    /// 设定目标并在同一事务递增本地代次（同值同毫秒重设不会在写入与递增之间
+    /// 留下旧完成删除新目标的窗口）。
+    pub fn kv_set_and_increment(&self, key: &str, value: &Value, gen_key: &str) -> Result<i64> {
+        let text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            increment_kv_tx(tx, gen_key)
+        })
+    }
+
+    /// 带会话记录见证的目标设定 + 代次递增（同一事务；见证失配返回 Ok(None)）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_set_if_session_and_increment(
+        &self,
+        key: &str,
+        value: &Value,
+        channel: &str,
+        chat_id: &str,
+        expected: Option<i64>,
+        must_be_absent: bool,
+        gen_key: &str,
+    ) -> Result<Option<i64>> {
+        let text = serde_json::to_string(value)?;
+        self.db.transaction(|tx| {
+            if !session_record_matches(tx, channel, chat_id, expected, must_be_absent)? {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(Some(increment_kv_tx(tx, gen_key)?))
+        })
+    }
+
+    /// 原子自增一个整数 kv（不存在按 0 起算），返回新值。写事务内读-加-写一体，
+    /// 同进程并发设定目标也不会拿到同一个代次。
+    pub fn kv_increment(&self, key: &str) -> Result<i64> {
+        self.db.transaction(|tx| {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current
+                .and_then(|text| serde_json::from_str::<i64>(&text).ok())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            let text = serde_json::to_string(&next)?;
+            tx.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, text, now_ms()],
+            )?;
+            Ok(next)
+        })
+    }
+
+    /// 会话目标的原子条件清除：同一写事务里复核会话行身份、目标原值（完整 JSON
+    /// 文本）与本地代次；全部匹配才删除目标键。返回是否真的删掉——没删成 = 目标
+    /// 已更换 / 会话已重建 / 代次已前进，调用方不得发「已达成」回执。
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delete_if_session_goal(
+        &self,
+        key: &str,
+        expected: &serde_json::Value,
+        channel: &str,
+        chat_id: &str,
+        expected_record: Option<i64>,
+        gen_key: &str,
+        expected_gen: i64,
+    ) -> Result<bool> {
+        let expected_text = serde_json::to_string(expected)?;
+        self.db.transaction(|tx| {
+            if !session_record_matches(tx, channel, chat_id, expected_record, false)? {
+                return Ok(false);
+            }
+            let current_gen: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    params![gen_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current_gen = current_gen
+                .and_then(|text| serde_json::from_str::<i64>(&text).ok())
+                .unwrap_or(0);
+            if current_gen != expected_gen {
+                return Ok(false);
+            }
+            let deleted = tx.execute(
+                "DELETE FROM kv WHERE key = ?1 AND value = ?2",
+                params![key, expected_text],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
     /// 条件删除（原子）：仅当现值与 `expected` 完全一致时删除，返回是否真的删了。
     ///
     /// 「读到 → 比对 → 删」三步各自进出数据库互斥锁，并发写可以插在中间把值换掉，
@@ -683,6 +803,26 @@ impl JournalStore {
             Ok(deleted > 0)
         })
     }
+}
+
+/// 事务内递增整数 kv（不存在按 0 起算）。
+fn increment_kv_tx(tx: &Transaction<'_>, key: &str) -> Result<i64> {
+    let current: Option<String> = tx
+        .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let current = current
+        .and_then(|text| serde_json::from_str::<i64>(&text).ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    let text = serde_json::to_string(&next)?;
+    tx.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, text, now_ms()],
+    )?;
+    Ok(next)
 }
 
 /// 会话记录见证（R6 P1-03）：在调用方事务里核对会话行身份。

@@ -1278,6 +1278,9 @@ pub struct GroupRoom {
     /// 活动流（有界）。
     #[serde(default)]
     pub activities: Vec<GroupActivity>,
+    /// 尚未随版本保存归档的已移出热窗口旧行（不落盘；保存成功后才清空）。
+    #[serde(skip)]
+    pub pending_evicted: Vec<GroupLine>,
 }
 
 impl GroupRoom {
@@ -1325,6 +1328,7 @@ impl GroupRoom {
             lines: Vec::new(),
             watermarks: BTreeMap::new(),
             activities: Vec::new(),
+            pending_evicted: Vec::new(),
         })
     }
 
@@ -1363,6 +1367,7 @@ impl GroupRoom {
             lines: Vec::new(),
             watermarks: BTreeMap::new(),
             activities: Vec::new(),
+            pending_evicted: Vec::new(),
         };
         let total = room.members.len() + web_members.len();
         if !(GROUP_MIN_MEMBERS..=GROUP_MAX_MEMBERS).contains(&total) {
@@ -1454,7 +1459,7 @@ impl GroupRoom {
         });
         if self.lines.len() > GROUP_LOG_MAX_LINES {
             let drop = self.lines.len() - GROUP_LOG_MAX_LINES;
-            self.lines.drain(..drop);
+            self.pending_evicted.extend(self.lines.drain(..drop));
         }
         seq
     }
@@ -1490,7 +1495,35 @@ impl GroupRoom {
 /// 群聊房间存储。
 #[derive(Debug, Clone)]
 pub struct GroupStore {
+    base: PathBuf,
     groups_dir: PathBuf,
+}
+
+const ARCHIVE_SEGMENT_LINES: u64 = 500;
+
+/// 群聊归档元信息（按房间实例隔离）：<groups>/.archive/<id>/meta.json。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct GroupArchiveMeta {
+    #[serde(default)]
+    instance_id: String,
+    #[serde(default)]
+    min_seq: u64,
+    /// 归档可见性绑定到的房间版本：只有 <= 当前房间版本时才可见（失败保存留下的
+    /// 归档尾部对旧房间不可见，下次保存会重建）。
+    #[serde(default)]
+    room_version: u64,
+}
+
+/// 群聊向前翻页结果。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GroupHistoryPage {
+    pub lines: Vec<GroupLine>,
+    /// 本页最早一条的 seq（0 = 无行）。
+    pub oldest_seq: u64,
+    /// 是否还有更早的发言（同实例归档里存在比本页更早的 seq）。
+    pub has_older: bool,
+    /// 当前实例已知最早保留下来的 seq（0 = 无记录）；> 1 时界面提示更早发言未保留。
+    pub retained_from: u64,
 }
 
 /// 群房间实例身份：跨进程唯一性只需在本机范围内（创建只由本机 GUI 执行）。
@@ -1518,6 +1551,7 @@ impl GroupStore {
     /// `base` 为 agent 存储根。
     pub fn new(base: impl AsRef<Path>) -> Self {
         GroupStore {
+            base: base.as_ref().to_path_buf(),
             groups_dir: base.as_ref().join("bots").join("groups"),
         }
     }
@@ -1527,6 +1561,634 @@ impl GroupStore {
             return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
         }
         Ok(self.groups_dir.join(format!("{id}.json")))
+    }
+
+    fn is_redirect_meta(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            meta.file_attributes() & 0x400 != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.file_type().is_symlink()
+        }
+    }
+
+    /// 逐段校验（可选创建）相对 base 的目录链：任何已存在分量必须是真实目录、
+    /// 不得是符号链接/junction/重解析点；缺失分量只有 `create` 时逐段独占创建。
+    /// 返回 false 表示链在某个缺失分量处停止（未创建）。
+    fn validate_or_create_chain(&self, parts: &[&str], create: bool) -> Result<bool> {
+        let mut cur = self.base.clone();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                    return Err(StoreError::Other(
+                        "群聊存储根不是真实目录（包含符号链接/重解析点），已拒绝".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
+                std::fs::create_dir(&cur).map_err(StoreError::Io)?;
+                let meta = std::fs::symlink_metadata(&cur).map_err(StoreError::Io)?;
+                if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                    return Err(StoreError::Other("群聊存储根身份异常".into()));
+                }
+            }
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+        for (index, part) in parts.iter().enumerate() {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                        return Err(StoreError::Other(format!(
+                            "群聊存储目录包含符号链接/重解析点或不是目录，已拒绝: {}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(false);
+                    }
+                    std::fs::create_dir(&cur).map_err(StoreError::Io)?;
+                    let meta = std::fs::symlink_metadata(&cur).map_err(StoreError::Io)?;
+                    if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                        return Err(StoreError::Other(format!(
+                            "群聊存储目录身份异常: {}",
+                            cur.display()
+                        )));
+                    }
+                    let _ = index;
+                }
+                Err(error) => return Err(StoreError::Io(error)),
+            }
+        }
+        Ok(true)
+    }
+
+    fn archive_dir(&self, id: &str) -> Result<PathBuf> {
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        self.validate_or_create_chain(&["bots", "groups", ".archive", id], false)?;
+        Ok(self.groups_dir.join(".archive").join(id))
+    }
+
+    /// 校验并确保归档目录链（含 `<id>`）全部是真实目录、无重定向。
+    fn ensure_archive_dir(&self, id: &str) -> Result<PathBuf> {
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        self.validate_or_create_chain(&["bots", "groups", ".archive", id], true)?;
+        Ok(self.groups_dir.join(".archive").join(id))
+    }
+
+    /// 受保护地递归删除某个归档子目录：逐段核无重定向、固定父目录与目标目录
+    /// 身份后再删除，绝不顺着链接/junction 删到别处。
+    fn remove_archive_dir_checked(&self, id: &str, dir: &Path) -> Result<()> {
+        let _ = self.validate_or_create_chain(&["bots", "groups", ".archive"], false)?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                    return Err(StoreError::Other(
+                        "群聊归档目录是符号链接/重解析点，已拒绝删除".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+        let archive_root = self.groups_dir.join(".archive");
+        let root_identity = crate::document::directory_object_identity(&archive_root);
+        if root_identity.is_empty() {
+            return Err(StoreError::Other("无法核对群聊归档根身份".into()));
+        }
+        let dir_identity = crate::document::directory_object_identity(dir);
+        if dir_identity.is_empty() {
+            return Err(StoreError::Other("无法核对群聊归档目录身份".into()));
+        }
+        if crate::document::directory_object_identity(&archive_root) != root_identity
+            || crate::document::directory_object_identity(dir) != dir_identity
+            || dir.parent() != Some(archive_root.as_path())
+            || dir.file_name().and_then(|value| value.to_str()) != Some(id)
+        {
+            return Err(StoreError::Other(
+                "群聊归档目录在删除前身份发生变化，已取消".into(),
+            ));
+        }
+        std::fs::remove_dir_all(dir).map_err(StoreError::Io)
+    }
+
+    fn read_archive_meta(&self, id: &str) -> Result<Option<GroupArchiveMeta>> {
+        let path = self.archive_dir(id)?.join("meta.json");
+        match std::fs::read(&path) {
+            Ok(raw) => Ok(Some(
+                serde_json::from_slice::<GroupArchiveMeta>(&raw).map_err(StoreError::Json)?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    fn write_archive_meta(&self, id: &str, meta: &GroupArchiveMeta) -> Result<()> {
+        let dir = self.ensure_archive_dir(id)?;
+        let body = serde_json::to_vec(meta).map_err(StoreError::Json)?;
+        atomic_write(&dir.join("meta.json"), &body)
+    }
+
+    fn segment_path(dir: &Path, num: u64) -> PathBuf {
+        dir.join(format!("seg-{num:012}.json"))
+    }
+
+    fn archive_segment_numbers(&self, id: &str) -> Result<Vec<u64>> {
+        let dir = self.archive_dir(id)?;
+        let mut nums = Vec::new();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(nums),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(StoreError::Io)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name
+                .strip_prefix("seg-")
+                .and_then(|v| v.strip_suffix(".json"))
+            {
+                if let Ok(num) = rest.parse::<u64>() {
+                    nums.push(num);
+                }
+            }
+        }
+        nums.sort_unstable();
+        Ok(nums)
+    }
+
+    fn read_archive_segment(&self, id: &str, num: u64) -> Result<Option<Vec<GroupLine>>> {
+        let path = Self::segment_path(&self.archive_dir(id)?, num);
+        match std::fs::read(&path) {
+            Ok(raw) => Ok(Some(
+                serde_json::from_slice::<Vec<GroupLine>>(&raw).map_err(StoreError::Json)?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    /// 读取并校验归档元数据：元数据不完整（instance_id 为空）或缺失但存在分段
+    /// 时返回错误（保留分段），避免把损坏归档当作旧实例清理或静默读取。
+    fn read_archive_meta_checked(
+        &self,
+        id: &str,
+        segments: &[u64],
+    ) -> Result<Option<GroupArchiveMeta>> {
+        let meta = self.read_archive_meta(id)?;
+        match meta {
+            Some(meta) if meta.instance_id.trim().is_empty() => {
+                if !segments.is_empty() {
+                    return Err(StoreError::Other(
+                        "群聊归档元数据不完整但存在分段，旧历史暂不可用（分段已保留）".into(),
+                    ));
+                }
+                Ok(None)
+            }
+            Some(meta) => Ok(Some(meta)),
+            None if !segments.is_empty() => Err(StoreError::Other(
+                "群聊归档元数据缺失但存在分段，旧历史暂不可用（分段已保留）".into(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// 把将被移出热窗口的旧行按 seq 幂等写入分段归档（每段 500 行、只重写受影响
+    /// 分段；实例变化时清空旧实例分段）。归档失败返回错误，调用方中止房间替换。
+    ///
+    /// 每次保存都会按当前已提交房间边界核对归档：失败保存留下的未提交尾部（seq 仍
+    /// 在当前热窗口内）必须在这里清除，冲突 seq 用本次提交的行覆盖——不能把上次
+    /// 失败写入的分段当成已提交历史沿用。
+    /// 把无法证明归属的归档目录隔离到同父目录的隐藏冲突目录（绝不递归删除）。
+    fn quarantine_archive_dir(&self, id: &str, dir: &Path) -> Result<()> {
+        let _ = self.validate_or_create_chain(&["bots", "groups", ".archive"], false)?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+                    return Err(StoreError::Other(
+                        "群聊归档目录是符号链接/重解析点，已拒绝隔离".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+        let parent = dir
+            .parent()
+            .ok_or_else(|| StoreError::Other("归档目录缺少父目录".into()))?;
+        let expected_parent = self.groups_dir.join(".archive");
+        if parent != expected_parent || dir.file_name().and_then(|v| v.to_str()) != Some(id) {
+            return Err(StoreError::Other("群聊归档目录路径异常，已拒绝隔离".into()));
+        }
+        let parent_identity = crate::document::directory_object_identity(parent);
+        if parent_identity.is_empty() {
+            return Err(StoreError::Other("无法核对归档父目录身份".into()));
+        }
+        for _ in 0..16 {
+            let target = parent.join(format!(
+                "{id}.conflict-{:016x}.archive",
+                rand::random::<u64>()
+            ));
+            if std::fs::symlink_metadata(&target).is_ok() {
+                continue;
+            }
+            if crate::document::directory_object_identity(parent) != parent_identity {
+                return Err(StoreError::Other(
+                    "群聊归档父目录在隔离前身份发生变化，已取消".into(),
+                ));
+            }
+            std::fs::rename(dir, &target).map_err(StoreError::Io)?;
+            return Ok(());
+        }
+        Err(StoreError::Other("无法为冲突归档生成唯一隔离目录".into()))
+    }
+
+    /// 把将被移出热窗口的旧行按 seq 幂等写入分段归档（每段 500 行、只重写受影响
+    /// 分段）。归档失败返回错误，调用方中止房间替换。
+    ///
+    /// 每次保存都会按当前已提交房间边界核对归档：失败保存留下的未提交尾部（seq 仍
+    /// 在当前热窗口内）必须在这里清除，冲突 seq 用本次提交的行覆盖——不能把上次
+    /// 失败写入的分段当成已提交历史沿用。归档元数据在写任何分段之前持久化归属
+    /// （先以目标版本标为未提交），崩溃/失败后读者按当前房间边界隐藏未提交尾行，
+    /// 后续保存可据此恢复；普通更新遇到归属冲突只隔离不销毁（重建才允许清空）。
+    fn ensure_archived(
+        &self,
+        id: &str,
+        instance_id: &str,
+        current_version: u64,
+        committed_boundary: u64,
+        target_version: u64,
+        dropped: &[GroupLine],
+        verified_recreation: bool,
+    ) -> Result<()> {
+        if instance_id.trim().is_empty() {
+            return Err(StoreError::Other("群聊实例身份为空，无法写归档".into()));
+        }
+        let dir = self.archive_dir(id)?;
+        let existing_meta = self.read_archive_meta(id)?;
+        let existing_segments = self.archive_segment_numbers(id)?;
+
+        if existing_meta.is_none() && existing_segments.is_empty() && dropped.is_empty() {
+            return Ok(());
+        }
+
+        let mut segments_present = existing_segments.clone();
+        let mut meta = match existing_meta.as_ref() {
+            Some(existing)
+                if !existing.instance_id.trim().is_empty()
+                    && existing.instance_id == instance_id =>
+            {
+                existing.clone()
+            }
+            Some(existing) => {
+                // 归属冲突/损坏：只有“已确认房间不存在”的创建路径才允许清空；
+                // 普通更新必须隔离旧目录保留可恢复数据。
+                if verified_recreation {
+                    self.remove_archive_dir_checked(id, &dir)?;
+                } else {
+                    self.quarantine_archive_dir(id, &dir)?;
+                }
+                segments_present.clear();
+                let _ = existing;
+                GroupArchiveMeta {
+                    instance_id: instance_id.to_string(),
+                    min_seq: 0,
+                    room_version: target_version,
+                }
+            }
+            None if !existing_segments.is_empty() && verified_recreation => {
+                // 确认房间不存在的新建路径：无归属分段不能带入新房间。
+                self.remove_archive_dir_checked(id, &dir)?;
+                segments_present.clear();
+                GroupArchiveMeta {
+                    instance_id: instance_id.to_string(),
+                    min_seq: 0,
+                    room_version: target_version,
+                }
+            }
+            None if !existing_segments.is_empty() => {
+                // 缺失归属元数据却有分段：无法独立证明这些分段属于当前房间实例，
+                // 普通更新不得把它们认领为新房间历史；整体隔离保留后可恢复。
+                self.quarantine_archive_dir(id, &dir)?;
+                segments_present.clear();
+                GroupArchiveMeta {
+                    instance_id: instance_id.to_string(),
+                    min_seq: 0,
+                    room_version: target_version,
+                }
+            }
+            None => GroupArchiveMeta {
+                instance_id: instance_id.to_string(),
+                min_seq: 0,
+                room_version: target_version,
+            },
+        };
+
+        // 先持久化归属并把目标版本标为未提交：之后写任何分段时崩溃，读者都按当前
+        // 房间边界隐藏尾部，后续保存也不会因“有分段没 meta”永久阻塞。
+        meta.instance_id = instance_id.to_string();
+        meta.room_version = target_version;
+        let dir = self.ensure_archive_dir(id)?;
+        self.write_archive_meta(id, &meta)?;
+
+        // 已提交边界核对：当前热窗口仍包含的 seq（>= 已提交边界）不属于已提交归档。
+        // 空热窗口时边界由 committed next_seq 推出；边界为 0 表示该房间没有已提交
+        // 消息，所有残留分段行都属于未提交尾行，必须一律清掉（不能跳过核对）。
+        let first_hot_segment = committed_boundary.saturating_sub(1) / ARCHIVE_SEGMENT_LINES;
+        for num in existing_segments
+            .iter()
+            .copied()
+            .filter(|num| *num >= first_hot_segment)
+        {
+            let Some(mut lines) = self.read_archive_segment(id, num)? else {
+                continue;
+            };
+            let before = lines.len();
+            lines.retain(|line| line.seq < committed_boundary);
+            if lines.len() != before {
+                if lines.is_empty() {
+                    if let Err(error) = std::fs::remove_file(Self::segment_path(&dir, num)) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            return Err(StoreError::Io(error));
+                        }
+                    }
+                    segments_present.retain(|existing| *existing != num);
+                } else {
+                    lines.sort_by_key(|line| line.seq);
+                    let body = serde_json::to_vec(&lines).map_err(StoreError::Json)?;
+                    atomic_write(&Self::segment_path(&dir, num), &body)?;
+                }
+            }
+        }
+        let _ = current_version;
+
+        let mut incoming_by_segment: std::collections::BTreeMap<u64, Vec<GroupLine>> =
+            std::collections::BTreeMap::new();
+        for line in dropped {
+            let num = line.seq.saturating_sub(1) / ARCHIVE_SEGMENT_LINES;
+            incoming_by_segment
+                .entry(num)
+                .or_default()
+                .push(line.clone());
+        }
+        for (num, incoming) in incoming_by_segment {
+            let existing = self.read_archive_segment(id, num)?.unwrap_or_default();
+            // 以本次已提交房间快照的行覆盖同 seq 旧内容（失败保存可能已写过同 seq
+            // 的未提交行，按 seq 去重会把正确内容丢掉）。
+            let mut by_seq: std::collections::BTreeMap<u64, GroupLine> =
+                existing.into_iter().map(|line| (line.seq, line)).collect();
+            for line in incoming {
+                by_seq.insert(line.seq, line);
+            }
+            let lines: Vec<GroupLine> = by_seq.into_values().collect();
+            let body = serde_json::to_vec(&lines).map_err(StoreError::Json)?;
+            atomic_write(&Self::segment_path(&dir, num), &body)?;
+            if !segments_present.contains(&num) {
+                segments_present.push(num);
+            }
+        }
+        segments_present.sort_unstable();
+        segments_present.dedup();
+        let mut min_seq = 0u64;
+        if let Some(first) = segments_present.first().copied() {
+            if let Some(lines) = self.read_archive_segment(id, first)? {
+                min_seq = lines.iter().map(|line| line.seq).min().unwrap_or(0);
+            }
+        }
+        meta.min_seq = min_seq;
+        meta.room_version = target_version;
+        self.write_archive_meta(id, &meta)?;
+        Ok(())
+    }
+
+    /// 读取某房间实例的归档旧行（instance_id 不匹配 → 空：同名重建不串旧实例）。
+    pub fn archived_lines(&self, id: &str, instance_id: &str) -> Result<Vec<GroupLine>> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        let segments = self.archive_segment_numbers(id)?;
+        let meta = self.read_archive_meta_checked(id, &segments)?;
+        match meta {
+            Some(meta) if meta.instance_id == instance_id => {}
+            _ => return Ok(Vec::new()),
+        }
+        let mut all = Vec::new();
+        for num in segments {
+            if let Some(lines) = self.read_archive_segment(id, num)? {
+                all.extend(lines);
+            }
+        }
+        all.sort_by_key(|line| line.seq);
+        all.dedup_by_key(|line| line.seq);
+        Ok(all)
+    }
+
+    /// 某房间当前实例的 history 元信息：(has_older, retained_from)。
+    pub fn history_meta(&self, room: &GroupRoom) -> Result<(bool, u64)> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        let segments = self.archive_segment_numbers(&room.id)?;
+        let room_hot_first = room.lines.first().map(|line| line.seq);
+        // 空热窗口时已提交边界是 next_seq（而不是 u64::MAX）：失败保存写入的
+        // 未来 seq 必须继续隐藏，不能因为窗口为空就全部暴露。
+        let committed_boundary = room_hot_first.unwrap_or(room.next_seq);
+        let mut uncommitted = false;
+        let meta = match self.read_archive_meta_checked(&room.id, &segments)? {
+            Some(meta)
+                if meta.instance_id == room.instance_id && meta.room_version <= room.version =>
+            {
+                meta
+            }
+            Some(meta) if meta.instance_id == room.instance_id => {
+                // 未提交版本尾部：只忽略落在当前房间热窗口内的未提交行，保留
+                // 更早已提交的归档段（seq < 当前房间最早 seq）。
+                uncommitted = true;
+                meta
+            }
+            Some(_) => GroupArchiveMeta::default(),
+            None => GroupArchiveMeta::default(),
+        };
+        let archived_min = if meta.instance_id.is_empty() || meta.instance_id != room.instance_id {
+            0
+        } else if uncommitted {
+            let mut min = 0u64;
+            for num in segments.iter().copied() {
+                if let Some(lines) = self.read_archive_segment(&room.id, num)? {
+                    if let Some(found) = lines
+                        .iter()
+                        .filter(|line| line.seq < committed_boundary)
+                        .map(|line| line.seq)
+                        .min()
+                    {
+                        if min == 0 || found < min {
+                            min = found;
+                        }
+                    }
+                }
+            }
+            min
+        } else if meta.min_seq > 0 {
+            meta.min_seq
+        } else if !segments.is_empty() {
+            let mut min = 0u64;
+            for num in segments.into_iter().take(1) {
+                if let Some(lines) = self.read_archive_segment(&room.id, num)? {
+                    min = lines.iter().map(|line| line.seq).min().unwrap_or(0);
+                }
+            }
+            min
+        } else {
+            0
+        };
+        let room_oldest = room_hot_first;
+        let has_older = archived_min > 0 && room_oldest.map_or(true, |first| archived_min < first);
+        let retained_from = if archived_min > 0 {
+            archived_min.min(room_oldest.unwrap_or(archived_min))
+        } else if room_oldest.is_none() {
+            0
+        } else {
+            room_oldest.unwrap_or(0)
+        };
+        Ok((has_older, retained_from))
+    }
+
+    /// 群聊历史向前翻页：合并同实例归档旧行 + 当前房间热窗口，取 `seq < before_seq`
+    /// 的最近 `limit` 条（升序返回）；只读取需要的归档分段。
+    pub fn history_page_before(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<GroupHistoryPage> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        let path = self.room_path(id)?;
+        let raw = std::fs::read(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => StoreError::Other(format!("群聊不存在: {id}")),
+            _ => StoreError::Io(e),
+        })?;
+        let room: GroupRoom = serde_json::from_slice(&raw).map_err(StoreError::Json)?;
+        if let Some(expected) = instance_id {
+            if room.instance_id != expected {
+                return Err(StoreError::Other(
+                    "群聊已被删除重建（实例身份变化），旧历史响应已作废".into(),
+                ));
+            }
+        }
+        let all_segments = self.archive_segment_numbers(id)?;
+        let room_hot_first = room.lines.first().map(|line| line.seq);
+        let committed_boundary = room_hot_first.unwrap_or(room.next_seq);
+        let mut uncommitted = false;
+        let meta = match self.read_archive_meta_checked(id, &all_segments)? {
+            Some(meta)
+                if meta.instance_id == room.instance_id && meta.room_version <= room.version =>
+            {
+                meta
+            }
+            Some(meta) if meta.instance_id == room.instance_id => {
+                uncommitted = true;
+                meta
+            }
+            Some(_) => GroupArchiveMeta::default(),
+            None => GroupArchiveMeta::default(),
+        };
+        let segment_nums = if meta.instance_id.is_empty() {
+            Vec::new()
+        } else {
+            all_segments
+        };
+        let retained_archived = if uncommitted {
+            let mut min = 0u64;
+            for num in segment_nums.iter().copied() {
+                if let Some(lines) = self.read_archive_segment(id, num)? {
+                    if let Some(found) = lines
+                        .iter()
+                        .filter(|line| line.seq < committed_boundary)
+                        .map(|line| line.seq)
+                        .min()
+                    {
+                        if min == 0 || found < min {
+                            min = found;
+                        }
+                    }
+                }
+            }
+            (min > 0).then_some(min)
+        } else if meta.min_seq > 0 {
+            Some(meta.min_seq)
+        } else if let Some(first) = segment_nums.first() {
+            self.read_archive_segment(id, *first)?
+                .and_then(|lines| lines.iter().map(|line| line.seq).min())
+        } else {
+            None
+        };
+        let archived_visible_cap = if uncommitted {
+            committed_boundary
+        } else {
+            u64::MAX
+        };
+        let limit = limit.max(1);
+        let mut room_candidates: Vec<GroupLine> = room
+            .lines
+            .iter()
+            .filter(|line| line.seq < before_seq)
+            .cloned()
+            .collect();
+        let mut archived_desc: Vec<GroupLine> = Vec::new();
+        let max_segment = before_seq.saturating_sub(1) / ARCHIVE_SEGMENT_LINES;
+        for num in segment_nums
+            .iter()
+            .rev()
+            .copied()
+            .filter(|num| *num <= max_segment)
+        {
+            if room_candidates.len() + archived_desc.len() >= limit {
+                break;
+            }
+            if let Some(lines) = self.read_archive_segment(id, num)? {
+                let mut selected: Vec<GroupLine> = lines
+                    .into_iter()
+                    .filter(|line| line.seq < before_seq && line.seq < archived_visible_cap)
+                    .collect();
+                selected.sort_by_key(|line| std::cmp::Reverse(line.seq));
+                archived_desc.extend(selected);
+            }
+        }
+        let mut combined: Vec<GroupLine> = room_candidates.drain(..).collect();
+        combined.extend(archived_desc);
+        combined.sort_by_key(|line| std::cmp::Reverse(line.seq));
+        combined.truncate(limit);
+        combined.sort_by_key(|line| line.seq);
+        let oldest_seq = combined.first().map(|line| line.seq).unwrap_or(0);
+        let retained_from = match retained_archived {
+            Some(min) => min.min(room_hot_first.unwrap_or(min)),
+            None if room_hot_first.is_none() => 0,
+            None => room_hot_first.unwrap_or(0),
+        };
+        let has_older = oldest_seq > 0
+            && ((retained_archived.is_some_and(|min| min < oldest_seq))
+                || room.lines.first().is_some_and(|line| line.seq < oldest_seq));
+        Ok(GroupHistoryPage {
+            lines: combined,
+            oldest_seq,
+            has_older,
+            retained_from,
+        })
     }
 
     /// 列出全部房间（轻量摘要：不含日志与活动流全文）。
@@ -1634,25 +2296,95 @@ impl GroupStore {
         if stored.instance_id.is_empty() {
             stored.instance_id = new_room_instance_id();
         }
+        // 热窗口滚动：将被本次保存移出房间的旧行先按 seq 幂等归档（同实例）。
+        // 归档元数据绑定目标房间版本：房间替换失败/崩溃时旧房间看不到未提交归档，
+        // 下次保存从旧房间重建；成功提交后归档才对当前版本可见。
+        // 归档失败 → 返回错误、不提交房间替换（磁盘仍是裁剪前的完整窗口）。
+        if allow_create {
+            let dropped = stored.pending_evicted.clone();
+            self.ensure_archived(
+                &stored.id,
+                &stored.instance_id,
+                0,
+                0,
+                next,
+                &dropped,
+                current.is_none(),
+            )?;
+        } else if let Some(current) = current.as_ref() {
+            let room_seqs: std::collections::HashSet<u64> =
+                stored.lines.iter().map(|line| line.seq).collect();
+            let mut dropped: Vec<GroupLine> = current
+                .lines
+                .iter()
+                .filter(|line| !room_seqs.contains(&line.seq))
+                .cloned()
+                .collect();
+            for line in &stored.pending_evicted {
+                if !room_seqs.contains(&line.seq)
+                    && !dropped.iter().any(|existing| existing.seq == line.seq)
+                {
+                    dropped.push(line.clone());
+                }
+            }
+            // 空热窗口没有 first seq 时，用已提交的 next_seq 作为边界（其后的 seq 都是
+            // 失败保存写入的未提交尾行，必须清掉/隐藏；不能传 0 跳过核对）。
+            let committed_boundary = current
+                .lines
+                .first()
+                .map(|line| line.seq)
+                .unwrap_or(current.next_seq);
+            // 即使本次没有新行移出热窗口也要核对归档：元数据版本领先于当前
+            // 房间（或残留热窗口内 seq）的失败保存尾部必须在这里清理。
+            self.ensure_archived(
+                &stored.id,
+                &stored.instance_id,
+                current.version,
+                committed_boundary,
+                next,
+                &dropped,
+                false,
+            )?;
+        }
         let body = serde_json::to_vec(&stored).map_err(StoreError::Json)?;
         atomic_write(&path, &body)?;
         // 只有磁盘写成功才推进内存版本/实例：写失败时对象仍与磁盘一致，可原样重试。
         room.version = next;
         room.instance_id = stored.instance_id;
+        if allow_create {
+            room.pending_evicted.clear();
+            // 仅在没有写入新实例归档时清理旧实例归档；新建时带 pending 已由
+            // ensure_archived 重建为新实例归档，不能在这里删除。
+            if let Ok(legacy) = self
+                .archive_dir(&stored.id)
+                .map(|dir| dir.with_extension("json"))
+            {
+                let _ = std::fs::remove_file(legacy);
+            }
+        } else {
+            room.pending_evicted.clear();
+        }
         Ok(())
     }
 
     /// 删除房间（与保存共用临界区；删除后旧快照的保存会因版本不匹配被拒绝）。
+    /// 对应归档一并删除。
     pub fn delete(&self, id: &str) -> Result<bool> {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
         let path = self.room_path(id)?;
-        if !path.exists() {
-            return Ok(false);
+        let archive_dir = self.archive_dir(id)?;
+        let existed = path.exists();
+        if existed {
+            std::fs::remove_file(&path).map_err(StoreError::Io)?;
         }
-        std::fs::remove_file(&path).map_err(StoreError::Io)?;
-        Ok(true)
+        self.remove_archive_dir_checked(id, &archive_dir)?;
+        let legacy = archive_dir.with_extension("json");
+        if std::fs::symlink_metadata(&legacy).is_ok() {
+            let _ = std::fs::remove_file(legacy);
+        }
+        Ok(existed)
     }
 }
 

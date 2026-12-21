@@ -443,19 +443,33 @@ impl HistoryLoader {
     /// 常规裁剪加载（store 视图 → provider 可见形态）。
     ///
     /// 裁剪发生在 store 侧，这里看不出有没有裁掉前缀：来源按「未核实」交给调用方
-    /// （[`LoadedHistory::unverified`]，轮内压缩不保护头部）。
+    /// （`session_identity: Unknown`，轮内压缩不保护头部）。
     fn load_trimmed(&self, msg: &BusMessage) -> std::result::Result<HistoryLoad, String> {
-        self.session
-            .load_history(
+        // 与历史同一读快照取得会话记录身份（缺失 = 确认不存在）：后续首条用户行
+        // 以该身份做条件写入，不能使用加载后另行查找的当前记录。
+        let (messages, session_row) = self
+            .session
+            .load_history_with_identity(
                 &msg.channel,
                 &msg.chat_id,
                 self.opts.max_history,
                 self.opts.max_history_bytes,
             )
-            .map(fold_compaction_view)
-            .map(expand_workflow_history)
-            .map(|messages| HistoryLoad::Messages(LoadedHistory::unverified(messages)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let messages = expand_workflow_history(fold_compaction_view(messages));
+        Ok(HistoryLoad::Messages(LoadedHistory {
+            messages,
+            session_identity: match session_row {
+                Some(row) => HistorySessionIdentity::Known(row),
+                None => HistorySessionIdentity::Absent,
+            },
+            provenance: ViewProvenance {
+                complete: false,
+                trimmed_summary: None,
+            },
+            watermark: None,
+            boundary_id: None,
+        }))
     }
 
     /// 当前会话的完整活动视图（store 活动行经 [`fold_compaction_view`] 归一）：轮内压缩在
@@ -484,6 +498,10 @@ impl HistoryLoader {
         // 裁剪仍是同一读快照的派生视图：把装载水位一起带上，轮内压缩才能核对
         // 「材料之后有没有本进程外的写入」（R18 P1-04）。
         let mut loaded = trim_request_view(full, &self.opts);
+        loaded.session_identity = match watermark {
+            Some(watermark) => HistorySessionIdentity::Known(watermark.row_id),
+            None => HistorySessionIdentity::Absent,
+        };
         loaded.watermark = watermark;
         HistoryLoad::Messages(loaded)
     }
@@ -562,6 +580,7 @@ pub(crate) fn trim_request_view(full: Vec<Message>, opts: &AgentOptions) -> Load
         .map(|(_, body)| body);
     LoadedHistory {
         messages,
+        session_identity: HistorySessionIdentity::Unknown,
         provenance: ViewProvenance {
             complete: dropped == 0,
             trimmed_summary,
@@ -821,6 +840,10 @@ impl HistoryLoader {
         };
         Ok(HistoryLoad::Messages(LoadedHistory {
             messages: compressed,
+            session_identity: match post_watermark {
+                Some(watermark) => HistorySessionIdentity::Known(watermark.row_id),
+                None => HistorySessionIdentity::Absent,
+            },
             provenance: ViewProvenance::COMPLETE,
             // 压缩视图由加载快照派生：来源版本/会话身份沿用同一次读。
             watermark: post_watermark,

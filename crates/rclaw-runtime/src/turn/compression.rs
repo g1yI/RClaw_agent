@@ -20,8 +20,17 @@ pub(super) enum HistoryLoad {
 /// 轮内压缩（`in_turn`）要在这份视图上再切头区、落 compaction boundary：它必须知道视图
 /// 是不是 store 活动视图的【完整】形态——被 `max_history` / `max_history_bytes` 裁掉前缀
 /// 的后缀视图里，`[..protect_first]` 不是会话真正的开头，不能再当受保护头部锚进 boundary。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistorySessionIdentity {
+    Known(i64),
+    Absent,
+    Unknown,
+}
+
 pub(super) struct LoadedHistory {
     pub(super) messages: Vec<Message>,
+    /// 装载历史同一读快照观察到的会话记录身份。
+    pub(super) session_identity: HistorySessionIdentity,
     pub(super) provenance: ViewProvenance,
     /// 与 `messages` **同一读快照**的会话身份/消息水位/来源版本。轮内压缩要用它
     /// 证明「摘要材料仍是装载时那一份」（R18 P1-04）；无快照（裁剪/未压缩加载）
@@ -31,21 +40,6 @@ pub(super) struct LoadedHistory {
     /// 本次加载自己刚落库的 boundary 行 id（无 = None）。boundary 行被折叠进摘要、
     /// 不作为消息出现在视图里：轮内压缩核对「新增行都在视图见证里」时要把它算上。
     pub(super) boundary_id: Option<i64>,
-}
-
-impl LoadedHistory {
-    /// 来源无法判断（store 侧按条数 / 字节裁剪的常规加载）：按不完整视图处理。
-    pub(super) fn unverified(messages: Vec<Message>) -> Self {
-        Self {
-            messages,
-            provenance: ViewProvenance {
-                complete: false,
-                trimmed_summary: None,
-            },
-            watermark: None,
-            boundary_id: None,
-        }
-    }
 }
 
 /// 内存视图相对 store 活动视图的来源（load 期一次性确定，整个 turn 不变）。

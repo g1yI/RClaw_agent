@@ -36,6 +36,13 @@ pub struct BusPayload {
     /// 提交关联标识（可能为 None）：拒绝回执据此由前端结算到对应提交。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
+    /// 消息未能落库（「未保存」标记）与幂等重试键/角色（user/assistant）。
+    #[serde(default)]
+    pub persist_failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist_role: Option<String>,
 }
 
 /// 前端事件载荷（`agent` 生命周期事件）。
@@ -870,6 +877,9 @@ async fn outbound_bridge(app: tauri::AppHandle, mut rx: mpsc::Receiver<BusMessag
             content: msg.content.clone(),
             intermediate: msg.is_intermediate(),
             client_ref: msg.client_ref().map(str::to_string),
+            persist_failed: msg.persist_failed(),
+            persist_key: msg.persist_key().map(str::to_string),
+            persist_role: msg.persist_role().map(str::to_string),
         };
         if let Err(e) = app.emit("bus", payload) {
             tracing::warn!("bus 事件推送失败: {e}");

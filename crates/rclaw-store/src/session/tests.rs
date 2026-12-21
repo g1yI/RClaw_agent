@@ -2580,9 +2580,10 @@ fn snapshot_tail_window_keeps_global_cursor_over_filtered_rows() {
         .unwrap();
     s.append("cli", "c", &tool_result_carrier("cx")).unwrap();
 
-    // 窗口只装 2 条：最旧的可回放行被裁掉，但游标仍是全局最大（含被裁行与载体行）。
+    // 窗口条数 2 起步，但轮次边界会补齐同一轮的 user 提问 q（不把普通轮次从
+    // 中间切开）；游标仍是全局最大（含被裁行与载体行）。
     let snap = s.load_chat_snapshot("cli", "c", 2, 1024 * 1024).unwrap();
-    assert_eq!(texts(&snap.messages), vec!["a", "q2"]);
+    assert_eq!(texts(&snap.messages), vec!["q", "a", "q2"]);
     let max_all = s.load_transcript("cli", "c").unwrap().last().unwrap().id;
     assert_eq!(snap.cursor, max_all);
 

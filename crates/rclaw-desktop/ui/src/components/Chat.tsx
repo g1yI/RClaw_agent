@@ -57,6 +57,11 @@ export interface Entry {
   /** 发送失败标记：这条消息没有落库（永远拿不到行 id），不得作为「分叉到新会话」
    *  的锚点。 */
   sendFailed?: boolean;
+  /** 落库失败但内容已保留（「未保存」标记）：可凭 persistKey 幂等重试写入。 */
+  unsaved?: boolean;
+  persistKey?: string;
+  /** 提交关联标识（乐观 user 条目）：未保存/失败回执按它精确绑定到对应提交。 */
+  clientRef?: string;
   /** 工具调用轮（role=status）的结构化调用列表：有它时渲染为可展开的工具 / Skill
    *  调用行（content 仍是「🔧 调用工具: …」文案，供对位盖章与导出）。 */
   tools?: ToolCallView[];
@@ -82,6 +87,20 @@ interface Attachment {
 interface Props {
   entries: Entry[];
   busy: boolean;
+  /** 更早消息：还有可加载的旧页（长会话快照截断时显示顶部提示与按钮）。 */
+  hasOlder?: boolean;
+  olderLoading?: boolean;
+  onLoadOlder?: () => void;
+  /** 「未保存」消息重试写入（幂等；不重放模型/工具）。 */
+  onRetryPersist?: (entry: Entry) => void;
+  /** 文档浏览器/消息转发的待附加文件：并入输入区附件条后由 App 清空。 */
+  pendingAttachments?: Array<{
+    rel: string;
+    abs: string;
+    name: string;
+    identity: AttachmentInput;
+  }>;
+  onPendingAttachmentsConsumed?: () => void;
   onSend: (
     content: string,
     attachments?: AttachmentInput[],
@@ -116,6 +135,7 @@ interface Props {
   recordEpoch: number;
   /** 当前会话记录主键（点击签票冻结的记录身份；无记录时 undefined）。 */
   recordId?: number;
+  transcriptRecordId?: number;
   /** 从该消息锚点分叉出新会话（复制可见历史 + 自动回滚之后的文件改动，原会话不动）。 */
   onFork?: (entry: Entry) => void;
   /** 最近的 PlanRun 计划状态（流程步骤卡片；完整列表，最多 6 条）。 */
@@ -680,6 +700,12 @@ function ThinkingBlock({
 export default function Chat({
   entries,
   busy,
+  hasOlder = false,
+  olderLoading = false,
+  onLoadOlder,
+  onRetryPersist,
+  pendingAttachments,
+  onPendingAttachmentsConsumed,
   onSend,
   onCancel,
   onError,
@@ -692,6 +718,7 @@ export default function Chat({
   sessionKey,
   recordEpoch,
   recordId,
+  transcriptRecordId,
   onFork,
   plans,
   onPlanPause,
@@ -766,6 +793,18 @@ export default function Chat({
   }, []);
   // 上传附件（已写入工作区）与上传中标志；附件随消息发送后清空。
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  // 文档浏览器/消息转发带来的附件：并入输入区附件条（由用户确认后随消息发送）。
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
+  useEffect(() => {
+    if (!pendingAttachments || pendingAttachments.length === 0) return;
+    setAttachments((prev) => {
+      const seen = new Set(prev.map((attachment) => attachment.rel));
+      const fresh = pendingAttachments.filter((attachment) => !seen.has(attachment.rel));
+      return fresh.length > 0 ? [...prev, ...fresh] : prev;
+    });
+    onPendingAttachmentsConsumed?.();
+  }, [pendingAttachments, onPendingAttachmentsConsumed]);
   // 这个会话的附件清单（多端同步）：画廊与消息里的媒体卡用同一份，判断哪些路径在这台
   // 设备上真有这份内容（同名的别的文件不算）。
   const syncedAttachments = useChatAttachments(sessionKey);
@@ -797,6 +836,27 @@ export default function Chat({
   // 消息多选（null = 非选择模式；Set 为已选条目 id）：长按消息弹统一菜单后
   // 「多选」进入，支持打包发送到其它会话 / 导出文档 / 分享文本。
   const [selectIds, setSelectIds] = useState<Set<number> | null>(null);
+  const selectionRecordRef = useRef<number | null>(null);
+  const enterSelection = (ids: Set<number>) => {
+    // 记录身份在进入选择时冻结；此刻 transcript 身份尚未就绪则保持未绑定，
+    // 导出时拒绝而不是事后借用后来出现的另一条会话身份。
+    selectionRecordRef.current = transcriptRecordId ?? recordId ?? null;
+    setSelectIds(ids);
+  };
+  useEffect(() => {
+    if (!selectIds) return;
+    if (selectionRecordRef.current == null) {
+      if (transcriptRecordId != null) {
+        selectionRecordRef.current = null;
+        setSelectIds(null);
+      }
+      return;
+    }
+    if (transcriptRecordId != null && transcriptRecordId !== selectionRecordRef.current) {
+      selectionRecordRef.current = null;
+      setSelectIds(null);
+    }
+  }, [selectIds, transcriptRecordId]);
   // 统一消息操作菜单（微信式）：长按 / 右键消息或媒体卡弹出，含引用 / 复制 /
   // 多选；长按媒体卡时附带媒体动作（放大 / 保存 / 转发 / 打开）。
   // fromTouch = 本次菜单由触屏长按弹出（用户/助手消息的操作行已内联复制/引用/
@@ -1251,6 +1311,10 @@ export default function Chat({
   // 流式思考会让最后一条的 content 持续增长：把它加进依赖，流式期间跟随滚动。
   const lastContentLength = entries[entries.length - 1]?.content.length ?? 0;
   useEffect(() => {
+    if (suppressAutoFollowRef.current) {
+      suppressAutoFollowRef.current = false;
+      return;
+    }
     if (!stickToBottomRef.current || touchStateRef.current.active || touchStateRef.current.zombie)
       return;
     const el = listRef.current;
@@ -1568,6 +1632,83 @@ export default function Chat({
     lastScrollTopRef.current = el.scrollTop;
   };
 
+  // 长会话向前翻页（docs/chat-history-replay.md）：点击「加载更早消息」时记下
+  // 首个可见条目与像素偏移；旧页前插后按同一锚点恢复位置（锚点不可用则按高度差）。
+  const olderAnchorRef = useRef<{ entryId: string; offsetTop: number } | null>(null);
+  const olderPrevEntriesRef = useRef<{
+    firstId: number | undefined;
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+  const suppressAutoFollowRef = useRef(false);
+  const handleLoadOlderClick = () => {
+    const el = listRef.current;
+    if (!el || olderLoading || !onLoadOlder) return;
+    const listRect = el.getBoundingClientRect();
+    const nodes = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]"));
+    const anchor =
+      nodes.find((node) => node.getBoundingClientRect().bottom > listRect.top + 1) ?? null;
+    olderAnchorRef.current = anchor
+      ? {
+          entryId: anchor.dataset.entryId ?? "",
+          offsetTop: anchor.getBoundingClientRect().top - listRect.top,
+        }
+      : null;
+    olderPrevEntriesRef.current = {
+      firstId: entries[0]?.id,
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+    };
+    // 不在请求发出时武装跟随抑制：流式更新/busy 变化会提前消费它。真正的
+    // 抑制只在前插提交的 layout effect 内武装一次，由同次提交的 follow effect 消费。
+    onLoadOlder();
+  };
+  useLayoutEffect(() => {
+    const pending = olderPrevEntriesRef.current;
+    if (!pending) return;
+    const el = listRef.current;
+    const first = entries[0];
+    // 只有「前插」（首条条目身份变化）才恢复位置；尾部新增消息不碰滚动位置。
+    if (!el || !first || first.id === pending.firstId) return;
+    let adjusted = false;
+    const anchor = olderAnchorRef.current;
+    if (anchor?.entryId) {
+      const node = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(
+        (candidate) => candidate.dataset.entryId === anchor.entryId,
+      );
+      if (node) {
+        const listRect = el.getBoundingClientRect();
+        const currentOffset = node.getBoundingClientRect().top - listRect.top;
+        const delta = currentOffset - anchor.offsetTop;
+        if (delta !== 0) {
+          el.scrollTop = Math.max(0, el.scrollTop + delta);
+          lastScrollTopRef.current = el.scrollTop;
+        }
+        adjusted = true;
+      }
+    }
+    if (!adjusted) {
+      const delta = el.scrollHeight - pending.scrollHeight;
+      if (delta > 0) {
+        el.scrollTop = pending.scrollTop + delta;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    }
+    // 本次提交确实前插了：只抑制同次提交的自动跟随一次（防止底部跟随把
+    // 刚恢复的锚点覆盖掉）；失败/空页不会走到这里，也不会留下武装状态。
+    suppressAutoFollowRef.current = true;
+    olderPrevEntriesRef.current = null;
+    olderAnchorRef.current = null;
+  }, [entries]);
+  useEffect(() => {
+    // 翻页在途结束但没有前插（失败/空页）：丢弃锚点，避免下一次新消息触发误恢复。
+    if (!olderLoading && olderPrevEntriesRef.current) {
+      olderPrevEntriesRef.current = null;
+      olderAnchorRef.current = null;
+      suppressAutoFollowRef.current = false;
+    }
+  }, [olderLoading]);
+
   // 切换会话：恢复跟随并把视图直达新会话最新消息（DOM 已随 props 更新完再滚）。
   const sessionKeyRef = useRef(sessionKey);
   const recordEpochRef = useRef(recordEpoch);
@@ -1583,13 +1724,20 @@ export default function Chat({
     // 这里显示的只是当前会话的那一份，切回来还在。工作段折叠态的清空在提交
     // 阶段的会话边界 layout effect（下方）里做——这里清会把维护 effect 刚记录
     // 的运行集合抹掉且同次提交不再重跑。
-    setAttachments([]);
+    // 切换会话先重置旧附件，再把目标会话的待附加附件装入（避免「并入后被清空」）。
+    const pendingNow = pendingAttachmentsRef.current ?? [];
+    const unique = new Map<string, Attachment>();
+    for (const attachment of pendingNow) unique.set(attachment.rel, attachment);
+    setAttachments(Array.from(unique.values()));
     setHistoryIndex(null);
     setQuote(null);
     setSelectIds(null);
     setMsgMenu(null);
     setExportResult(null);
     draftRef.current = "";
+    olderPrevEntriesRef.current = null;
+    olderAnchorRef.current = null;
+    suppressAutoFollowRef.current = false;
     // 手势态一并复位：残留的 active/zombie/ids 会把跟随压制带到新会话。
     touchStateRef.current.active = false;
     touchStateRef.current.zombie = false;
@@ -2520,6 +2668,20 @@ export default function Chat({
 
   const doExport = (fmt: "md" | "docx" | "html") => {
     if (selectedMessages.length === 0) return;
+    const expectedRecord = selectionRecordRef.current;
+    if (expectedRecord == null) {
+      selectionRecordRef.current = null;
+      setSelectIds(null);
+      onError?.("会话记录身份尚未就绪，已取消本次选择，请重新选择后再导出");
+      return;
+    }
+    if (
+      transcriptRecordId != null &&
+      transcriptRecordId !== expectedRecord
+    ) {
+      onError?.("会话记录已变化，请重新选择消息后再导出");
+      return;
+    }
     setExporting(true);
     const segComplete = computeSegmentComplete(entries, selectIds);
     api
@@ -2536,6 +2698,7 @@ export default function Chat({
           seg_complete: segComplete.get(e.id) ?? false,
           msg_id: e.msgId ?? 0,
         })),
+        expectedRecord,
       )
       .then((rel) => setExportResult(rel))
       .catch((e) => onError?.(`导出失败: ${String(e)}`))
@@ -2567,6 +2730,7 @@ export default function Chat({
             return (
               <div
                 key={e.id}
+                data-entry-id={e.id}
                 className={selectIds ? "flex items-start" : "flex justify-start"}
                 {...(selectIds
                   ? { onClick: () => toggleSelected(e.id) }
@@ -2602,6 +2766,7 @@ export default function Chat({
           return (
             <div
               key={e.id}
+              data-entry-id={e.id}
               className={`flex justify-start ${selectIds ? "cursor-pointer items-center" : ""}`}
               {...(selectIds
                 ? { onClick: () => toggleSelected(e.id) }
@@ -2635,6 +2800,7 @@ export default function Chat({
           return (
             <div
               key={e.id}
+              data-entry-id={e.id}
               className={selectIds ? "flex cursor-pointer items-start" : undefined}
               {...(selectIds
                 ? { onClick: () => toggleSelected(e.id) }
@@ -2757,6 +2923,23 @@ export default function Chat({
                     </>
                   )}
                   <TimeTag ts={e.ts} />
+                  {e.unsaved && (
+                    <span className="flex items-center gap-1 text-[11px] text-amber-400">
+                      ●未保存
+                      {e.persistKey && onRetryPersist && (
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onRetryPersist(e);
+                          }}
+                          title="重试保存这条消息（不重新执行）"
+                          className="rounded border border-amber-500/40 px-1.5 py-0.5 text-amber-300 transition hover:bg-amber-500/10"
+                        >
+                          重试保存
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -2771,6 +2954,7 @@ export default function Chat({
             key={e.id}
             role="group"
             aria-label="助手消息"
+            data-entry-id={e.id}
             className="flex justify-start"
             {...(selectIds || textSelectId === e.id
               ? undefined
@@ -2842,6 +3026,23 @@ export default function Chat({
                   </>
                 )}
                 <TimeTag ts={e.ts} />
+                {e.unsaved && (
+                  <span className="flex items-center gap-1 text-[11px] text-amber-400">
+                    ●未保存
+                    {e.persistKey && onRetryPersist && (
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onRetryPersist(e);
+                        }}
+                        title="重试保存这条消息（不重新执行）"
+                        className="rounded border border-amber-500/40 px-1.5 py-0.5 text-amber-300 transition hover:bg-amber-500/10"
+                      >
+                        重试保存
+                      </button>
+                    )}
+                  </span>
+                )}
                 <ModelInfoTag info={e.modelInfo} />
               </div>
             </div>
@@ -3726,7 +3927,23 @@ export default function Chat({
         {/* 正文列（zcode 同款 max-w-6xl 居中）：宽窗里两侧留白，轨道与正文之间
             不会只剩一条缝；窄窗/手机上列宽等于可用宽度，行为不变。 */}
         <div data-chat-column className="mx-auto w-full max-w-6xl space-y-3 max-md:space-y-2.5">
-        {entries.length === 0 && (
+        {hasOlder && (
+          <div className="flex flex-col items-center gap-1 py-1 text-center text-xs text-gray-500">
+            <div>
+              当前已加载{" "}
+              {entries.filter((e) => e.role === "user" && !e.sendFailed).length} 轮，还有更早消息
+              {entries[0] && entries[0].role !== "user" ? "（上一轮较大，已分段加载）" : ""}
+            </div>
+            <button
+              onClick={handleLoadOlderClick}
+              disabled={olderLoading}
+              className="rounded-full border border-[#2a2f3a] bg-[#1a1f29] px-3 py-1 text-xs text-gray-300 transition hover:border-indigo-500/50 hover:text-indigo-300 disabled:opacity-50"
+            >
+              {olderLoading ? "加载中…" : "加载更早消息"}
+            </button>
+          </div>
+        )}
+        {entries.length === 0 && !hasOlder && (
           <div className="mt-24 text-center text-sm text-gray-600 max-md:mt-36 max-md:px-6">
             <p className="text-base text-gray-400">向 RClaw 发出第一条消息</p>
             <p className="mt-2">
@@ -4542,7 +4759,7 @@ export default function Chat({
             <button
               className={MENU_ITEM}
               onClick={closeMenuAnd((m) => {
-                setSelectIds(new Set([m.entry.id]));
+                enterSelection(new Set([m.entry.id]));
                 if (navigator.vibrate) navigator.vibrate(15);
               })}
             >

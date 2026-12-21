@@ -391,6 +391,7 @@ pub(crate) fn finish_capture(checkpoint: &mut FileCheckpoint) -> bool {
 /// cron turn、工具链同事务写入失败后的补落库、取消清理时没有可挂靠工具链等不与工具链
 /// 同事务的路径；尽力而为，失败只告警。前台路径用
 /// [`SessionStore::append_tool_chain_with_checkpoints`] 与工具链同事务提交。
+#[allow(dead_code)]
 pub(crate) fn flush_records(
     session: &SessionStore,
     channel: &str,
@@ -398,10 +399,32 @@ pub(crate) fn flush_records(
     group_id: i64,
     checkpoints: &[FileCheckpointRecord],
 ) {
+    flush_records_conditioned(session, channel, chat_id, None, group_id, checkpoints);
+}
+
+/// 条件版：已知本轮会话行身份时，独立 flush 也拒绝写入被删除重建的新会话。
+pub(crate) fn flush_records_conditioned(
+    session: &SessionStore,
+    channel: &str,
+    chat_id: &str,
+    expected_record: Option<i64>,
+    group_id: i64,
+    checkpoints: &[FileCheckpointRecord],
+) {
     if checkpoints.is_empty() {
         return;
     }
-    if let Err(error) = session.append_file_checkpoints(channel, chat_id, group_id, checkpoints) {
+    let result = match expected_record {
+        Some(expected) => session.append_file_checkpoints_conditioned(
+            channel,
+            chat_id,
+            expected,
+            group_id,
+            checkpoints,
+        ),
+        None => session.append_file_checkpoints(channel, chat_id, group_id, checkpoints),
+    };
+    if let Err(error) = result {
         tracing::warn!("rewind checkpoint 写入失败: {error}");
     }
 }

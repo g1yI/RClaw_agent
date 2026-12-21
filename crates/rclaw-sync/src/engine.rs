@@ -1520,6 +1520,132 @@ impl SyncEngine {
         }
     }
 
+    /// 流式写出本机缓存里 `blob` 副本（边写边核对摘要；不把整份内容载入内存）。
+    pub fn stream_cached_blob_to_writer(
+        &self,
+        blob: &str,
+        limit: u64,
+        writer: &mut dyn std::io::Write,
+    ) -> std::result::Result<(), String> {
+        let ctx = &self.inner.ctx;
+        let row = db::read(ctx.db(), |conn| db::blob_get(conn, blob))
+            .ok()
+            .flatten();
+        if let Some(row) = &row {
+            if row.size > limit {
+                return Err("同步附件超过大小上限".to_string());
+            }
+        }
+        let mut written = 0u64;
+        let mut too_large = false;
+        let outcome = self.copy_cached_blob(blob, &mut |reader| {
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buffer)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if written.saturating_add(n as u64) > limit {
+                    too_large = true;
+                    return Err(std::io::Error::other("超过读取上限"));
+                }
+                writer.write_all(&buffer[..n])?;
+                written = written.saturating_add(n as u64);
+            }
+        });
+        if too_large {
+            return Err("同步附件超过大小上限".to_string());
+        }
+        match outcome {
+            Ok(AttachmentCopy::Copied) => Ok(()),
+            Ok(AttachmentCopy::CopiedLegacy { keyed }) => {
+                self.settle_legacy_blob(blob, &keyed);
+                Ok(())
+            }
+            Ok(AttachmentCopy::Rejected) => {
+                Err("同步附件内容与登记不一致（可能已被改写或路径不安全）".to_string())
+            }
+            Ok(AttachmentCopy::Unverifiable) => Err("无法核对同步附件内容，已拒绝读取".to_string()),
+            Err(_) => Err("同步附件暂时不可读取".to_string()),
+        }
+    }
+
+    /// 流式写出工作区同步附件（边写边算 SHA-256 并核对对象 blob；不整读进内存）。
+    pub fn stream_attachment_to_writer(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        blob: &str,
+        rel_path: &str,
+        limit: u64,
+        writer: &mut dyn std::io::Write,
+    ) -> std::result::Result<(), String> {
+        let ctx = &self.inner.ctx;
+        let Some(keys) = Secrets::load(&ctx.paths)
+            .ok()
+            .and_then(|secrets| secrets.keys().ok())
+        else {
+            return Err("无法核对同步附件内容，已拒绝读取".to_string());
+        };
+        let path = match ctx.env.checked_path_typed(rel_path) {
+            Ok(path) => path,
+            Err(crate::wire::LinkCheckError::Policy) => {
+                return Err("同步附件路径不安全，已拒绝读取".to_string())
+            }
+            Err(crate::wire::LinkCheckError::Io(_)) => {
+                return Err("同步附件暂时不可读取".to_string())
+            }
+        };
+        let row = db::read(ctx.db(), |conn| db::blob_get(conn, blob))
+            .ok()
+            .flatten();
+        let Some(size) = row.map(|row| row.size).or_else(|| {
+            local::referenced_attachment(ctx, channel, chat_id, blob).map(|(_, size, _)| size)
+        }) else {
+            return Err("无法核对同步附件内容，已拒绝读取".to_string());
+        };
+        if size > limit {
+            return Err("同步附件超过大小上限".to_string());
+        }
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("同步附件已丢失".to_string())
+            }
+            Err(_) => return Err("同步附件暂时不可读取".to_string()),
+        };
+        let cap = size
+            .saturating_add(local::SIZE_SLACK)
+            .saturating_add(1)
+            .min(limit.saturating_add(1));
+        let mut reader = HashingReader::new(file.take(cap));
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(error) = writer.write_all(&buffer[..n]) {
+                        return Err(format!("写入目标文件失败: {error}"));
+                    }
+                }
+                Err(_) => return Err("同步附件暂时不可读取".to_string()),
+            }
+        }
+        let total = reader.total;
+        let digest: [u8; 32] = reader
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 是 32 字节");
+        if total > limit
+            || total.abs_diff(size) > local::SIZE_SLACK
+            || keys.blob_id(&digest) != blob
+        {
+            return Err("同步附件内容与登记不一致（可能已被改写或路径不安全）".to_string());
+        }
+        Ok(())
+    }
+
     /// 读出本机缓存里 `blob` 副本的字节（与 [`Self::copy_cached_blob`] 同一次读核对）。
     pub fn read_cached_blob_bytes(&self, blob: &str, limit: u64) -> AttachmentBytes {
         // 先按登记长度挡掉读进内存会爆的大文件（预览只处理小图）。
@@ -1798,30 +1924,85 @@ impl SyncEngine {
             // 权限/共享冲突：暂时读不了。
             Err(_) => return AttachmentStage::Failed,
         };
-        let mut output = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
+        // 先写私有随机暂存（0600），摘要/对象核对完成后再 hard_link 原子、不覆盖地
+        // 发布到最终文件名：未验证字节与半截文件不会出现在共享可见路径，也不放宽
+        // 私有源文件的权限。
+        let temp = parent.join(format!(
+            ".rclaw-sync-{}-{}.tmp",
+            std::process::id(),
+            crate::ids::random_hex::<8>()
+        ));
+        let mut open_options = std::fs::OpenOptions::new();
+        open_options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_options.mode(0o600);
+        }
+        let mut output = match open_options.open(&temp) {
             Ok(file) => file,
             Err(_) => return AttachmentStage::Failed,
+        };
+        let temp_identity = rclaw_store::document::file_object_identity_from_handle(&output);
+        if temp_identity.is_empty() {
+            drop(output);
+            return AttachmentStage::Failed;
+        }
+        let remove_owned_temp = |path: &std::path::Path, identity: &str| {
+            if !identity.is_empty() && rclaw_store::document::file_object_identity(path) == identity
+            {
+                let _ = std::fs::remove_file(path);
+            }
         };
         let cap = size.saturating_add(local::SIZE_SLACK).saturating_add(1);
         let mut reader = input.take(cap);
         let result = crate::crypto::copy_hash(&mut reader, &mut output);
+        let handle_identity = rclaw_store::document::file_object_identity_from_handle(&output);
         drop(output);
         let (digest, read) = match result {
             Ok(outcome) => outcome,
             Err(_) => {
                 // 写到一半失败（磁盘满/权限）：不是内容对不上。
-                let _ = std::fs::remove_file(&dest);
+                remove_owned_temp(&temp, &temp_identity);
                 return AttachmentStage::Failed;
             }
         };
+        if handle_identity != temp_identity {
+            return AttachmentStage::Failed;
+        }
         if read > size.saturating_add(local::SIZE_SLACK) || keys.blob_id(&digest) != blob {
-            let _ = std::fs::remove_file(&dest);
+            remove_owned_temp(&temp, &temp_identity);
             return AttachmentStage::Rejected;
         }
+        if rclaw_store::document::file_object_identity(&temp) != temp_identity {
+            return AttachmentStage::Failed;
+        }
+        match std::fs::hard_link(&temp, &dest) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                remove_owned_temp(&temp, &temp_identity);
+                return AttachmentStage::Failed;
+            }
+            Err(_) => {
+                remove_owned_temp(&temp, &temp_identity);
+                return AttachmentStage::Failed;
+            }
+        }
+        // 发布后重新打开已安装对象核对身份与摘要，绝不把被替换内容当成功。
+        let mut installed = match std::fs::File::open(&dest) {
+            Ok(file) => file,
+            Err(_) => return AttachmentStage::Failed,
+        };
+        let installed_identity =
+            rclaw_store::document::file_object_identity_from_handle(&installed);
+        let installed_digest = crate::crypto::sha256_reader(&mut installed).map(|(d, _)| d);
+        if installed_identity != temp_identity
+            || !matches!(installed_digest, Ok(actual) if actual == digest)
+        {
+            return AttachmentStage::Rejected;
+        }
+        drop(installed);
+        remove_owned_temp(&temp, &temp_identity);
         // 过期的旧副本按**缓存根**回收（每个请求一个随机子目录，只看自己的目录永远
         // 清不到别人）：一小时前的清掉，最多留 8 份；新写下的这份在 1 小时之内。
         if let Ok(cache_root) = ctx.env.checked_path(cache_root_rel) {

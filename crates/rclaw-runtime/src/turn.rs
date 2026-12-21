@@ -87,7 +87,7 @@ pub(crate) use media::{
 pub(crate) use state::TurnState;
 pub(crate) use tool_execution::{
     execute_tool_batch, is_candidate_patch_tool_allowed, is_subagent_blocked_tool,
-    ToolExecutionContext, ToolExecutionPolicy,
+    ToolExecutionContext, ToolExecutionPolicy, WitnessGuard,
 };
 
 mod compression;
@@ -586,6 +586,3258 @@ enum TerminalKind {
     Rejected,
 }
 
+/// `/goal` 阶段审计决策（docs/goal-stage-continuation.md）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalDecisionKind {
+    Continue,
+    Blocked,
+    Met,
+}
+
+/// 结构化阶段审计输出：字段严格解析，缺项/前后矛盾 → 解析失败（按 blocked 处理）。
+#[derive(Debug, Clone)]
+struct GoalAuditDecision {
+    decision: GoalDecisionKind,
+    completed: Vec<String>,
+    remaining: Vec<String>,
+    evidence: Vec<String>,
+    next_step: Option<String>,
+    reason: String,
+}
+
+/// 构造模型请求那一刻捕获的目标版本快照：原值 + 本地单调代次（同目标同毫秒重设
+/// 也能区分）。审计返回后以及清除时都要与现库比对，旧请求不得拿新目标继续/清除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoalSnapshot {
+    objective: String,
+    created_at: i64,
+    generation: i64,
+}
+
+/// 单 turn 内的阶段进度（不持久化进目标 kv；重启/换设备后以原目标 + 历史重新核验）。
+#[derive(Debug, Clone, Default)]
+struct GoalTurnProgress {
+    objective: String,
+    completed: Vec<String>,
+    evidence: Vec<String>,
+    next_step: Option<String>,
+    stage_bodies: Vec<String>,
+    seen_fingerprints: HashSet<String>,
+    audit_count: u32,
+    audit_total_ms: u64,
+    pause_reason: Option<String>,
+    /// 进度绑定的目标快照与会话行：目标替换/会话重建后不能继承旧阶段进度。
+    bound_snapshot: Option<GoalSnapshot>,
+    bound_record_id: Option<i64>,
+    /// 已计入进展的产物当前内容版本（小写产物 token → sha256），防止仅改写
+    /// 证据措辞（verified→checked）就制造新进展重复自动推进。
+    verified_artifacts: std::collections::HashMap<String, String>,
+    /// 已计入阶段进展的成功副作用回执 id；见新回执才算新工作。
+    seen_receipt_ids: HashSet<String>,
+    /// 本 turn 已落库的阶段进展正文行 id：仅在最终聚合回复成功落库后才隐藏。
+    stage_row_ids: Vec<i64>,
+}
+
+impl GoalTurnProgress {
+    fn bind(&mut self, snapshot: &GoalSnapshot, record_id: Option<i64>) {
+        if self.bound_snapshot.as_ref() != Some(snapshot) || self.bound_record_id != record_id {
+            *self = GoalTurnProgress {
+                objective: snapshot.objective.clone(),
+                bound_snapshot: Some(snapshot.clone()),
+                bound_record_id: record_id,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn record(&mut self, decision: &GoalAuditDecision) {
+        for item in &decision.completed {
+            if !self.completed.contains(item) {
+                self.completed.push(item.clone());
+            }
+        }
+        for item in &decision.evidence {
+            if !self.evidence.contains(item) {
+                self.evidence.push(item.clone());
+            }
+        }
+        if let Some(next) = &decision.next_step {
+            self.next_step = Some(next.clone());
+        }
+    }
+
+    /// 进展指纹只由可核对证据集合决定（不受 next_step 改写影响）。
+    fn fingerprint(decision: &GoalAuditDecision) -> String {
+        let mut evidence: Vec<String> = decision
+            .evidence
+            .iter()
+            .map(|item| goal_normalize_evidence(item))
+            .filter(|item| !item.is_empty())
+            .collect();
+        evidence.sort();
+        evidence.dedup();
+        evidence.join("\u{1f}")
+    }
+
+    /// 新进展只认三类独立事实：新的成功副作用回执、产物当前版本变化（首次见
+    /// 到或内容摘要变化）、或原始要求覆盖数增加。单纯改写旧证据措辞不再制造
+    /// 新进展（否则同一产物/步骤能反复消耗自动推进预算）。
+    fn has_new_progress(
+        &self,
+        decision: &GoalAuditDecision,
+        layout: &Layout,
+        effect_receipt_ids: &[String],
+    ) -> bool {
+        if effect_receipt_ids
+            .iter()
+            .any(|id| !self.seen_receipt_ids.contains(id))
+        {
+            return true;
+        }
+        for item in &decision.evidence {
+            for token in goal_artifact_tokens(item) {
+                let key = token.to_lowercase();
+                let Some((version, _, _)) = goal_artifact_facts(&token, layout) else {
+                    continue;
+                };
+                if self.verified_artifacts.get(&key) != Some(&version) {
+                    return true;
+                }
+            }
+        }
+        if self.objective.is_empty() {
+            return false;
+        }
+        let old_covered = goal_completed_coverage_count(&self.objective, &self.completed);
+        let mut merged = self.completed.clone();
+        for item in &decision.completed {
+            if !merged.contains(item) && goal_claim_backed_by_evidence(item, &decision.evidence) {
+                merged.push(item.clone());
+            }
+        }
+        let new_covered = goal_completed_coverage_count(&self.objective, &merged);
+        new_covered > old_covered
+    }
+
+    fn record_observed_state(
+        &mut self,
+        decision: &GoalAuditDecision,
+        layout: &Layout,
+        effect_receipt_ids: &[String],
+    ) {
+        for id in effect_receipt_ids {
+            self.seen_receipt_ids.insert(id.clone());
+        }
+        for item in &decision.evidence {
+            for token in goal_artifact_tokens(item) {
+                if let Some((version, _, _)) = goal_artifact_facts(&token, layout) {
+                    self.verified_artifacts
+                        .insert(token.to_lowercase(), version);
+                }
+            }
+        }
+    }
+
+    fn is_repeated(&self, decision: &GoalAuditDecision) -> bool {
+        let fp = Self::fingerprint(decision);
+        !fp.is_empty() && self.seen_fingerprints.contains(&fp)
+    }
+
+    fn mark_fingerprint(&mut self, decision: &GoalAuditDecision) {
+        self.seen_fingerprints.insert(Self::fingerprint(decision));
+    }
+}
+
+fn goal_normalize_evidence(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// 从文本提取可核对锚点：完整路径/文件名 token（含 `.` `/` `\` `-` `_`）、
+/// ASCII 词/数字与中文二元组。路径 token 不再拆成 `md` 这类子词，避免
+/// `a.md` 与 `b.md` 共享锚点。
+fn goal_evidence_anchors(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    let mut out = HashSet::new();
+    let mut i = 0usize;
+    let is_token_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\');
+    while i < chars.len() {
+        let c = chars[i];
+        if is_token_char(c) {
+            let start = i;
+            while i < chars.len() && is_token_char(chars[i]) {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            let token = raw
+                .trim_matches(|ch: char| matches!(ch, '.' | '-' | '/'))
+                .to_string();
+            if token.is_empty() {
+                continue;
+            }
+            let is_path_like = token.contains('.') || token.contains('/') || token.contains('\\');
+            if is_path_like {
+                if token.chars().count() >= 2 {
+                    out.insert(token);
+                }
+            } else if token.chars().count() >= 2 || token.chars().any(|ch| ch.is_ascii_digit()) {
+                out.insert(token);
+            } else if token.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                // 单字母阶段标识（A/B/C）也作为独立锚点。
+                out.insert(token);
+            }
+            continue;
+        }
+        if is_cjk_char(c) && i + 1 < chars.len() && is_cjk_char(chars[i + 1]) {
+            out.insert(chars[i..=i + 1].iter().collect());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn goal_artifact_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let is_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '「'
+                    | '」'
+                    | '《'
+                    | '》'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+            )
+    };
+    let prefixes = [
+        "已生成",
+        "已创建",
+        "已完成",
+        "已保存",
+        "已修改",
+        "已更新",
+        "已输出",
+        "生成",
+        "创建",
+        "完成",
+        "保存",
+        "修改",
+        "更新",
+        "输出",
+        "文件",
+        "产物",
+        "交付物",
+        "结果",
+        "见",
+        "是",
+    ];
+    let suffixes = [
+        "已生成",
+        "已创建",
+        "已完成",
+        "已保存",
+        "已存在",
+        "已更新",
+        "生成",
+        "存在",
+        "完成",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if is_sep(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let begin = i;
+        while i < chars.len() && !is_sep(chars[i]) {
+            i += 1;
+        }
+        let raw: String = chars[begin..i].iter().collect();
+        let mut candidate = raw
+            .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '。' | '；' | '：'))
+            .to_string();
+        if candidate.is_empty() || candidate.contains("://") {
+            continue;
+        }
+        loop {
+            let before = candidate.clone();
+            for prefix in prefixes {
+                if let Some(rest) = candidate.strip_prefix(prefix) {
+                    if !rest.is_empty() {
+                        candidate = rest.to_string();
+                        break;
+                    }
+                }
+            }
+            for suffix in suffixes {
+                if let Some(rest) = candidate.strip_suffix(suffix) {
+                    if !rest.is_empty() {
+                        candidate = rest.to_string();
+                        break;
+                    }
+                }
+            }
+            if candidate == before {
+                break;
+            }
+        }
+        if goal_looks_like_artifact(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn goal_looks_like_artifact(token: &str) -> bool {
+    if token.is_empty() || token.chars().count() > 260 {
+        return false;
+    }
+    let file_part = token
+        .rsplit(|c: char| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(token);
+    if let Some((stem, ext)) = file_part.rsplit_once('.') {
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.chars().count() <= 12
+            && ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    (token.contains('/') || token.contains('\\')) && file_part.chars().any(|c| !c.is_ascii_digit())
+}
+
+fn goal_completed_coverage_count(objective: &str, completed: &[String]) -> usize {
+    goal_requirement_fragments(objective)
+        .iter()
+        .filter(|fragment| {
+            completed
+                .iter()
+                .any(|item| goal_text_covers_requirement(fragment, item))
+        })
+        .count()
+}
+
+/// 完整产物 token 边界匹配（宿主大小写规则 + Unicode 感知边界）。
+fn goal_contains_artifact(haystack: &str, token: &str) -> bool {
+    run::artifact_token_mentioned(haystack, token)
+}
+
+/// 按授权根顺序逐段校验父组件后才访问最终对象（先 symlink_metadata 完整路径会
+/// 在拒绝前触发越界/网络重定向查找）；返回 (版本 sha256, 大小, 修改时间)。
+fn goal_artifact_facts(token: &str, layout: &Layout) -> Option<(String, i64, i64)> {
+    let path = Path::new(token);
+    if token.is_empty()
+        || token.starts_with('/')
+        || token.contains(':')
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::CurDir
+            )
+        })
+    {
+        return None;
+    }
+    let components: Vec<&std::ffi::OsStr> = path
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(segment) => Some(segment),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if components.is_empty() {
+        return None;
+    }
+    let (storage_root, project_root) = runtime_workspace_roots(layout);
+    // 证据只按本轮实际产出工作区核验：项目轮里缺失的文件不能回退到存储根同名文件，
+    // 工作区不可用时直接判为无法核验。
+    let roots: Vec<PathBuf> = match rclaw_tools::access::current_turn_workspace() {
+        rclaw_tools::access::TurnWorkspace::Project(cwd) => {
+            vec![cwd.canonicalize().unwrap_or(cwd)]
+        }
+        rclaw_tools::access::TurnWorkspace::Storage => vec![storage_root],
+        rclaw_tools::access::TurnWorkspace::Unavailable(_) => return None,
+    };
+    let _ = project_root;
+    for root in roots {
+        let mut cur = root.clone();
+        let mut ok = true;
+        for (index, segment) in components.iter().enumerate() {
+            cur.push(segment);
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                ok = false;
+                break;
+            };
+            if runtime_is_redirect_meta(&meta) {
+                ok = false;
+                break;
+            }
+            if index + 1 < components.len() {
+                if !meta.is_dir() {
+                    ok = false;
+                    break;
+                }
+            } else if meta.is_file() {
+                if let Ok((version, size, modified_at)) =
+                    rclaw_store::document::file_version_and_facts(&cur)
+                {
+                    return Some((version, size, modified_at));
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if !ok {
+            continue;
+        }
+    }
+    None
+}
+
+fn goal_artifact_exists(token: &str, layout: &Layout) -> bool {
+    goal_artifact_facts(token, layout).is_some()
+}
+
+/// 每条原始要求都必须有一条可核对证据绑定到对应交付上下文（候选正文/阶段正文），
+/// 而不是“证据数量够多、但都堆在第一条要求上”。
+fn goal_requirements_evidence_bound(
+    objective: &str,
+    completed: &[String],
+    evidence: &[String],
+    candidate: &str,
+    stage_bodies: &[String],
+    receipts: &str,
+) -> bool {
+    let fragments = goal_requirement_fragments(objective);
+    let contexts: Vec<String> = std::iter::once(candidate.to_string())
+        .chain(stage_bodies.iter().cloned())
+        .collect();
+    let _ = completed;
+    fragments.iter().all(|fragment| {
+        let artifacts = goal_artifact_tokens(fragment);
+        evidence.iter().any(|item| {
+            // 证据条目自身必须直接覆盖该要求（不能只因为交付正文同时提到两个
+            // 文件名，就把同一份证据算到两条要求上），且在交付/阶段上下文或成功
+            // 回执中有可核对出处。
+            if goal_text_covers_requirement(fragment, item)
+                && contexts
+                    .iter()
+                    .any(|context| goal_evidence_grounded(item, context, receipts))
+            {
+                return true;
+            }
+            // 无产物要求的证据允许通过覆盖该要求的交付/阶段上下文绑定（阶段审计
+            // 证据常只写标签如「阶段 A 结果」，而正文才写出对应要求）；点名产物
+            // 的要求仍必须由证据条目自身直接点中产物，不能用上下文正文替代。
+            artifacts.is_empty()
+                && contexts.iter().any(|context| {
+                    goal_text_covers_requirement(fragment, context)
+                        && goal_evidence_grounded(item, context, receipts)
+                })
+        })
+    })
+}
+
+fn goal_sanitize_text(text: &str) -> String {
+    strip_media_control_lines(text).trim().to_string()
+}
+
+/// 目标要求的每个产物都必须经文件系统存在性核验或本轮成功 write/edit 回执确认。
+fn goal_required_artifacts_verified(objective: &str, layout: &Layout, run: &Run) -> bool {
+    goal_requirement_fragments(objective)
+        .iter()
+        .flat_map(|fragment| goal_artifact_tokens(fragment))
+        .all(|token| {
+            goal_artifact_exists(&token, layout) || run.successful_write_receipt_mentions(&token)
+        })
+}
+
+/// 审计声称完成的条目是否至少与一条证据直接对应（防止仅凭一句无证据的
+/// “已完成”推进阶段覆盖计数）。
+fn goal_claim_backed_by_evidence(claim: &str, evidence: &[String]) -> bool {
+    evidence.iter().any(|item| {
+        goal_text_covers_requirement(claim, item) || goal_text_covers_requirement(item, claim) || {
+            let claim_anchors = goal_evidence_anchors(claim);
+            let item_anchors = goal_evidence_anchors(item);
+            claim_anchors.iter().any(|anchor| {
+                anchor.chars().count() >= 2
+                    && !goal_is_generic_requirement_anchor(anchor)
+                    && item_anchors.contains(anchor)
+            })
+        }
+    })
+}
+
+/// 下一步必须对应审计列出的未完成事项之一。
+fn goal_next_step_matches_remaining(remaining: &[String], next_step: &str) -> bool {
+    let next = next_step.trim();
+    if next.is_empty() {
+        return false;
+    }
+    let next_artifacts = goal_artifact_tokens(next);
+    let next_anchors: Vec<String> = goal_evidence_anchors(next)
+        .into_iter()
+        .filter(|anchor| anchor.chars().count() >= 2 && !goal_is_generic_requirement_anchor(anchor))
+        .collect();
+    remaining.iter().any(|item| {
+        let item = item.trim();
+        if item.is_empty() {
+            return false;
+        }
+        if goal_text_covers_requirement(item, next) || goal_text_covers_requirement(next, item) {
+            return true;
+        }
+        if next_artifacts
+            .iter()
+            .any(|token| goal_contains_artifact(item, token))
+        {
+            return true;
+        }
+        if !next_anchors.is_empty() {
+            let item_anchors = goal_evidence_anchors(item);
+            if next_anchors
+                .iter()
+                .any(|anchor| item_anchors.contains(anchor))
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn goal_evidence_grounded(evidence: &str, candidate: &str, receipts: &str) -> bool {
+    let norm = goal_normalize_evidence(evidence);
+    if norm.is_empty() {
+        return false;
+    }
+    let candidate_norm = goal_normalize_evidence(candidate);
+    let receipts_norm = goal_normalize_evidence(receipts);
+    let artifacts = goal_artifact_tokens(evidence);
+    if !artifacts.is_empty() {
+        // 证据点名文件/路径时，必须每个路径都能在交付正文或工具回执里找到，
+        // 不接受只共享扩展名/无关锚点的空泛匹配。
+        return artifacts.iter().all(|token| {
+            goal_contains_artifact(candidate, token) || goal_contains_artifact(receipts, token)
+        });
+    }
+    norm.len() >= 4 && (candidate_norm.contains(&norm) || receipts_norm.contains(&norm))
+}
+/// 从目标文本拆分原始要求条目（编号列表 / 分号 / 「先…再…最后」）。
+/// 不截断条目数：目标里的每一条原始要求都必须保留，否则完成度会被低估。
+fn goal_requirement_fragments(objective: &str) -> Vec<String> {
+    let trimmed = objective.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let raw_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut list_items: Vec<(usize, String)> = Vec::new();
+    let mut last_list_line = 0usize;
+    for (index, line) in raw_lines.iter().enumerate() {
+        let stripped = line
+            .trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, '.' | ')' | '、' | '-' | '*' | '•')
+            })
+            .trim();
+        let is_list = line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("• ")
+            || line.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && (line.contains('.') || line.contains(')') || line.contains('、'));
+        if is_list && !stripped.is_empty() {
+            list_items.push((index, stripped.to_string()));
+            last_list_line = index;
+        }
+    }
+    if list_items.len() >= 2 {
+        let list_map: std::collections::HashMap<usize, String> =
+            list_items.iter().cloned().collect();
+        let mut fragments: Vec<String> = Vec::new();
+        // 列表前/列表间/列表后的非列表正文行（例如「还要生成 c.md」）同样是原始
+        // 要求：除明显的标题引导行（以冒号结尾/纯泛化标题）外全部保留，避免分解
+        // 不确定时静默丢弃验收条件。
+        for (index, line) in raw_lines.iter().enumerate() {
+            let trimmed_line = line.trim();
+            if let Some(item) = list_map.get(&index) {
+                if !fragments.iter().any(|existing| existing == item) {
+                    fragments.push(item.clone());
+                }
+                continue;
+            }
+            if trimmed_line.is_empty() {
+                continue;
+            }
+            let lower = trimmed_line.to_lowercase();
+            let core = trimmed_line
+                .trim_end_matches([':', '：'])
+                .trim()
+                .to_lowercase();
+            let standalone_heading = matches!(
+                core.as_str(),
+                "要求"
+                    | "任务"
+                    | "步骤"
+                    | "阶段"
+                    | "目标"
+                    | "要求如下"
+                    | "任务如下"
+                    | "步骤如下"
+                    | "具体步骤"
+                    | "具体步骤如下"
+                    | "具体如下"
+                    | "计划"
+                    | "说明"
+                    | "注意事项"
+                    | "requirements"
+                    | "tasks"
+                    | "steps"
+            );
+            let ends_with_colon = trimmed_line.ends_with(':') || trimmed_line.ends_with('：');
+            let structural_lead = ends_with_colon
+                && goal_action_verbs(&core).is_empty()
+                && goal_artifact_tokens(core.as_str()).is_empty()
+                && (core.ends_with("如下")
+                    || core.ends_with("步骤")
+                    || core.ends_with("要求")
+                    || core.ends_with("任务")
+                    || core.ends_with("目标"));
+            let heading = standalone_heading || structural_lead;
+            let _ = lower;
+            if !heading && !fragments.iter().any(|existing| existing == trimmed_line) {
+                fragments.push(trimmed_line.to_string());
+            }
+        }
+        if fragments.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+        return fragments;
+    }
+    let _ = last_list_line;
+    let mut normalized = trimmed.to_string();
+    for marker in [
+        "以及", "然后", "接着", "最后", "和", "、", "+", "；", ";", "，", ",", "再", "\n",
+    ] {
+        normalized = normalized.replace(marker, "\u{1f}");
+    }
+    let fragments: Vec<String> = normalized
+        .split('\u{1f}')
+        .map(|part| {
+            part.trim()
+                .trim_start_matches("先")
+                .trim()
+                .trim_end_matches("三个阶段")
+                .trim()
+                .to_string()
+        })
+        .filter(|part| {
+            !part.is_empty()
+                && part != "阶段"
+                && part != "三个阶段"
+                && part != "依次完成"
+                && part != "完成"
+        })
+        .collect();
+    if fragments.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        fragments
+    }
+}
+
+fn goal_requirement_count(objective: &str) -> usize {
+    goal_requirement_fragments(objective).len().max(1)
+}
+
+fn goal_is_generic_requirement_anchor(anchor: &str) -> bool {
+    matches!(
+        anchor,
+        "生成"
+            | "撰写"
+            | "整理"
+            | "核对"
+            | "列出"
+            | "完成"
+            | "执行"
+            | "处理"
+            | "进行"
+            | "开始"
+            | "继续"
+            | "创建"
+            | "写入"
+            | "输出"
+            | "保存"
+            | "检查"
+            | "测试"
+            | "准备"
+            | "提供"
+            | "帮助"
+            | "需要"
+            | "阶段"
+            | "任务"
+            | "目标"
+            | "要求"
+            | "文件"
+            | "内容"
+            | "结果"
+            | "一个"
+            | "这个"
+            | "那个"
+            | "然后"
+            | "接着"
+            | "最后"
+            | "以及"
+            | "并且"
+            | "同时"
+            | "所有"
+            | "全部"
+            | "工作"
+            | "问题"
+            | "现在"
+            | "可以"
+            | "是否"
+            | "或者"
+            | "我们"
+            | "你们"
+            | "他们"
+            | "什么"
+            | "怎么"
+            | "如何"
+            | "write"
+            | "wrote"
+            | "writing"
+            | "written"
+            | "create"
+            | "created"
+            | "make"
+            | "update"
+            | "updated"
+            | "delete"
+            | "remove"
+            | "send"
+            | "read"
+            | "check"
+            | "checking"
+            | "fix"
+            | "run"
+            | "running"
+            | "build"
+            | "explain"
+            | "help"
+            | "finish"
+            | "complete"
+            | "completed"
+            | "need"
+            | "want"
+            | "the"
+            | "a"
+            | "an"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "and"
+            | "or"
+            | "with"
+            | "from"
+            | "by"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "please"
+            | "then"
+            | "also"
+            | "all"
+            | "any"
+            | "me"
+            | "we"
+            | "you"
+            | "they"
+            | "will"
+            | "can"
+            | "do"
+            | "not"
+            | "no"
+            | "yes"
+            | "ok"
+            | "okay"
+            | "if"
+            | "so"
+            | "than"
+            | "after"
+            | "before"
+            | "about"
+            | "into"
+            | "over"
+            | "under"
+            | "just"
+            | "very"
+            | "more"
+            | "most"
+            | "some"
+            | "one"
+            | "two"
+            | "three"
+    )
+}
+
+fn goal_text_covers_requirement(requirement: &str, completed: &str) -> bool {
+    let req = goal_normalize_evidence(requirement);
+    let done = goal_normalize_evidence(completed);
+    if req.is_empty() || done.is_empty() {
+        return false;
+    }
+    // 点名了产物（文件/路径）的要求必须用精确产物身份匹配：不能靠共享动词
+    // “生成”把 a.md 的证据算到 b.md 头上。
+    let req_artifacts = goal_artifact_tokens(requirement);
+    if !req_artifacts.is_empty() {
+        return req_artifacts
+            .iter()
+            .all(|token| goal_contains_artifact(completed, token));
+    }
+    if done.contains(&req) {
+        return true;
+    }
+    if req.contains(&done) && done.chars().count() >= 4 {
+        return true;
+    }
+    let req_anchors = goal_evidence_anchors(requirement);
+    let done_anchors = goal_evidence_anchors(completed);
+    req_anchors.iter().any(|anchor| {
+        done_anchors.contains(anchor)
+            && anchor.chars().count() >= 2
+            && !goal_is_generic_requirement_anchor(anchor)
+    })
+}
+
+/// 目标授权判定用的动作类别（中文直接子串匹配，英文按 ASCII 词边界）。
+fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
+    const VERBS: &[&str] = &[
+        "生成",
+        "创建",
+        "撰写",
+        "编写",
+        "写入",
+        "写",
+        "保存",
+        "输出",
+        "导出",
+        "导入",
+        "下载",
+        "上传",
+        "发送",
+        "转发",
+        "分享",
+        "删除",
+        "移除",
+        "清理",
+        "清空",
+        "修改",
+        "编辑",
+        "更新",
+        "重命名",
+        "移动",
+        "复制",
+        "覆盖",
+        "执行",
+        "运行",
+        "启动",
+        "停止",
+        "重启",
+        "关闭",
+        "打开",
+        "读取",
+        "列出",
+        "查询",
+        "搜索",
+        "访问",
+        "登录",
+        "注册",
+        "提交",
+        "推送",
+        "合并",
+        "部署",
+        "发布",
+        "安装",
+        "卸载",
+        "压缩",
+        "解压",
+        "格式化",
+        "回滚",
+        "恢复",
+        "同步",
+        "打印",
+        "编译",
+        "构建",
+        "测试",
+        "检查",
+        "修复",
+        "审计",
+        "评审",
+        "确认",
+        "批准",
+        "分析",
+        "整理",
+        "核对",
+        "总结",
+        "调用",
+        "请求",
+        "支付",
+        "购买",
+        "取消",
+        "继续",
+        "完成",
+    ];
+    const EN_VERBS: &[&str] = &[
+        "delete",
+        "remove",
+        "create",
+        "write",
+        "update",
+        "edit",
+        "save",
+        "send",
+        "upload",
+        "download",
+        "run",
+        "execute",
+        "install",
+        "uninstall",
+        "commit",
+        "push",
+        "merge",
+        "deploy",
+        "publish",
+        "rename",
+        "move",
+        "copy",
+        "start",
+        "stop",
+        "restart",
+        "close",
+        "open",
+        "read",
+        "list",
+        "query",
+        "search",
+        "call",
+        "request",
+        "access",
+        "login",
+        "register",
+        "pay",
+        "cancel",
+        "clear",
+        "format",
+        "rollback",
+        "restore",
+        "export",
+        "import",
+        "sync",
+        "share",
+        "forward",
+        "print",
+        "build",
+        "test",
+        "check",
+        "fix",
+        "review",
+        "continue",
+        "finish",
+        "compile",
+    ];
+    let tokens: HashSet<&str> = text_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for verb in VERBS {
+        if text_lower.contains(verb) {
+            out.push(*verb);
+        }
+    }
+    for verb in EN_VERBS {
+        if tokens.contains(verb) {
+            out.push(*verb);
+        }
+    }
+    out
+}
+
+fn goal_clauses(text: &str) -> Vec<String> {
+    text.split(|c: char| {
+        matches!(
+            c,
+            '。' | '！' | '!' | '？' | '?' | '；' | ';' | '，' | ',' | '\n' | '\r'
+        )
+    })
+    .map(|clause| clause.trim().to_string())
+    .filter(|clause| !clause.is_empty())
+    .collect()
+}
+
+fn goal_clause_prohibitive(clause: &str) -> bool {
+    let mut cleaned = clause.to_lowercase();
+    for forgiving in [
+        "不要忘记",
+        "别忘了",
+        "不要忘了",
+        "don't forget",
+        "do not forget",
+    ] {
+        cleaned = cleaned.replace(forgiving, " ");
+    }
+    [
+        "不要",
+        "不得",
+        "禁止",
+        "严禁",
+        "别",
+        "不能",
+        "不可",
+        "勿",
+        "不许",
+        "无需",
+        "不用",
+        "不必",
+        "do not",
+        "don't",
+        "never",
+        "avoid",
+        "must not",
+        "not allowed",
+        "no need",
+    ]
+    .iter()
+    .any(|word| cleaned.contains(word))
+}
+
+fn goal_next_step_looks_completed(next_lower: &str) -> bool {
+    [
+        "已生成",
+        "已创建",
+        "已完成",
+        "已保存",
+        "已修改",
+        "已更新",
+        "已输出",
+        "已删除",
+        "已写入",
+        "已提交",
+        "已推送",
+        "已部署",
+        "已安装",
+        "已经",
+        "successfully",
+        "completed",
+        "already",
+    ]
+    .iter()
+    .any(|word| next_lower.contains(word))
+}
+
+/// 授权子句里的动作/锚点匹配：英文按 ASCII 词边界整词匹配（`read` 不得命中
+/// `already`、`ali` 不得命中 `alice`），中文保持子串匹配。
+fn goal_clause_mentions_action(clause_lower: &str, action: &str) -> bool {
+    if action.is_ascii() {
+        clause_lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|token| token == action)
+    } else {
+        clause_lower.contains(action)
+    }
+}
+
+fn goal_next_step_authorized(objective: &str, user_authorized: &str, next_step: &str) -> bool {
+    let next_lower = next_step.trim().to_lowercase();
+    if next_lower.is_empty() || goal_next_step_looks_completed(&next_lower) {
+        return false;
+    }
+    let generic: &[&str] = &[
+        "继续",
+        "下一步",
+        "执行",
+        "开始",
+        "然后",
+        "接着",
+        "下一步执行",
+        "继续执行",
+        "进行",
+        "处理",
+        "完成",
+        "推进",
+        "下一步：",
+    ];
+    if generic.contains(&next_lower.as_str()) {
+        return false;
+    }
+    // 只信原始目标与用户显式授权（含本轮插队）；按子句区分肯定授权与禁止子句，
+    // 禁止子句里的操作永远不能为下一步背书（“只生成 a.md，不要删除 a.md”）。
+    let source = format!("{objective}\n{user_authorized}");
+    let clauses = goal_clauses(&source);
+    let positive: Vec<String> = clauses
+        .iter()
+        .filter(|clause| !goal_clause_prohibitive(clause))
+        .cloned()
+        .collect();
+    let prohibitive: Vec<String> = clauses
+        .iter()
+        .filter(|clause| goal_clause_prohibitive(clause))
+        .cloned()
+        .collect();
+    if positive.is_empty() {
+        return false;
+    }
+    let actions = goal_action_verbs(&next_lower);
+    let artifacts: Vec<String> = goal_artifact_tokens(next_step);
+    let required_anchors: Vec<String> = goal_evidence_anchors(next_step)
+        .into_iter()
+        .filter(|anchor| anchor.chars().count() >= 2 && !goal_is_generic_requirement_anchor(anchor))
+        .collect();
+    let clause_authorizes_all = |clause: &str| -> bool {
+        let clause_lower = clause.to_lowercase();
+        if actions
+            .iter()
+            .any(|action| !goal_clause_mentions_action(&clause_lower, action))
+        {
+            return false;
+        }
+        if artifacts
+            .iter()
+            .any(|artifact| !goal_contains_artifact(clause, artifact))
+        {
+            return false;
+        }
+        let clause_anchors = goal_evidence_anchors(clause);
+        required_anchors
+            .iter()
+            .all(|anchor| clause_anchors.contains(anchor))
+    };
+    if !positive.iter().any(|clause| clause_authorizes_all(clause)) {
+        return false;
+    }
+    if prohibitive.iter().any(|clause| {
+        let clause_lower = clause.to_lowercase();
+        if !actions
+            .iter()
+            .any(|action| goal_clause_mentions_action(&clause_lower, action))
+        {
+            return false;
+        }
+        if artifacts.is_empty() {
+            return true;
+        }
+        artifacts
+            .iter()
+            .any(|artifact| goal_contains_artifact(clause, artifact))
+    }) {
+        return false;
+    }
+    if actions.is_empty() && required_anchors.is_empty() {
+        let next_norm = goal_normalize_evidence(next_step);
+        return next_norm.len() >= 2
+            && positive
+                .iter()
+                .any(|clause| goal_normalize_evidence(clause).contains(&next_norm));
+    }
+    !actions.is_empty() || !required_anchors.is_empty()
+}
+
+fn goal_completed_covers_objective(objective: &str, completed: &[String]) -> bool {
+    let fragments = goal_requirement_fragments(objective);
+    !fragments.is_empty()
+        && fragments.iter().all(|fragment| {
+            completed
+                .iter()
+                .any(|item| goal_text_covers_requirement(fragment, item))
+        })
+}
+fn goal_text_has_unfinished_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let markers = [
+        "待确认",
+        "等待确认",
+        "等待用户",
+        "待用户",
+        "尚未完成",
+        "还未完成",
+        "留待",
+        "稍后继续",
+        "待补充",
+        "等待中",
+        "进行中",
+        "todo",
+        "pending",
+    ];
+    for marker in markers {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(marker) {
+            let abs = from + pos;
+            let prefix_start = lower[..abs]
+                .char_indices()
+                .rev()
+                .take(4)
+                .last()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            let prefix = &lower[prefix_start..abs];
+            let negated = prefix.ends_with('无')
+                || prefix.ends_with("没有")
+                || prefix.ends_with("不存在")
+                || prefix.ends_with("不是");
+            if !negated {
+                return true;
+            }
+            from = abs + marker.len();
+        }
+    }
+    false
+}
+
+fn goal_message_relevant(snapshot: &GoalSnapshot, content: &str) -> bool {
+    let content = content.trim();
+    if content.is_empty() {
+        return false;
+    }
+    let lower = content.to_lowercase();
+    let objective_lower = snapshot.objective.to_lowercase();
+    let trimmed = lower.trim_matches(|c: char| {
+        matches!(
+            c,
+            '。' | '.' | '！' | '!' | '?' | '？' | ',' | '，' | ' ' | '\n' | '\t'
+        )
+    });
+    // 只有完全重复目标文本或包含完整目标（且目标不是很短）才算相关；短词
+    // 子串匹配（如目标含 write、消息只有 write）不得绕过泛化词过滤。
+    if trimmed == objective_lower
+        || (objective_lower.chars().count() >= 6 && lower.contains(&objective_lower))
+    {
+        return true;
+    }
+    const EXACT_ACKS: &[&str] = &[
+        "继续",
+        "接着",
+        "开始",
+        "推进",
+        "确认",
+        "好的",
+        "可以",
+        "同意",
+        "执行",
+        "下一步",
+        "好",
+        "嗯",
+        "行",
+        "ok",
+        "okay",
+        "yes",
+        "continue",
+        "go",
+        "proceed",
+        "next",
+        "go on",
+        "继续吧",
+        "开始吧",
+        "照做",
+        "按计划",
+        "确认继续",
+        "好的继续",
+        "继续推进",
+        "继续执行",
+        "下一步吧",
+    ];
+    if EXACT_ACKS.contains(&trimmed) {
+        return true;
+    }
+    // 续跑前缀不再无条件放行：`continue explaining` 这类无关短句必须走到下面
+    // 的任务锚点重合检查；显式续跑命令由 EXACT_ACKS 精确命中。
+    let generic_anchors: &[&str] = &[
+        "完成",
+        "任务",
+        "目标",
+        "阶段",
+        "进行",
+        "处理",
+        "一下",
+        "帮我",
+        "这个",
+        "那个",
+        "然后",
+        "最后",
+        "开始",
+        "继续",
+        "输出",
+        "生成",
+        "文件",
+        "测试",
+        "报告",
+        "整理",
+        "撰写",
+        "核对",
+        "待办",
+        "迁移",
+        "通过",
+        "检查",
+        "确认",
+        "执行",
+        "工作",
+        "内容",
+        "结果",
+        "问题",
+        "现在",
+        "可以",
+        "一个",
+        "需要",
+        "是否",
+        "或者",
+        "以及",
+        "我们",
+        "你们",
+        "他们",
+        "怎么",
+        "如何",
+        "the",
+        "a",
+        "an",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "am",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "for",
+        "and",
+        "or",
+        "but",
+        "with",
+        "without",
+        "from",
+        "by",
+        "as",
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "its",
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "me",
+        "him",
+        "her",
+        "us",
+        "them",
+        "my",
+        "your",
+        "his",
+        "our",
+        "their",
+        "what",
+        "when",
+        "where",
+        "why",
+        "how",
+        "who",
+        "which",
+        "do",
+        "does",
+        "did",
+        "done",
+        "can",
+        "could",
+        "will",
+        "would",
+        "should",
+        "shall",
+        "may",
+        "might",
+        "must",
+        "have",
+        "has",
+        "had",
+        "not",
+        "no",
+        "yes",
+        "ok",
+        "okay",
+        "please",
+        "about",
+        "into",
+        "over",
+        "under",
+        "after",
+        "before",
+        "then",
+        "than",
+        "so",
+        "if",
+        "else",
+        "also",
+        "just",
+        "very",
+        "more",
+        "most",
+        "some",
+        "any",
+        "all",
+        "one",
+        "two",
+        "three",
+        "write",
+        "wrote",
+        "writing",
+        "written",
+        "create",
+        "created",
+        "creating",
+        "make",
+        "made",
+        "update",
+        "updated",
+        "updating",
+        "delete",
+        "deleted",
+        "removing",
+        "remove",
+        "removed",
+        "send",
+        "sent",
+        "sending",
+        "read",
+        "reading",
+        "check",
+        "checks",
+        "checking",
+        "fix",
+        "fixes",
+        "fixing",
+        "run",
+        "runs",
+        "running",
+        "build",
+        "builds",
+        "building",
+        "explain",
+        "help",
+        "finish",
+        "finished",
+        "complete",
+        "completed",
+        "need",
+        "want",
+    ];
+    let objective_anchors = goal_evidence_anchors(&snapshot.objective);
+    let content_anchors = goal_evidence_anchors(content);
+    objective_anchors.iter().any(|anchor| {
+        content_anchors.contains(anchor)
+            && anchor.chars().count() >= 2
+            && !generic_anchors.contains(&anchor.as_str())
+    })
+}
+
+fn absorb_effective_intent(effective: &mut String, interjections: &[String]) {
+    for text in interjections {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if !effective.is_empty() {
+            effective.push('\n');
+        }
+        effective.push_str(text);
+    }
+}
+
+/// 审计调用结果（区别于「审计给出的决策」：超时/失败/不可解析都不能当可继续）。
+enum GoalAuditOutcome {
+    Decision(GoalAuditDecision),
+    Cancelled,
+    TimedOut,
+    Failed(String),
+    Unparseable,
+}
+
+/// 目标审计相关的文本裁剪（按字符）。
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect::<String>() + "…"
+    }
+}
+
+/// 把已完成的阶段正文（若最终候选未包含）并入交付文本，避免暂停/阻塞/达成等
+/// 所有终态分支丢掉前序阶段成果。
+fn goal_append_stage_bodies(reply: &str, stages: &[String]) -> String {
+    let mut delivery = reply.to_string();
+    let mut prefix = String::new();
+    for stage in stages {
+        let clean = goal_sanitize_text(stage);
+        if clean.is_empty() || delivery.contains(&clean) {
+            continue;
+        }
+        prefix.push_str(&clean);
+        prefix.push_str("\n\n---\n\n");
+    }
+    if !prefix.is_empty() {
+        delivery = format!("{prefix}{delivery}");
+    }
+    delivery
+}
+
+/// 中间进度通知文案（走 intermediate 通道，不冒充用户输入）。
+fn goal_progress_notice(decision: &GoalAuditDecision) -> String {
+    let done = decision
+        .completed
+        .last()
+        .map(|item| clip_chars(&goal_sanitize_text(item), 160))
+        .unwrap_or_else(|| "阶段完成".to_string());
+    let tail = decision
+        .next_step
+        .as_deref()
+        .map(|next| format!("；下一步：{}", clip_chars(&goal_sanitize_text(next), 200)))
+        .unwrap_or_default();
+    format!("🎯 {done}{tail}")
+}
+
+/// 用户是否在目标里明确要求「每阶段等我确认」（例如“每阶段确认”“逐步确认”）。
+/// 处理否定（“不用每阶段确认”）与“每一步”等说法。
+fn goal_requires_stage_confirmation(objective: &str) -> bool {
+    let lower = objective.to_lowercase();
+    let negations = [
+        "don't wait for my confirmation",
+        "do not wait for my confirmation",
+        "don't wait for confirmation",
+        "do not wait for confirmation",
+        "no need to confirm",
+        "no need for confirmation",
+        "without my confirmation",
+        "without confirmation",
+        "without waiting for confirmation",
+        "don't ask for confirmation",
+        "do not ask for confirmation",
+        "don't pause for confirmation",
+        "do not pause for confirmation",
+        "不用每阶段确认",
+        "无需每阶段确认",
+        "不要每阶段确认",
+        "不必每阶段确认",
+        "不用逐步确认",
+        "不需要确认",
+        "不用确认",
+        "不用等我",
+        "无需等我",
+        "不用等确认",
+        "不要等我确认",
+        "无需确认",
+        "不必确认",
+        "不用每步确认",
+        "不用每一步确认",
+        "无需逐步确认",
+    ];
+    if negations.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
+    }
+    let stage = [
+        "每阶段",
+        "每个阶段",
+        "每一步",
+        "每步",
+        "每个步骤",
+        "逐步",
+        "分步",
+        "逐阶段",
+        "阶段确认",
+        "每完成一个阶段",
+        "每完成一步",
+        "每次阶段",
+        "each stage",
+        "every stage",
+        "each step",
+        "every step",
+        "each phase",
+        "every phase",
+        "stage by stage",
+        "step by step",
+        "after each stage",
+        "after every stage",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let confirm = [
+        "确认",
+        "等我",
+        "我同意",
+        "允许后",
+        "批准",
+        "过目",
+        "confirmation",
+        "confirm",
+        "my approval",
+        "wait for me",
+        "wait for my",
+        "before proceeding",
+        "ask me before",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    stage && confirm
+}
+
+/// 用户本轮消息是否明确要求暂停/停止推进：按时间顺序解析指令，解释/问答行
+/// 不改写暂停决定；只有显式的后续恢复（“继续/恢复”）或否定（“不用暂停”）才
+/// 撤销此前的暂停，避免“先暂停，告诉我如何检查”被“如何”误判成不暂停。
+fn user_message_pauses_goal(content: &str) -> bool {
+    let normalized = content.replace(
+        ['。', '！', '!', '.', '，', ',', '；', ';', '：', ':'],
+        "\n",
+    );
+    let clauses: Vec<String> = normalized
+        .lines()
+        .map(|line| line.trim().to_lowercase())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if clauses.is_empty() {
+        return false;
+    }
+    let mut paused = false;
+    for lower in clauses {
+        let trimmed_line = lower
+            .trim_matches(|c: char| matches!(c, '。' | '.' | '！' | '!' | '，' | ',' | ' ' | '\t'));
+        let pause_phrases = [
+            "先暂停",
+            "先停下",
+            "先停止",
+            "先停",
+            "暂停一下",
+            "暂停吧",
+            "暂停当前",
+            "暂停推进",
+            "暂停自动",
+            "暂停任务",
+            "暂停",
+            "停一下",
+            "停下吧",
+            "停下来",
+            "停止当前",
+            "停止自动",
+            "停止吧",
+            "停止",
+            "停下",
+            "先别继续",
+            "不要继续",
+            "别继续了",
+            "不要自动推进",
+            "stop now",
+            "pause now",
+            "stop",
+            "pause",
+        ];
+        let starts_with_pause_imperative = {
+            let stripped_once =
+                trimmed_line.trim_start_matches(|c: char| matches!(c, '请' | '先' | ' ' | '\t'));
+            let stripped = stripped_once.strip_prefix("麻烦").unwrap_or(stripped_once);
+            let stripped = stripped.strip_prefix("帮我").unwrap_or(stripped);
+            let stripped = stripped.trim_start();
+            pause_phrases
+                .iter()
+                .any(|phrase| trimmed_line.starts_with(phrase) || stripped.starts_with(phrase))
+        };
+        let is_question = trimmed_line.contains('?')
+            || trimmed_line.contains('？')
+            || [
+                "怎么",
+                "如何",
+                "为什么",
+                "什么",
+                "在哪",
+                "是否",
+                "能否",
+                "能不能",
+                "可不可以",
+                "吗",
+                "呢",
+                "条件",
+            ]
+            .iter()
+            .any(|word| trimmed_line.contains(word));
+        // 显式暂停祈使后紧跟「并/然后 + 告诉我/说明如何/怎么恢复」的双重意图
+        // 句（如“先暂停代码检查并告诉我如何恢复”）仍按暂停处理；这是唯一允许
+        // 问句成分不压过暂停祈使的窄例外，避免把“暂停是否可行/需要什么条件”
+        // 误当成暂停指令。正常用逗号分隔的写法会被切成两句分别判定。
+        let pause_imperative_with_question_tail = starts_with_pause_imperative
+            && [
+                "并告诉我",
+                "并说明",
+                "然后告诉我",
+                "然后再告诉我",
+                "再告诉我",
+                "并且告诉我",
+            ]
+            .iter()
+            .any(|phrase| trimmed_line.contains(phrase))
+            && (trimmed_line.contains("如何") || trimmed_line.contains("怎么"));
+        // 完整疑问谓词（?/？/吗/呢/是否/什么/条件/怎么/如何…）必须先于否定与
+        // 祈使分支判断：任何疑问句都不得暂停或撤销暂停，避免“不用暂停是否可行”
+        // 清掉已暂停状态。
+        if is_question && !pause_imperative_with_question_tail {
+            continue;
+        }
+        let negations = [
+            "不用暂停",
+            "不要暂停",
+            "别暂停",
+            "不用停止",
+            "不要停止",
+            "别停止",
+            "无需暂停",
+            "不用停",
+            "别停",
+            "不要停",
+            "无须暂停",
+            "不暂停",
+            "don't pause",
+            "do not pause",
+            "don't stop",
+            "do not stop",
+        ];
+        if negations.iter().any(|phrase| lower.contains(phrase)) {
+            paused = false;
+            continue;
+        }
+        // 显式暂停祈使优先：即使同一句后面接着“告诉我如何恢复”，仍视为暂停。
+        if starts_with_pause_imperative {
+            paused = true;
+            continue;
+        }
+        if is_question {
+            // 解释/提问行不得改写暂停状态（尤其不得用“继续…条件？”撤销暂停）。
+            continue;
+        }
+        if is_unambiguous_resume_clause(trimmed_line) {
+            paused = false;
+            continue;
+        }
+        let explicit_pause = pause_phrases
+            .iter()
+            .filter(|phrase| !matches!(**phrase, "暂停" | "停止" | "停下" | "pause" | "stop"))
+            .any(|phrase| lower.contains(phrase));
+        if explicit_pause {
+            paused = true;
+            continue;
+        }
+        if pause_phrases.iter().any(|phrase| lower == *phrase) {
+            paused = true;
+            continue;
+        }
+        let tokens: Vec<&str> = lower
+            .split(|c: char| c.is_whitespace() || matches!(c, '：' | ':' | '；' | ';' | '、'))
+            .collect();
+        if tokens
+            .iter()
+            .any(|token| matches!(*token, "暂停" | "停止" | "停下" | "pause" | "stop"))
+        {
+            paused = true;
+        }
+    }
+    paused
+}
+
+/// 只接受明确的肯定式恢复指令（整句或“继续+少量填充词”）；带问题/条件/新任务
+/// 内容的从句（如“继续需要什么条件？”“继续代码检查”）不算恢复。
+fn is_unambiguous_resume_clause(trimmed_line: &str) -> bool {
+    let trimmed = trimmed_line.trim_matches(|c: char| {
+        matches!(
+            c,
+            '。' | '.' | '！' | '!' | '，' | ',' | ' ' | '\t' | '？' | '?'
+        )
+    });
+    const EXACT: &[&str] = &[
+        "继续",
+        "继续吧",
+        "继续推进",
+        "继续执行",
+        "继续下一步",
+        "继续任务",
+        "继续目标",
+        "请继续",
+        "请继续吧",
+        "请继续执行",
+        "请继续推进",
+        "开始",
+        "开始吧",
+        "恢复",
+        "恢复吧",
+        "恢复执行",
+        "恢复推进",
+        "接着",
+        "接着吧",
+        "接着执行",
+        "continue",
+        "proceed",
+        "go on",
+        "resume",
+        "please continue",
+        "continue please",
+        "proceed please",
+    ];
+    if EXACT.contains(&trimmed) {
+        return true;
+    }
+    for prefix in [
+        "继续", "恢复", "接着", "continue", "proceed", "resume", "go on",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':' | '！' | '!' | '。' | '.')
+            });
+            let rest = rest.trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '吧' | '了' | '啊' | '呀')
+            });
+            if rest.is_empty()
+                || matches!(
+                    rest,
+                    "吧" | "了"
+                        | "执行"
+                        | "推进"
+                        | "任务"
+                        | "目标"
+                        | "下一步"
+                        | "please"
+                        | "now"
+                        | "execution"
+                        | "next"
+                        | "the task"
+                        | "the goal"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 用户是否显式撤销了“每阶段等我确认”的要求。
+fn goal_confirmation_revoked(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "don't wait for my confirmation",
+        "do not wait for my confirmation",
+        "don't wait for confirmation",
+        "do not wait for confirmation",
+        "no need to confirm",
+        "no need for confirmation",
+        "without my confirmation",
+        "without confirmation",
+        "without waiting for confirmation",
+        "don't ask for confirmation",
+        "do not ask for confirmation",
+        "don't pause for confirmation",
+        "do not pause for confirmation",
+        "不用每阶段确认",
+        "无需每阶段确认",
+        "不要每阶段确认",
+        "不必每阶段确认",
+        "不用逐步确认",
+        "不需要确认",
+        "不用确认",
+        "不用等我",
+        "无需等我",
+        "不用等确认",
+        "不要等我确认",
+        "无需确认",
+        "不必确认",
+        "不用每步确认",
+        "不用每一步确认",
+        "无需逐步确认",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn goal_confirmation_scope_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "每阶段",
+        "每个阶段",
+        "每一步",
+        "每步",
+        "每个步骤",
+        "逐步确认",
+        "分步确认",
+        "逐阶段",
+        "阶段确认",
+        "这个目标",
+        "本次目标",
+        "当前目标",
+        "会话目标",
+        "后续阶段",
+        "下一阶段",
+        "剩余阶段",
+        "自动推进",
+        "each stage",
+        "every stage",
+        "each step",
+        "every step",
+        "each phase",
+        "every phase",
+        "stage by stage",
+        "step by step",
+        "this goal",
+        "current goal",
+        "active goal",
+        "session goal",
+        "auto-advance",
+        "automatic continuation",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+/// 纯确认指令（如“不用确认了”）：去掉撤销短语与填充词后不剩其他请求内容；
+/// 带无关任务的消息（“查一下天气，不用确认”）不算适用，避免误改目标策略。
+fn goal_confirmation_pure_command(text: &str) -> bool {
+    let mut cleaned = text
+        .to_lowercase()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '。' | '.' | '！' | '!' | '，' | ',' | '；' | ';' | '：' | ':' | '？' | '?'
+                )
+        })
+        .to_string();
+    if !goal_confirmation_revoked(&cleaned) {
+        return false;
+    }
+    for phrase in [
+        "don't wait for my confirmation",
+        "do not wait for my confirmation",
+        "don't wait for confirmation",
+        "do not wait for confirmation",
+        "no need to confirm",
+        "no need for confirmation",
+        "without my confirmation",
+        "without confirmation",
+        "without waiting for confirmation",
+        "don't ask for confirmation",
+        "do not ask for confirmation",
+        "不用每阶段确认",
+        "无需每阶段确认",
+        "不要每阶段确认",
+        "不必每阶段确认",
+        "不用逐步确认",
+        "不需要确认",
+        "不用确认",
+        "不用等我确认",
+        "不要等我确认",
+        "不用等我",
+        "无需等我",
+        "不用等确认",
+        "无需确认",
+        "不必确认",
+        "不用每步确认",
+        "不用每一步确认",
+        "无需逐步确认",
+    ] {
+        cleaned = cleaned.replace(phrase, "");
+    }
+    for filler in [
+        "了", "吧", "啊", "呀", "呢", "请", "那", "就", "都", "先", "以后", "之后", "后续", "默认",
+        "自动", "目标", "阶段", "步骤", "任务", "还", "再", "也", "可以",
+    ] {
+        cleaned = cleaned.replace(filler, "");
+    }
+    cleaned.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '。' | '.' | '！' | '!' | '，' | ',' | '；' | ';')
+    })
+}
+
+/// 询问句/疑问句不得改变持久化确认策略（`这个目标自动推进不用确认吗？` 是在
+/// 提问，不是命令；否定祈使 `Do not wait for confirmation.` 仍按命令处理）。
+fn goal_confirmation_is_question(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.ends_with('?') || lower.ends_with('？') {
+        return true;
+    }
+    if lower.contains('吗')
+        || lower.contains("是否")
+        || lower.contains("要不要")
+        || lower.contains("能不能")
+        || lower.contains("会不会")
+        || lower.contains("可以吗")
+    {
+        return true;
+    }
+    let first_word = lower
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("");
+    let negative_imperative = lower.starts_with("do not ")
+        || lower.starts_with("don't ")
+        || lower.starts_with("does not ");
+    !negative_imperative
+        && matches!(
+            first_word,
+            "do" | "does"
+                | "did"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "can"
+                | "could"
+                | "should"
+                | "would"
+                | "will"
+                | "shall"
+                | "may"
+                | "might"
+                | "have"
+                | "has"
+                | "what"
+                | "how"
+                | "why"
+                | "when"
+                | "where"
+                | "who"
+                | "which"
+        )
+}
+
+fn goal_confirmation_instruction_applicable(snapshot: &GoalSnapshot, text: &str) -> bool {
+    if !goal_confirmation_revoked(text) && !goal_requires_stage_confirmation(text) {
+        return false;
+    }
+    if goal_confirmation_is_question(text) {
+        return false;
+    }
+    // 只有明确指向阶段确认/当前目标的指令或纯确认命令才改持久化策略；
+    // 不能因为与目标共享某个泛词（或“以后”这类时间词）就误改。
+    let _ = snapshot;
+    goal_confirmation_scope_text(text) || goal_confirmation_pure_command(text)
+}
+
+/// 文档扩展名集合（交付物索引收录范围，与桌面文档浏览器一致）。
+fn is_document_deliverable_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "rtf"
+    )
+}
+
+fn document_ext_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+const DOCUMENT_OUTPUT_DIRS: &[&str] = &[
+    "reports",
+    "output",
+    "outputs",
+    "exports",
+    "docx_output",
+    "xlsx_output",
+    "pptx_output",
+    "pdf_output",
+    "gold_analysis_output",
+];
+
+fn runtime_is_redirect_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn runtime_host_rel_string(rel: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let text = rel.to_str()?.replace('\\', "/");
+        let text = text.trim_start_matches('/');
+        if text.is_empty()
+            || text
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return None;
+        }
+        Some(text.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut parts: Vec<&str> = Vec::new();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(segment) => {
+                    let text = segment.to_str()?;
+                    if text.is_empty() || text == "." || text == ".." {
+                        return None;
+                    }
+                    parts.push(text);
+                }
+                _ => return None,
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    }
+}
+
+fn runtime_rel_under(root: &Path, full: &Path) -> Option<String> {
+    runtime_host_rel_string(full.strip_prefix(root).ok()?)
+}
+
+/// 词法剥离授权根前缀（Windows 统一 verbatim/普通路径与大小写；不访问文件系统；
+/// 拒绝 `..` 等越界分量）。
+fn runtime_strip_root_lexical(path: &Path, root: &Path) -> Option<String> {
+    use std::path::Component;
+    #[cfg(windows)]
+    {
+        fn norm(text: &str) -> String {
+            let text = text.replace('/', "\\");
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                text
+            }
+        }
+        let path_plain = norm(path.to_str()?);
+        let root_plain = norm(root.to_str()?);
+        let path_lower = path_plain.to_ascii_lowercase();
+        let root_lower = root_plain.to_ascii_lowercase();
+        let root_trim = root_lower.trim_end_matches('\\');
+        let prefix = format!("{root_trim}\\");
+        if path_lower == root_trim || !path_lower.starts_with(&prefix) {
+            return None;
+        }
+        let suffix = &path_plain[prefix.len()..];
+        let rel = suffix.trim_start_matches('\\');
+        if rel.is_empty() {
+            return None;
+        }
+        if Path::new(rel).components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return None;
+        }
+        Some(rel.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        let rel = path.strip_prefix(root).ok()?;
+        if rel.as_os_str().is_empty()
+            || rel.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        runtime_host_rel_string(rel)
+    }
+}
+
+fn path_has_redirect_between(root: &Path, target: &Path) -> bool {
+    let Some(rel) = runtime_strip_root_lexical(target, root) else {
+        return true;
+    };
+    let mut cur = root.to_path_buf();
+    for component in Path::new(&rel).components() {
+        cur.push(component);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if runtime_is_redirect_meta(&meta) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn is_internal_document_rel(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments.is_empty()
+        || segments.iter().any(|segment| {
+            segment.is_empty() || *segment == "." || *segment == ".." || segment.starts_with('.')
+        })
+    {
+        return true;
+    }
+    let first = segments.first().copied().unwrap_or("");
+    if matches!(
+        first,
+        "uploads"
+            | "media"
+            | "cache"
+            | "artifacts"
+            | "doc_task"
+            | "bots"
+            | "memory"
+            | "logs"
+            | "config"
+            | "agent"
+            | "state"
+    ) {
+        return true;
+    }
+    if segments.iter().any(|segment| {
+        matches!(
+            *segment,
+            "node_modules" | "target" | "dist" | "build" | "src" | "lib" | "tests" | "test"
+        )
+    }) {
+        return true;
+    }
+    let name_lower = segments.last().copied().unwrap_or("").to_lowercase();
+    if matches!(
+        name_lower.as_str(),
+        "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "cargo.toml"
+            | "cargo.lock"
+            | "pyproject.toml"
+            | "requirements.txt"
+            | "readme.md"
+            | "license"
+            | "license.md"
+            | "changelog.md"
+            | "contributing.md"
+            | "agents.md"
+            | "claude.md"
+            | "cron.json"
+            | "heartbeat.md"
+            | "state.sqlite"
+            | "state.sqlite-wal"
+            | "state.sqlite-shm"
+    ) || name_lower.starts_with("tsconfig.")
+        || name_lower.starts_with("vite.config.")
+        || name_lower.starts_with("next.config.")
+    {
+        return true;
+    }
+    if first == "skills" {
+        return !segments
+            .iter()
+            .skip(2)
+            .any(|segment| DOCUMENT_OUTPUT_DIRS.contains(segment));
+    }
+    // 目录启发式只用于发现（is_registered_document_rel 仍要求输出位置）；显式
+    // 文件工具写入/checkpoint 验证过的项目根 sales.json 等 JSON 交付物不得被这里
+    // 一刀切排除（已知配置文件已在上面按名称排除）。
+    false
+}
+
+/// 是否为约定的输出目录位置（根级输出目录，或 `skills/<技能>/<输出目录>/...`）。
+/// 不能是路径里任意一段叫 reports/output：`notes/reports/private.md` 不在输出位置。
+fn is_output_dir_rel(rel: &str) -> bool {
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments
+        .first()
+        .is_some_and(|segment| DOCUMENT_OUTPUT_DIRS.contains(segment))
+    {
+        return true;
+    }
+    segments.first() == Some(&"skills")
+        && segments.len() >= 4
+        && DOCUMENT_OUTPUT_DIRS.contains(&segments[2])
+}
+
+/// 已验证的显式生成（文件工具 write/edit/delete 或 checkpoint）可登记的交付物：
+/// 只排除内部/配置路径与非法扩展名，不要求落在约定输出目录（如项目根 proposal.docx）。
+fn is_deliverable_rel_anywhere(rel: &str) -> bool {
+    !is_internal_document_rel(rel) && is_document_deliverable_ext(&document_ext_lower(rel))
+}
+
+/// 启发式发现（历史文本提及、目录扫描）只接受约定输出位置。
+fn is_registered_document_rel(rel: &str) -> bool {
+    is_deliverable_rel_anywhere(rel) && is_output_dir_rel(rel)
+}
+
+fn runtime_workspace_roots(layout: &Layout) -> (PathBuf, Option<PathBuf>) {
+    let storage_root = layout
+        .base
+        .canonicalize()
+        .unwrap_or_else(|_| layout.base.clone());
+    let project_root = rclaw_tools::access::current_turn_cwd()
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .filter(|root| *root != storage_root);
+    (storage_root, project_root)
+}
+
+fn runtime_roots_list(
+    storage_root: PathBuf,
+    project_root: Option<PathBuf>,
+) -> Vec<(PathBuf, String)> {
+    let mut roots = Vec::new();
+    if let Some(project) = project_root {
+        let key = project.to_string_lossy().into_owned();
+        roots.push((project, key));
+    }
+    let storage_key = storage_root.to_string_lossy().into_owned();
+    if !roots.iter().any(|(_, key)| key == &storage_key) {
+        roots.push((storage_root, storage_key));
+    }
+    roots
+}
+
+fn resolve_tool_candidate(raw: &str, turn_base: &Path, storage_mode: bool) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() || path.starts_with(turn_base) {
+        return path.to_path_buf();
+    }
+    if storage_mode
+        && turn_base
+            .file_name()
+            .is_some_and(|name| path.starts_with(name))
+    {
+        if let Some(parent) = turn_base.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join(path);
+            }
+        }
+    }
+    turn_base.join(path)
+}
+
+fn lexical_rel_under(root: &Path, joined: &Path) -> Option<String> {
+    let full = if joined.is_absolute() {
+        joined.to_path_buf()
+    } else {
+        root.join(joined)
+    };
+    let mut normalized = PathBuf::new();
+    for component in full.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let rel = runtime_strip_root_lexical(&normalized, root)?;
+    if rel.is_empty() || rel.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    Some(rel)
+}
+
+fn verified_runtime_facts(canon: &Path, root: &Path) -> Option<(String, i64, i64, String)> {
+    if !canon.starts_with(root) || path_has_redirect_between(root, canon) {
+        return None;
+    }
+    let mut file = rclaw_tools::files::open_regular_file(canon).ok()?;
+    let identity = rclaw_store::document::file_object_identity_from_handle(&file);
+    if identity.is_empty() {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified_at = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total: i64 = 0;
+    loop {
+        let read = match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(read) => read,
+            Err(_) => return None,
+        };
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as i64);
+        sha2::Digest::update(&mut hasher, &buffer[..read]);
+    }
+    let version: String = sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some((version, total, modified_at, identity))
+}
+
+/// 延迟登记前核对磁盘当前文件仍是工具回执捕获的同一对象与版本。
+fn turn_effect_still_current(path: &Path, identity: &str, version: &str) -> bool {
+    let Ok(mut file) = rclaw_tools::files::open_regular_file(path) else {
+        return false;
+    };
+    let actual_identity = rclaw_store::document::file_object_identity_from_handle(&file);
+    if actual_identity.is_empty() || actual_identity != identity {
+        return false;
+    }
+    let meta = match file.metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return false,
+    };
+    let _ = meta;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => break,
+            Ok(read) => sha2::Digest::update(&mut hasher, &buffer[..read]),
+            Err(_) => return false,
+        }
+    }
+    let digest: String = sha2::Digest::finalize(hasher)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    digest == version.trim().to_ascii_lowercase()
+}
+
+/// 把本轮成功 write/edit/delete 的文件登记进内置文档索引（docs/document-browser-design.md）。
+/// 解析失败/不在授权根/内部路径/普通项目文件一律静默跳过（索引是附加能力）。
+#[allow(clippy::too_many_arguments)]
+async fn register_turn_document_deliverables(
+    session: &SessionStore,
+    layout: &Layout,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    assistant_id: i64,
+    calls: &[rclaw_core::ToolCall],
+    result: &Message,
+    tool_metadata: &[Option<serde_json::Value>],
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let (turn_base, storage_mode) = match rclaw_tools::access::current_turn_workspace() {
+        rclaw_tools::access::TurnWorkspace::Project(cwd) => (cwd, false),
+        rclaw_tools::access::TurnWorkspace::Storage => (layout.base.clone(), true),
+        rclaw_tools::access::TurnWorkspace::Unavailable(_) => return,
+    };
+    let (storage_root, project_root) = runtime_workspace_roots(layout);
+    let roots = runtime_roots_list(storage_root, project_root);
+    let blocks: Vec<(&str, bool)> = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    let documents = session.documents();
+    for (index, (call, (_, is_error))) in calls.iter().zip(blocks.iter()).enumerate() {
+        if *is_error || !matches!(call.name.as_str(), "write" | "edit" | "delete") {
+            continue;
+        }
+        if call.name == "delete" {
+            let Some(raw_path) =
+                serde_json::from_str::<Value>(&call.input)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            else {
+                continue;
+            };
+            // 删除工具在删除前捕获的对象身份：延迟登记时只墓碑化同一对象对应的
+            // 旧记录，同路径后来重建的新文档（不同身份/ID）绝不被误删。
+            let Some(effect) = tool_metadata
+                .get(index)
+                .and_then(|value| value.as_ref())
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let Some(meta_path) = effect.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(before_identity) = effect
+                .get("before_identity")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            else {
+                continue;
+            };
+            let joined = resolve_tool_candidate(meta_path, &turn_base, storage_mode);
+            let lock = rclaw_tools::files::workspace_file_mutation_lock(meta_path);
+            let _guard = lock.lock().await;
+            // 文件已被删除，按词法规范路径定位旧登记并移入墓碑（不重建 / 不复用旧 ID）。
+            for (root, root_key) in &roots {
+                let Some(rel) = lexical_rel_under(root, &joined) else {
+                    continue;
+                };
+                if !is_deliverable_rel_anywhere(&rel) {
+                    continue;
+                }
+                if let Ok(Some(existing)) = documents.find_by_path(root_key, &rel) {
+                    if existing.file_identity == before_identity {
+                        if let Err(error) = documents.tombstone_if_identity(&existing) {
+                            tracing::warn!("删除交付物墓碑化失败（{rel}）: {error}");
+                        }
+                    }
+                }
+                break;
+            }
+            let _ = raw_path;
+            continue;
+        }
+        // write/edit：只信工具在持有路径锁期间捕获并在 ToolResult.metadata 返回的
+        // 写前/写后身份、摘要与大小；不在整批结束/落库后再重开 pathname 取事实。
+        let Some(effect) = tool_metadata
+            .get(index)
+            .and_then(|value| value.as_ref())
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let Some(meta_path) = effect.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(version) = effect.get("version").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(size) = effect.get("size").and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(modified_at) = effect.get("modified_at").and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(identity) = effect
+            .get("identity")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        else {
+            continue;
+        };
+        let before_identity = effect
+            .get("before_identity")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if version.trim().is_empty() {
+            continue;
+        }
+        let joined = resolve_tool_candidate(meta_path, &turn_base, storage_mode);
+        let Some((root, root_key, rel)) = roots.iter().find_map(|(root, key)| {
+            let rel = lexical_rel_under(root, &joined)?;
+            if !is_deliverable_rel_anywhere(&rel) {
+                return None;
+            }
+            Some((root.clone(), key.clone(), rel))
+        }) else {
+            continue;
+        };
+        let name = Path::new(meta_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.clone());
+        let origin = rclaw_store::document::NewDocumentOrigin::conversation(
+            channel,
+            chat_id,
+            record_id,
+            Some(assistant_id),
+        );
+        // 延迟登记前重新拿同一把路径锁并核对当前磁盘对象仍是本次写入捕获的
+        // 身份与版本；若期间又被其它回合/进程改写，直接跳过登记，绝不把旧回执
+        // 覆盖到新文档记录上。
+        let lock = rclaw_tools::files::workspace_file_mutation_lock(meta_path);
+        let _guard = lock.lock().await;
+        if !turn_effect_still_current(Path::new(meta_path), identity, version) {
+            continue;
+        }
+        {
+            let producer_key = format!("{}\u{0}{version}", root.join(&rel).to_string_lossy());
+            let producers =
+                OUTPUT_PRODUCER_LOCK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            producers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(producer_key, (channel.to_string(), chat_id.to_string()));
+        }
+        // 可信写入路径：仅在写前对象身份确为该可用记录时刷新既有记录；创建/
+        // 重建成新对象时返回 false，改走带已验证身份的普通登记分配新 ID。
+        match documents.update_trusted_existing(
+            &root_key,
+            &rel,
+            size,
+            version,
+            modified_at,
+            before_identity,
+            identity,
+            Some(&origin),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(error) = documents.upsert_file_with_identity(
+                    &root_key,
+                    &rel,
+                    &name,
+                    &document_ext_lower(&rel),
+                    size,
+                    version,
+                    modified_at,
+                    identity,
+                    Some(&origin),
+                    true,
+                ) {
+                    tracing::warn!("交付物登记失败（{rel}）: {error}");
+                }
+            }
+            Err(error) => tracing::warn!("交付物身份刷新失败（{rel}）: {error}"),
+        }
+    }
+}
+
+fn path_modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn normalize_document_candidate(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.len() > 4096 || s.contains('\n') || s.contains('\r') {
+        return None;
+    }
+    s = s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '“' | '”'
+        )
+    });
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest;
+    }
+    if s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("mailto:")
+        || s.starts_with("data:")
+        || s.contains("://")
+    {
+        return None;
+    }
+    if let Some((head, tail)) = s.split_once(char::is_whitespace) {
+        let tail = tail.trim_start();
+        if tail.starts_with('"') || tail.starts_with('\'') {
+            s = head;
+        }
+    }
+    let s =
+        s.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '。' | '，' | '；'));
+    let s = s.strip_prefix("./").unwrap_or(s);
+    if s.is_empty() || !is_document_deliverable_ext(&document_ext_lower(s)) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn extract_document_path_candidates(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        if let Some(path) = normalize_document_candidate(raw) {
+            if !out.iter().any(|existing| existing == &path) {
+                out.push(path);
+            }
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b')' {
+                end += 1;
+            }
+            if let Some(raw) = text.get(start..end) {
+                push(raw);
+            }
+            i = end.saturating_add(1);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'`' {
+                end += 1;
+            }
+            if end > start {
+                if let Some(raw) = text.get(start..end) {
+                    push(raw);
+                }
+            }
+            i = end.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '"'
+                    | '\''
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '('
+                    | ')'
+            )
+    }) {
+        push(token);
+    }
+    out
+}
+
+fn collect_known_output_dirs(turn_base: &Path, layout_base: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut add_base = |base: &Path| {
+        for dir in ["output", "exports", "reports"] {
+            let candidate = base.join(dir);
+            if candidate.is_dir() && !path_has_redirect_between(base, &candidate) {
+                dirs.push(candidate);
+            }
+        }
+        let skills = base.join("skills");
+        if skills.is_dir() && !path_has_redirect_between(base, &skills) {
+            if let Ok(entries) = std::fs::read_dir(&skills) {
+                for entry in entries.flatten() {
+                    let skill_dir = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&skill_dir) else {
+                        continue;
+                    };
+                    if runtime_is_redirect_meta(&meta) || !meta.is_dir() {
+                        continue;
+                    }
+                    for dir in DOCUMENT_OUTPUT_DIRS {
+                        let candidate = skill_dir.join(dir);
+                        if candidate.is_dir() && !path_has_redirect_between(base, &candidate) {
+                            dirs.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    add_base(turn_base);
+    if layout_base != turn_base {
+        add_base(layout_base);
+    }
+    dirs
+}
+
+fn walk_output_files(dirs: &[PathBuf], mut visit: impl FnMut(&Path, &std::fs::Metadata)) {
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 || visited > 5000 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 5000 {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if runtime_is_redirect_meta(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if !is_document_deliverable_ext(&document_ext_lower(&path.to_string_lossy())) {
+                continue;
+            }
+            visit(&path, &meta);
+        }
+    }
+}
+
+fn snapshot_output_files(dirs: &[PathBuf]) -> HashMap<String, (i64, i64)> {
+    let mut out = HashMap::new();
+    walk_output_files(dirs, |path, meta| {
+        let key = path.to_string_lossy().into_owned();
+        out.insert(key, (path_modified_ms(meta), meta.len() as i64));
+    });
+    out
+}
+
+fn collect_changed_output_files(
+    dirs: &[PathBuf],
+    before: &HashMap<String, (i64, i64)>,
+    threshold_ms: i64,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_output_files(dirs, |path, meta| {
+        if out.len() >= 200 {
+            return;
+        }
+        let key = path.to_string_lossy().into_owned();
+        let stamp = (path_modified_ms(meta), meta.len() as i64);
+        let changed = match before.get(&key) {
+            Some(previous) => *previous != stamp,
+            None => stamp.0 >= threshold_ms.saturating_sub(1000),
+        };
+        if changed {
+            out.push(path.to_path_buf());
+        }
+    });
+    out
+}
+
+fn tauri_rt_spawn_blocking(task: impl FnOnce() + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(task);
+    } else {
+        std::thread::spawn(task);
+    }
+}
+
+static OUTPUT_CLAIM_LOCK: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
+static OUTPUT_CLAIM_TURN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// 已确认生产者（文件工具 write/edit 写入的 路径\0版本 → (channel, chat)）：
+/// 并发回合的最终链接补录据此拒绝把别人产出的文件版本抢绑为自己的来源。
+static OUTPUT_PRODUCER_LOCK: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, (String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// 本轮结束时的交付物补录（write/edit 之外的脚本/技能/工作流产物）：只认「本轮前后
+/// 输出目录差异 + 最终交付链接」且落在授权根内的普通文件；并发轮次先占者绑定会话，
+/// 后来者只更新文件事实不抢来源。
+#[allow(clippy::too_many_arguments)]
+fn register_turn_document_outputs(
+    session: &SessionStore,
+    layout: &Layout,
+    turn_base: PathBuf,
+    roots: Vec<(PathBuf, String)>,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    text: &str,
+    turn_started_ms: i64,
+    output_before: &HashMap<String, (i64, i64)>,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let threshold = turn_started_ms;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut mentioned_keys: HashSet<String> = HashSet::new();
+    for raw in extract_document_path_candidates(text) {
+        use std::path::Component;
+        // 模型生成的路径在触碰文件系统前先做词法收窄：拒绝网络/UNC 路径、父目录
+        // 穿越与未落在授权根内的绝对路径（Windows 上避免触发远端文件系统访问）。
+        if raw.starts_with("//") || raw.starts_with("\\\\") {
+            continue;
+        }
+        let model_path = PathBuf::from(&raw);
+        let mut options: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if model_path.is_absolute() {
+            if model_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                continue;
+            }
+            for (root, _) in &roots {
+                if runtime_strip_root_lexical(&model_path, root).is_some()
+                    && !path_has_redirect_between(root, &model_path)
+                {
+                    options.push((model_path.clone(), root.clone()));
+                    break;
+                }
+            }
+        } else {
+            if model_path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                continue;
+            }
+            let mut bases = vec![turn_base.clone()];
+            if layout.base != turn_base {
+                bases.push(layout.base.clone());
+            }
+            for base in bases {
+                let joined = base.join(&model_path);
+                for (root, _) in &roots {
+                    if runtime_strip_root_lexical(&joined, root).is_some()
+                        && !path_has_redirect_between(root, &joined)
+                    {
+                        options.push((joined, root.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut chosen: Option<(PathBuf, PathBuf)> = None;
+        for (candidate, root) in options {
+            if candidate.exists() {
+                chosen = Some((candidate, root));
+                break;
+            }
+        }
+        if let Some((candidate, _root)) = chosen {
+            if let Ok(canon) = candidate.canonicalize() {
+                mentioned_keys.insert(canon.to_string_lossy().into_owned());
+                candidates.push(canon);
+            }
+        }
+    }
+    let dirs = collect_known_output_dirs(&turn_base, &layout.base);
+    candidates.extend(collect_changed_output_files(
+        &dirs,
+        output_before,
+        threshold,
+    ));
+    let turn_claim_id = OUTPUT_CLAIM_TURN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim_lock = OUTPUT_CLAIM_LOCK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut seen = HashSet::new();
+    let mut claimed_by_turn: Vec<String> = Vec::new();
+    for path in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if runtime_is_redirect_meta(&meta) || !meta.is_file() {
+            continue;
+        }
+        // 证据门槛：文件必须在本轮开始后有真实写入（或相对本轮前快照发生变化）。
+        let key_before = path.to_string_lossy().into_owned();
+        let stamp = (path_modified_ms(&meta), meta.len() as i64);
+        let evidence = match output_before.get(&key_before) {
+            Some(previous) => *previous != stamp,
+            None => stamp.0 >= threshold.saturating_sub(1000),
+        };
+        if !evidence {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        let key = canon.to_string_lossy().into_owned();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some((root, root_key)) = roots
+            .iter()
+            .find_map(|(root, key)| canon.starts_with(root).then(|| (root.clone(), key.clone())))
+        else {
+            continue;
+        };
+        let Some(rel) = runtime_rel_under(&root, &canon) else {
+            continue;
+        };
+        if !is_registered_document_rel(&rel) {
+            continue;
+        }
+        let path_lock = rclaw_tools::files::workspace_file_mutation_lock(&canon.to_string_lossy());
+        let _path_guard = path_lock.blocking_lock();
+        let Some((version, size, modified_at, observed_identity)) =
+            verified_runtime_facts(&canon, &root)
+        else {
+            continue;
+        };
+        // 只有最终交付正文明确链接到该文件才具备来源归属证据；同时按
+        // (路径, 版本) 占位，避免并发轮次互相认领或永久锁死后续新版本。
+        let claim_key = format!("{key}\u{0}{version}");
+        let owned_by_this_turn = {
+            let mut claims = claim_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match claims.get(&claim_key) {
+                Some(existing) if *existing != turn_claim_id => false,
+                _ => {
+                    claims.insert(claim_key.clone(), turn_claim_id);
+                    claimed_by_turn.push(claim_key.clone());
+                    true
+                }
+            }
+        };
+        let existing_before = session
+            .documents()
+            .find_by_path(&root_key, &rel)
+            .ok()
+            .flatten();
+        let existing_has_current_origin = existing_before.as_ref().is_some_and(|doc| {
+            doc.version == version
+                && (doc.file_identity.is_empty() || doc.file_identity == observed_identity)
+                && session
+                    .documents()
+                    .list_origins(&doc.doc_id)
+                    .map(|origins| !origins.is_empty())
+                    .unwrap_or(false)
+        });
+        let name = canon
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.clone());
+        // 生产者归属：优先看可信写入登记；没有则查写入该版本的 write/edit
+        // checkpoint（文件工具产出）。若版本由别的会话产出，本回合即使最终文本
+        // 链接了它也不得抢绑来源（避免并发回合互相认领）。
+        let producer_key = format!("{}\u{0}{version}", canon.to_string_lossy());
+        let registered_producer = OUTPUT_PRODUCER_LOCK
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&producer_key)
+            .cloned();
+        let producer = match registered_producer {
+            Some(producer) => Some(producer),
+            None => session
+                .checkpoint_producer_for_version(&version, &root_key, &rel, record_id)
+                .ok()
+                .flatten(),
+        };
+        // 无生产回执/checkpoint 归属的并发脚本变更（producer=None）不归属任何
+        // 回合：只有明确由本会话 write/edit 产出（producer=当前 channel/chat）的
+        // 版本才允许最终文本链接补录来源，避免重叠回合抢占真实生产者的文件。
+        let producer_matches_this_turn =
+            producer
+                .as_ref()
+                .is_some_and(|(producer_channel, producer_chat)| {
+                    producer_channel == channel && producer_chat == chat_id
+                });
+        let origin = (owned_by_this_turn
+            && mentioned_keys.contains(&key)
+            && !existing_has_current_origin
+            && producer_matches_this_turn)
+            .then(|| {
+                rclaw_store::document::NewDocumentOrigin::conversation(
+                    channel, chat_id, record_id, None,
+                )
+            });
+        if let Some(origin) = origin.as_ref() {
+            let _ = session.documents().upsert_file_with_identity(
+                &root_key,
+                &rel,
+                &name,
+                &document_ext_lower(&rel),
+                size,
+                &version,
+                modified_at,
+                &observed_identity,
+                Some(origin),
+                true,
+            );
+        } else {
+            // 无明确交付链接/非本次来源：只更新文件事实，不赋予来源（保留已有来源）。
+            let _ = session.documents().upsert_file_with_identity(
+                &root_key,
+                &rel,
+                &name,
+                &document_ext_lower(&rel),
+                size,
+                &version,
+                modified_at,
+                &observed_identity,
+                None,
+                true,
+            );
+        }
+    }
+    // 本 turn 的占位释放：后续 turn 可重新认领该文件，避免 first-claim 永久锁死。
+    {
+        let mut claims = claim_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for key in claimed_by_turn {
+            if claims.get(&key) == Some(&turn_claim_id) {
+                claims.remove(&key);
+            }
+        }
+    }
+}
+
+/// 阻塞/审计失败时附在交付正文后的目标状态说明（保留目标并说明原因）。
+fn compose_goal_pause_note(
+    progress: &GoalTurnProgress,
+    decision: Option<&GoalAuditDecision>,
+    extra_reason: &str,
+) -> String {
+    let mut lines = vec!["🎯 目标仍在进行中（自动推进已暂停）".to_string()];
+    if !progress.completed.is_empty() {
+        let items: Vec<String> = progress
+            .completed
+            .iter()
+            .map(|item| goal_sanitize_text(item))
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !items.is_empty() {
+            lines.push(format!("已完成：{}", items.join("；")));
+        }
+    }
+    if let Some(decision) = decision {
+        let remaining: Vec<String> = decision
+            .remaining
+            .iter()
+            .map(|item| goal_sanitize_text(item))
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !remaining.is_empty() {
+            lines.push(format!("待办/阻塞：{}", remaining.join("；")));
+        }
+        if let Some(next) = &decision.next_step {
+            let next = goal_sanitize_text(next);
+            if !next.is_empty() {
+                lines.push(format!("下一项：{next}"));
+            }
+        }
+        let reason = goal_sanitize_text(&decision.reason);
+        if !reason.is_empty() {
+            lines.push(format!("原因：{reason}"));
+        }
+    }
+    let extra_reason = goal_sanitize_text(extra_reason);
+    if !extra_reason.is_empty() {
+        lines.push(format!("说明：{extra_reason}"));
+    }
+    lines.push("可继续发消息推进，或 /goal clear 收尾。".to_string());
+    lines.join("\n")
+}
+
 /// 完成闸门拒绝预算耗尽时的收尾形态（方案 B）。
 ///
 /// 有非空候选回复 → 「顶部验证警告 + 回复原文」投递（first = final_text，second =
@@ -601,6 +3853,84 @@ fn final_reply_msg(msg: &BusMessage, text: String) -> BusMessage {
         }
     }
     message
+}
+
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 为失败消息生成可重试的提交身份键（只含安全字符；与客户提交关联绑定）。
+fn pending_unsaved_key(
+    role: &str,
+    channel: &str,
+    chat_id: &str,
+    client_ref: Option<&str>,
+) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seed = format!(
+        "{channel}\u{0}{chat_id}\u{0}{}\u{0}{}",
+        client_ref.unwrap_or(""),
+        chrono::Utc::now().timestamp_millis()
+    );
+    format!(
+        "{role}-{}-{:x}",
+        fnv1a_hex(&seed),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 落库失败时把原消息保存到状态库私有待重试表（工作区工具/文件面板不可写）。
+/// 成功返回提交身份键；失败返回 None。日志只记身份与原因分类，不记正文。
+#[allow(clippy::too_many_arguments)]
+fn save_pending_unsaved(
+    session: &SessionStore,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    require_absent: bool,
+    role: &str,
+    message: &Message,
+    reason: &str,
+    client_ref: Option<&str>,
+    meta_kind: Option<&str>,
+    model_meta: Option<&rclaw_store::session::ModelMetaRecord>,
+    tail_message_id: i64,
+    clear_epoch: i64,
+    clear_generation: i64,
+    stage_row_ids: &[i64],
+) -> Option<String> {
+    let key = pending_unsaved_key(role, channel, chat_id, client_ref);
+    let record = rclaw_store::session::PendingCommitRecord {
+        commit_key: key.clone(),
+        channel: channel.to_string(),
+        chat_id: chat_id.to_string(),
+        role: role.to_string(),
+        message: message.clone(),
+        payload_sha256: String::new(),
+        record_id,
+        require_absent,
+        tail_message_id,
+        meta_kind: meta_kind.map(str::to_string),
+        model_meta: model_meta.cloned(),
+        reason: reason.to_string(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+        clear_epoch,
+        clear_generation,
+        stage_row_ids: stage_row_ids.to_vec(),
+    };
+    match session.save_pending_commit(&record) {
+        Ok(()) => Some(key),
+        Err(error) => {
+            tracing::warn!(reason, "待重试保存载荷写入失败: {error}");
+            None
+        }
+    }
 }
 
 /// 项目工作目录 hint 校验（docs/projects-directory-design.md v3 §3.2/§5）。
@@ -2904,123 +6234,374 @@ impl TurnManager {
         let _ = self.outbound_tx.send(reply).await;
     }
 
-    /// 解析审计输出：正文里第一个平衡 JSON 对象里的 `goal_met`（布尔）与
-    /// `evidence_summary`；缺失 / 非布尔 / 不可解析 → None（目标保持，绝不误清）。
-    fn parse_goal_audit(text: &str) -> Option<(bool, String)> {
-        let start = text.find('{')?;
-        let end = text.rfind('}')?;
-        let candidate = text.get(start..=end)?;
-        let value: serde_json::Value = serde_json::from_str(candidate).ok()?;
-        let met = value.get("goal_met")?.as_bool()?;
-        let summary = value
-            .get("evidence_summary")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        Some((met, summary))
+    /// 解析审计输出里的唯一 JSON 对象（要求严格：只允许一个对象，可带代码围栏；
+    /// 不忽略后续冲突对象/散文）。
+    fn parse_single_goal_json_object(text: &str) -> Option<Value> {
+        let mut body = text.trim();
+        if body.starts_with("```") {
+            let rest = body.find('\n').map(|nl| &body[nl + 1..])?;
+            body = rest.strip_suffix("```")?.trim();
+        }
+        if !body.starts_with('{') || !body.ends_with('}') {
+            return None;
+        }
+        let value: Value = serde_json::from_str(body).ok()?;
+        value.is_object().then_some(value)
     }
 
-    /// 目标完成审计（无工具小推理；ZCode completion verifier 轻量对位）：
-    /// 判定「本轮汇报是否以可核对证据证实目标达成」。达成 → 清 goal + 系统回执；
-    /// 其余情况静默（失败只告警，绝不误清目标）。
-    ///
-    /// `goal_created_at` 是被审计目标的版本令牌（/goal 每次设定都会刷新）：审计是
-    /// 异步小推理，期间用户可能 /goal clear 后又设了新目标——无条件 kv_delete 会把
-    /// 新目标一并端掉。清除前重读 kv，只清自己审计的那一份。
-    fn spawn_goal_audit(
-        &self,
-        provider: Arc<dyn Provider>,
-        objective: String,
-        goal_created_at: i64,
-        final_reply: String,
-        channel: String,
-        chat_id: String,
-    ) {
-        let session = self.session.clone();
-        let outbound = self.outbound_tx.clone();
-        tokio::spawn(async move {
-            // 审计截断：目标 ≤2000、汇报 ≤4000 字符（设定侧已限目标长度）。
-            let reply: String = final_reply.chars().take(4000).collect();
-            let mut request = ChatRequest::new(
-                Some(
-                    "你是目标完成审计员。判断【目标】是否已由【工作汇报】证实达成。\n\
-                     判定标准：汇报中必须包含可核对的完成证据（具体产物 / 测试结果 / 命令输出 / \
-                     交付物路径等）；计划、承诺、进行中、部分完成都不算达成。\n\
-                     只输出一个 JSON 对象：{\"goal_met\": true|false, \"evidence_summary\": \"一句话依据\"}，\
-                     不要输出其它内容。"
-                        .to_string(),
-                ),
-                vec![Message::plain(
-                    Role::User,
-                    format!("【目标】{objective}\n\n【工作汇报】{reply}").as_str(),
-                )],
-            );
-            request.max_tokens = 200;
-            let outcome = match provider.chat(request).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    tracing::debug!("目标完成审计调用失败（目标保持）：{error}");
-                    return;
-                }
-            };
-            let verdict = Self::parse_goal_audit(&outcome.text);
-            match verdict {
-                Some((true, summary)) => {
-                    let key = Self::goal_key(&channel, &chat_id);
-                    // 只清被审计的那一份，且比对与删除必须原子（kv_delete_if 单条
-                    // SQL）：kv_get → kv_delete 两步之间 /goal 可以换目标，无条件删
-                    // 会端掉新目标。没删成 = 目标已更换/清除，不动也不发回执。
-                    let expected = serde_json::json!({
-                        "objective": objective,
-                        "created_at": goal_created_at,
-                    });
-                    match session.journal().kv_delete_if(&key, &expected) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::debug!("目标审计通过，但目标已被更换/清除（不动现状态）");
-                            return;
-                        }
-                        Err(error) => {
-                            tracing::warn!("目标审计通过但清除失败（目标保留）：{error}");
-                            return;
-                        }
-                    }
-                    let receipt = if summary.is_empty() {
-                        "🎯 会话目标已达成（完成审计确认），goal 已自动清除。".to_string()
-                    } else {
-                        format!("🎯 会话目标已达成（完成审计确认：{summary}），goal 已自动清除。")
-                    };
-                    // intermediate：回执可能落在下一个 turn 进行中——按最终回复投递会
-                    // 把进行中的 turn 误判收尾（忙碌态丢失、排队消息被提前放行）。
-                    let _ = outbound
-                        .send(BusMessage::new(channel, chat_id, receipt).with_intermediate())
-                        .await;
-                }
-                Some((false, _)) => {
-                    // 未达成：不动作（下轮提醒继续驱动）。
-                }
-                None => {
-                    tracing::debug!("目标完成审计输出不可解析（目标保持）：{}", outcome.text);
+    /// 解析阶段审计输出：`decision` / `completed` / `remaining` / `evidence` /
+    /// `next_step` / `reason` 六个字段全部存在且类型正确，否则返回 None（目标保持）。
+    /// 严格决策不变量：met 要求非空 completed/evidence、empty remaining、null next_step、
+    /// 非空 reason；continue 要求非空 completed/evidence/remaining/next_step/reason；
+    /// blocked 要求非空 reason。所有文本先剥离媒体控制行。
+    fn parse_goal_audit_decision(text: &str) -> Option<GoalAuditDecision> {
+        let value = Self::parse_single_goal_json_object(text)?;
+        let decision = match value.get("decision")?.as_str()? {
+            "continue" => GoalDecisionKind::Continue,
+            "blocked" => GoalDecisionKind::Blocked,
+            "met" => GoalDecisionKind::Met,
+            _ => return None,
+        };
+        let string_array = |key: &str| -> Option<Vec<String>> {
+            let items = value.get(key)?.as_array()?;
+            let mut out = Vec::new();
+            for item in items {
+                let text = item.as_str()?;
+                let cleaned = goal_sanitize_text(text);
+                if !cleaned.is_empty() {
+                    out.push(cleaned);
                 }
             }
+            Some(out)
+        };
+        let completed = string_array("completed")?;
+        let remaining = string_array("remaining")?;
+        let evidence = string_array("evidence")?;
+        let next_step = match value.get("next_step") {
+            Some(Value::Null) => None,
+            Some(v) => {
+                let cleaned = goal_sanitize_text(v.as_str()?);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }
+            None => return None,
+        };
+        let reason = match value.get("reason") {
+            Some(Value::Null) => return None,
+            Some(v) => goal_sanitize_text(v.as_str()?),
+            None => return None,
+        };
+        if reason.is_empty() {
+            return None;
+        }
+        match decision {
+            GoalDecisionKind::Met => {
+                if completed.is_empty()
+                    || evidence.is_empty()
+                    || !remaining.is_empty()
+                    || next_step.is_some()
+                {
+                    return None;
+                }
+            }
+            GoalDecisionKind::Continue => {
+                if completed.is_empty()
+                    || evidence.is_empty()
+                    || remaining.is_empty()
+                    || next_step.is_none()
+                {
+                    return None;
+                }
+            }
+            GoalDecisionKind::Blocked => {}
+        }
+        Some(GoalAuditDecision {
+            decision,
+            completed,
+            remaining,
+            evidence,
+            next_step,
+            reason,
+        })
+    }
+
+    /// 当前目标快照（含本地单调代次）：请求构造时捕获，审计返回后与提交时都用它与
+    /// 现库比对（旧请求不得拿新目标 + 旧汇报继续/清除）。
+    fn goal_snapshot_at(
+        journal: &rclaw_store::journal::JournalStore,
+        channel: &str,
+        chat_id: &str,
+    ) -> Option<GoalSnapshot> {
+        let (goal, generation_value) = journal
+            .kv_get_two(
+                &Self::goal_key(channel, chat_id),
+                &Self::goal_generation_key(channel, chat_id),
+            )
+            .ok()?;
+        let goal = goal?;
+        let objective = goal.get("objective")?.as_str()?.to_string();
+        let created_at = goal.get("created_at").and_then(Value::as_i64)?;
+        let generation = generation_value
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0);
+        Some(GoalSnapshot {
+            objective,
+            created_at,
+            generation,
+        })
+    }
+
+    fn goal_generation_key(channel: &str, chat_id: &str) -> String {
+        rclaw_store::session::session_goal_generation_key(channel, chat_id)
+    }
+
+    fn goal_confirm_key(channel: &str, chat_id: &str) -> String {
+        rclaw_store::session::session_goal_confirm_key(channel, chat_id)
+    }
+
+    /// 该目标代次的显式「每阶段确认」策略（None = 尚未为该代次初始化；旧数据视
+    /// 为 true 因为旧版只在要求确认时写入）。
+    fn goal_confirmation_policy(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+    ) -> Option<bool> {
+        let value = self
+            .session
+            .journal()
+            .kv_get(&Self::goal_confirm_key(channel, chat_id))
+            .ok()
+            .flatten()?;
+        if value.get("objective").and_then(Value::as_str) != Some(snapshot.objective.as_str())
+            || value.get("created_at").and_then(Value::as_i64) != Some(snapshot.created_at)
+            || value.get("generation").and_then(Value::as_i64) != Some(snapshot.generation)
+        {
+            return None;
+        }
+        Some(
+            value
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        )
+    }
+
+    fn store_goal_confirmation(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        required: bool,
+    ) {
+        if self.goal_confirmation_policy(snapshot, channel, chat_id) == Some(required) {
+            return;
+        }
+        let value = serde_json::json!({
+            "objective": snapshot.objective,
+            "created_at": snapshot.created_at,
+            "generation": snapshot.generation,
+            "required": required,
         });
+        let _ = self
+            .session
+            .journal()
+            .kv_set(&Self::goal_confirm_key(channel, chat_id), &value);
+    }
+
+    fn clear_goal_confirmation(&self, channel: &str, chat_id: &str) {
+        let _ = self
+            .session
+            .journal()
+            .kv_delete(&Self::goal_confirm_key(channel, chat_id));
+    }
+
+    /// 每轮请求前同步「每阶段确认」显式策略：按目标代次初始化，只有适用的用户
+    /// 指令（目标相关/明确阶段范围/纯确认指令）才能翻转；无关消息或问答不能抹掉。
+    fn sync_goal_confirmation(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        latest_user: &str,
+    ) {
+        let existing = self.goal_confirmation_policy(snapshot, channel, chat_id);
+        let mut required =
+            existing.unwrap_or_else(|| goal_requires_stage_confirmation(&snapshot.objective));
+        if goal_confirmation_instruction_applicable(snapshot, latest_user) {
+            if goal_confirmation_revoked(latest_user) {
+                required = false;
+            } else if goal_requires_stage_confirmation(latest_user) {
+                required = true;
+            }
+        }
+        if existing != Some(required) {
+            self.store_goal_confirmation(snapshot, channel, chat_id, required);
+        }
+    }
+
+    /// 快照是否仍是当前活动目标（原值 + 本地代次 + 会话行身份）。
+    fn goal_snapshot_still_valid(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+    ) -> bool {
+        if let Some(expected) = record_id {
+            let current = self.session.session_row_id(channel, chat_id).ok().flatten();
+            if current != Some(expected) {
+                return false;
+            }
+        }
+        let journal = self.session.journal();
+        let (goal, generation_value) = journal
+            .kv_get_two(
+                &Self::goal_key(channel, chat_id),
+                &Self::goal_generation_key(channel, chat_id),
+            )
+            .ok()
+            .unwrap_or((None, None));
+        let Some(goal) = goal else {
+            return false;
+        };
+        let objective_matches =
+            goal.get("objective").and_then(Value::as_str) == Some(snapshot.objective.as_str());
+        let created_matches =
+            goal.get("created_at").and_then(Value::as_i64) == Some(snapshot.created_at);
+        let generation = generation_value
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0);
+        objective_matches && created_matches && generation == snapshot.generation
+    }
+
+    /// 长汇报按「头 + 尾」保留：尾部常是待办/阻塞信息，固定只取开头会漏掉；
+    /// 项级内容在中段被省略时明确标出。
+    fn bound_goal_audit_text(text: &str, max_chars: usize) -> String {
+        let total = text.chars().count();
+        if total <= max_chars {
+            return text.to_string();
+        }
+        let marker = "\n…（中段省略，保留开头与末尾）…\n";
+        let available = max_chars.saturating_sub(marker.chars().count());
+        let head = available * 6 / 10;
+        let tail = available.saturating_sub(head);
+        let head_text: String = text.chars().take(head).collect();
+        let tail_text: String = text.chars().skip(total.saturating_sub(tail)).collect();
+        format!("{head_text}{marker}{tail_text}")
+    }
+
+    fn build_goal_audit_request(
+        snapshot: &GoalSnapshot,
+        user_message: &str,
+        candidate: &str,
+        progress: &GoalTurnProgress,
+        receipts: &str,
+    ) -> ChatRequest {
+        let mut completed_block = String::new();
+        if !progress.completed.is_empty() {
+            completed_block.push_str("已完成：\n");
+            for item in &progress.completed {
+                completed_block.push_str(&format!("- {item}\n"));
+            }
+        }
+        if !progress.evidence.is_empty() {
+            completed_block.push_str("证据：\n");
+            for item in &progress.evidence {
+                completed_block.push_str(&format!("- {item}\n"));
+            }
+        }
+        if let Some(next) = &progress.next_step {
+            completed_block.push_str(&format!("上一步安排的下一项：{next}\n"));
+        }
+        if completed_block.is_empty() {
+            completed_block.push_str("（此前无已完成阶段记录）\n");
+        }
+        let material = format!(
+            "【目标】{}\n\n【用户本轮消息】{}\n\n【此前阶段进度】\n{}\n【当前候选回复】\n{}\n\n【工具回执摘要】\n{}",
+            snapshot.objective,
+            Self::bound_goal_audit_text(user_message, 2000),
+            completed_block,
+            Self::bound_goal_audit_text(candidate, 16000),
+            receipts,
+        );
+        let mut request = ChatRequest::new(
+            Some(
+                "你是目标阶段审计员。根据【目标】【用户本轮消息】【此前阶段进度】【当前候选回复】\
+                 【工具回执摘要】判断目标当前应继续、阻塞还是达成。\n\
+                 规则：\n\
+                 1. 目标里的多个交付项按原文顺序逐项核对；每项都要有可核对证据（具体产物 / 测试结果 / \
+                 命令输出 / 交付物路径 / 工具回执编号）；计划、承诺、进行中、部分完成都不算证据。\
+                 evidence 每条必须带可核对出处（回执编号或具体文件路径/命令结果），不能只写“已检查”等空话。\n\
+                 2. decision=continue：已有新的已验证进展（与【此前阶段进度】相比有新的交付或新证据，\
+                 不能只是同义复述旧证据），且仍有明确、已授权、现在可执行的下一项；\
+                 completed/evidence/remaining/next_step/reason 都必须非空。\n\
+                 3. decision=blocked：需要用户确认、缺少输入/权限、计划暂停、等待后台结果、存在待确认/\
+                 后台进行中动作、本轮无新进展、预算不足，或用户本轮消息与目标无关/要求暂停；\
+                 说明 reason 与 remaining。\n\
+                 4. decision=met：目标所有原始要求逐项都有对应证据，无待办、未处理失败、待确认动作或后台任务；\
+                 completed 至少逐项列出全部原始要求、evidence 逐项给出出处、remaining 必须为空、next_step 必须为 null。\n\
+                 5. 不要编造证据；证据不足就选 blocked。\n\
+                 6. 只输出唯一一个 JSON 对象（不要两个对象、不要解释文字）；decision 与字段前后必须一致。\n\
+                 输出格式（唯一 JSON 对象）：\
+                 {\"decision\":\"continue|blocked|met\",\"completed\":[\"...\"],\"remaining\":[\"...\"],\
+                 \"evidence\":[\"...\"],\"next_step\":\"...\",\"reason\":\"...\"}"
+                    .to_string(),
+            ),
+            vec![Message::plain(Role::User, material.as_str())],
+        );
+        request.max_tokens = 800;
+        request
     }
 
     /// 活动目标的提醒块（无目标 / 读库失败 → None）。注入每次推理尾部，对齐 ZCode
     /// goal reminder：持续工作 + 按证据核对 + 不自行宣告完成 + 提醒用户收尾。
+    /// 有阶段进度时附已完成项与下一步，避免重复执行。
     fn goal_reminder_block(
-        journal: &rclaw_store::journal::JournalStore,
-        channel: &str,
-        chat_id: &str,
+        snapshot: Option<&GoalSnapshot>,
+        progress: Option<&GoalTurnProgress>,
+        audit_enabled: bool,
     ) -> Option<String> {
-        let goal = journal.kv_get(&Self::goal_key(channel, chat_id)).ok()??;
-        let objective = goal.get("objective")?.as_str()?;
-        Some(format!(
-            "\n[Session goal] 本会话有用户设定的活动目标：\n「{objective}」\n\
-             在目标达成前持续朝它工作；每次收尾回复前对照目标逐项核对已交付的证据（文件 / 测试 / \
-             命令输出），不要把计划或部分进度当作完成；确信全部达成时，在回复里列出证据清单并提醒\
-             用户用 /goal clear 收尾。"
-        ))
+        let snapshot = snapshot?;
+        let objective = snapshot.objective.as_str();
+        let mut block = if audit_enabled {
+            format!(
+                "\n[Session goal] 本会话有用户设定的活动目标（可包含多个阶段）：\n「{objective}」\n\
+                 在目标全部达成前持续朝它工作；每次阶段收尾前对照目标逐项核对已交付的证据（文件 / 测试 / \
+                 命令输出），不要把计划或部分进度当作完成；一个阶段完成后系统会核对并自动推进下一阶段，\
+                 全部要求都有证据时自动清除目标。若用户明确要求每阶段等待确认，请只完成当前阶段并停下等待；\
+                 也可随时用 /goal clear 收尾。"
+            )
+        } else {
+            format!(
+                "\n[Session goal] 本会话有用户设定的活动目标：\n「{objective}」\n\
+                 在目标达成前持续朝它工作；每次收尾回复前对照目标逐项核对已交付的证据（文件 / 测试 / \
+                 命令输出），不要把计划或部分进度当作完成；完成后用 /goal clear 收尾。"
+            )
+        };
+        if let Some(progress) = progress {
+            if !progress.completed.is_empty()
+                || !progress.evidence.is_empty()
+                || progress.next_step.is_some()
+            {
+                block.push_str("\n[Goal progress] 本目标此前阶段进展（不要重复已完成项）：");
+                if !progress.completed.is_empty() {
+                    block.push_str("\n已完成：");
+                    for item in &progress.completed {
+                        block.push_str(&format!("\n- {item}"));
+                    }
+                }
+                if !progress.evidence.is_empty() {
+                    block.push_str("\n证据：");
+                    for item in &progress.evidence {
+                        block.push_str(&format!("\n- {item}"));
+                    }
+                }
+                if let Some(next) = &progress.next_step {
+                    block.push_str(&format!("\n下一步：{next}"));
+                }
+            }
+        }
+        Some(block)
     }
 
     /// `/goal [目标文本|clear]`（ZCode /goal 同款语义）：设定当前会话的长期目标。
@@ -3080,9 +6661,12 @@ impl TurnManager {
                         .get("objective")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    format!(
-                        "🎯 当前会话目标：{objective}\n\n完成后用 /goal clear 收尾；/goal <新目标> 可覆盖。"
-                    )
+                    let hint = if self.opts.goal_audit_enabled {
+                        "目标按阶段推进：阶段收尾时系统会核对证据并自动推进下一阶段，全部要求都有证据时自动清除；也可随时 /goal clear 收尾；/goal <新目标> 可覆盖。"
+                    } else {
+                        "自动阶段推进与完成审计已关闭；完成后用 /goal clear 收尾；/goal <新目标> 可覆盖。"
+                    };
+                    format!("🎯 当前会话目标：{objective}\n\n{hint}")
                 }
                 _ => "当前会话未设定目标。用法：/goal <目标文本> 设定；/goal 查看现状；/goal clear 收尾。".to_string(),
             }),
@@ -3101,7 +6685,9 @@ impl TurnManager {
                     return GoalCommandOutcome::Reply(
                         "会话记录已变化，命令未执行".to_string(),
                     );
-                }                GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
+                }
+                self.clear_goal_confirmation(channel, chat_id);
+                GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
             }
             GoalCommand::Set(objective) => {
                 let objective = objective.trim();
@@ -3111,17 +6697,19 @@ impl TurnManager {
                             .to_string(),
                     );
                 }
-                // 目标值的形状必须与完成审计的 `kv_delete_if` 期望逐字节一致
-                // （`{objective, created_at}`），不能额外塞票号——否则 Web 设定的
-                // 目标永远不会被审计自动清除。同票绑定由写入事务本身证明。
+                // 目标值的形状必须与完成审计的 `kv_delete_if_session_goal` 期望逐字节
+                // 一致（`{objective, created_at}`），不能额外塞票号——否则 Web 设定的
+                // 目标永远不会被审计自动清除。同票绑定由写入事务本身证明。同目标同毫秒
+                // 重设靠独立的本地单调代次键区分（不写进目标值，保持同步字段形状不变）。
                 let payload = serde_json::json!({
                     "objective": objective,
                     "created_at": chrono::Utc::now().timestamp_millis(),
                 });
                 let (expected, absent) = record_witness(witness);
+                let gen_key = Self::goal_generation_key(channel, chat_id);
                 let outcome = if let Some(goal) = web_goal {
                     // Web 首发：同票事务（pending + 用户行会话 + 有效期 + 账号/凭据/
-                    // 选择见证 + 持久命令正文 + 写入 + 执行结果）。重复交付返回
+                    // 选择见证 + 持久命令正文 + 写入 + 代次递增 + 执行结果）。重复交付返回
                     // AlreadyApplied，不刷新目标。
                     self.session
                         .set_goal_for_pending_ticket(
@@ -3136,17 +6724,31 @@ impl TurnManager {
                             &goal.publish_id,
                             &goal.selection_json,
                             &goal.command,
+                            &gen_key,
                         )
                         .unwrap_or(rclaw_store::web_store::GoalTicketWrite::Rejected)
                 } else if matches!(witness, commands::RecordWitness::Any) {
-                    if journal.kv_set(&key, &payload).is_ok() {
+                    if journal
+                        .kv_set_and_increment(&key, &payload, &gen_key)
+                        .is_ok()
+                    {
                         rclaw_store::web_store::GoalTicketWrite::Applied
                     } else {
                         rclaw_store::web_store::GoalTicketWrite::Rejected
                     }
                 } else if journal
-                    .kv_set_if_session(&key, &payload, channel, chat_id, expected, absent)
-                    .unwrap_or(false)
+                    .kv_set_if_session_and_increment(
+                        &key,
+                        &payload,
+                        channel,
+                        chat_id,
+                        expected,
+                        absent,
+                        &gen_key,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
                 {
                     rclaw_store::web_store::GoalTicketWrite::Applied
                 } else {
@@ -3154,19 +6756,28 @@ impl TurnManager {
                 };
                 match outcome {
                     rclaw_store::web_store::GoalTicketWrite::Applied => {
+                        // 新目标不继承旧目标的“每阶段确认”要求。
+                        self.clear_goal_confirmation(channel, chat_id);
                         // Web 首发：本次消息按目标展开；Web 轮不注入后续目标提醒、也
-                        // 不跑自动完成审计（回执只描述实际支持的轮次，R8 P2-04）。
+                        // 不跑自动阶段审计（回执只描述实际支持的轮次，R8 P2-04）。
                         let receipt = if web_goal.is_some() {
                             format!(
                                 "🎯 会话目标已设定：{objective}\n\n本次消息已按该目标展开。\
-                                 免费网页模型轮次不注入后续目标提醒，也不跑自动完成审计；\
+                                 免费网页模型轮次不注入后续目标提醒，也不跑自动阶段推进与完成审计；\
                                  目标达成后请用 /goal clear 收尾（切到付费模型后的轮次会继续收到目标提醒）。"
+                            )
+                        } else if self.opts.goal_audit_enabled {
+                            format!(
+                                "🎯 会话目标已设定：{objective}\n\n此后本会话每次回复都会收到该目标提醒，\
+                                 在目标达成前请持续朝它工作并按证据核对；阶段收尾时系统会核对证据并自动\
+                                 推进下一阶段，全部要求都有证据时自动清除目标（也可随时 /goal clear 手动\
+                                 收尾）。如果希望每个阶段都等你确认，请在目标里说明。"
                             )
                         } else {
                             format!(
                                 "🎯 会话目标已设定：{objective}\n\n此后本会话每次回复都会收到该目标提醒，\
-                                 在目标达成前请持续朝它工作并按证据核对；每次成功收尾系统会用一次小审计\
-                                 核对证据，确认达成后自动清除目标（也可随时 /goal clear 手动收尾）。"
+                                 在目标达成前请持续朝它工作并按证据核对；自动阶段推进与完成审计已关闭，\
+                                 完成后请用 /goal clear 手动收尾。"
                             )
                         };
                         GoalCommandOutcome::Set {
@@ -3550,6 +7161,9 @@ impl TurnManager {
                 let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
                 let mut lines = Vec::with_capacity(targets.len());
                 for (channel, chat_id) in &targets {
+                    // 先捕获导出快照对应的会话行身份（在读取转写之前）；读取后
+                    // 登记来源时再复核仍一致，避免导出期间会话替换后错挂来源。
+                    let export_record_id = session.session_row_id(channel, chat_id).ok().flatten();
                     let jsonl = if all {
                         session
                             .export_transcript_jsonl(channel, chat_id)
@@ -3579,6 +7193,52 @@ impl TurnManager {
                     rclaw_store::fs::ensure_parent_dir(&path).map_err(|e| e.to_string())?;
                     std::fs::write(&path, jsonl)
                         .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+                    // 纳入内置文档索引（导出件按敏感文本处理：只登记元数据）。
+                    let root_canon = layout
+                        .base
+                        .canonicalize()
+                        .unwrap_or_else(|_| layout.base.clone());
+                    if let Ok(canon) = path.canonicalize() {
+                        if let Some(rel) = runtime_rel_under(&root_canon, &canon) {
+                            let ext = document_ext_lower(&rel);
+                            if let Ok((version, size, modified_at)) =
+                                rclaw_store::document::file_version_and_facts(&canon)
+                            {
+                                let name = canon
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| rel.clone());
+                                let root_key = root_canon.to_string_lossy().into_owned();
+                                let still_same_record = export_record_id.is_some_and(|expected| {
+                                    session.session_row_id(channel, chat_id).ok().flatten()
+                                        == Some(expected)
+                                });
+                                let origin = rclaw_store::document::NewDocumentOrigin {
+                                    origin_type: "export".to_string(),
+                                    channel: channel.clone(),
+                                    chat_id: chat_id.clone(),
+                                    record_id: still_same_record
+                                        .then_some(export_record_id)
+                                        .flatten(),
+                                    message_id: None,
+                                    task_id: None,
+                                };
+                                if let Err(error) = session.documents().upsert_file(
+                                    &root_key,
+                                    &rel,
+                                    &name,
+                                    &ext,
+                                    size,
+                                    &version,
+                                    modified_at,
+                                    Some(&origin),
+                                    true,
+                                ) {
+                                    tracing::warn!("导出文档登记失败（{rel}）: {error}");
+                                }
+                            }
+                        }
+                    }
                     lines.push(format!(
                         "- {channel}:{chat_id} → {}（{count} 条）",
                         path.display()
@@ -5336,6 +8996,9 @@ impl TurnManager {
         // 装载期本次压缩刚落的 boundary（R20 P1-05）：boundary 行不在消息视图里，
         // 轮内压缩的视图见证必须把它算上。
         let mut loaded_boundary_id: Option<i64> = None;
+        // 历史快照同一读快照观察到的会话记录身份：非票面首条 user 行必须绑定
+        // 到这份历史所属记录（或确认缺席），不能被加载后的删除重建换绑。
+        let mut history_session_identity = HistorySessionIdentity::Unknown;
         // 本轮经事务确认的写入见证（R19 P1-05）：预期水位只按它推进。
         let own_writes = in_turn::OwnWriteWitness::new();
         let mut messages: Vec<Message> = if is_cron {
@@ -5357,6 +9020,7 @@ impl TurnManager {
                     view_provenance = loaded.provenance;
                     loaded_watermark = loaded.watermark;
                     loaded_boundary_id = loaded.boundary_id;
+                    history_session_identity = loaded.session_identity;
                     loaded.messages
                 }
                 Ok(HistoryLoad::Cancelled) => {
@@ -5420,6 +9084,22 @@ impl TurnManager {
             }
         }
         let mut committed_record: Option<i64> = None;
+        // 非票面兜底分支是否由「确认缺席」构建（空历史快照/查找确认无会话）：失败
+        // 重试必须继续要求缺席，不能变成接受任意当前记录的无条件载荷。
+        let mut verified_absent = false;
+        // 失败重试的前驱消息必须在首次写入尝试前捕获；不能等失败后再查询，
+        // 否则期间新追加的消息会被当作基线，重试时把旧消息插到新内容之后。
+        let user_tail_before_append = self
+            .session
+            .session_tail_message_id(&msg.channel, &msg.chat_id)
+            .unwrap_or(0);
+        // 未保存重试登记的清空代次：失败后写入 pending_commit 时在同一事务复核，
+        // 会话清空/删除发生在「写入失败 → 登记重试」之间时直接丢弃，不在清理后复活。
+        let pending_clear_epoch = self
+            .session
+            .web_commit_epoch(&msg.channel, &msg.chat_id)
+            .unwrap_or(-1);
+        let pending_clear_generation = self.session.pending_clear_generation().unwrap_or(-1);
         // 票面修订号（闸门内已证与当前一致）：活动见证用它，而不是事后另读（R19-02）。
         let mut verified_revision: Option<u64> = None;
         if !is_cron {
@@ -5501,25 +9181,100 @@ impl TurnManager {
                             Err(error) => (Err(error), None),
                         },
                         None => {
-                            let appended = match user_meta.as_ref() {
-                                Some(meta) => self.session.append_with_meta(
-                                    &msg.channel,
-                                    &msg.chat_id,
-                                    &persisted_msg,
-                                    meta,
-                                ),
-                                None => {
-                                    self.session
-                                        .append(&msg.channel, &msg.chat_id, &persisted_msg)
+                            // 兜底路径：按历史装载同一读快照观察到的记录身份写成（或
+                            // 确认缺席时条件创建），不能使用加载后另查的当前记录。
+                            match history_session_identity {
+                                HistorySessionIdentity::Known(record_id) => {
+                                    let appended = self
+                                        .session
+                                        .append_conditioned_with_meta_model(
+                                            &msg.channel,
+                                            &msg.chat_id,
+                                            record_id,
+                                            &persisted_msg,
+                                            user_meta.as_ref().map(|_| "user_chat"),
+                                            None,
+                                        )
+                                        .map_err(|e| {
+                                            tracing::warn!("用户消息条件写入失败: {e}");
+                                            e
+                                        });
+                                    (appended, Some(record_id))
                                 }
-                            };
-                            // 非 conditional 路径仍按当前行取记录（与旧行为一致）。
-                            let record = self
-                                .session
-                                .session_row_id(&msg.channel, &msg.chat_id)
-                                .ok()
-                                .flatten();
-                            (appended, record)
+                                HistorySessionIdentity::Absent => {
+                                    verified_absent = true;
+                                    let meta_kind = user_meta.as_ref().map(|_| "user_chat");
+                                    match self.session.append_if_session_record(
+                                        &msg.channel,
+                                        &msg.chat_id,
+                                        &persisted_msg,
+                                        user_meta.as_ref(),
+                                        None,
+                                        true,
+                                    ) {
+                                        Ok(Some((sid, id))) => (Ok(id), Some(sid)),
+                                        Ok(None) => (
+                                            Err(rclaw_store::StoreError::Other(
+                                                "会话记录已变化（历史快照后出现新会话），用户消息未写入"
+                                                    .to_string(),
+                                            )),
+                                            None,
+                                        ),
+                                        Err(error) => {
+                                            let _ = meta_kind;
+                                            (Err(error), None)
+                                        }
+                                    }
+                                }
+                                HistorySessionIdentity::Unknown => {
+                                    match self.session.session_row_id(&msg.channel, &msg.chat_id) {
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                "读取会话记录失败，用户消息不写入: {error}"
+                                            );
+                                            (Err(error), None)
+                                        }
+                                        Ok(Some(record_id)) => {
+                                            let appended = self
+                                                .session
+                                                .append_conditioned_with_meta_model(
+                                                    &msg.channel,
+                                                    &msg.chat_id,
+                                                    record_id,
+                                                    &persisted_msg,
+                                                    user_meta.as_ref().map(|_| "user_chat"),
+                                                    None,
+                                                )
+                                                .map_err(|e| {
+                                                    tracing::warn!("用户消息条件写入失败: {e}");
+                                                    e
+                                                });
+                                            (appended, Some(record_id))
+                                        }
+                                        Ok(None) => {
+                                            verified_absent = true;
+                                            match self.session.append_if_session_record(
+                                                &msg.channel,
+                                                &msg.chat_id,
+                                                &persisted_msg,
+                                                user_meta.as_ref(),
+                                                None,
+                                                true,
+                                            ) {
+                                                Ok(Some((sid, id))) => (Ok(id), Some(sid)),
+                                                Ok(None) => (
+                                                    Err(rclaw_store::StoreError::Other(
+                                                        "会话记录已变化（首写期间出现新会话），用户消息未写入"
+                                                            .to_string(),
+                                                    )),
+                                                    None,
+                                                ),
+                                                Err(error) => (Err(error), None),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     });
                 }
@@ -5569,11 +9324,52 @@ impl TurnManager {
                             service.release_notification(notification_id, &e.to_string());
                         }
                     }
+                    // 记录已变化/被替换的失败是确定性陈旧提交：不登记「未保存」重试
+                    // （重试永远不可能合法写回，只会留下误导性的恢复入口）。
+                    let record_changed = e.to_string().contains("会话记录已变化")
+                        || e.to_string().contains("缺少会话记录")
+                        || e.to_string().contains("提交时的会话记录已变化");
+                    // 「未保存」提示：保存原消息供幂等重试写入（日志只记身份/数量/原因，
+                    // 不记录正文）。缺少已验证记录身份或确认缺席条件的载荷拒绝登记。
+                    let retry_record = submitted_record.or(committed_record);
+                    let retry_require_absent = require_absent || verified_absent;
+                    let retry_key =
+                        if record_changed || (retry_record.is_none() && !retry_require_absent) {
+                            None
+                        } else {
+                            save_pending_unsaved(
+                                &self.session,
+                                &msg.channel,
+                                &msg.chat_id,
+                                retry_record,
+                                retry_require_absent,
+                                "user",
+                                &persisted_msg,
+                                "user_append_failed",
+                                msg.client_ref(),
+                                user_meta.as_ref().map(|_| "user_chat"),
+                                None,
+                                user_tail_before_append,
+                                pending_clear_epoch,
+                                pending_clear_generation,
+                                &[],
+                            )
+                        };
+                    tracing::warn!(
+                        session_record = ?committed_record,
+                        first_id = user_msg.id,
+                        last_id = user_msg.id,
+                        count = 1usize,
+                        reason = "user_append_failed",
+                        has_retry_key = retry_key.is_some(),
+                        "消息落库失败（正文不记录）: {e}"
+                    );
                     // 详细错误（与「加载会话历史失败」同风格）：含 StoreError 的 IO/超限/路径原因。
                     let body = format!("保存消息失败: {e}");
                     // 本轮的终局回复：上报观察者。
                     self.observe_terminal(&msg, &body);
-                    let _ = self.outbound_tx.send(final_reply_msg(&msg, body)).await;
+                    let reply = final_reply_msg(&msg, body).with_persist_failure(retry_key, "user");
+                    let _ = self.outbound_tx.send(reply).await;
                     if let Some(router) = &self.bot_router {
                         router.notify(
                             &msg.channel,
@@ -5591,6 +9387,14 @@ impl TurnManager {
         // 必须在首条用户行**写入之后**建立（R16 R7 P0）；记录用**首条写入事务
         // 返回的主键**（R18-08）——另读可能看到并发重建后的新行。非 conditional
         // 路径（无提交身份）仍按当前行取。
+        // 会话目标自动推进（docs/goal-stage-continuation.md）：本轮所属会话行身份与
+        // 逐轮捕获的目标快照。阶段审计只在候选通过完成闸门、可能结束时跑一次。
+        let turn_record_id = committed_record.or_else(|| {
+            self.session
+                .session_row_id(&msg.channel, &msg.chat_id)
+                .ok()
+                .flatten()
+        });
         let interject_witness = self.slash.as_ref().map(|slash| InterjectWitness {
             slash,
             channel: &msg.channel,
@@ -5598,12 +9402,7 @@ impl TurnManager {
             // 票面轮用闸门内已证的修订号；无票面轮按当前值（插队复核仍会在闸门内再读）。
             revision: verified_revision
                 .unwrap_or_else(|| slash.session_revision_of(&msg.channel, &msg.chat_id)),
-            record: committed_record.or_else(|| {
-                self.session
-                    .session_row_id(&msg.channel, &msg.chat_id)
-                    .ok()
-                    .flatten()
-            }),
+            record: turn_record_id,
         });
 
         // 跨设备续聊说明（docs/multi-device-sync.md §7.8）：会话里有产生于其他设备的消息时，
@@ -5647,8 +9446,23 @@ impl TurnManager {
         // skill_manage 粘性标志）全部归 TurnState；此处只留循环私有控制变量与轮次结果。
         let mut had_tool_iter = false;
         let mut react_iters = 0u32;
+        let mut goal_snapshot_for_request: Option<GoalSnapshot> = None;
+        let mut route_revision_for_request: Option<u64> = None;
+        let mut goal_progress = GoalTurnProgress::default();
+        let mut goal_met_snapshot: Option<GoalSnapshot> = None;
+        let mut goal_met_summary: Option<String> = None;
         let mut final_text: Option<String> = None;
         let mut final_reasoning: Option<String> = None;
+        // 会话在审计/落库期间被删除重建：丢弃旧候选交付（不得写进新会话）。
+        let mut stale_session_discard = false;
+        // 本轮有效用户意图（初始消息 + 各安全点插队）：暂停判断、目标相关性与审计都用它。
+        let mut effective_user_content = msg.content.clone();
+        // 最后一次推理迭代收到新用户输入：输入延后到下一轮，旧候选/审计不得交付。
+        let mut deferred_takeover = false;
+        // 最近一条用户指令（初始消息或最新插队）：暂停/确认等按最新指令判断。
+        let mut latest_user_instruction = msg.content.clone();
+        // 已批准继续后的冻结见证（目标快照 + 路由 revision + 会话记录），跨压缩/重试复核。
+        let mut continuation_witness: Option<(GoalSnapshot, Option<u64>, Option<i64>)> = None;
         let mut completed_successfully = false;
         // 是否因 /cancel 而中止（决定走「取消清理」还是「正常收尾」）。
         let mut cancelled = false;
@@ -5685,6 +9499,9 @@ impl TurnManager {
             p = self.execution_limit.acquire() => Some(p.expect("execution_limit semaphore 不会关闭")),
         };
 
+        let turn_started_ms = chrono::Utc::now().timestamp_millis();
+        // 延迟到本轮第一次真正执行工具前才拍输出目录快照：普通无工具对话零成本。
+        let mut output_snapshot_before: Option<HashMap<String, (i64, i64)>> = None;
         if !cancelled {
             // turn 开始：重置工具的 per-turn 状态（如 memory 工具的同 turn 失败熔断计数，
             // 避免计数跨 turn 累积）。
@@ -5696,19 +9513,63 @@ impl TurnManager {
                 // 此时 session tail 处于已闭合位置（[当前 user] 或 […完整 tool chain]），
                 // 把补充作为独立 user 消息追加是协议安全的。
                 if !is_cron {
-                    let interjections = drain_append_interjections(
+                    let drained = drain_append_interjections(
                         &self.session,
                         &mut messages,
                         &mut event_rx,
                         &mut deferred_messages,
                         turn_route_tag.as_deref(),
                         interject_witness.as_ref(),
+                        true,
+                        continuation_witness.is_some(),
                     )
                     .await;
+                    if drained.deferred_user_takeover {
+                        // 真实用户补充/目标替换出现落库失败或延期：已成功落库的前序
+                        // 保留在会话历史里，但本轮必须先停下（不能带着前序继续执行
+                        // 而绕过随后延后的撤销/替换指令），由路由层按序处理延后消息。
+                        state.validated_media_markers.clear();
+                        deferred_takeover = true;
+                        final_text = None;
+                        break 'react;
+                    }
+                    let interjections = drained.appended;
                     if !interjections.is_empty() {
                         // 补充并入 turn 目标：完成闸门对「目标点名的动作必须本 turn
                         // 回执证明」的约束要覆盖 turn 中新到达的请求。
                         run.extend_goal(&interjections);
+                        absorb_effective_intent(&mut effective_user_content, &interjections);
+                        latest_user_instruction = interjections.join("\n");
+                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                            self.sync_goal_confirmation(
+                                snapshot,
+                                &msg.channel,
+                                &msg.chat_id,
+                                &latest_user_instruction,
+                            );
+                        }
+                        if user_message_pauses_goal(&latest_user_instruction) {
+                            if let Some(snapshot) = Self::goal_snapshot_at(
+                                &self.session.journal(),
+                                &msg.channel,
+                                &msg.chat_id,
+                            ) {
+                                goal_progress.bind(&snapshot, turn_record_id);
+                                goal_progress.pause_reason =
+                                    Some("用户要求暂停自动推进".to_string());
+                                state.validated_media_markers.clear();
+                                let note = compose_goal_pause_note(
+                                    &goal_progress,
+                                    None,
+                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                                );
+                                final_text = Some(goal_append_stage_bodies(
+                                    &note,
+                                    &goal_progress.stage_bodies,
+                                ));
+                                break 'react;
+                            }
+                        }
                         if !state.validated_media_markers.is_empty() {
                             // marker 只是待随最终回复交给 channel 的发送意图，发布脚本成功并不
                             // 等于已经发送。用户在此期间可能取消、改名或改变交付范围，因此旧
@@ -5756,6 +9617,33 @@ impl TurnManager {
                         &own_writes,
                     );
                     in_turn::maybe_auto_compress(&ctx, &mut messages, &mut turn_start).await;
+                }
+
+                if let Some((bound_snapshot, bound_route, bound_record)) =
+                    continuation_witness.as_ref()
+                {
+                    let now_snapshot =
+                        Self::goal_snapshot_at(&self.session.journal(), &msg.channel, &msg.chat_id);
+                    let now_route = self
+                        .slash
+                        .as_ref()
+                        .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                    let now_record = self
+                        .session
+                        .session_row_id(&msg.channel, &msg.chat_id)
+                        .ok()
+                        .flatten();
+                    if now_snapshot.as_ref() != Some(bound_snapshot)
+                        || now_route != *bound_route
+                        || now_record != *bound_record
+                    {
+                        tracing::info!("继续推进期间目标/路由/会话变化，停止旧目标自动推进");
+                        final_text = Some(goal_append_stage_bodies(
+                            "（目标或会话设置已变化，已停止自动推进。）",
+                            &goal_progress.stage_bodies,
+                        ));
+                        break 'react;
+                    }
                 }
 
                 // 「working」状态：非 CLI / 非 system / 非 weixin / 非 cron，且仅首轮下发一次。
@@ -5811,6 +9699,37 @@ impl TurnManager {
                     if cancel.is_cancelled() {
                         cancelled = true;
                         break 'retry;
+                    }
+                    // 继续推进的冻结见证必须在每次重试/压缩后、重新取目标快照前复核：
+                    // 防止压缩窗口内目标被清除/替换或路由切换后仍用新快照继续旧续轮。
+                    if let Some((bound_snapshot, bound_route, bound_record)) =
+                        continuation_witness.as_ref()
+                    {
+                        let now_snapshot = Self::goal_snapshot_at(
+                            &self.session.journal(),
+                            &msg.channel,
+                            &msg.chat_id,
+                        );
+                        let now_route = self
+                            .slash
+                            .as_ref()
+                            .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                        let now_record = self
+                            .session
+                            .session_row_id(&msg.channel, &msg.chat_id)
+                            .ok()
+                            .flatten();
+                        if now_snapshot.as_ref() != Some(bound_snapshot)
+                            || now_route != *bound_route
+                            || now_record != *bound_record
+                        {
+                            tracing::info!("继续推进期间目标/路由/会话变化，停止旧目标自动推进");
+                            final_text = Some(goal_append_stage_bodies(
+                                "（目标或会话设置已变化，已停止自动推进。）",
+                                &goal_progress.stage_bodies,
+                            ));
+                            break 'react;
+                        }
                     }
 
                     // SSE 片段在完成验证前不得展示给用户，否则一个随后被 result/process gate
@@ -5872,13 +9791,37 @@ impl TurnManager {
                     // M1：团队邮箱有未读的后台子 Agent 完成通知时，把「存在性」提示注入
                     // 本次推理尾部（非持久化、不唤醒）——父在下一个自然迭代即可看到结果
                     // 已就绪并自行决定何时用 TaskList 查看，不再「干等 or 漏看」二选一。
-                    // 会话目标提醒（ZCode /goal reminder 同源）。
-                    if let Some(block) = Self::goal_reminder_block(
-                        &self.session.journal(),
-                        &msg.channel,
-                        &msg.chat_id,
-                    ) {
-                        tail_message.content.push(ContentBlock::text(block));
+                    // 会话目标提醒（ZCode /goal reminder 同源）+ 本轮请求的目标快照
+                    // （原值 + 本地代次）：审计返回后与提交时都用这份快照比对现库。
+                    goal_snapshot_for_request =
+                        Self::goal_snapshot_at(&self.session.journal(), &msg.channel, &msg.chat_id);
+                    if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                        goal_progress.bind(snapshot, turn_record_id);
+                        if !is_cron && msg.source() == MessageSource::User {
+                            self.sync_goal_confirmation(
+                                snapshot,
+                                &msg.channel,
+                                &msg.chat_id,
+                                &latest_user_instruction,
+                            );
+                        }
+                    }
+                    route_revision_for_request = self
+                        .slash
+                        .as_ref()
+                        .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                    let goal_relevant_request =
+                        goal_snapshot_for_request.as_ref().is_some_and(|snapshot| {
+                            goal_message_relevant(snapshot, &latest_user_instruction)
+                        });
+                    if goal_relevant_request {
+                        if let Some(block) = Self::goal_reminder_block(
+                            goal_snapshot_for_request.as_ref(),
+                            Some(&goal_progress),
+                            self.opts.goal_audit_enabled,
+                        ) {
+                            tail_message.content.push(ContentBlock::text(block));
+                        }
                     }
                     if let Some(note) = &cross_device_note {
                         tail_message.content.push(ContentBlock::text(note.clone()));
@@ -6083,6 +10026,51 @@ impl TurnManager {
                     None => break 'react,
                 };
 
+                // 续轮见证必须在拿到响应后、执行任何工具调用/处理候选前再次复核：
+                // 请求期间目标被清除/替换、路由切换或会话重建时，模型返回的 tool_calls
+                // 不能继续执行（可能造成不可逆副作用），旧候选也不得交付。
+                if let Some((bound_snapshot, bound_route, bound_record)) =
+                    continuation_witness.as_ref()
+                {
+                    let now_snapshot =
+                        Self::goal_snapshot_at(&self.session.journal(), &msg.channel, &msg.chat_id);
+                    let now_route = self
+                        .slash
+                        .as_ref()
+                        .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                    let now_record = self
+                        .session
+                        .session_row_id(&msg.channel, &msg.chat_id)
+                        .ok()
+                        .flatten();
+                    if now_snapshot.as_ref() != Some(bound_snapshot)
+                        || now_route != *bound_route
+                        || now_record != *bound_record
+                    {
+                        tracing::info!(
+                            "继续推进期间目标/路由/会话变化（响应返回后复核），丢弃本轮工具与候选"
+                        );
+                        emit_napcat_intermediate_if_safe(
+                            &self.outbound_tx,
+                            &msg,
+                            &outcome,
+                            is_cron,
+                            false,
+                            &self.channels,
+                        );
+                        final_text = Some(goal_append_stage_bodies(
+                            "（目标或会话设置已变化，已停止自动推进。）",
+                            &goal_progress.stage_bodies,
+                        ));
+                        if had_tool_iter {
+                            if let Some(r) = &outcome.reasoning {
+                                final_reasoning = Some(r.clone());
+                            }
+                        }
+                        break 'react;
+                    }
+                }
+
                 outcome.text = sanitize_memory_context_text(&outcome.text);
                 if let Some(reasoning) = outcome.reasoning.as_mut() {
                     *reasoning = sanitize_memory_context_text(reasoning);
@@ -6093,17 +10081,59 @@ impl TurnManager {
                     // 持久化或出站，可以安全丢弃并用最新输入重算；尤其不能让“不要发了”
                     // 到达后，仍把上一轮已暂存但尚未发送的媒体 marker 交给 channel。
                     if !is_cron {
-                        let interjections = drain_append_interjections(
+                        let can_continue = iter + 1 < self.opts.max_tool_iter;
+                        let drained = drain_append_interjections(
                             &self.session,
                             &mut messages,
                             &mut event_rx,
                             &mut deferred_messages,
                             turn_route_tag.as_deref(),
                             interject_witness.as_ref(),
+                            can_continue,
+                            continuation_witness.is_some(),
                         )
                         .await;
+                        if drained.deferred_user_takeover {
+                            state.validated_media_markers.clear();
+                            deferred_takeover = true;
+                            final_text = None;
+                            break 'react;
+                        }
+                        let interjections = drained.appended;
                         if !interjections.is_empty() {
                             run.extend_goal(&interjections);
+                            absorb_effective_intent(&mut effective_user_content, &interjections);
+                            latest_user_instruction = interjections.join("\n");
+                            if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                                self.sync_goal_confirmation(
+                                    snapshot,
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                    &latest_user_instruction,
+                                );
+                            }
+                            if user_message_pauses_goal(&latest_user_instruction) {
+                                if let Some(snapshot) = Self::goal_snapshot_at(
+                                    &self.session.journal(),
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                ) {
+                                    goal_progress.bind(&snapshot, turn_record_id);
+                                    goal_progress.pause_reason =
+                                        Some("用户要求暂停自动推进".to_string());
+                                    state.validated_media_markers.clear();
+                                    let note = compose_goal_pause_note(
+                                        &goal_progress,
+                                        None,
+                                        "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                                    );
+                                    final_text = Some(goal_append_stage_bodies(
+                                        &note,
+                                        &goal_progress.stage_bodies,
+                                    ));
+                                    break 'react;
+                                }
+                            }
                             state.validated_media_markers.clear();
                             if cancel.is_cancelled() {
                                 cancelled = true;
@@ -6124,7 +10154,747 @@ impl TurnManager {
                     );
                     if gate.accepted() {
                         // 三层验证通过后才允许正常结束。
-                        // 最终回复轮：outcome.text 即将作为正式回复出站，此处只发 reasoning。
+                        // 闸门在确有未解决错误时才附加披露块（evaluate_final_gate 第 5 步），
+                        // 账本非空 ⇔ 本次交付正文带披露。
+                        disclosed_delivery = !run.unresolved_error_disclosure().is_empty();
+                        // 目标阶段审计（docs/goal-stage-continuation.md）：只在候选通过
+                        // 闸门、可能结束时跑一次（替换原来的异步后台审计），由运行时
+                        // 复核结构化决策：continue 继续本 turn / blocked 保留目标交付 /
+                        // met 正常交付并在落库成功后条件清除。
+                        let goal_relevant_now =
+                            goal_snapshot_for_request.as_ref().is_some_and(|snapshot| {
+                                goal_message_relevant(snapshot, &latest_user_instruction)
+                            });
+                        let goal_audit_eligible = self.opts.goal_audit_enabled
+                            && msg.source() == MessageSource::User
+                            && !is_cron
+                            && goal_snapshot_for_request.is_some()
+                            && goal_relevant_now;
+                        if goal_audit_eligible {
+                            let snapshot = goal_snapshot_for_request
+                                .clone()
+                                .expect("goal_audit_eligible 已确认 Some");
+                            goal_progress.bind(&snapshot, turn_record_id);
+                            let deliver_with_pause_note = |note: String,
+                                                           stage_bodies: &[String],
+                                                           outcome: &rclaw_core::ChatOutcome,
+                                                           final_text: &mut Option<String>,
+                                                           final_reasoning: &mut Option<String>|
+                             -> () {
+                                emit_napcat_intermediate_if_safe(
+                                    &self.outbound_tx,
+                                    &msg,
+                                    outcome,
+                                    is_cron,
+                                    false,
+                                    &self.channels,
+                                );
+                                let base = goal_append_stage_bodies(&finalized_reply, stage_bodies);
+                                *final_text = Some(format!("{base}\n\n{note}"));
+                                if had_tool_iter {
+                                    if let Some(r) = &outcome.reasoning {
+                                        *final_reasoning = Some(r.clone());
+                                    }
+                                }
+                            };
+                            if disclosed_delivery {
+                                // 本轮交付带未确认工具调用披露：禁止自动清除/继续，
+                                // 保留目标并说明原因。
+                                goal_progress.pause_reason =
+                                    Some("仍有未确认完成的工具调用".to_string());
+                                let note = compose_goal_pause_note(
+                                    &goal_progress,
+                                    None,
+                                    "本轮交付仍附带未确认完成的工具调用，未自动推进或清除目标。",
+                                );
+                                deliver_with_pause_note(
+                                    note,
+                                    &goal_progress.stage_bodies,
+                                    &outcome,
+                                    &mut final_text,
+                                    &mut final_reasoning,
+                                );
+                                break 'react;
+                            }
+                            if user_message_pauses_goal(&latest_user_instruction) {
+                                goal_progress.pause_reason =
+                                    Some("用户要求暂停自动推进".to_string());
+                                let note = compose_goal_pause_note(
+                                    &goal_progress,
+                                    None,
+                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                                );
+                                deliver_with_pause_note(
+                                    note,
+                                    &goal_progress.stage_bodies,
+                                    &outcome,
+                                    &mut final_text,
+                                    &mut final_reasoning,
+                                );
+                                break 'react;
+                            }
+                            if self.goal_snapshot_still_valid(
+                                &snapshot,
+                                &msg.channel,
+                                &msg.chat_id,
+                                turn_record_id,
+                            ) {
+                                let audit_started = Instant::now();
+                                let audit_candidate = strip_media_control_lines(&finalized_reply);
+                                let receipts = run.recent_receipt_summary();
+                                let request = Self::build_goal_audit_request(
+                                    &snapshot,
+                                    &effective_user_content,
+                                    &audit_candidate,
+                                    &goal_progress,
+                                    &receipts,
+                                );
+                                let provider = turn_provider.clone();
+                                let audit_timeout = self.opts.goal_audit_timeout;
+                                let audit_outcome = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => GoalAuditOutcome::Cancelled,
+                                    _ = tokio::time::sleep(audit_timeout) => GoalAuditOutcome::TimedOut,
+                                    result = provider.chat(request) => match result {
+                                        Ok(outcome) => match Self::parse_goal_audit_decision(&outcome.text) {
+                                            Some(decision) => GoalAuditOutcome::Decision(decision),
+                                            None => GoalAuditOutcome::Unparseable,
+                                        },
+                                        Err(error) => GoalAuditOutcome::Failed(error.to_string()),
+                                    },
+                                };
+                                let audit_ms =
+                                    audit_started.elapsed().as_millis().min(u64::MAX as u128)
+                                        as u64;
+                                goal_progress.audit_count =
+                                    goal_progress.audit_count.saturating_add(1);
+                                goal_progress.audit_total_ms =
+                                    goal_progress.audit_total_ms.saturating_add(audit_ms);
+                                if matches!(audit_outcome, GoalAuditOutcome::Cancelled) {
+                                    cancelled = true;
+                                    break 'react;
+                                }
+                                // 所有审计结果（成功/超时/失败/不可解析）都先走同一
+                                // 安全点 C：消费插队、复核取消/会话记录/目标版本/路由。
+                                if !is_cron {
+                                    let can_continue = iter + 1 < self.opts.max_tool_iter;
+                                    let drained = drain_append_interjections(
+                                        &self.session,
+                                        &mut messages,
+                                        &mut event_rx,
+                                        &mut deferred_messages,
+                                        turn_route_tag.as_deref(),
+                                        interject_witness.as_ref(),
+                                        can_continue,
+                                        continuation_witness.is_some(),
+                                    )
+                                    .await;
+                                    if drained.deferred_user_takeover {
+                                        state.validated_media_markers.clear();
+                                        deferred_takeover = true;
+                                        final_text = None;
+                                        break 'react;
+                                    }
+                                    let interjections = drained.appended;
+                                    if !interjections.is_empty() {
+                                        run.extend_goal(&interjections);
+                                        absorb_effective_intent(
+                                            &mut effective_user_content,
+                                            &interjections,
+                                        );
+                                        latest_user_instruction = interjections.join("\n");
+                                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                                            self.sync_goal_confirmation(
+                                                snapshot,
+                                                &msg.channel,
+                                                &msg.chat_id,
+                                                &latest_user_instruction,
+                                            );
+                                        }
+                                        if user_message_pauses_goal(&latest_user_instruction) {
+                                            if let Some(snapshot) = Self::goal_snapshot_at(
+                                                &self.session.journal(),
+                                                &msg.channel,
+                                                &msg.chat_id,
+                                            ) {
+                                                goal_progress.bind(&snapshot, turn_record_id);
+                                                goal_progress.pause_reason =
+                                                    Some("用户要求暂停自动推进".to_string());
+                                                state.validated_media_markers.clear();
+                                                let note = compose_goal_pause_note(
+                                                    &goal_progress,
+                                                    None,
+                                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                                                );
+                                                final_text = Some(goal_append_stage_bodies(
+                                                    &note,
+                                                    &goal_progress.stage_bodies,
+                                                ));
+                                                break 'react;
+                                            }
+                                        }
+                                        state.validated_media_markers.clear();
+                                        if cancel.is_cancelled() {
+                                            cancelled = true;
+                                            break 'react;
+                                        }
+                                        continue 'react;
+                                    }
+                                }
+                                if cancel.is_cancelled() {
+                                    cancelled = true;
+                                    break 'react;
+                                }
+                                let session_record_ok = match turn_record_id {
+                                    Some(expected) => match self
+                                        .session
+                                        .session_row_id(&msg.channel, &msg.chat_id)
+                                    {
+                                        Ok(Some(actual)) => actual == expected,
+                                        Ok(None) => false,
+                                        Err(error) => {
+                                            // 临时数据库错误不等于记录替换：不丢已通过的回复，
+                                            // 后续条件写入若真失配会自行拒绝。
+                                            tracing::warn!(
+                                                "目标审计后复核会话记录失败（按未替换处理）: {error}"
+                                            );
+                                            true
+                                        }
+                                    },
+                                    None => false,
+                                };
+                                if !session_record_ok {
+                                    stale_session_discard = true;
+                                    final_text = None;
+                                    tracing::info!(
+                                        audit_count = goal_progress.audit_count,
+                                        "目标审计后会话语义会话记录已变化，丢弃旧候选交付"
+                                    );
+                                    break 'react;
+                                }
+                                let route_changed = self.slash.as_ref().is_some_and(|slash| {
+                                    let current =
+                                        slash.session_revision_of(&msg.channel, &msg.chat_id);
+                                    route_revision_for_request != Some(current)
+                                });
+                                if route_changed
+                                    || !self.goal_snapshot_still_valid(
+                                        &snapshot,
+                                        &msg.channel,
+                                        &msg.chat_id,
+                                        turn_record_id,
+                                    )
+                                {
+                                    tracing::info!(
+                                        audit_count = goal_progress.audit_count,
+                                        duration_ms = audit_ms,
+                                        "目标或路由在审计期间变化，丢弃阶段决策"
+                                    );
+                                    emit_napcat_intermediate_if_safe(
+                                        &self.outbound_tx,
+                                        &msg,
+                                        &outcome,
+                                        is_cron,
+                                        false,
+                                        &self.channels,
+                                    );
+                                    final_text = Some(goal_append_stage_bodies(
+                                        &finalized_reply,
+                                        &goal_progress.stage_bodies,
+                                    ));
+                                    if had_tool_iter {
+                                        if let Some(r) = &outcome.reasoning {
+                                            final_reasoning = Some(r.clone());
+                                        }
+                                    }
+                                    break 'react;
+                                }
+                                match audit_outcome {
+                                    GoalAuditOutcome::Cancelled => {
+                                        cancelled = true;
+                                        break 'react;
+                                    }
+                                    GoalAuditOutcome::TimedOut => {
+                                        tracing::info!(
+                                            audit_count = goal_progress.audit_count,
+                                            duration_ms = audit_ms,
+                                            "目标阶段审计超时（目标保持）"
+                                        );
+                                        goal_progress.pause_reason =
+                                            Some("阶段审计超时".to_string());
+                                        let note = compose_goal_pause_note(
+                                            &goal_progress,
+                                            None,
+                                            "阶段审计超时，无法确认目标完成状态；目标保留。",
+                                        );
+                                        deliver_with_pause_note(
+                                            note,
+                                            &goal_progress.stage_bodies,
+                                            &outcome,
+                                            &mut final_text,
+                                            &mut final_reasoning,
+                                        );
+                                        break 'react;
+                                    }
+                                    GoalAuditOutcome::Failed(_error) => {
+                                        tracing::warn!(
+                                            audit_count = goal_progress.audit_count,
+                                            duration_ms = audit_ms,
+                                            "目标阶段审计调用失败（目标保持）"
+                                        );
+                                        goal_progress.pause_reason =
+                                            Some("阶段审计调用失败".to_string());
+                                        let note = compose_goal_pause_note(
+                                            &goal_progress,
+                                            None,
+                                            "阶段审计调用失败，无法确认目标完成状态；目标保留。",
+                                        );
+                                        deliver_with_pause_note(
+                                            note,
+                                            &goal_progress.stage_bodies,
+                                            &outcome,
+                                            &mut final_text,
+                                            &mut final_reasoning,
+                                        );
+                                        break 'react;
+                                    }
+                                    GoalAuditOutcome::Unparseable => {
+                                        tracing::info!(
+                                            audit_count = goal_progress.audit_count,
+                                            duration_ms = audit_ms,
+                                            "目标阶段审计输出缺项或矛盾（目标保持）"
+                                        );
+                                        goal_progress.pause_reason =
+                                            Some("阶段审计输出不完整或矛盾".to_string());
+                                        let note = compose_goal_pause_note(
+                                            &goal_progress,
+                                            None,
+                                            "阶段审计输出不完整或前后矛盾，无法确认目标完成状态；目标保留。",
+                                        );
+                                        deliver_with_pause_note(
+                                            note,
+                                            &goal_progress.stage_bodies,
+                                            &outcome,
+                                            &mut final_text,
+                                            &mut final_reasoning,
+                                        );
+                                        break 'react;
+                                    }
+                                    GoalAuditOutcome::Decision(decision) => {
+                                        let requirements =
+                                            goal_requirement_count(&snapshot.objective);
+                                        let pending_receipts = run.pending_goal_work();
+                                        let success_receipts = run.successful_receipt_summary();
+                                        // 旧阶段证据不再进入 grounding 上下文：只信当前
+                                        // 交付正文/阶段正文与成功回执，避免改写旧证据自证。
+                                        let grounded_context = format!(
+                                            "{}\n{}",
+                                            audit_candidate,
+                                            goal_progress.stage_bodies.join("\n"),
+                                        );
+                                        let grounded = decision.evidence.iter().all(|item| {
+                                            let artifacts = goal_artifact_tokens(item);
+                                            let artifacts_ok = artifacts.iter().all(|token| {
+                                                goal_artifact_exists(token, &self.layout)
+                                                    || run.successful_write_receipt_mentions(token)
+                                            });
+                                            artifacts_ok
+                                                && goal_evidence_grounded(
+                                                    item,
+                                                    &grounded_context,
+                                                    &success_receipts,
+                                                )
+                                        });
+                                        match decision.decision {
+                                            GoalDecisionKind::Met => {
+                                                let completed_unique = decision
+                                                    .completed
+                                                    .iter()
+                                                    .map(|item| goal_normalize_evidence(item))
+                                                    .filter(|item| !item.is_empty())
+                                                    .collect::<std::collections::HashSet<_>>();
+                                                let evidence_unique = decision
+                                                    .evidence
+                                                    .iter()
+                                                    .map(|item| goal_normalize_evidence(item))
+                                                    .filter(|item| !item.is_empty())
+                                                    .collect::<std::collections::HashSet<_>>();
+                                                let validation_failure = if let Some(reason) =
+                                                    pending_receipts.as_deref()
+                                                {
+                                                    Some(reason)
+                                                } else if completed_unique.len() < requirements
+                                                    || evidence_unique.len() < requirements
+                                                    || !goal_completed_covers_objective(
+                                                        &snapshot.objective,
+                                                        &decision.completed,
+                                                    )
+                                                {
+                                                    Some("证据未逐项覆盖目标的全部原始要求")
+                                                } else if !goal_required_artifacts_verified(
+                                                    &snapshot.objective,
+                                                    &self.layout,
+                                                    &run,
+                                                ) {
+                                                    Some("目标要求的产物未全部通过文件系统核验")
+                                                } else if !grounded {
+                                                    Some("审计证据缺少本轮交付或工具回执中的可核对出处")
+                                                } else if !goal_requirements_evidence_bound(
+                                                    &snapshot.objective,
+                                                    &decision.completed,
+                                                    &decision.evidence,
+                                                    &audit_candidate,
+                                                    &goal_progress.stage_bodies,
+                                                    &success_receipts,
+                                                ) {
+                                                    Some("证据未逐项绑定到目标的全部原始要求")
+                                                } else if goal_text_has_unfinished_marker(
+                                                    &audit_candidate,
+                                                ) || goal_text_has_unfinished_marker(
+                                                    &decision.reason,
+                                                ) {
+                                                    Some("交付正文仍含未完成/待确认事项，不能判定全部达成")
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(reason) = validation_failure {
+                                                    tracing::info!(
+                                                        audit_count = goal_progress.audit_count,
+                                                        duration_ms = audit_ms,
+                                                        decision = "met",
+                                                        reason,
+                                                        "目标阶段审计：达成证据未通过运行时复核，保持目标"
+                                                    );
+                                                    goal_progress.pause_reason =
+                                                        Some(reason.to_string());
+                                                    let note = compose_goal_pause_note(
+                                                        &goal_progress,
+                                                        Some(&decision),
+                                                        reason,
+                                                    );
+                                                    deliver_with_pause_note(
+                                                        note,
+                                                        &goal_progress.stage_bodies,
+                                                        &outcome,
+                                                        &mut final_text,
+                                                        &mut final_reasoning,
+                                                    );
+                                                    break 'react;
+                                                }
+                                                tracing::info!(
+                                                    audit_count = goal_progress.audit_count,
+                                                    duration_ms = audit_ms,
+                                                    total_ms = goal_progress.audit_total_ms,
+                                                    decision = "met",
+                                                    "目标阶段审计：全部达成"
+                                                );
+                                                goal_progress.record(&decision);
+                                                goal_met_snapshot = Some(snapshot.clone());
+                                                goal_met_summary =
+                                                    Some(goal_sanitize_text(&decision.reason));
+                                                emit_napcat_intermediate_if_safe(
+                                                    &self.outbound_tx,
+                                                    &msg,
+                                                    &outcome,
+                                                    is_cron,
+                                                    false,
+                                                    &self.channels,
+                                                );
+                                                final_text = Some(goal_append_stage_bodies(
+                                                    &finalized_reply,
+                                                    &goal_progress.stage_bodies,
+                                                ));
+                                                if had_tool_iter {
+                                                    if let Some(r) = &outcome.reasoning {
+                                                        final_reasoning = Some(r.clone());
+                                                    }
+                                                }
+                                                break 'react;
+                                            }
+                                            GoalDecisionKind::Blocked => {
+                                                goal_progress.pause_reason =
+                                                    Some("审计判定阻塞或等待继续条件".to_string());
+                                                tracing::info!(
+                                                    audit_count = goal_progress.audit_count,
+                                                    duration_ms = audit_ms,
+                                                    decision = "blocked",
+                                                    "目标阶段审计：暂停自动推进"
+                                                );
+                                                goal_progress.record(&decision);
+                                                let note = compose_goal_pause_note(
+                                                    &goal_progress,
+                                                    Some(&decision),
+                                                    "",
+                                                );
+                                                deliver_with_pause_note(
+                                                    note,
+                                                    &goal_progress.stage_bodies,
+                                                    &outcome,
+                                                    &mut final_text,
+                                                    &mut final_reasoning,
+                                                );
+                                                break 'react;
+                                            }
+                                            GoalDecisionKind::Continue => {
+                                                let stage_confirmation = self
+                                                    .goal_confirmation_policy(
+                                                        &snapshot,
+                                                        &msg.channel,
+                                                        &msg.chat_id,
+                                                    )
+                                                    .unwrap_or_else(|| {
+                                                        goal_requires_stage_confirmation(
+                                                            &snapshot.objective,
+                                                        )
+                                                    });
+                                                let budget_ok = iter + 1 < self.opts.max_tool_iter;
+                                                let effect_receipt_ids =
+                                                    run.successful_effect_receipt_ids();
+                                                let has_new = goal_progress.has_new_progress(
+                                                    &decision,
+                                                    &self.layout,
+                                                    &effect_receipt_ids,
+                                                );
+                                                let repeated = goal_progress.is_repeated(&decision);
+                                                let validation_failure = if stage_confirmation {
+                                                    Some("目标要求每阶段等待确认，当前阶段完成后停下等待用户确认")
+                                                } else if let Some(reason) =
+                                                    pending_receipts.as_deref()
+                                                {
+                                                    Some(reason)
+                                                } else if !budget_ok {
+                                                    Some("达到本 turn 迭代预算，不能继续自动推进")
+                                                } else if repeated {
+                                                    Some("下一步与证据和之前重复，停止自动推进")
+                                                } else if !has_new {
+                                                    Some("审计未给出新的已验证进展，暂停自动推进")
+                                                } else if !grounded {
+                                                    Some("审计证据缺少本轮交付或工具回执中的可核对出处")
+                                                } else if decision.remaining.is_empty() {
+                                                    Some("审计输出缺少剩余事项（continue 必须给出 remaining），暂停自动推进")
+                                                } else if goal_text_has_unfinished_marker(
+                                                    &audit_candidate,
+                                                ) || goal_text_has_unfinished_marker(
+                                                    &decision.reason,
+                                                ) {
+                                                    Some("交付正文或审计原因仍包含等待确认/未完成状态，不能自动推进下一阶段")
+                                                } else if !decision
+                                                    .next_step
+                                                    .as_deref()
+                                                    .is_some_and(|next| {
+                                                        goal_next_step_authorized(
+                                                            &snapshot.objective,
+                                                            &effective_user_content,
+                                                            next,
+                                                        )
+                                                    })
+                                                {
+                                                    Some("审计提出的下一步未对应目标/剩余事项，暂停自动推进")
+                                                } else if !goal_next_step_matches_remaining(
+                                                    &decision.remaining,
+                                                    decision.next_step.as_deref().unwrap_or(""),
+                                                ) {
+                                                    Some("审计提出的下一步与未完成事项不对应，暂停自动推进")
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(reason) = validation_failure {
+                                                    goal_progress.pause_reason =
+                                                        Some(reason.to_string());
+                                                    tracing::info!(
+                                                        audit_count = goal_progress.audit_count,
+                                                        duration_ms = audit_ms,
+                                                        decision = "continue",
+                                                        "目标阶段审计：条件不满足，暂停"
+                                                    );
+                                                    let note = compose_goal_pause_note(
+                                                        &goal_progress,
+                                                        Some(&decision),
+                                                        reason,
+                                                    );
+                                                    deliver_with_pause_note(
+                                                        note,
+                                                        &goal_progress.stage_bodies,
+                                                        &outcome,
+                                                        &mut final_text,
+                                                        &mut final_reasoning,
+                                                    );
+                                                    break 'react;
+                                                }
+                                                // 阶段候选落库为 assistant 行（不是用户输入、
+                                                // 不是终态）；按会话行身份条件写入，失败按暂停处理。
+                                                if !audit_candidate.trim().is_empty() {
+                                                    let model_meta = turn_model_meta(
+                                                        &turn_provider,
+                                                        turn_executed_web_search(
+                                                            &messages, turn_start,
+                                                        ),
+                                                    );
+                                                    let mut stage_msg = Message::plain(
+                                                        Role::Assistant,
+                                                        &audit_candidate,
+                                                    );
+                                                    let stage_result = match turn_record_id {
+                                                        Some(record_id) => self
+                                                            .session
+                                                            .append_conditioned_with_meta_model(
+                                                                &msg.channel,
+                                                                &msg.chat_id,
+                                                                record_id,
+                                                                &stage_msg,
+                                                                None,
+                                                                model_meta.as_ref(),
+                                                            )
+                                                            .map_err(|e| e.to_string()),
+                                                        None => {
+                                                            Err("缺少会话记录身份，阶段进展不写入"
+                                                                .to_string())
+                                                        }
+                                                    };
+                                                    match stage_result {
+                                                        Ok(id) => {
+                                                            stage_msg.id = id;
+                                                            own_writes.record(id);
+                                                            goal_progress.stage_row_ids.push(id);
+                                                            messages.push(stage_msg);
+                                                            goal_progress.stage_bodies.push(
+                                                                goal_sanitize_text(
+                                                                    &audit_candidate,
+                                                                ),
+                                                            );
+                                                        }
+                                                        Err(error) => {
+                                                            if error.contains("会话记录已变化")
+                                                                || error
+                                                                    .contains("缺少会话记录身份")
+                                                            {
+                                                                stale_session_discard = true;
+                                                                final_text = None;
+                                                                tracing::info!(
+                                                                    "目标阶段进展落库时会话记录已变化，丢弃本轮"
+                                                                );
+                                                                break 'react;
+                                                            }
+                                                            let reason =
+                                                                "阶段进展落库失败，暂停自动推进";
+                                                            goal_progress.pause_reason =
+                                                                Some(reason.to_string());
+                                                            let note = compose_goal_pause_note(
+                                                                &goal_progress,
+                                                                Some(&decision),
+                                                                reason,
+                                                            );
+                                                            deliver_with_pause_note(
+                                                                note,
+                                                                &goal_progress.stage_bodies,
+                                                                &outcome,
+                                                                &mut final_text,
+                                                                &mut final_reasoning,
+                                                            );
+                                                            break 'react;
+                                                        }
+                                                    }
+                                                }
+                                                // 中间进度通道（不解除忙碌、不发终态；不把
+                                                // 阶段文本伪装成用户输入）。
+                                                let notice = goal_progress_notice(&decision);
+                                                // 进度通知不是命令终态回执：不带 client_ref，
+                                                // 否则桌面端会把它当提交收口提前解除忙碌态/放行排队。
+                                                let progress_msg = BusMessage::new(
+                                                    msg.channel.clone(),
+                                                    msg.chat_id.clone(),
+                                                    notice,
+                                                )
+                                                .with_intermediate();
+                                                let _ = self.outbound_tx.send(progress_msg).await;
+                                                goal_progress.mark_fingerprint(&decision);
+                                                goal_progress.record(&decision);
+                                                goal_progress.record_observed_state(
+                                                    &decision,
+                                                    &self.layout,
+                                                    &effect_receipt_ids,
+                                                );
+                                                tracing::info!(
+                                                    audit_count = goal_progress.audit_count,
+                                                    duration_ms = audit_ms,
+                                                    total_ms = goal_progress.audit_total_ms,
+                                                    decision = "continue",
+                                                    "目标阶段审计：继续下一阶段"
+                                                );
+                                                // 中间消息发送可能等待容量；发送后再次复核
+                                                // 取消/目标/会话/路由，避免清除目标后仍开下一轮推理。
+                                                if cancel.is_cancelled() {
+                                                    cancelled = true;
+                                                    break 'react;
+                                                }
+                                                let route_after =
+                                                    self.slash.as_ref().is_some_and(|slash| {
+                                                        let current = slash.session_revision_of(
+                                                            &msg.channel,
+                                                            &msg.chat_id,
+                                                        );
+                                                        route_revision_for_request != Some(current)
+                                                    });
+                                                let record_after = match turn_record_id {
+                                                    Some(expected) => match self
+                                                        .session
+                                                        .session_row_id(&msg.channel, &msg.chat_id)
+                                                    {
+                                                        Ok(Some(actual)) => actual == expected,
+                                                        Ok(None) => false,
+                                                        Err(error) => {
+                                                            tracing::warn!(
+                                                                "阶段推进发送后复核会话记录失败（按未替换处理）: {error}"
+                                                            );
+                                                            true
+                                                        }
+                                                    },
+                                                    None => false,
+                                                };
+                                                if route_after
+                                                    || !record_after
+                                                    || !self.goal_snapshot_still_valid(
+                                                        &snapshot,
+                                                        &msg.channel,
+                                                        &msg.chat_id,
+                                                        turn_record_id,
+                                                    )
+                                                {
+                                                    tracing::info!(
+                                                        "阶段推进发送后目标/路由/会话变化，停止自动推进"
+                                                    );
+                                                    emit_napcat_intermediate_if_safe(
+                                                        &self.outbound_tx,
+                                                        &msg,
+                                                        &outcome,
+                                                        is_cron,
+                                                        false,
+                                                        &self.channels,
+                                                    );
+                                                    final_text = Some(goal_append_stage_bodies(
+                                                        &finalized_reply,
+                                                        &goal_progress.stage_bodies,
+                                                    ));
+                                                    if had_tool_iter {
+                                                        if let Some(r) = &outcome.reasoning {
+                                                            final_reasoning = Some(r.clone());
+                                                        }
+                                                    }
+                                                    break 'react;
+                                                }
+                                                continuation_witness = Some((
+                                                    snapshot.clone(),
+                                                    route_revision_for_request,
+                                                    turn_record_id,
+                                                ));
+                                                continue 'react;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // 常规收尾（无目标 / 审计关闭 / 非用户轮 / 目标已变化 / Web / cron）。
                         emit_napcat_intermediate_if_safe(
                             &self.outbound_tx,
                             &msg,
@@ -6133,10 +10903,10 @@ impl TurnManager {
                             false,
                             &self.channels,
                         );
-                        // 闸门在确有未解决错误时才附加披露块（evaluate_final_gate 第 5 步），
-                        // 账本非空 ⇔ 本次交付正文带披露。
-                        disclosed_delivery = !run.unresolved_error_disclosure().is_empty();
-                        final_text = Some(finalized_reply);
+                        final_text = Some(goal_append_stage_bodies(
+                            &finalized_reply,
+                            &goal_progress.stage_bodies,
+                        ));
                         if had_tool_iter {
                             if let Some(r) = &outcome.reasoning {
                                 final_reasoning = Some(r.clone());
@@ -6167,7 +10937,8 @@ impl TurnManager {
                     if delivered.is_some() {
                         warned_delivery = true;
                     }
-                    final_text = delivered;
+                    final_text = delivered
+                        .map(|text| goal_append_stage_bodies(&text, &goal_progress.stage_bodies));
                     llm_error = reason;
                     break 'react;
                 }
@@ -6275,19 +11046,64 @@ impl TurnManager {
                 // 这正是文档「tool_calls 返回后、工具执行前发送补充消息 → 不执行旧 tool_calls、
                 // 重新请求 LLM」的要求。
                 if !is_cron {
-                    let interjections = drain_append_interjections(
+                    let can_continue = iter + 1 < self.opts.max_tool_iter;
+                    let drained = drain_append_interjections(
                         &self.session,
                         &mut messages,
                         &mut event_rx,
                         &mut deferred_messages,
                         turn_route_tag.as_deref(),
                         interject_witness.as_ref(),
+                        can_continue,
+                        continuation_witness.is_some(),
                     )
                     .await;
+                    if drained.deferred_user_takeover {
+                        // 真实用户补充/目标替换出现落库失败或延期：已成功落库的前序
+                        // 保留在会话历史里，但本轮必须先停下（不能带着前序继续执行
+                        // 而绕过随后延后的撤销/替换指令），由路由层按序处理延后消息。
+                        state.validated_media_markers.clear();
+                        deferred_takeover = true;
+                        final_text = None;
+                        break 'react;
+                    }
+                    let interjections = drained.appended;
                     if !interjections.is_empty() {
                         run.extend_goal(&interjections);
+                        absorb_effective_intent(&mut effective_user_content, &interjections);
+                        latest_user_instruction = interjections.join("\n");
+                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                            self.sync_goal_confirmation(
+                                snapshot,
+                                &msg.channel,
+                                &msg.chat_id,
+                                &latest_user_instruction,
+                            );
+                        }
+                        if user_message_pauses_goal(&latest_user_instruction) {
+                            if let Some(snapshot) = Self::goal_snapshot_at(
+                                &self.session.journal(),
+                                &msg.channel,
+                                &msg.chat_id,
+                            ) {
+                                goal_progress.bind(&snapshot, turn_record_id);
+                                goal_progress.pause_reason =
+                                    Some("用户要求暂停自动推进".to_string());
+                                state.validated_media_markers.clear();
+                                let note = compose_goal_pause_note(
+                                    &goal_progress,
+                                    None,
+                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                                );
+                                final_text = Some(goal_append_stage_bodies(
+                                    &note,
+                                    &goal_progress.stage_bodies,
+                                ));
+                                break 'react;
+                            }
+                        }
                         // 这里已经消费了补充消息，下一轮顶部不会再次看到它；因此必须在
-                        // 本安全点同步废弃此前工具留下的待发送 marker。否则用户此时说
+                        // 本安全点同步废弃此前工具留下的待发送标记。否则用户此时说
                         // “不要发了”，旧 marker 仍会在新回复收尾时被自动附加并真正外发。
                         state.validated_media_markers.clear();
                         continue 'react;
@@ -6336,15 +11152,22 @@ impl TurnManager {
                     let call_metas =
                         rclaw_store::ToolCallMetaRecord::from_result_blocks(&tool_result.content);
                     if !is_cron {
-                        match self.session.append_tool_chain_full(
-                            &msg.channel,
-                            &msg.chat_id,
-                            &assistant_msg,
-                            &tool_result,
-                            0,
-                            &[],
-                            &call_metas,
-                        ) {
+                        let chain_result = match turn_record_id {
+                            Some(record_id) => self.session.append_tool_chain_full_conditioned(
+                                &msg.channel,
+                                &msg.chat_id,
+                                record_id,
+                                &assistant_msg,
+                                &tool_result,
+                                0,
+                                &[],
+                                &call_metas,
+                            ),
+                            None => Err(rclaw_store::StoreError::Other(
+                                "缺少会话记录身份，工具链不写入".to_string(),
+                            )),
+                        };
+                        match chain_result {
                             Ok((assistant_id, result_id)) => {
                                 assistant_msg.id = assistant_id;
                                 tool_result.id = result_id;
@@ -6379,6 +11202,17 @@ impl TurnManager {
                 {
                     self.deliver_control(control, Some(&cancel)).await;
                 }
+                if output_snapshot_before.is_none() {
+                    let turn_base = match rclaw_tools::access::current_turn_workspace() {
+                        rclaw_tools::access::TurnWorkspace::Project(cwd) => cwd,
+                        rclaw_tools::access::TurnWorkspace::Storage => self.layout.base.clone(),
+                        rclaw_tools::access::TurnWorkspace::Unavailable(_) => {
+                            self.layout.base.clone()
+                        }
+                    };
+                    let dirs = collect_known_output_dirs(&turn_base, &self.layout.base);
+                    output_snapshot_before = Some(snapshot_output_files(&dirs));
+                }
                 // 工具执行（cancel-aware）：取消时 drop `execute_tools` future，
                 // 内部 `Shell` 子进程靠 `kill_on_drop(true)` 被 kill；此时 assistant(tool_calls)
                 // 尚未落盘，B1 在清理阶段把它与 aborted 占位结果一起补写进历史（ADR-0004）。
@@ -6389,7 +11223,13 @@ impl TurnManager {
                         cancelled = true;
                         break 'react;
                     }
-                    e = self.execute_tools(&outcome, &msg, &mut state, &catalog) => e,
+                    e = self.execute_tools_with_witness(
+                        &outcome,
+                        &msg,
+                        &mut state,
+                        &catalog,
+                        continuation_witness.as_ref(),
+                    ) => e,
                 };
                 run.set_active_manifest_tools(state.dynamic.active_names());
                 if state.media_scope_changed {
@@ -6404,6 +11244,7 @@ impl TurnManager {
                     state.accept_validated_marker(marker);
                 }
                 run.record_tool_results(&outcome, &tool_exec.tool_result);
+                run.record_tool_metadata(&tool_exec.tool_metadata);
 
                 // Layer 5：本迭代捕获的文件 checkpoint 以 rewind 分组 id 落库——前台路径与
                 // 工具链同一事务（要么都在、要么都不在）；cron 轮次不持久化消息，checkpoint
@@ -6411,40 +11252,80 @@ impl TurnManager {
                 let checkpoints =
                     rewind::into_records(std::mem::take(&mut state.pending_file_checkpoints));
                 if is_cron {
-                    rewind::flush_records(
+                    rewind::flush_records_conditioned(
                         &self.session,
                         &msg.channel,
                         &msg.chat_id,
+                        turn_record_id,
                         checkpoint_group_id,
                         &checkpoints,
                     );
+                    register_turn_document_deliverables(
+                        &self.session,
+                        &self.layout,
+                        &msg.channel,
+                        &msg.chat_id,
+                        turn_record_id,
+                        assistant_msg.id,
+                        &outcome.tool_calls,
+                        &tool_exec.tool_result,
+                        &tool_exec.tool_metadata,
+                    )
+                    .await;
                 } else {
                     // 原子持久化 assistant(tool_calls) + tool_result + checkpoint + 工具调用
                     // 侧表（单事务）。
-                    match self.session.append_tool_chain_full(
-                        &msg.channel,
-                        &msg.chat_id,
-                        &assistant_msg,
-                        &tool_exec.tool_result,
-                        checkpoint_group_id,
-                        &checkpoints,
-                        &tool_exec.call_metas,
-                    ) {
+                    let chain_result = match turn_record_id {
+                        Some(record_id) => self.session.append_tool_chain_full_conditioned(
+                            &msg.channel,
+                            &msg.chat_id,
+                            record_id,
+                            &assistant_msg,
+                            &tool_exec.tool_result,
+                            checkpoint_group_id,
+                            &checkpoints,
+                            &tool_exec.call_metas,
+                        ),
+                        None => Err(rclaw_store::StoreError::Other(
+                            "缺少会话记录身份，工具链不写入".to_string(),
+                        )),
+                    };
+                    match chain_result {
                         Ok((assistant_id, result_id)) => {
                             assistant_msg.id = assistant_id;
                             tool_exec.tool_result.id = result_id;
                             own_writes.record(assistant_id);
                             own_writes.record(result_id);
+                            register_turn_document_deliverables(
+                                &self.session,
+                                &self.layout,
+                                &msg.channel,
+                                &msg.chat_id,
+                                turn_record_id,
+                                assistant_id,
+                                &outcome.tool_calls,
+                                &tool_exec.tool_result,
+                                &tool_exec.tool_metadata,
+                            )
+                            .await;
                         }
                         Err(e) => {
                             tracing::error!("工具链原子持久化失败 ({e})，放弃本轮");
-                            rewind::flush_records(
+                            rewind::flush_records_conditioned(
                                 &self.session,
                                 &msg.channel,
                                 &msg.chat_id,
+                                turn_record_id,
                                 checkpoint_group_id,
                                 &checkpoints,
                             );
+                            if e.to_string().contains("会话记录已变化")
+                                || e.to_string().contains("缺少会话记录身份")
+                            {
+                                stale_session_discard = true;
+                                final_text = None;
+                                break 'react;
+                            }
                             // 带着真实原因收尾（工具已执行、结果没能落库），而不是让循环
                             // 末尾把它报成「达到 ReAct 迭代上限」。
                             llm_error = Some(format!("工具链持久化失败，本轮中止：{e}"));
@@ -6485,11 +11366,84 @@ impl TurnManager {
         // 归档——副作用已真实发生，下一 turn 的完成闸门核对历史动作声明要用。
         self.ledger_extend(&msg.channel, &msg.chat_id, run.effect_receipt_ledger());
 
-        if !cancelled && final_text.is_none() && llm_error.is_none() {
+        if !cancelled && !deferred_takeover && final_text.is_none() && llm_error.is_none() {
             llm_error = Some(format!(
                 "达到 ReAct 迭代上限 {}，任务未通过完成验证。",
                 self.opts.max_tool_iter
             ));
+        }
+
+        // 交付物补录（脚本/技能/工作流绕过 write/edit 的产物）：只看最终交付
+        // 链接与已知输出目录里本轮内生成/修改的文件，且必须在授权根内。
+        if !cancelled {
+            if let (Some(text), Some(before)) =
+                (final_text.as_deref(), output_snapshot_before.as_ref())
+            {
+                // 任务本地工作区只在当前 turn 线程有效：spawn 前捕获再传入后台。
+                let turn_base_bg = match rclaw_tools::access::current_turn_workspace() {
+                    rclaw_tools::access::TurnWorkspace::Project(cwd) => cwd,
+                    rclaw_tools::access::TurnWorkspace::Storage => self.layout.base.clone(),
+                    rclaw_tools::access::TurnWorkspace::Unavailable(_) => self.layout.base.clone(),
+                };
+                let (storage_root_bg, project_root_bg) = runtime_workspace_roots(&self.layout);
+                let roots_bg = runtime_roots_list(storage_root_bg, project_root_bg);
+                let session_bg = self.session.clone();
+                let layout_bg = self.layout.clone();
+                let channel_bg = msg.channel.clone();
+                let chat_bg = msg.chat_id.clone();
+                let text_bg = text.to_string();
+                let before_bg = before.clone();
+                // 补录在后台阻塞池完成，不阻塞本轮终态交付（写入/索引幂等）。
+                tauri_rt_spawn_blocking(move || {
+                    register_turn_document_outputs(
+                        &session_bg,
+                        &layout_bg,
+                        turn_base_bg,
+                        roots_bg,
+                        &channel_bg,
+                        &chat_bg,
+                        turn_record_id,
+                        &text_bg,
+                        turn_started_ms,
+                        &before_bg,
+                    );
+                });
+            }
+        }
+        // 补录/扫描期间可能发生取消、会话删除重建或路由切换：交付前再复核一次。
+        if !cancelled && !stale_session_discard {
+            if cancel.is_cancelled() {
+                cancelled = true;
+            } else {
+                let record_replaced = match turn_record_id {
+                    Some(expected) => match self.session.session_row_id(&msg.channel, &msg.chat_id)
+                    {
+                        Ok(Some(actual)) => actual != expected,
+                        Ok(None) => true,
+                        Err(error) => {
+                            // 临时数据库错误不等于会话被重建：照常走持久化/重试路径。
+                            tracing::warn!("交付前复核会话记录失败（按未替换处理）: {error}");
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                let route_changed = self.slash.as_ref().is_some_and(|slash| {
+                    let current = slash.session_revision_of(&msg.channel, &msg.chat_id);
+                    route_revision_for_request.is_some_and(|rev| rev != current)
+                });
+                if route_changed {
+                    // 路由已切换：仍可交付既有回复，但不得再自动清除目标/确认达成。
+                    goal_met_snapshot = None;
+                    goal_met_summary = None;
+                    tracing::info!("交付前发现路由切换，交付既有回复但不自动清除目标");
+                }
+                if record_replaced {
+                    stale_session_discard = true;
+                    final_text = None;
+                    tracing::info!("交付前复核发现会话记录被替换，丢弃本轮旧交付");
+                }
+            }
         }
 
         // 终局形态派生（codex 设计评审 Fix5）：交付与记账的单一事实来源。
@@ -6531,15 +11485,22 @@ impl TurnManager {
                             .iter()
                             .map(|id| rclaw_store::ToolCallMetaRecord::aborted(id.clone()))
                             .collect::<Vec<_>>();
-                        match self.session.append_tool_chain_full(
-                            &msg.channel,
-                            &msg.chat_id,
-                            &assistant_msg,
-                            &carrier,
-                            checkpoint_group_id,
-                            &checkpoints,
-                            &call_metas,
-                        ) {
+                        let interrupted_result = match turn_record_id {
+                            Some(record_id) => self.session.append_tool_chain_full_conditioned(
+                                &msg.channel,
+                                &msg.chat_id,
+                                record_id,
+                                &assistant_msg,
+                                &carrier,
+                                checkpoint_group_id,
+                                &checkpoints,
+                                &call_metas,
+                            ),
+                            None => Err(rclaw_store::StoreError::Other(
+                                "缺少会话记录身份，中断工具链不写入".to_string(),
+                            )),
+                        };
+                        match interrupted_result {
                             Ok((assistant_id, _)) => {
                                 own_writes.record(assistant_id);
                                 checkpoints.clear();
@@ -6562,10 +11523,11 @@ impl TurnManager {
                     }
                 }
             }
-            rewind::flush_records(
+            rewind::flush_records_conditioned(
                 &self.session,
                 &msg.channel,
                 &msg.chat_id,
+                turn_record_id,
                 checkpoint_group_id,
                 &checkpoints,
             );
@@ -6577,12 +11539,19 @@ impl TurnManager {
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
                 );
-                let confirm_appended = self.session.append_with_model(
-                    &msg.channel,
-                    &msg.chat_id,
-                    &confirm,
-                    model_meta.as_ref(),
-                );
+                let confirm_appended = match turn_record_id {
+                    Some(record_id) => self.session.append_conditioned_with_meta_model(
+                        &msg.channel,
+                        &msg.chat_id,
+                        record_id,
+                        &confirm,
+                        None,
+                        model_meta.as_ref(),
+                    ),
+                    None => Err(rclaw_store::StoreError::Other(
+                        "缺少会话记录身份，取消确认不写入".to_string(),
+                    )),
+                };
                 if let Ok(id) = &confirm_appended {
                     own_writes.record(*id);
                 }
@@ -6601,6 +11570,10 @@ impl TurnManager {
                     crate::bots::HandoffOutcome::Cancelled,
                 );
             }
+        } else if deferred_takeover {
+            // 最后一次迭代收到新用户输入：旧候选/审计作废，输入已进入
+            // deferred_messages 交路由层下一轮处理，这里不发送错误兜底。
+            tracing::info!("最后迭代收到用户补充，旧回复不交付，转下一轮处理");
         } else if let Some(text) = final_text.filter(|t| !t.is_empty()) {
             // 正常结束：持久化最终 assistant + 推送 outbound（与旧 handle_turn 一致）。
             let reply_text = if is_cron {
@@ -6615,6 +11588,8 @@ impl TurnManager {
             } else {
                 text.clone()
             };
+            let mut final_persisted_ok = false;
+            let mut persist_failure: Option<(Option<String>, String)> = None;
             if !is_cron {
                 let mut final_msg = if had_tool_iter {
                     // 结构化（含 reasoning），满足思考模式跨轮回传。
@@ -6641,27 +11616,74 @@ impl TurnManager {
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
                 );
-                let appended = match assistant_meta.as_ref() {
-                    Some(meta) => self.session.append_with_meta_and_model(
-                        &msg.channel,
-                        &msg.chat_id,
-                        &final_msg,
-                        meta,
-                        model_meta.as_ref(),
-                    ),
-                    None => self.session.append_with_model(
-                        &msg.channel,
-                        &msg.chat_id,
-                        &final_msg,
-                        model_meta.as_ref(),
-                    ),
+                let meta_kind = assistant_meta.as_ref().map(|_| "assistant_chat");
+                let tail_before_final_append = self
+                    .session
+                    .session_tail_message_id(&msg.channel, &msg.chat_id)
+                    .unwrap_or(0);
+                let appended = match turn_record_id {
+                    Some(record_id) => self
+                        .session
+                        .append_conditioned_with_meta_model_and_stage_rows(
+                            &msg.channel,
+                            &msg.chat_id,
+                            record_id,
+                            &final_msg,
+                            meta_kind,
+                            model_meta.as_ref(),
+                            &goal_progress.stage_row_ids,
+                        ),
+                    None => Err(rclaw_store::StoreError::Other(
+                        "缺少会话记录身份，最终回复不写入".to_string(),
+                    )),
                 };
                 match appended {
                     Ok(id) => {
                         final_msg.id = id;
                         own_writes.record(id);
+                        final_persisted_ok = true;
+                        // 聚合交付与阶段行隐藏标记在同一事务提交完成。
+                        goal_progress.stage_row_ids.clear();
                     }
-                    Err(e) => tracing::warn!("最终回复持久化失败: {e}"),
+                    Err(e) => {
+                        let record_changed = e.to_string().contains("会话记录已变化")
+                            || e.to_string().contains("缺少会话记录身份");
+                        if record_changed {
+                            // 会话已删除/重建：旧候选不得写进新会话，也不得投递。
+                            stale_session_discard = true;
+                            tracing::warn!("最终回复所属会话记录已变化，丢弃本轮交付: {e}");
+                        } else {
+                            // 「未保存」提示：原样保存最终回复消息供幂等重试写入（不重放
+                            // 模型/工具）；含模型/来源元数据，重试按原样恢复。
+                            let retry_key = save_pending_unsaved(
+                                &self.session,
+                                &msg.channel,
+                                &msg.chat_id,
+                                turn_record_id,
+                                false,
+                                "assistant",
+                                &final_msg,
+                                "assistant_append_failed",
+                                msg.client_ref(),
+                                meta_kind,
+                                model_meta.as_ref(),
+                                tail_before_final_append,
+                                pending_clear_epoch,
+                                pending_clear_generation,
+                                &goal_progress.stage_row_ids,
+                            );
+                            tracing::warn!(
+                                session_record = ?turn_record_id,
+                                first_id = final_msg.id,
+                                last_id = final_msg.id,
+                                count = 1usize,
+                                reason = "assistant_append_failed",
+                                has_retry_key = retry_key.is_some(),
+                                "最终回复持久化失败（正文不记录）: {e}"
+                            );
+                            persist_failure = Some((retry_key, "assistant".to_string()));
+                        }
+                    }
                 }
                 messages.push(final_msg);
             }
@@ -6669,88 +11691,121 @@ impl TurnManager {
             // Unverified（警告投递）与 Rejected 同样按失败记账：技能结果与失败
             // 信号（llm_error 仍携带原因）不做成功记功。
 
-            // /goal 完成审计（第十二轮后续项，ZCode completion verifier 的轻量对位）：
-            // 本会话有活动目标时，成功收尾后用一次无工具的小推理审计「本轮汇报是否以
-            // 可核对证据证实目标达成」。达成 → 清除 goal + 投一条系统回执；未达成 /
-            // 审计失败 → 不动（下轮提醒继续驱动）。异步执行，不阻塞收尾回复。
-            // created_at 随目标一并带进审计：异步窗口里 /goal 换目标时审计不得误清新目标。
-            // 只审计用户 turn 的汇报：cron 任务 / Agent 交接等非用户来源的 turn 不是在
-            // 回应目标，它们的回复里偶然出现的「已完成」会把目标误清。
-            // 警告投递轮不审计：被拒绝的完成文案不得作为目标达成的证据去清 goal
-            // （codex r9：降级 completed_successfully 不影响这里的判定，须显式排除）。
-            let audit_this_turn = self.opts.goal_audit_enabled
-                && msg.source() == MessageSource::User
-                && !is_cron
-                && !text.is_empty()
-                && terminal_kind == TerminalKind::Supported;
-            let active_goal = if audit_this_turn {
-                self.session
-                    .journal()
-                    .kv_get(&Self::goal_key(&msg.channel, &msg.chat_id))
-                    .ok()
-                    .flatten()
-                    .and_then(|goal| {
-                        Some((
-                            goal.get("objective")
-                                .and_then(serde_json::Value::as_str)?
-                                .to_string(),
-                            goal.get("created_at").and_then(serde_json::Value::as_i64)?,
-                        ))
-                    })
-            } else {
-                None
-            };
-            if let Some((objective, created_at)) = active_goal {
-                self.spawn_goal_audit(
-                    turn_provider.clone(),
-                    objective,
-                    created_at,
-                    text.clone(),
-                    msg.channel.clone(),
-                    msg.chat_id.clone(),
-                );
+            // /goal 阶段审计判定 met 后的条件清除（docs/goal-stage-continuation.md）：
+            // 仅在终态 Supported、无运行时披露、非 cron、最终回复成功落库，且在
+            // 同一事务里复核会话行身份 + 目标原值 + 本地代次仍匹配时删除目标；
+            // 实际删掉才发清除回执（intermediate，避免误解除忙碌态）。
+            if let Some(snapshot) = goal_met_snapshot.take() {
+                let route_ok = match self.slash.as_ref() {
+                    Some(slash) => {
+                        route_revision_for_request
+                            == Some(slash.session_revision_of(&msg.channel, &msg.chat_id))
+                    }
+                    None => route_revision_for_request.is_none(),
+                };
+                let allowed = terminal_kind == TerminalKind::Supported
+                    && !disclosed_delivery
+                    && !is_cron
+                    && final_persisted_ok
+                    && route_ok;
+                if allowed {
+                    let key = Self::goal_key(&msg.channel, &msg.chat_id);
+                    let expected = serde_json::json!({
+                        "objective": snapshot.objective,
+                        "created_at": snapshot.created_at,
+                    });
+                    let gen_key = Self::goal_generation_key(&msg.channel, &msg.chat_id);
+                    match self.session.journal().kv_delete_if_session_goal(
+                        &key,
+                        &expected,
+                        &msg.channel,
+                        &msg.chat_id,
+                        turn_record_id,
+                        &gen_key,
+                        snapshot.generation,
+                    ) {
+                        Ok(true) => {
+                            self.clear_goal_confirmation(&msg.channel, &msg.chat_id);
+                            let summary = goal_met_summary.take().unwrap_or_default();
+                            let receipt = if summary.is_empty() {
+                                "🎯 会话目标已达成（阶段审计确认），goal 已自动清除。".to_string()
+                            } else {
+                                format!(
+                                    "🎯 会话目标已达成（阶段审计确认：{summary}），goal 已自动清除。"
+                                )
+                            };
+                            // 自动清除通知不是命令终态回执：不带 client_ref，避免
+                            // 前端提前解除忙碌态/放行排队。
+                            let receipt_msg =
+                                BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), receipt)
+                                    .with_intermediate();
+                            let _ = self.outbound_tx.send(receipt_msg).await;
+                        }
+                        Ok(false) => {
+                            tracing::debug!(
+                                "目标审计通过，但目标已被更换/清除或会话已重建（不清除）"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!("目标满足清除条件但清除失败（目标保留）: {e}");
+                        }
+                    }
+                } else {
+                    tracing::info!(
+                        persisted = final_persisted_ok,
+                        disclosed = disclosed_delivery,
+                        "目标判定达成但收尾条件不允许自动清除（目标保留）"
+                    );
+                }
             }
 
             // 生命周期观察者：终局（成功形态）即将交付——CLI 直写 stdout 与 outbound 投递
-            // 两条路都算终局。
-            self.observe_terminal(&msg, &reply_text);
-            // CLI 的 streaming provider 输出经过完成门禁缓冲；验证通过后才一次性写 stdout。
-            // 非 CLI 通道仍经 outbound 投递。
-            let skip_outbound = self.opts.stream_enabled && cli;
-            if skip_outbound {
-                let mut out = std::io::stdout();
-                let _ = out.write_all(reply_text.as_bytes());
-                let _ = out.write_all(b"\n");
-                let _ = out.write_all(b"> ");
-                let _ = out.flush();
+            // 两条路都算终局。会话已重建时旧候选直接丢弃（不写 session、不投递）。
+            if stale_session_discard {
+                tracing::info!("会话记录已变化，跳过最终回复交付");
             } else {
-                tracing::info!(
-                    channel = %msg.channel,
-                    chat_id = %msg.chat_id,
-                    bytes = reply_text.len(),
-                    "最终回复已写入 outbound（后续投递由通道转发链负责）"
-                );
-                let mut final_msg =
-                    BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), reply_text);
-                // 终态回执带原提交的 client_ref（r7 P1）：同键换代后送达的旧轮次
-                // 终态，前端按代次过滤丢弃，不再被误当当前提交解除忙碌/结算工具。
-                if let Some(client_ref) = msg.client_ref() {
-                    final_msg = final_msg.with_client_ref(client_ref.to_string());
+                self.observe_terminal(&msg, &reply_text);
+                // CLI 的 streaming provider 输出经过完成门禁缓冲；验证通过后才一次性写 stdout。
+                // 非 CLI 通道仍经 outbound 投递。
+                let skip_outbound = self.opts.stream_enabled && cli;
+                if skip_outbound {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(reply_text.as_bytes());
+                    let _ = out.write_all(b"\n");
+                    let _ = out.write_all(b"> ");
+                    let _ = out.flush();
+                } else {
+                    tracing::info!(
+                        channel = %msg.channel,
+                        chat_id = %msg.chat_id,
+                        bytes = reply_text.len(),
+                        "最终回复已写入 outbound（后续投递由通道转发链负责）"
+                    );
+                    let mut final_msg =
+                        BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), reply_text);
+                    // 终态回执带原提交的 client_ref（r7 P1）：同键换代后送达的旧轮次
+                    // 终态，前端按代次过滤丢弃，不再被误当当前提交解除忙碌/结算工具。
+                    if let Some(client_ref) = msg.client_ref() {
+                        final_msg = final_msg.with_client_ref(client_ref.to_string());
+                    }
+                    if let Some((retry_key, role)) = persist_failure.take() {
+                        final_msg = final_msg.with_persist_failure(retry_key, &role);
+                    }
+                    let _ = self.outbound_tx.send(final_msg).await;
                 }
-                let _ = self.outbound_tx.send(final_msg).await;
-            }
-            // 终局已投递：此后（外壳清理完成前）到达的命令按空闲会话回复，不标
-            // intermediate——桌面端为该命令重新置位的忙碌态需要这条普通回复来解除。
-            self.mark_final_delivered_if_same(&TurnKey::from_msg(&msg), &event_tx);
-            // 交接回执：按 Agent 消息的关联 id 配给等待方（用户 turn 的回复
-            // 不属于任何交接，跳过——否则会顶掉排队中交接的答案）。
-            if let Some(router) = &self.bot_router {
-                router.notify(
-                    &msg.channel,
-                    &msg.chat_id,
-                    msg.handoff_id(),
-                    crate::bots::HandoffOutcome::Replied(text),
-                );
+                // 终局已投递：此后（外壳清理完成前）到达的命令按空闲会话回复，不标
+                // intermediate——桌面端为该命令重新置位的忙碌态需要这条普通回复来解除。
+                self.mark_final_delivered_if_same(&TurnKey::from_msg(&msg), &event_tx);
+                // 交接回执：按 Agent 消息的关联 id 配给等待方（用户 turn 的回复
+                // 不属于任何交接，跳过——否则会顶掉排队中交接的答案）。
+                if let Some(router) = &self.bot_router {
+                    router.notify(
+                        &msg.channel,
+                        &msg.chat_id,
+                        msg.handoff_id(),
+                        crate::bots::HandoffOutcome::Replied(text),
+                    );
+                }
             }
         } else {
             // 空 / 错误回复。LLM 调用失败时回送详细错误（重试耗尽 / 流式中断）；
@@ -6758,26 +11813,35 @@ impl TurnManager {
             let body = llm_error
                 .clone()
                 .unwrap_or_else(|| "Sorry, I encountered an error.".to_string());
+            let body = if !goal_progress.stage_bodies.is_empty() {
+                goal_append_stage_bodies(&body, &goal_progress.stage_bodies)
+            } else {
+                body
+            };
             let body = if is_cron {
                 cron_report(&msg, &body, false)
             } else {
                 body
             };
-            // 生命周期观察者：终局（失败形态）即将交付。
-            self.observe_terminal(&msg, &body);
-            let _ = self
-                .outbound_tx
-                .send(final_reply_msg(&msg, body.clone()))
-                .await;
-            // 终局（失败形态）已投递：同成功分支——之后的命令回复不标 intermediate。
-            self.mark_final_delivered_if_same(&TurnKey::from_msg(&msg), &event_tx);
-            if let Some(router) = &self.bot_router {
-                router.notify(
-                    &msg.channel,
-                    &msg.chat_id,
-                    msg.handoff_id(),
-                    crate::bots::HandoffOutcome::Failed(body),
-                );
+            if stale_session_discard {
+                tracing::info!("会话记录已变化，跳过失败终局交付");
+            } else {
+                // 生命周期观察者：终局（失败形态）即将交付。
+                self.observe_terminal(&msg, &body);
+                let _ = self
+                    .outbound_tx
+                    .send(final_reply_msg(&msg, body.clone()))
+                    .await;
+                // 终局（失败形态）已投递：同成功分支——之后的命令回复不标 intermediate。
+                self.mark_final_delivered_if_same(&TurnKey::from_msg(&msg), &event_tx);
+                if let Some(router) = &self.bot_router {
+                    router.notify(
+                        &msg.channel,
+                        &msg.chat_id,
+                        msg.handoff_id(),
+                        crate::bots::HandoffOutcome::Failed(body),
+                    );
+                }
             }
         }
 
@@ -6844,12 +11908,23 @@ impl TurnManager {
             );
         }
 
+        // 目标阶段审计统计：只记次数 / 耗时 / 暂停类别，不记录目标正文。
+        if goal_progress.audit_count > 0 {
+            tracing::info!(
+                audit_count = goal_progress.audit_count,
+                audit_total_ms = goal_progress.audit_total_ms,
+                pause_reason = ?goal_progress.pause_reason,
+                "目标阶段审计汇总"
+            );
+        }
+
         // 返回未在安全点处理掉的插队输入，交上层重新路由为新 turn。
         deferred_messages.extend(drain_leftovers(&mut event_rx));
         deferred_messages
     }
 
     /// 执行 outcome 里的全部工具调用，组装成 user(tool_result) 消息（迁移自旧 handle_turn）。
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn execute_tools(
         &self,
         outcome: &rclaw_core::ChatOutcome,
@@ -6857,6 +11932,39 @@ impl TurnManager {
         state: &mut TurnState,
         catalog: &SkillCatalog,
     ) -> ToolExecutionMessages {
+        self.execute_tools_with_witness(outcome, msg, state, catalog, None)
+            .await
+    }
+
+    async fn execute_tools_with_witness(
+        &self,
+        outcome: &rclaw_core::ChatOutcome,
+        msg: &BusMessage,
+        state: &mut TurnState,
+        catalog: &SkillCatalog,
+        continuation_witness: Option<&(GoalSnapshot, Option<u64>, Option<i64>)>,
+    ) -> ToolExecutionMessages {
+        let witness_guard: Option<WitnessGuard> =
+            continuation_witness.map(|(snapshot, route, record)| {
+                let session = self.session.clone();
+                let slash = self.slash.clone();
+                let channel = msg.channel.clone();
+                let chat_id = msg.chat_id.clone();
+                let snapshot = snapshot.clone();
+                let route = *route;
+                let record = *record;
+                Arc::new(move || {
+                    let now_snapshot =
+                        Self::goal_snapshot_at(&session.journal(), &channel, &chat_id);
+                    let now_route = slash
+                        .as_ref()
+                        .map(|slash| slash.session_revision_of(&channel, &chat_id));
+                    let now_record = session.session_row_id(&channel, &chat_id).ok().flatten();
+                    now_snapshot.as_ref() == Some(&snapshot)
+                        && now_route == route
+                        && now_record == record
+                }) as WitnessGuard
+            });
         execute_tool_batch(
             outcome,
             ToolExecutionContext {
@@ -6871,6 +11979,7 @@ impl TurnManager {
                     send_working_status: self.opts.send_working_status,
                 },
                 spill: crate::turn::artifact::ToolResultSpill::from_options(&self.opts),
+                witness_guard,
             },
         )
         .await

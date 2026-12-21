@@ -667,6 +667,7 @@ fn ledger_reduction_bounds_memory_batches() {
                 effectful: true,
                 error_category: None,
                 summary: String::new(),
+                pending_work: false,
             },
             actions: [crate::turn::external_action::ExternalAction::WriteUpdate]
                 .into_iter()
@@ -2055,6 +2056,7 @@ fn upload_receipt_verifies_create_and_update_claims() {
         effectful: true,
         error_category: None,
         summary: String::new(),
+        pending_work: false,
     };
     assert!(tool_receipt_matches_action(
         &receipt,
@@ -2082,6 +2084,7 @@ fn put_receipt_verifies_create_and_update_claims() {
         effectful: true,
         error_category: None,
         summary: String::new(),
+        pending_work: false,
     };
     assert!(tool_receipt_matches_action(
         &receipt,
@@ -11112,77 +11115,518 @@ async fn cron_goal_looking_message_is_not_a_command() {
 }
 
 #[test]
-fn goal_reminder_block_renders_objective_and_clears_with_goal() {
-    let dir = tempfile::tempdir().unwrap();
-    let layout = layout_in(dir.path());
-    let session = SessionStore::new(layout.clone());
-    let journal = session.journal();
+fn goal_reminder_block_renders_objective_progress_and_clears_with_goal() {
+    let snapshot = GoalSnapshot {
+        objective: "完成迁移并通过测试".to_string(),
+        created_at: 123,
+        generation: 1,
+    };
 
     // 无目标 → None。
-    assert!(TurnManager::goal_reminder_block(&journal, "cli", "console").is_none());
+    assert!(TurnManager::goal_reminder_block(None, None, true).is_none());
 
-    // 设定 → 提醒块含原文 + 收尾指引；按会话隔离。
-    journal
-        .kv_set(
-            &TurnManager::goal_key("cli", "console"),
-            &serde_json::json!({"objective": "完成迁移并通过测试"}),
-        )
-        .unwrap();
+    // 有目标 → 提醒块含原文 + 收尾指引。
     let block =
-        TurnManager::goal_reminder_block(&journal, "cli", "console").expect("有目标应产提醒块");
+        TurnManager::goal_reminder_block(Some(&snapshot), None, true).expect("有目标应产提醒块");
     assert!(block.contains("[Session goal]"), "{block}");
     assert!(block.contains("完成迁移并通过测试"), "{block}");
     assert!(block.contains("/goal clear"), "{block}");
     assert!(block.contains("不要把计划或部分进度"), "{block}");
-    assert!(TurnManager::goal_reminder_block(&journal, "cli", "other").is_none());
+    assert!(block.contains("自动推进下一阶段"), "{block}");
+    assert!(!block.contains("[Goal progress]"), "{block}");
 
-    // 清除 → 回到 None。
-    journal
-        .kv_delete(&TurnManager::goal_key("cli", "console"))
-        .unwrap();
-    assert!(TurnManager::goal_reminder_block(&journal, "cli", "console").is_none());
+    // 阶段进度附带已完成项 / 证据 / 下一步，避免重复执行。
+    let progress = GoalTurnProgress {
+        completed: vec!["整理会议记录".into()],
+        evidence: vec!["阶段 A 结果".into()],
+        next_step: Some("撰写纪要".into()),
+        ..GoalTurnProgress::default()
+    };
+    let with_progress = TurnManager::goal_reminder_block(Some(&snapshot), Some(&progress), true)
+        .expect("有目标应产提醒块");
+    assert!(with_progress.contains("[Goal progress]"), "{with_progress}");
+    assert!(with_progress.contains("整理会议记录"), "{with_progress}");
+    assert!(with_progress.contains("撰写纪要"), "{with_progress}");
+
+    // 审计关闭：不承诺自动推进。
+    let disabled =
+        TurnManager::goal_reminder_block(Some(&snapshot), None, false).expect("有目标应产提醒块");
+    assert!(!disabled.contains("自动推进下一阶段"), "{disabled}");
+    assert!(disabled.contains("/goal clear"), "{disabled}");
+
+    // 目标清除（快照为 None）→ 无提醒。
+    assert!(TurnManager::goal_reminder_block(None, None, true).is_none());
 }
 
 #[test]
-fn parse_goal_audit_accepts_json_and_fails_closed() {
-    // 纯 JSON / 带前置散文的 JSON 都能提取；goal_met 非布尔 / 缺失 / 不可解析 → None
-    //（目标保持，绝不误清）。
+fn parse_goal_audit_decision_is_strict_and_keeps_fields() {
+    let ok = TurnManager::parse_goal_audit_decision(
+        "```json\n{\"decision\":\"met\",\"completed\":[\"A\",\"B\"],\"remaining\":[],\
+         \"evidence\":[\"文件 a.md\"],\"next_step\":null,\"reason\":\"全部完成\"}\n```",
+    )
+    .expect("合法 met");
+    assert_eq!(ok.decision, GoalDecisionKind::Met);
+    assert_eq!(ok.completed, vec!["A".to_string(), "B".to_string()]);
+    assert!(ok.remaining.is_empty());
+    assert_eq!(ok.evidence, vec!["文件 a.md".to_string()]);
+    // 散文包着对象不再接受（避免多个冲突对象被忽略）。
+    assert!(TurnManager::parse_goal_audit_decision(
+        "审计结论：\n{\"decision\":\"blocked\",\"completed\":[],\"remaining\":[\"等待确认\"],\
+         \"evidence\":[],\"next_step\":null,\"reason\":\"需要确认\"}\n"
+    )
+    .is_none());
+
+    // 收紧解析：缺证据的 met（旧 `{"goal_met":true}` 形状）一律不接受。
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"met","completed":["A"],"remaining":[],"evidence":[],"next_step":null,"reason":"完成"}"#
+    )
+    .is_none());
+    // 声称 met 却仍有 remaining：前后矛盾。
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"met","completed":["A"],"remaining":["B"],"evidence":["e"],"next_step":null,"reason":"完成"}"#
+    )
+    .is_none());
+    // met 带 next_step 或空 reason 拒绝。
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"met","completed":["A"],"remaining":[],"evidence":["e"],"next_step":"继续","reason":"完成"}"#
+    )
+    .is_none());
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"met","completed":["A"],"remaining":[],"evidence":["e"],"next_step":null,"reason":""}"#
+    )
+    .is_none());
+    // continue 必须有非空 next_step / remaining / evidence / reason。
+    let cont = TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"continue","completed":["A"],"remaining":["B"],"evidence":["a.md"],"next_step":"执行 B","reason":"继续"}"#,
+    )
+    .expect("合法 continue");
+    assert_eq!(cont.decision, GoalDecisionKind::Continue);
+    assert_eq!(cont.next_step.as_deref(), Some("执行 B"));
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"continue","completed":["A"],"remaining":["B"],"evidence":[],"next_step":"执行 B","reason":"继续"}"#
+    )
+    .is_none());
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"continue","completed":["A"],"remaining":["B"],"evidence":["a.md"],"next_step":null,"reason":"继续"}"#
+    )
+    .is_none());
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"continue","completed":["A"],"remaining":[],"evidence":["a.md"],"next_step":"执行 B","reason":"继续"}"#
+    )
+    .is_none());
+    // 缺字段 / 未知决策 / 旧格式 / 非 JSON 全部拒绝。
+    assert!(TurnManager::parse_goal_audit_decision(r#"{"goal_met":true}"#).is_none());
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"resume","completed":[],"remaining":[],"evidence":[],"next_step":null,"reason":"x"}"#
+    )
+    .is_none());
+    assert!(TurnManager::parse_goal_audit_decision("不是 JSON").is_none());
+    // 允许代码围栏；字符串里的花括号不破坏解析。
+    let fenced = TurnManager::parse_goal_audit_decision(
+        "```json\n{\"decision\":\"blocked\",\"completed\":[],\"remaining\":[\"等待确认\"],\
+         \"evidence\":[],\"next_step\":null,\"reason\":\"需要用户选择 {A|B}\"}\n```",
+    )
+    .expect("带围栏仍可解析");
+    assert_eq!(fenced.decision, GoalDecisionKind::Blocked);
+    assert_eq!(fenced.reason, "需要用户选择 {A|B}");
+    // 两个对象歧义拒绝。
+    assert!(TurnManager::parse_goal_audit_decision(
+        r#"{"decision":"blocked","completed":[],"remaining":["a"],"evidence":[],"next_step":null,"reason":"x"}{"decision":"met","completed":["a"],"remaining":[],"evidence":["e"],"next_step":null,"reason":"done"}"#
+    )
+    .is_none());
+}
+
+struct GoalStageProvider {
+    normal: StdMutex<Vec<ChatOutcome>>,
+    audits: StdMutex<Vec<String>>,
+    normal_requests: Arc<StdMutex<Vec<ChatRequest>>>,
+    audit_requests: Arc<StdMutex<Vec<ChatRequest>>>,
+}
+
+impl GoalStageProvider {
+    fn new(normal: Vec<ChatOutcome>, audits: Vec<String>) -> Self {
+        Self {
+            normal: StdMutex::new(normal),
+            audits: StdMutex::new(audits),
+            normal_requests: Arc::new(StdMutex::new(Vec::new())),
+            audit_requests: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+
+    fn is_audit_request(req: &ChatRequest) -> bool {
+        req.system
+            .as_deref()
+            .is_some_and(|system| system.contains("目标阶段审计员"))
+    }
+}
+
+#[async_trait]
+impl Provider for GoalStageProvider {
+    fn name(&self) -> &str {
+        "goal-stage"
+    }
+
+    async fn chat(&self, req: ChatRequest) -> Result<ChatOutcome> {
+        if Self::is_audit_request(&req) {
+            self.audit_requests.lock().unwrap().push(req);
+            let text = {
+                let mut queue = self.audits.lock().unwrap();
+                if queue.is_empty() {
+                    "{}".to_string()
+                } else {
+                    queue.remove(0)
+                }
+            };
+            return Ok(ChatOutcome {
+                text,
+                reasoning: None,
+                tool_calls: Vec::new(),
+                stop: Some(FinishReason::Stop),
+                usage: None,
+            });
+        }
+        self.normal_requests.lock().unwrap().push(req);
+        let mut queue = self.normal.lock().unwrap();
+        let outcome = if queue.is_empty() {
+            ChatOutcome {
+                text: "（脚本已耗尽）".to_string(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                stop: Some(FinishReason::Stop),
+                usage: None,
+            }
+        } else {
+            queue.remove(0)
+        };
+        Ok(outcome)
+    }
+
+    async fn chat_stream(&self, req: ChatRequest, on_text: OnText) -> Result<ChatOutcome> {
+        let outcome = self.chat(req).await?;
+        on_text(&outcome.text);
+        Ok(outcome)
+    }
+}
+
+struct StageProbeTool {
+    calls: Arc<StdMutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Tool for StageProbeTool {
+    fn name(&self) -> &str {
+        "stage_probe"
+    }
+
+    fn description(&self) -> &str {
+        "record one goal stage execution"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"stage": {"type": "string"}}})
+    }
+
+    async fn execute(&self, input: Value) -> ToolResult {
+        let stage = input
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        self.calls.lock().unwrap().push(stage.clone());
+        ToolResult::ok(format!("stage {stage} done"))
+    }
+}
+
+fn stage_tool_call(id: &str, stage: &str) -> ChatOutcome {
+    ChatOutcome {
+        text: String::new(),
+        reasoning: None,
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: "stage_probe".to_string(),
+            input: json!({"stage": stage}).to_string(),
+        }],
+        stop: Some(FinishReason::ToolCalls),
+        usage: None,
+    }
+}
+
+fn stage_text(text: &str) -> ChatOutcome {
+    ChatOutcome {
+        text: text.to_string(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        stop: Some(FinishReason::Stop),
+        usage: None,
+    }
+}
+
+async fn next_non_intermediate(
+    outbound_rx: &mut mpsc::Receiver<BusMessage>,
+    intermediates: &mut Vec<BusMessage>,
+) -> BusMessage {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), outbound_rx.recv())
+            .await
+            .expect("等待回复超时")
+            .expect("outbound 已关闭");
+        if message.is_intermediate() {
+            intermediates.push(message);
+        } else {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let provider = Arc::new(GoalStageProvider::new(
+        vec![
+            stage_tool_call("a1", "A"),
+            stage_text("阶段 A 结果：已整理会议记录。"),
+            stage_tool_call("b1", "B"),
+            stage_text("阶段 B 结果：已撰写纪要。"),
+            stage_tool_call("c1", "C"),
+            stage_text("阶段 C 结果：已列出待办。"),
+        ],
+        vec![
+            r#"{"decision":"continue","completed":["整理会议记录"],"remaining":["撰写纪要","核对并列出待办"],"evidence":["阶段 A 结果：已整理会议记录。"],"next_step":"撰写纪要","reason":"继续"}"#.to_string(),
+            r#"{"decision":"continue","completed":["撰写纪要"],"remaining":["核对并列出待办"],"evidence":["阶段 B 结果：已撰写纪要。"],"next_step":"核对并列出待办","reason":"继续"}"#.to_string(),
+            r#"{"decision":"met","completed":["整理会议记录","撰写纪要","核对并列出待办"],"remaining":[],"evidence":["阶段 A 结果","阶段 B 结果","阶段 C 结果"],"next_step":null,"reason":"全部阶段完成"}"#.to_string(),
+        ],
+    ));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(StageProbeTool {
+        calls: calls.clone(),
+    }));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+    let mgr = Arc::new(TurnManager::new(
+        provider.clone(),
+        None,
+        session.clone(),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(tools),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            goal_audit_enabled: true,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+
+    mgr.route(BusMessage::new(
+        CHANNEL_CLI,
+        "console",
+        "/goal 先整理会议记录，再撰写纪要，最后核对并列出待办",
+    ))
+    .await;
+    let mut intermediates = Vec::new();
+    let final_reply = next_non_intermediate(&mut outbound_rx, &mut intermediates).await;
+    wait_idle(&mgr).await;
+
+    // 仅一条终态回复；阶段正文与最终候选合并为完整交付，目标自动清除。
+    assert!(final_reply
+        .content
+        .contains("阶段 A 结果：已整理会议记录。"));
+    assert!(final_reply.content.contains("阶段 B 结果：已撰写纪要。"));
+    assert!(final_reply.content.contains("阶段 C 结果：已列出待办。"));
+    assert!(
+        session
+            .journal()
+            .kv_get(&TurnManager::goal_key(CHANNEL_CLI, "console"))
+            .unwrap()
+            .is_none(),
+        "全部阶段有证据后目标应自动清除"
+    );
+    // 前两次阶段审计为中间进度（含下一步指引）与清除回执；没有第二条用户输入。
+    assert!(
+        intermediates
+            .iter()
+            .any(|m| m.content.contains("下一步：撰写纪要")),
+        "{intermediates:?}"
+    );
+    assert!(
+        intermediates.iter().any(|m| m.content.contains("已达成")),
+        "{intermediates:?}"
+    );
+    // 各阶段工具各执行一次（无重复执行已完成阶段）。
     assert_eq!(
-        TurnManager::parse_goal_audit(r#"{"goal_met": true, "evidence_summary": "测试全绿"}"#),
-        Some((true, "测试全绿".to_string()))
+        *calls.lock().unwrap(),
+        vec!["A".to_string(), "B".to_string(), "C".to_string()]
+    );
+    // 6 次正常推理（3 阶段 × 工具调用 + 候选）+ 3 次阶段审计。
+    assert_eq!(provider.normal_requests.lock().unwrap().len(), 6);
+    assert_eq!(provider.audit_requests.lock().unwrap().len(), 3);
+    // 第二次正常请求的尾部已带回阶段进度（模型上下文），避免重复做 A。
+    let normal = provider.normal_requests.lock().unwrap();
+    let progress_seen = normal[2].messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            block.as_text().is_some_and(|text| {
+                text.contains("[Goal progress]") && text.contains("整理会议记录")
+            })
+        })
+    });
+    assert!(progress_seen, "下一阶段请求应带回已完成阶段与下一步");
+}
+
+#[tokio::test]
+async fn goal_stage_blocked_keeps_goal_and_does_not_repeat_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let provider = Arc::new(GoalStageProvider::new(
+        vec![stage_text("阶段 A 结果：已整理会议记录，B 需要你选方案。")],
+        vec![
+            r#"{"decision":"blocked","completed":["整理会议记录"],"remaining":["撰写纪要（等待用户选择方案）"],"evidence":["阶段 A 结果"],"next_step":"撰写纪要","reason":"等待用户确认方案"}"#.to_string(),
+        ],
+    ));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(32);
+    let mgr = Arc::new(TurnManager::new(
+        provider.clone(),
+        None,
+        session.clone(),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            goal_audit_enabled: true,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    mgr.route(BusMessage::new(
+        CHANNEL_CLI,
+        "console",
+        "/goal 先整理会议记录，再撰写纪要",
+    ))
+    .await;
+    let mut intermediates = Vec::new();
+    let final_reply = next_non_intermediate(&mut outbound_rx, &mut intermediates).await;
+    wait_idle(&mgr).await;
+
+    assert!(
+        session
+            .journal()
+            .kv_get(&TurnManager::goal_key(CHANNEL_CLI, "console"))
+            .unwrap()
+            .is_some(),
+        "blocked 时目标必须保留"
+    );
+    assert!(
+        final_reply.content.contains("阶段 A 结果"),
+        "{}",
+        final_reply.content
+    );
+    assert!(
+        final_reply.content.contains("目标仍在进行中"),
+        "{}",
+        final_reply.content
+    );
+    assert!(
+        final_reply.content.contains("等待用户确认方案"),
+        "{}",
+        final_reply.content
     );
     assert_eq!(
-        TurnManager::parse_goal_audit(
-            "审计结论如下：\n{\"goal_met\": false, \"evidence_summary\": \"仍在进行\"}"
-        ),
-        Some((false, "仍在进行".to_string()))
+        provider.normal_requests.lock().unwrap().len(),
+        1,
+        "阻塞后不得重复请求模型"
     );
-    assert_eq!(
-        TurnManager::parse_goal_audit(r#"{"goal_met": "yes"}"#),
-        None
+    assert_eq!(provider.audit_requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn goal_stage_audit_unparseable_keeps_goal_and_delivers_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let provider = Arc::new(GoalStageProvider::new(
+        vec![stage_text("阶段 A 结果：已整理会议记录。")],
+        vec!["不是 JSON".to_string()],
+    ));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(32);
+    let mgr = Arc::new(TurnManager::new(
+        provider.clone(),
+        None,
+        session.clone(),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            goal_audit_enabled: true,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    mgr.route(BusMessage::new(
+        CHANNEL_CLI,
+        "console",
+        "/goal 先整理会议记录",
+    ))
+    .await;
+    let mut intermediates = Vec::new();
+    let final_reply = next_non_intermediate(&mut outbound_rx, &mut intermediates).await;
+    wait_idle(&mgr).await;
+
+    assert!(
+        session
+            .journal()
+            .kv_get(&TurnManager::goal_key(CHANNEL_CLI, "console"))
+            .unwrap()
+            .is_some(),
+        "审计失败不得误清目标"
     );
-    assert_eq!(
-        TurnManager::parse_goal_audit(r#"{"evidence_summary": "x"}"#),
-        None
+    assert!(
+        final_reply.content.contains("阶段 A 结果"),
+        "{}",
+        final_reply.content
     );
-    assert_eq!(TurnManager::parse_goal_audit("不是 JSON"), None);
-    assert_eq!(
-        TurnManager::parse_goal_audit(r#"{"goal_met": true}"#),
-        Some((true, String::new()))
+    assert!(
+        final_reply.content.contains("目标仍在进行中"),
+        "{}",
+        final_reply.content
+    );
+    assert!(
+        final_reply.content.contains("无法确认"),
+        "{}",
+        final_reply.content
     );
 }
 
 #[tokio::test]
-async fn goal_audit_clears_goal_when_evidence_confirms_and_keeps_it_otherwise() {
+async fn goal_same_objective_reset_gets_new_generation_and_stale_clear_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
-    let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+    let session = SessionStore::new(layout.clone());
+    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
     let mgr = Arc::new(TurnManager::new(
         Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": true, "evidence_summary": "全部测试通过"}"#.to_string(),
+            reply: "unused".to_string(),
         }),
         None,
-        SessionStore::new(layout.clone()),
+        session.clone(),
         MemoryStore::new(layout.clone()),
         layout.clone(),
         Arc::new(ToolRegistry::new()),
@@ -11193,143 +11637,65 @@ async fn goal_audit_clears_goal_when_evidence_confirms_and_keeps_it_otherwise() 
         empty_bot_registry(),
         None,
     ));
-    mgr.handle_goal("cli", "console", "/goal 完成迁移", None)
-        .await;
     let key = TurnManager::goal_key("cli", "console");
-    let created_at = mgr
-        .session
-        .journal()
-        .kv_get(&key)
-        .unwrap()
-        .expect("目标已设定")
-        .get("created_at")
-        .and_then(serde_json::Value::as_i64)
-        .expect("目标带 created_at 版本");
+    let gen_key = TurnManager::goal_generation_key("cli", "console");
+    let journal = session.journal();
+    let payload = serde_json::json!({"objective": "同值目标", "created_at": 42});
 
-    // 审计确认 → goal 清除 + 系统回执（intermediate：不得解除忙碌态）。
-    mgr.spawn_goal_audit(
-        Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": true, "evidence_summary": "全部测试通过"}"#.to_string(),
-        }),
-        "完成迁移".to_string(),
-        created_at,
-        "迁移完成：cargo test 1144 全部通过".to_string(),
-        "cli".to_string(),
-        "console".to_string(),
-    );
-    let mut receipt = None;
-    for _ in 0..100 {
-        if let Ok(msg) = outbound_rx.try_recv() {
-            receipt = Some((msg.content.clone(), msg.is_intermediate()));
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let (receipt, intermediate) = receipt.expect("审计通过应投系统回执");
-    assert!(receipt.contains("已达成"), "{receipt}");
-    assert!(
-        intermediate,
-        "回执必须按 intermediate 投递（不得解除忙碌态）"
-    );
-    assert!(
-        mgr.session.journal().kv_get(&key).unwrap().is_none(),
-        "目标应被清除"
-    );
+    // 目标值完全相同（同目标同毫秒重设），仅本地单调代次前进：旧快照必须失效。
+    journal.kv_set(&key, &payload).unwrap();
+    let gen1 = journal.kv_increment(&gen_key).unwrap();
+    let snapshot1 = TurnManager::goal_snapshot_at(&journal, "cli", "console").expect("快照");
+    assert_eq!(snapshot1.generation, gen1);
 
-    // 审计不确认 → 目标保持。
-    mgr.handle_goal("cli", "console", "/goal 另一个目标", None)
+    journal.kv_set(&key, &payload).unwrap();
+    let _gen2 = journal.kv_increment(&gen_key).unwrap();
+    let snapshot2 = TurnManager::goal_snapshot_at(&journal, "cli", "console").expect("快照");
+    assert_eq!(snapshot1.objective, snapshot2.objective);
+    assert_eq!(snapshot1.created_at, snapshot2.created_at);
+    assert_ne!(snapshot1.generation, snapshot2.generation);
+    assert!(!mgr.goal_snapshot_still_valid(&snapshot1, "cli", "console", None));
+    assert!(mgr.goal_snapshot_still_valid(&snapshot2, "cli", "console", None));
+
+    // 旧代次的清除请求不得端掉新目标；新代次才允许清除。
+    assert!(!journal
+        .kv_delete_if_session_goal(
+            &key,
+            &payload,
+            "cli",
+            "console",
+            None,
+            &gen_key,
+            snapshot1.generation,
+        )
+        .unwrap());
+    assert!(
+        journal.kv_get(&key).unwrap().is_some(),
+        "旧快照不得清除新目标"
+    );
+    assert!(journal
+        .kv_delete_if_session_goal(
+            &key,
+            &payload,
+            "cli",
+            "console",
+            None,
+            &gen_key,
+            snapshot2.generation,
+        )
+        .unwrap());
+    assert!(journal.kv_get(&key).unwrap().is_none());
+
+    // /goal 正常设定路径也会推进本地代次。
+    mgr.handle_goal("cli", "console", "/goal 同值目标", None)
         .await;
-    let created_at2 = mgr
-        .session
-        .journal()
-        .kv_get(&key)
-        .unwrap()
-        .expect("目标已设定")
-        .get("created_at")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap();
-    let deny = Arc::new(TurnManager::new(
-        Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": false, "evidence_summary": "仅部分完成"}"#.to_string(),
-        }),
-        None,
-        SessionStore::new(layout.clone()),
-        MemoryStore::new(layout.clone()),
-        layout.clone(),
-        Arc::new(ToolRegistry::new()),
-        AgentOptions::default(),
-        // 第二个实例共享同一 state.sqlite（目录相同）——目标键相同。
-        {
-            let (tx, _rx) = mpsc::channel(1);
-            tx
-        },
-        None,
-        RuntimeChannelInfo::default(),
-        empty_bot_registry(),
-        None,
-    ));
-    // 直接在原 mgr 上测（provider 是确认版）——换 deny provider 需另一个实例；
-    // 用 deny 实例（同库）跑审计。
-    deny.spawn_goal_audit(
-        Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": false, "evidence_summary": "仅部分完成"}"#.to_string(),
-        }),
-        "另一个目标".to_string(),
-        created_at2,
-        "还在进行中".to_string(),
-        "cli".to_string(),
-        "console".to_string(),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        mgr.session.journal().kv_get(&key).unwrap().is_some(),
-        "审计不确认时目标必须保持"
-    );
-
-    // 版本错配：审计的是旧目标 A，kv 里已是新目标 B——确认版审计也不得清掉 B。
-    let stale = Arc::new(TurnManager::new(
-        Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": true, "evidence_summary": "旧目标的证据"}"#.to_string(),
-        }),
-        None,
-        SessionStore::new(layout.clone()),
-        MemoryStore::new(layout.clone()),
-        layout.clone(),
-        Arc::new(ToolRegistry::new()),
-        AgentOptions::default(),
-        {
-            let (tx, _rx) = mpsc::channel(1);
-            tx
-        },
-        None,
-        RuntimeChannelInfo::default(),
-        empty_bot_registry(),
-        None,
-    ));
-    stale.spawn_goal_audit(
-        Arc::new(ScriptedProvider {
-            reply: r#"{"goal_met": true, "evidence_summary": "旧目标的证据"}"#.to_string(),
-        }),
-        "另一个目标".to_string(),
-        created_at.saturating_sub(1_000),
-        "旧目标的汇报".to_string(),
-        "cli".to_string(),
-        "console".to_string(),
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let still_there = mgr
-        .session
-        .journal()
-        .kv_get(&key)
-        .unwrap()
-        .expect("新目标必须保留");
-    assert_eq!(
-        still_there
-            .get("created_at")
-            .and_then(serde_json::Value::as_i64),
-        Some(created_at2),
-        "过期版本的审计通过也不得清掉现目标"
-    );
+    let after_first =
+        TurnManager::goal_snapshot_at(&journal, "cli", "console").expect("第一次设定");
+    mgr.handle_goal("cli", "console", "/goal 同值目标", None)
+        .await;
+    let after_second =
+        TurnManager::goal_snapshot_at(&journal, "cli", "console").expect("第二次设定");
+    assert_ne!(after_first.generation, after_second.generation);
 }
 
 #[tokio::test]

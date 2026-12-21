@@ -19,6 +19,7 @@ pub mod bots;
 pub mod config_doc;
 pub mod cron_store;
 pub mod db;
+pub mod document;
 pub mod fs;
 pub mod journal;
 pub mod memory;
@@ -34,9 +35,9 @@ pub mod web_store;
 pub mod workflow_home;
 
 pub use bots::{
-    is_valid_bot_name, is_valid_group_id, BotDef, BotStore, GroupActivity, GroupLine, GroupRoom,
-    GroupStore, WebMember, GROUP_ACTIVITY_MAX, GROUP_LOG_MAX_LINES, GROUP_MAX_MEMBERS,
-    GROUP_MIN_MEMBERS,
+    is_valid_bot_name, is_valid_group_id, BotDef, BotStore, GroupActivity, GroupHistoryPage,
+    GroupLine, GroupRoom, GroupStore, WebMember, GROUP_ACTIVITY_MAX, GROUP_LOG_MAX_LINES,
+    GROUP_MAX_MEMBERS, GROUP_MIN_MEMBERS,
 };
 pub use cron_store::{CronJob, CronKind};
 pub use db::Db;

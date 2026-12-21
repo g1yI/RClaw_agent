@@ -75,6 +75,937 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_isHostContextReady(
     }
 }
 
+/// 旧版 Android 下载的隐藏暂存守卫：`dir_fd` 指向目标目录下 0700 的随机隐藏
+/// 子目录，Drop 先通过目录句柄 fstatat 核对暂存名仍是创建的 (dev,ino) 才
+/// unlinkat，再关闭句柄按路径 rmdir 空目录；身份不符时保留对象，不在公共目录
+/// 按路径 check-then-unlink 他方对象。
+struct DownloadStagingGuard {
+    dir_fd: Option<std::fs::File>,
+    dir_path: std::path::PathBuf,
+    file_name: std::ffi::CString,
+    expected_identity: Option<(u64, u64)>,
+}
+
+impl Drop for DownloadStagingGuard {
+    fn drop(&mut self) {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        if let Some(dir) = self.dir_fd.take() {
+            let owned = match self.expected_identity {
+                Some((dev, ino)) => stat_regular_at(dir.as_raw_fd(), &self.file_name)
+                    .map(|st| st.st_dev as u64 == dev && st.st_ino as u64 == ino)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if owned {
+                unsafe {
+                    libc::unlinkat(dir.as_raw_fd(), self.file_name.as_ptr(), 0);
+                }
+            }
+            drop(dir);
+            if let Ok(c_dir) = std::ffi::CString::new(self.dir_path.as_os_str().as_bytes()) {
+                unsafe {
+                    libc::unlinkat(libc::AT_FDCWD, c_dir.as_ptr(), libc::AT_REMOVEDIR);
+                }
+            }
+        }
+    }
+}
+
+/// 通过已打开句柄核对普通文件身份/长度/摘要（不重新按路径打开）。
+fn verify_download_handle(
+    file: &mut std::fs::File,
+    expected_len: u64,
+    expected_digest: &[u8; 32],
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("校验下载文件失败: {e}"))?;
+    if !meta.is_file() || meta.len() != expected_len {
+        return Err("下载文件身份或长度校验失败，已取消".to_string());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("校验下载文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("校验下载文件失败: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    if total != expected_len || digest != *expected_digest {
+        return Err("下载文件内容校验失败，已取消".to_string());
+    }
+    Ok(())
+}
+
+/// 相对目录句柄 fstatat：目标必须是非符号链接的普通文件。
+fn stat_regular_at(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(format!(
+            "核对下载目标失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("下载目标不是普通文件".to_string());
+    }
+    Ok(st)
+}
+
+/// 若公共目录里的候选路径仍指向本次创建的 (dev,ino)，用 `renameat` 把它移入
+/// 隐藏暂存目录隔离保留（不 unlink、不删除）；返回 true 表示候选已确认不再需要
+/// journal 跟踪（隔离成功 / 路径不存在 / 已被他方对象替换），false 表示暂时无法
+/// 核对或隔离（调用方必须保留 journal 供后续重试）。
+fn quarantine_owned_candidate(
+    dest_fd: std::os::unix::io::RawFd,
+    stage_dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dest_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return error.raw_os_error() == Some(libc::ENOENT);
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return true;
+    }
+    if st.st_dev as u64 != expected_dev || st.st_ino as u64 != expected_ino {
+        return true;
+    }
+    let failed = std::ffi::CString::new(format!(
+        "failed-{}.part",
+        rclaw_sync::ids::random_hex::<8>()
+    ))
+    .unwrap_or_else(|_| std::ffi::CString::new("failed.part").expect("static"));
+    unsafe { libc::renameat(dest_fd, name.as_ptr(), stage_dir_fd, failed.as_ptr()) == 0 }
+}
+
+/// 发布后的最终路径核对：路径/句柄身份、长度与 SHA-256 都必须匹配暂存对象。
+fn verify_published_candidate(
+    dest_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_len: u64,
+    expected_digest: &[u8; 32],
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::FromRawFd as _;
+    let st = stat_regular_at(dest_fd, name)?;
+    if st.st_dev as u64 != expected_dev
+        || st.st_ino as u64 != expected_ino
+        || st.st_size as u64 != expected_len
+    {
+        return Err("发布后的下载文件身份或长度不一致，已取消".to_string());
+    }
+    let verify_raw = unsafe {
+        libc::openat(
+            dest_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if verify_raw < 0 {
+        return Err(format!(
+            "核对下载文件失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut verify_file = unsafe { std::fs::File::from_raw_fd(verify_raw) };
+    let verify_meta = verify_file
+        .metadata()
+        .map_err(|e| format!("核对下载文件失败: {e}"))?;
+    if verify_meta.dev() != expected_dev || verify_meta.ino() != expected_ino {
+        return Err("发布后的下载文件句柄身份不一致，已取消".to_string());
+    }
+    verify_download_handle(&mut verify_file, expected_len, expected_digest)
+}
+
+/// 串行化旧版下载发布与崩溃残留恢复，避免并发调用把正在写入的候选当成残留。
+static DOWNLOAD_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 应用私有持久目录（filesDir）下的恢复日志目录；不使用可被系统清理的 cacheDir。
+fn download_journal_dir() -> Option<std::path::PathBuf> {
+    rclaw_android::host_context()
+        .map(|context| context.files_dir.join("download-journal"))
+        .or_else(|| apk_home().map(|home| home.join("download-journal")))
+}
+
+fn ensure_journal_dir(journal_dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(journal_dir).map_err(|e| format!("创建下载恢复日志目录失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(journal_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// 直接写最终候选期间的对象守卫：失败/panic 时若路径仍指向本次创建的 (dev,ino)，
+/// 就把它移入隐藏暂存目录隔离保留；只有确认候选已隔离/不存在/被替换或已成功
+/// 发布时才删除私有 journal，隔离失败则保留 journal 供后续恢复重试。
+struct FinalCandidateGuard {
+    dest_fd: std::os::unix::io::RawFd,
+    stage_dir_fd: std::os::unix::io::RawFd,
+    name: std::ffi::CString,
+    dev: u64,
+    ino: u64,
+    armed: bool,
+    journal_path: Option<std::path::PathBuf>,
+}
+
+impl Drop for FinalCandidateGuard {
+    fn drop(&mut self) {
+        let settled = if self.armed {
+            quarantine_owned_candidate(
+                self.dest_fd,
+                self.stage_dir_fd,
+                &self.name,
+                self.dev,
+                self.ino,
+            )
+        } else {
+            true
+        };
+        if settled {
+            if let Some(path) = &self.journal_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn parse_digest_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for index in 0..32 {
+        out[index] = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// 原子写入恢复 journal：先写同目录唯一临时文件并 fsync，再 rename 覆盖目标
+/// journal，最后 fsync 目录；避免崩溃留下截断 JSON。`dev/ino` 为 None 表示
+/// “已计划候选名、尚未创建/未取得身份”的第一阶段记录。
+fn write_download_journal_atomic(
+    journal_dir: &std::path::Path,
+    journal_path: &std::path::Path,
+    dir: &str,
+    name: &str,
+    dev: Option<u64>,
+    ino: Option<u64>,
+    len: u64,
+    digest_hex: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let tmp_path = journal_dir.join(format!(
+        ".rclaw-journal-{}.tmp",
+        rclaw_sync::ids::random_hex::<8>()
+    ));
+    let data = serde_json::json!({
+        "dir": dir,
+        "name": name,
+        "dev": dev.map(|value| value.to_string()),
+        "ino": ino.map(|value| value.to_string()),
+        "len": len.to_string(),
+        "digest": digest_hex,
+    })
+    .to_string();
+    let write_result = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("写入下载恢复日志失败: {e}"))?;
+        file.write_all(data.as_bytes())
+            .map_err(|e| format!("写入下载恢复日志失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步下载恢复日志失败: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp_path, journal_path)
+            .map_err(|e| format!("替换下载恢复日志失败: {e}"))?;
+        if let Ok(dir_file) = std::fs::File::open(journal_dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+/// 候选内容三态核对：完整 / 明确不匹配 / 暂时无法打开或读取（保留 journal 重试）。
+enum DownloadCandidateCheck {
+    Complete,
+    Mismatch,
+    Unverifiable,
+}
+
+fn check_download_candidate_complete(
+    dest_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    expected_dev: Option<u64>,
+    expected_ino: Option<u64>,
+    expected_len: u64,
+    expected_digest: &[u8; 32],
+) -> DownloadCandidateCheck {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::FromRawFd as _;
+    let open_raw = unsafe {
+        libc::openat(
+            dest_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if open_raw < 0 {
+        return DownloadCandidateCheck::Unverifiable;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(open_raw) };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return DownloadCandidateCheck::Unverifiable,
+    };
+    if let Some(dev) = expected_dev {
+        if meta.dev() != dev {
+            return DownloadCandidateCheck::Unverifiable;
+        }
+    }
+    if let Some(ino) = expected_ino {
+        if meta.ino() != ino {
+            return DownloadCandidateCheck::Unverifiable;
+        }
+    }
+    if !meta.is_file() {
+        return DownloadCandidateCheck::Unverifiable;
+    }
+    if meta.len() != expected_len {
+        return DownloadCandidateCheck::Mismatch;
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return DownloadCandidateCheck::Unverifiable;
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                total += read as u64;
+            }
+            Err(_) => return DownloadCandidateCheck::Unverifiable,
+        }
+    }
+    if total != expected_len {
+        return DownloadCandidateCheck::Mismatch;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    if digest == *expected_digest {
+        DownloadCandidateCheck::Complete
+    } else {
+        DownloadCandidateCheck::Mismatch
+    }
+}
+
+/// 崩溃恢复：扫描应用私有持久目录里的残留 journal；若目标路径仍指向日志记录
+/// 的对象（或 planned 阶段且候选是本次刚创建、尚未写入身份记录前的零长度空
+/// 文件）且内容明确不匹配，就把该候选 rename 到隐藏 `.rclaw-stale-*` 保留
+/// （不删除）；暂时无法打开/读取/核对时保留 journal 与候选等待重试；只有确认
+/// 候选不存在、被外部替换、内容完整或成功隔离时才删除 journal。
+fn recover_stale_download_journals(journal_dir: &std::path::Path) {
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let Ok(entries) = std::fs::read_dir(journal_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with(".rclaw-journal-") && file_name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if !file_name.starts_with(".rclaw-journal-") || !file_name.ends_with(".json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            // 损坏/截断的日志可能仍对应一个未完成候选：保留记录，不删除。
+            continue;
+        };
+        let (Some(dir), Some(name), Some(len), Some(digest)) = (
+            value.get("dir").and_then(|v| v.as_str()),
+            value.get("name").and_then(|v| v.as_str()),
+            value
+                .get("len")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.parse::<u64>().ok()),
+            value
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(parse_digest_hex),
+        ) else {
+            continue;
+        };
+        let dev = value
+            .get("dev")
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.parse::<u64>().ok());
+        let ino = value
+            .get("ino")
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.parse::<u64>().ok());
+        let valid_name = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0');
+        if !valid_name {
+            continue;
+        }
+        let (Ok(c_dest), Ok(c_name)) = (
+            std::ffi::CString::new(dir.as_bytes()),
+            std::ffi::CString::new(name.as_bytes()),
+        ) else {
+            continue;
+        };
+        let raw = unsafe {
+            libc::open(
+                c_dest.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            // 目标目录暂时不可打开：保留 journal，下次再试。
+            continue;
+        }
+        let dest = unsafe { std::fs::File::from_raw_fd(raw) };
+        let dest_fd = dest.as_raw_fd();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::fstatat(dest_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOENT) {
+                // 候选已不存在：确认候选缺失，可以移除日志。
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let identity_known = matches!((dev, ino), (Some(_), Some(_)));
+        if !identity_known {
+            // planned 阶段没有身份，不能仅凭文件名隔离候选：只有路径不存在或
+            // 内容已验证完整才删日志；非普通文件也不碰，保留待人工/后续。
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                continue;
+            }
+            match check_download_candidate_complete(dest_fd, &c_name, None, None, len, &digest) {
+                DownloadCandidateCheck::Complete => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                DownloadCandidateCheck::Unverifiable => continue,
+                DownloadCandidateCheck::Mismatch => {
+                    // planned 阶段在写入任何内容前就会原子更新身份；此时能出现的
+                    // 本次候选只有刚 O_EXCL 创建的空文件。只隔离零长度候选，
+                    // 其他有内容的同名文件视为外部对象，保留候选与日志。
+                    if st.st_size != 0 {
+                        continue;
+                    }
+                    let stale = std::ffi::CString::new(format!(
+                        ".rclaw-stale-{}.part",
+                        rclaw_sync::ids::random_hex::<8>()
+                    ))
+                    .unwrap_or_else(|_| {
+                        std::ffi::CString::new(".rclaw-stale.part").expect("static")
+                    });
+                    if unsafe { libc::renameat(dest_fd, c_name.as_ptr(), dest_fd, stale.as_ptr()) }
+                        == 0
+                    {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            continue;
+        }
+        let (Some(dev), Some(ino)) = (dev, ino) else {
+            continue;
+        };
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            // 最终路径已换成非普通文件（外部替换）：日志对应的本次候选不再存在。
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if st.st_dev as u64 != dev || st.st_ino as u64 != ino {
+            // 候选已被外部对象替换：保留外部对象，日志作废。
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        match check_download_candidate_complete(
+            dest_fd,
+            &c_name,
+            Some(dev),
+            Some(ino),
+            len,
+            &digest,
+        ) {
+            DownloadCandidateCheck::Complete => {
+                let _ = std::fs::remove_file(&path);
+            }
+            DownloadCandidateCheck::Unverifiable => {
+                // 暂时打不开/读失败：保留日志与候选，下次再核对。
+            }
+            DownloadCandidateCheck::Mismatch => {
+                let stale = std::ffi::CString::new(format!(
+                    ".rclaw-stale-{}.part",
+                    rclaw_sync::ids::random_hex::<8>()
+                ))
+                .unwrap_or_else(|_| std::ffi::CString::new(".rclaw-stale.part").expect("static"));
+                if unsafe { libc::renameat(dest_fd, c_name.as_ptr(), dest_fd, stale.as_ptr()) } == 0
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// 旧版 Android（API<29）下载发布：把应用私有缓存目录中已写满的临时文件复制
+/// 到目标目录内的 0700 隐藏暂存目录（`openat`/`O_EXCL`/`O_NOFOLLOW`）并经句柄
+/// 双重核对长度与 SHA-256，再以 `linkat` 无覆盖原子发布；文件系统不支持硬链接
+/// （旧版共享存储常态）时退到 O_EXCL|O_NOFOLLOW 独占创建最终候选并由同一句柄
+/// 写入已核验内容：写入前在持久化应用私有目录（filesDir/download-journal）原子写
+/// 恢复 journal，由 `FinalCandidateGuard` 负责失败/panic 隔离保留本次对象，另在
+/// 每次发布前与 nativeInit 冷启动（持锁成功时）扫描残留 journal，把未完成的本次
+/// 候选移出最终路径（保留为隐藏 `.rclaw-stale-*`）；
+/// 绝不覆盖/删除他方对象，也不按路径 check-then-unlink；不删除调用方临时文件。
+/// 返回 `"ok:<最终路径>"` 或 `"error:<原因>"`。
+#[no_mangle]
+pub extern "system" fn Java_ai_rclaw_app_NativeBridge_publishDownloadNoReplace(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    tmp_path: JString<'_>,
+    dest_dir: JString<'_>,
+    base_name: JString<'_>,
+) -> jstring {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let _publish_lock = DOWNLOAD_PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = (|| -> Result<String, String> {
+        let tmp_path = jstring_to_string(&mut env, &tmp_path)?;
+        let dest_dir = jstring_to_string(&mut env, &dest_dir)?;
+        let base_name = jstring_to_string(&mut env, &base_name)?;
+        if base_name.is_empty()
+            || base_name == "."
+            || base_name == ".."
+            || base_name.contains('/')
+            || base_name.contains('\\')
+            || base_name.contains('\0')
+        {
+            return Err("下载文件名非法".to_string());
+        }
+        let tmp = std::path::Path::new(&tmp_path);
+        let journal_dir = download_journal_dir()
+            .ok_or_else(|| "应用私有目录不可用，无法准备下载恢复日志".to_string())?;
+        ensure_journal_dir(&journal_dir)?;
+        recover_stale_download_journals(&journal_dir);
+        let mut input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(tmp)
+            .map_err(|e| format!("打开下载暂存文件失败: {e}"))?;
+        let input_meta = input.metadata().map_err(|e| e.to_string())?;
+        if !input_meta.file_type().is_file() {
+            return Err("下载暂存文件不是普通文件".to_string());
+        }
+        let input_len = input_meta.len();
+        let input_dev = input_meta.dev();
+        let input_ino = input_meta.ino();
+        let dir = std::path::Path::new(&dest_dir);
+        let c_dest = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| "下载目录路径包含 NUL".to_string())?;
+        let dest_raw = unsafe {
+            libc::open(
+                c_dest.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dest_raw < 0 {
+            return Err(format!(
+                "下载目录不存在: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dest_fd = unsafe { std::fs::File::from_raw_fd(dest_raw) };
+        if !dest_fd
+            .metadata()
+            .map_err(|e| format!("下载目录不存在: {e}"))?
+            .is_dir()
+        {
+            return Err("下载目录不存在".to_string());
+        }
+        let nonce = rclaw_sync::ids::random_hex::<8>();
+        let stage_dir_name = format!(".rclaw-dl-{}-{nonce}", std::process::id());
+        let c_stage_dir = std::ffi::CString::new(stage_dir_name.as_str())
+            .map_err(|_| "下载暂存目录名非法".to_string())?;
+        if unsafe { libc::mkdirat(dest_fd.as_raw_fd(), c_stage_dir.as_ptr(), 0o700) } != 0 {
+            return Err(format!(
+                "创建下载暂存目录失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let stage_dir_raw = unsafe {
+            libc::openat(
+                dest_fd.as_raw_fd(),
+                c_stage_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if stage_dir_raw < 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(
+                    dest_fd.as_raw_fd(),
+                    c_stage_dir.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                );
+            }
+            return Err(format!("打开下载暂存目录失败: {error}"));
+        }
+        let stage_dir = unsafe { std::fs::File::from_raw_fd(stage_dir_raw) };
+        let stage_file_name = format!("payload-{}.part", rclaw_sync::ids::random_hex::<8>());
+        let c_stage_file = std::ffi::CString::new(stage_file_name)
+            .map_err(|_| "下载暂存文件名非法".to_string())?;
+        let mut stage_guard = DownloadStagingGuard {
+            dir_fd: Some(stage_dir),
+            dir_path: dir.join(&stage_dir_name),
+            file_name: c_stage_file.clone(),
+            expected_identity: None,
+        };
+        let stage_dir_fd = stage_guard
+            .dir_fd
+            .as_ref()
+            .expect("stage dir fd")
+            .as_raw_fd();
+        let stage_raw = unsafe {
+            libc::openat(
+                stage_dir_fd,
+                c_stage_file.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
+        };
+        if stage_raw < 0 {
+            return Err(format!(
+                "创建下载暂存文件失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut staging = unsafe { std::fs::File::from_raw_fd(stage_raw) };
+        let opened_stage_meta = staging.metadata().map_err(|e| e.to_string())?;
+        stage_guard.expected_identity = Some((opened_stage_meta.dev(), opened_stage_meta.ino()));
+        let mut hasher = Sha256::new();
+        let mut copied = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = input
+                .read(&mut buffer)
+                .map_err(|e| format!("读取下载暂存文件失败: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            staging
+                .write_all(&buffer[..read])
+                .map_err(|e| format!("写入下载暂存文件失败: {e}"))?;
+            copied += read as u64;
+        }
+        staging
+            .sync_all()
+            .map_err(|e| format!("同步下载暂存文件失败: {e}"))?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        let digest_hex = digest_hex(&digest);
+        if copied != input_len {
+            return Err("下载暂存文件读取长度不一致，已取消".to_string());
+        }
+        let input_after = input.metadata().map_err(|e| e.to_string())?;
+        if input_after.dev() != input_dev
+            || input_after.ino() != input_ino
+            || input_after.len() != input_len
+        {
+            return Err("下载暂存文件在读取期间发生变化，已取消".to_string());
+        }
+        verify_download_handle(&mut staging, input_len, &digest)?;
+        let stage_meta = staging.metadata().map_err(|e| e.to_string())?;
+        let stage_dev = stage_meta.dev();
+        let stage_ino = stage_meta.ino();
+        if stage_dev != opened_stage_meta.dev() || stage_ino != opened_stage_meta.ino() {
+            return Err("下载暂存文件句柄身份发生变化，已取消".to_string());
+        }
+        let stage_stat = stat_regular_at(stage_dir_fd, &c_stage_file)?;
+        if stage_stat.st_dev as u64 != stage_dev
+            || stage_stat.st_ino as u64 != stage_ino
+            || stage_stat.st_size as u64 != input_len
+        {
+            return Err("下载暂存文件身份发生变化，已取消".to_string());
+        }
+        let (stem, ext) = match base_name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (base_name.clone(), String::new()),
+        };
+        for index in 0..10_000usize {
+            let name = if index == 0 {
+                base_name.clone()
+            } else {
+                format!("{stem} ({index}){ext}")
+            };
+            let c_name = std::ffi::CString::new(name.as_str())
+                .map_err(|_| "下载文件名包含 NUL".to_string())?;
+            let candidate = dir.join(&name);
+            // 首选 linkat 无覆盖原子发布（同文件系统、同一 inode 多一个名字）。
+            let link_rc = unsafe {
+                libc::linkat(
+                    stage_dir_fd,
+                    c_stage_file.as_ptr(),
+                    dest_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    0,
+                )
+            };
+            if link_rc == 0 {
+                if let Err(error) = verify_published_candidate(
+                    dest_fd.as_raw_fd(),
+                    &c_name,
+                    stage_dev,
+                    stage_ino,
+                    input_len,
+                    &digest,
+                ) {
+                    let _ = quarantine_owned_candidate(
+                        dest_fd.as_raw_fd(),
+                        stage_dir_fd,
+                        &c_name,
+                        stage_dev,
+                        stage_ino,
+                    );
+                    return Err(error);
+                }
+                return Ok(format!("ok:{}", candidate.display()));
+            }
+            let link_error = std::io::Error::last_os_error();
+            if link_error.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            let raw = link_error.raw_os_error().unwrap_or(0);
+            let link_unsupported = matches!(
+                raw,
+                libc::EPERM
+                    | libc::EACCES
+                    | libc::EXDEV
+                    | libc::EINVAL
+                    | libc::ENOSYS
+                    | libc::EOPNOTSUPP
+            );
+            if !link_unsupported {
+                return Err(format!("发布下载文件失败: {link_error}"));
+            }
+            // 不支持硬链接的卷（旧版共享存储常态）：先确认候选名当前不存在，
+            // 写持久化 atomic planned journal，再以 O_EXCL|O_NOFOLLOW 独占创建
+            // 最终候选并原子更新 journal 记录 (dev,ino)，由同一句柄写入已核验
+            // 暂存内容。失败/panic 由 FinalCandidateGuard 隔离候选；只有确认
+            // 候选已隔离/不存在/被替换或成功发布时才删除 journal。
+            let mut probe_stat: libc::stat = unsafe { std::mem::zeroed() };
+            let probe_rc = unsafe {
+                libc::fstatat(
+                    dest_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut probe_stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if probe_rc == 0 {
+                continue;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                return Err("无法核对下载目标候选名，已取消".to_string());
+            }
+            let journal_path = journal_dir.join(format!(
+                ".rclaw-journal-{}.json",
+                rclaw_sync::ids::random_hex::<8>()
+            ));
+            write_download_journal_atomic(
+                &journal_dir,
+                &journal_path,
+                &dest_dir,
+                &name,
+                None,
+                None,
+                input_len,
+                &digest_hex,
+            )?;
+            let out_raw = unsafe {
+                libc::openat(
+                    dest_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            if out_raw < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    if std::fs::remove_file(&journal_path).is_err() {
+                        let _ = std::fs::rename(
+                            &journal_path,
+                            journal_dir.join(format!(
+                                ".rclaw-journal-{}.aborted",
+                                rclaw_sync::ids::random_hex::<8>()
+                            )),
+                        );
+                    }
+                    continue;
+                }
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(format!("创建下载文件失败: {error}"));
+            }
+            let mut output = unsafe { std::fs::File::from_raw_fd(out_raw) };
+            let out_meta = match output.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    // 身份不可得：不盲移候选；planned journal 留给恢复按零长度
+                    // 候选规则确认/隔离，避免误伤外部文件。
+                    return Err(format!("核对下载文件失败: {error}"));
+                }
+            };
+            let out_dev = out_meta.dev();
+            let out_ino = out_meta.ino();
+            if !out_meta.is_file() || out_meta.len() != 0 {
+                drop(output);
+                let settled = quarantine_owned_candidate(
+                    dest_fd.as_raw_fd(),
+                    stage_dir_fd,
+                    &c_name,
+                    out_dev,
+                    out_ino,
+                );
+                if settled {
+                    let _ = std::fs::remove_file(&journal_path);
+                }
+                return Err("下载目标在创建后发生变化，已取消".to_string());
+            }
+            let mut candidate_guard = FinalCandidateGuard {
+                dest_fd: dest_fd.as_raw_fd(),
+                stage_dir_fd,
+                name: c_name.clone(),
+                dev: out_dev,
+                ino: out_ino,
+                armed: true,
+                journal_path: Some(journal_path.clone()),
+            };
+            // 打开候选后立即原子持久化 (dev,ino)，之后任何崩溃都进入带身份的
+            // 恢复路径，不再存在无身份内容窗口。
+            write_download_journal_atomic(
+                &journal_dir,
+                &journal_path,
+                &dest_dir,
+                &name,
+                Some(out_dev),
+                Some(out_ino),
+                input_len,
+                &digest_hex,
+            )?;
+            let write_result: Result<(), String> = (|| {
+                use std::io::{Seek as _, SeekFrom};
+                staging
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("写入下载文件失败: {e}"))?;
+                let mut buffer = [0u8; 64 * 1024];
+                loop {
+                    let read = staging
+                        .read(&mut buffer)
+                        .map_err(|e| format!("写入下载文件失败: {e}"))?;
+                    if read == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buffer[..read])
+                        .map_err(|e| format!("写入下载文件失败: {e}"))?;
+                }
+                output
+                    .sync_all()
+                    .map_err(|e| format!("写入下载文件失败: {e}"))?;
+                verify_download_handle(&mut output, input_len, &digest)?;
+                let st = stat_regular_at(dest_fd.as_raw_fd(), &c_name)?;
+                if st.st_dev as u64 != out_dev
+                    || st.st_ino as u64 != out_ino
+                    || st.st_size as u64 != input_len
+                {
+                    return Err("下载目标在写入期间被替换或变化，已取消".to_string());
+                }
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                return Err(error);
+            }
+            candidate_guard.armed = false;
+            return Ok(format!("ok:{}", candidate.display()));
+        }
+        Err("同名文件过多".to_string())
+    })();
+    let text = match result {
+        Ok(value) => value,
+        Err(error) => format!("error:{error}"),
+    };
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// 任务窗 md 编辑保存（JS 桥 writeContent 的原生侧）：与桌面 `media_doc_write`
 /// 调用**同一个** Rust 保存核心（更严路径守卫 + 与 agent 写工具同一把规范路径
 /// 锁 + 读时哈希并发校验 + 原子写），保存成功后发布新的文档任务代次（新载荷 +
@@ -167,7 +1098,9 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_saveDocContent(
         // 不做任何重解释（目录被换成链接时 canonicalize 会偷换身份）。
         let storage_canonical = {
             let storage_root = home.join("agent");
-            storage_root.canonicalize().unwrap_or_else(|_| storage_root.clone())
+            storage_root
+                .canonicalize()
+                .unwrap_or_else(|_| storage_root.clone())
         };
         let base = match meta_value.get("base") {
             None => storage_canonical,
@@ -177,20 +1110,21 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_saveDocContent(
                 } else {
                     let layout = rclaw_store::fs::Layout::new(&storage_canonical);
                     rclaw_runtime::turn::validate_workspace_hint(raw, &layout)
-                        .ok_or_else(|| {
-                            "文档工作区根已失效，请重新打开文档后再保存".to_string()
-                        })?
+                        .ok_or_else(|| "文档工作区根已失效，请重新打开文档后再保存".to_string())?
                 }
             }
             Some(_) => {
                 return Err("文档工作区元数据损坏，请重新打开文档后再保存".into());
             }
         };
-        let new_sha256 = crate::commands::save_workspace_doc_with_lock_blocking(
+        let session_store =
+            rclaw_store::SessionStore::new(rclaw_store::fs::Layout::new(home.join("agent")));
+        let new_sha256 = crate::commands::save_workspace_doc_with_lock_blocking_and_index(
             &base,
             &rel_path,
             content.as_bytes(),
             &expected_sha256,
+            &session_store,
         )?;
 
         // 发布新代：docKey 沿用打开时签发的身份（P0-2 修正——不能按 path 重算，
@@ -371,7 +1305,14 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_nativeInit(
             Some(json) if !json.trim().is_empty() => json,
             _ => serde_json::json!({ "files_dir": dir.trim() }).to_string(),
         };
-        rclaw_android::record_host_context(std::path::PathBuf::from(dir.trim()), context_json);
+        let files_path = std::path::PathBuf::from(dir.trim());
+        rclaw_android::record_host_context(files_path.clone(), context_json);
+        let journal_dir = files_path.join("download-journal");
+        if journal_dir.is_dir() {
+            if let Ok(_publish_guard) = DOWNLOAD_PUBLISH_LOCK.try_lock() {
+                recover_stale_download_journals(&journal_dir);
+            }
+        }
         // 冷启动清扫（R27-02）：nativeInit 只在宿主进程跑一次，此刻内存活动表
         // 必然为空——上一轮宿主/隔离进程残留的 weblogin-* 产物（含密文结果）
         // 全部失效，可安全清除。

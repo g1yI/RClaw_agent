@@ -86,6 +86,44 @@ struct ToolFingerprintState {
     short_id: String,
 }
 
+/// 完整产物 token 边界匹配：按宿主大小写规则（Windows 不区分大小写、其它平台精确）
+/// 与 Unicode 感知边界比较，拒绝 `a.md` 命中 `data.md`/`旧a.md`，也拒绝跨目录后缀。
+pub(crate) fn artifact_token_mentioned(haystack: &str, token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    let (haystack, token) = (
+        haystack.to_lowercase().replace('\\', "/"),
+        token.to_lowercase().replace('\\', "/"),
+    );
+    #[cfg(not(windows))]
+    let token = token.to_string();
+    let boundary = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\'));
+    let haystack = haystack.as_str();
+    let token = token.as_str();
+    let mut from = 0usize;
+    while let Some(pos) = haystack[from..].find(token) {
+        let abs = from + pos;
+        let before = haystack[..abs].chars().next_back();
+        let after = haystack[abs + token.len()..].chars().next();
+        if before.map_or(true, boundary) && after.map_or(true, boundary) {
+            return true;
+        }
+        let step = haystack[abs + token.len()..]
+            .chars()
+            .next()
+            .map(|ch| ch.len_utf8())
+            .unwrap_or(1);
+        from = abs + token.len() + step;
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ToolReceipt {
     pub(crate) id: String,
@@ -95,6 +133,8 @@ pub(crate) struct ToolReceipt {
     pub(crate) effectful: bool,
     pub(crate) error_category: Option<&'static str>,
     pub(crate) summary: String,
+    /// 结构化判定：该回执表示仍有后台任务/等待中动作（不是靠文本子串猜）。
+    pub(crate) pending_work: bool,
 }
 
 /// 跨 turn 账本条目：成功副作用回执 + 归档时按【完整输入】判定的动作类别集合。
@@ -224,11 +264,543 @@ struct AgentStatus {
     /// 上一批 turn 末尾归档的成功副作用回执（见 [`Run::seed_effect_receipts`]）。
     seeded_receipts: Vec<ArchivedEffect>,
     unresolved_effect_errors: HashMap<String, ToolReceipt>,
+    /// 结构化待办：后台任务 run_id / 等待确认动作 -> 说明（由工具 JSON 状态维护）。
+    pending_work: std::collections::BTreeMap<String, String>,
+    /// 后台子 Agent 的未解决失败（与等待中任务分开保存；恢复/显式处置前持续阻塞）。
+    unresolved_execution_failures: std::collections::BTreeMap<String, String>,
     last_error: Option<StatusError>,
     circuit_trips: u32,
     completion_rejections: u32,
     last_gate: Option<CompletionGateReport>,
     active_manifest_tools: Vec<String>,
+}
+
+/// 终态状态名（结构化工具 / 子任务执行返回）。
+fn pending_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "answered"
+            | "already_answered"
+            | "timeout"
+            | "expired"
+            | "unavailable"
+            | "ok"
+            | "error"
+            | "failed"
+            | "completed"
+            | "complete"
+            | "done"
+            | "success"
+            | "succeeded"
+            | "cancelled"
+            | "canceled"
+            | "unknown"
+            | "no_slot"
+            | "resolved"
+            | "approved"
+            | "rejected"
+            | "exited"
+            | "terminated_by_signal"
+            | "unknown_untracked"
+    ) || (!status.is_empty() && status.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 仍在进行/等待的显式状态名。
+fn pending_status_is_waiting(status: &str) -> bool {
+    matches!(
+        status,
+        "backgrounded"
+            | "pending"
+            | "awaiting"
+            | "awaiting_escalation"
+            | "awaiting_user"
+            | "running"
+            | "waiting"
+            | "in_progress"
+            | "pending_user"
+            | "submitted"
+            | "queued"
+            | "escalated"
+            | "needs_input"
+            | "started"
+    )
+}
+
+/// 安全的待办摘要：只保留工具名、白名单状态与清洗后的标识符；标识符内部
+/// 保留完整 Unicode 身份（见 pending key），展示层仅清洗控制/分隔字符。
+fn safe_pending_summary(tool: &str, status: Option<&str>, id: Option<&str>) -> String {
+    let status = status
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.chars().count() <= 32
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        })
+        .unwrap_or("pending");
+    let display_id = id.map(|raw| {
+        let mut out = String::new();
+        for ch in raw.trim().chars() {
+            if out.chars().count() >= 80 {
+                break;
+            }
+            if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':') {
+                out.push(ch);
+            } else if ch.is_whitespace() {
+                out.push('_');
+            } else {
+                out.push('?');
+            }
+        }
+        if out.is_empty() {
+            "pending".to_string()
+        } else {
+            out
+        }
+    });
+    match display_id {
+        Some(id) => format!("{tool}: {status} ({id})"),
+        None => format!("{tool}: {status}"),
+    }
+}
+
+fn record_string_field(
+    record: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(value) = record.get(*key) {
+            if let Some(text) = value.as_str() {
+                if !text.trim().is_empty() {
+                    return Some(text.trim().to_string());
+                }
+            } else if let Some(number) = value.as_i64() {
+                return Some(number.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 结构化待办工具白名单 + 内部命名空间：只有明确返回任务/提问状态协议的工具
+/// 输出才允许写 pending 账本；普通文件/网页/搜索输出中的 JSON 一律不解析。
+fn pending_tool_namespace(tool: &str) -> Option<&'static str> {
+    match tool {
+        "shell" | "shell_poll" => Some("shell"),
+        "ask_user" => Some("question"),
+        "Agent" | "Task" | "AgentStatus" | "AgentWait" | "AgentCancel" | "AgentResume" => {
+            Some("agent")
+        }
+        "CreateWorkflow"
+        | "WorkflowRun"
+        | "AmendWorkflow"
+        | "ResumeWorkflowRun"
+        | "CancelWorkflowRun"
+        | "GetWorkflowRun"
+        | "ListWorkflowRuns"
+        | "escalate"
+        | "ResolveWorkflowQuestion" => Some("workflow"),
+        _ => None,
+    }
+}
+
+fn pending_raw_id(
+    record: &serde_json::Map<String, serde_json::Value>,
+    execution: Option<&serde_json::Map<String, serde_json::Value>>,
+    namespace: &str,
+) -> Option<String> {
+    let keys: &[&str] = if namespace == "question" {
+        &["question_id", "id"]
+    } else if namespace == "workflow" {
+        &["run_id", "question_id", "task_id", "job_id", "id"]
+    } else {
+        &["run_id", "task_id", "job_id", "agentId", "agent_id", "id"]
+    };
+    let raw = record_string_field(record, keys)
+        .or_else(|| execution.and_then(|value| record_string_field(value, keys)))?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > 256 || raw.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// 处理一条结构化状态记录（单个 execution 对象 / executions[] 数组元素 /
+/// 工具协议载荷）：终态只清除它自己的命名空间+ID，未终态只维护它自己的条目；
+/// 内部 key 保留完整 Unicode 执行身份，绝不让两个中文名塌缩成同一个 pending。
+fn pending_key_for(namespace: &str, raw_id: Option<&str>) -> String {
+    raw_id
+        .map(|id| format!("{namespace}:{id}"))
+        .unwrap_or_else(|| format!("{namespace}:pending"))
+}
+
+fn execution_status_is_failure(status: &str) -> bool {
+    matches!(
+        status,
+        "failed" | "error" | "terminated_by_signal" | "crashed" | "aborted" | "timed_out"
+    )
+}
+
+/// 处理一条结构化状态记录（单个 execution 对象 / executions[] 数组元素 /
+/// 工具协议载荷）：终态只清除它自己的命名空间+ID，未终态只维护它自己的条目；
+/// 内部 key 保留完整 Unicode 执行身份，绝不让两个中文名塌缩成同一个 pending。
+/// `existing_only` 用于列表型查询（AgentStatus 无 id）：只对账本轮已登记的执行，
+/// 绝不把同会话里其它旧任务的执行导入 pending 账本。
+fn apply_pending_work_record(
+    pending: &mut std::collections::BTreeMap<String, String>,
+    failures: &mut std::collections::BTreeMap<String, String>,
+    tool: &str,
+    namespace: &str,
+    record: &serde_json::Map<String, serde_json::Value>,
+    existing_only: bool,
+) -> bool {
+    let execution = record
+        .get("execution")
+        .and_then(serde_json::Value::as_object);
+    let status = record
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| record.get("state").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            execution
+                .and_then(|value| value.get("state"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|value| value.trim().to_ascii_lowercase());
+    let raw_id = pending_raw_id(record, execution, namespace);
+    let key = pending_key_for(namespace, raw_id.as_deref());
+    if existing_only && !pending.contains_key(&key) && !failures.contains_key(&key) {
+        return false;
+    }
+    let mut changed = false;
+    if namespace == "agent" {
+        // AgentCancel 对已终态执行同样返回原快照（state=failed）：这是调用方的
+        // 显式处置，清掉等待与失败标记而不是再次登记失败。
+        if tool == "AgentCancel" {
+            if pending.remove(&key).is_some() {
+                changed = true;
+            }
+            if failures.remove(&key).is_some() {
+                changed = true;
+            }
+            return changed;
+        }
+        if status.as_deref().is_some_and(execution_status_is_failure) {
+            if pending.remove(&key).is_some() {
+                changed = true;
+            }
+            let summary = safe_pending_summary(tool, status.as_deref(), raw_id.as_deref());
+            if failures.get(&key) != Some(&summary) {
+                failures.insert(key, summary);
+                changed = true;
+            }
+            return changed;
+        }
+        // 恢复运行 / 成功终态 / 显式取消都清掉该执行的未解决失败标记。
+        if status.as_deref().is_some_and(|status| {
+            pending_status_is_waiting(status) || pending_status_is_terminal(status)
+        }) && failures.remove(&key).is_some()
+        {
+            changed = true;
+        }
+    }
+    let answered = record.get("answered").and_then(serde_json::Value::as_bool);
+    let mut terminal = status.as_deref().is_some_and(pending_status_is_terminal);
+    let mut waiting = status.as_deref().is_some_and(pending_status_is_waiting)
+        || record
+            .get("backgrounded")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if namespace == "question" {
+        // 提问的“超时/取消”只是执行终态，不是用户已作答： unanswered 必须继续
+        // 作为未解决决策阻塞自动推进，直到 answered=true 或后续显式替代。
+        if answered == Some(false) {
+            terminal = false;
+            waiting = true;
+        } else if answered == Some(true) {
+            terminal = true;
+            waiting = false;
+        }
+    }
+    if waiting && terminal {
+        terminal = false;
+    }
+    if terminal && pending.remove(&key).is_some() {
+        changed = true;
+    }
+    if waiting {
+        let summary = safe_pending_summary(tool, status.as_deref(), raw_id.as_deref());
+        if pending.get(&key) != Some(&summary) {
+            pending.insert(key, summary);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn pending_header_fields(content: &str) -> (Option<String>, Option<String>) {
+    let mut status_line = None;
+    let mut job_id = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "[output]" || line.starts_with("[output") {
+            break;
+        }
+        // 只信头部每个受信任字段的第一次出现：命令/路径正文即使被错误地
+        // 带入换行，也不能用后续伪造的 status/job_id 覆盖真实启动状态。
+        if status_line.is_none() {
+            if let Some(value) = line.strip_prefix("status:") {
+                status_line = Some(value.trim().to_ascii_lowercase());
+                continue;
+            }
+        }
+        if job_id.is_none() {
+            if let Some(value) = line.strip_prefix("job_id:") {
+                job_id = Some(value.trim().to_string());
+            }
+        }
+    }
+    (status_line, job_id)
+}
+
+/// 只取文本开头第一个完整 JSON 对象（工具渲染可能在 JSON 后追加媒体控制行/披露块；
+/// 仍必须是从第一个字节开始的合法对象，不扫描进程输出）。
+fn parse_leading_json_object(content: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(map);
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, ch) in trimmed.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = index + ch.len_utf8();
+                    return serde_json::from_str::<serde_json::Value>(&trimmed[..end])
+                        .ok()
+                        .and_then(|value| value.as_object().cloned());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn apply_pending_work_payload(
+    pending: &mut std::collections::BTreeMap<String, String>,
+    failures: &mut std::collections::BTreeMap<String, String>,
+    tool: &str,
+    namespace: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    existing_only: bool,
+) -> bool {
+    if namespace == "shell" {
+        if map
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            return false;
+        }
+        return apply_pending_work_record(pending, failures, tool, namespace, map, false);
+    }
+    if namespace == "question" {
+        if map
+            .get("answered")
+            .and_then(serde_json::Value::as_bool)
+            .is_none()
+            && map
+                .get("question_id")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return false;
+        }
+        return apply_pending_work_record(pending, failures, tool, namespace, map, false);
+    }
+    if namespace == "agent" {
+        if let Some(executions) = map.get("executions").and_then(serde_json::Value::as_array) {
+            let mut any = false;
+            let mut changed = false;
+            for item in executions {
+                if let Some(record) = item.as_object() {
+                    if record.get("agent_id").is_none() && record.get("state").is_none() {
+                        continue;
+                    }
+                    any = true;
+                    // 列表型输出永不为账本新增条目：只对账本轮已登记的执行。
+                    changed |=
+                        apply_pending_work_record(pending, failures, tool, namespace, record, true);
+                }
+            }
+            return any && changed;
+        }
+        if let Some(execution) = map.get("execution").and_then(serde_json::Value::as_object) {
+            return apply_pending_work_record(
+                pending,
+                failures,
+                tool,
+                namespace,
+                execution,
+                existing_only,
+            );
+        }
+        if map
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+            && map
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+        {
+            return false;
+        }
+        return apply_pending_work_record(pending, failures, tool, namespace, map, existing_only);
+    }
+    let has_status = map
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+        || map
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+        || map
+            .get("execution")
+            .and_then(serde_json::Value::as_object)
+            .is_some();
+    let has_id = map.get("run_id").is_some()
+        || map.get("question_id").is_some()
+        || map.get("id").is_some()
+        || map
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| status == "resolved");
+    if !has_status || !has_id {
+        return false;
+    }
+    if let Some(execution) = map.get("execution").and_then(serde_json::Value::as_object) {
+        return apply_pending_work_record(pending, failures, tool, namespace, execution, false);
+    }
+    apply_pending_work_record(pending, failures, tool, namespace, map, false)
+}
+
+/// 从工具调用与其结果维护待办：只认显式工具协议与已知 JSON schema。
+/// shell 只解析受信任头部（[output] 之前）并核对本轮请求的 job_id，绝不解析
+/// 进程输出；JSON 结果取开头完整对象（容忍其后追加的媒体标记/披露块）。
+fn update_pending_work_from_call(
+    pending: &mut std::collections::BTreeMap<String, String>,
+    failures: &mut std::collections::BTreeMap<String, String>,
+    call: &ToolCall,
+    content: &str,
+) -> bool {
+    let Some(namespace) = pending_tool_namespace(&call.name) else {
+        return false;
+    };
+    let input = serde_json::from_str::<serde_json::Value>(&call.input).ok();
+    if namespace == "shell" {
+        let expected_job_id = match call.name.as_str() {
+            "shell" => {
+                let background = input
+                    .as_ref()
+                    .and_then(|value| value.get("background"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if !background {
+                    // 前台 shell 的 stdout/stderr 是进程输出，不能改写待办状态。
+                    return false;
+                }
+                None
+            }
+            "shell_poll" => {
+                let Some(job_id) = input
+                    .as_ref()
+                    .and_then(|value| value.get("job_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return false;
+                };
+                Some(job_id.to_string())
+            }
+            _ => return false,
+        };
+        let trimmed = content.trim();
+        if trimmed.starts_with('{') {
+            let Some(map) = parse_leading_json_object(trimmed) else {
+                return false;
+            };
+            if let Some(expected) = expected_job_id.as_deref() {
+                if map.get("job_id").and_then(serde_json::Value::as_str) != Some(expected) {
+                    return false;
+                }
+            }
+            return apply_pending_work_payload(
+                pending, failures, &call.name, namespace, &map, false,
+            );
+        }
+        let (status, job_id) = pending_header_fields(trimmed);
+        let (Some(status), Some(job_id)) = (status, job_id) else {
+            return false;
+        };
+        if job_id.is_empty()
+            || job_id.chars().count() > 256
+            || job_id.chars().any(|ch| ch.is_control())
+        {
+            return false;
+        }
+        if let Some(expected) = expected_job_id.as_deref() {
+            if job_id != expected {
+                return false;
+            }
+        }
+        let record = serde_json::json!({ "status": status, "job_id": job_id });
+        if let Some(map) = record.as_object() {
+            return apply_pending_work_payload(
+                pending, failures, &call.name, namespace, map, false,
+            );
+        }
+        return false;
+    }
+    let trimmed = content.trim();
+    let Some(map) = parse_leading_json_object(trimmed) else {
+        return false;
+    };
+    let existing_only = call.name == "AgentStatus"
+        && map
+            .get("executions")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+    apply_pending_work_payload(
+        pending,
+        failures,
+        &call.name,
+        namespace,
+        &map,
+        existing_only,
+    )
 }
 
 impl AgentStatus {
@@ -245,6 +817,8 @@ impl AgentStatus {
             receipts: Vec::new(),
             seeded_receipts: Vec::new(),
             unresolved_effect_errors: HashMap::new(),
+            pending_work: std::collections::BTreeMap::new(),
+            unresolved_execution_failures: std::collections::BTreeMap::new(),
             last_error: None,
             circuit_trips: 0,
             completion_rejections: 0,
@@ -342,6 +916,12 @@ impl AgentStatus {
             outcome.tool_calls.iter().zip(blocks).enumerate()
         {
             let effectful = tool_call_is_effectful(call);
+            let pending_work = update_pending_work_from_call(
+                &mut self.pending_work,
+                &mut self.unresolved_execution_failures,
+                call,
+                content,
+            );
             let receipt = ToolReceipt {
                 id: format!(
                     "r{}-{}-{}",
@@ -355,6 +935,7 @@ impl AgentStatus {
                 effectful,
                 error_category: is_error.then(|| classify_tool_error(content)),
                 summary: truncate_status_text(content, 240),
+                pending_work,
             };
             if receipt.succeeded {
                 if effectful {
@@ -637,10 +1218,15 @@ impl AgentStatus {
             .take(8)
             .map(|receipt| {
                 format!(
-                    "{} {} {}{} — {}",
+                    "{} {} {}{}{} — {}",
                     receipt.id,
                     receipt.tool,
                     if receipt.succeeded { "ok" } else { "error" },
+                    if receipt.pending_work {
+                        " [pending]"
+                    } else {
+                        ""
+                    },
                     receipt
                         .error_category
                         .map(|category| format!("({category})"))
@@ -806,6 +1392,86 @@ impl<A: RunAdapter> Run<A> {
         self.status.extend_goal(extras);
     }
 
+    /// 最近工具回执的紧凑摘要（目标阶段审计输入用：id / 工具 / 成败 / 错误类别 / 摘要）。
+    pub(crate) fn recent_receipt_summary(&self) -> String {
+        let receipts = self
+            .status
+            .receipts
+            .iter()
+            .rev()
+            .take(12)
+            .map(|receipt| {
+                format!(
+                    "{} {} {}{} — {}",
+                    receipt.id,
+                    receipt.tool,
+                    if receipt.succeeded { "ok" } else { "error" },
+                    receipt
+                        .error_category
+                        .map(|category| format!("({category})"))
+                        .unwrap_or_default(),
+                    receipt.summary
+                )
+            })
+            .collect::<Vec<_>>();
+        if receipts.is_empty() {
+            "（本轮无工具回执）".to_string()
+        } else {
+            receipts.join("\n")
+        }
+    }
+
+    /// 只含成功回执的摘要（目标审计运行时核对证据用；失败/列举类输出不得为
+    /// 产物存在性背书）。
+    pub(crate) fn successful_receipt_summary(&self) -> String {
+        let receipts = self
+            .status
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.succeeded)
+            .rev()
+            .take(12)
+            .map(|receipt| format!("{} {} ok — {}", receipt.id, receipt.tool, receipt.summary))
+            .collect::<Vec<_>>();
+        if receipts.is_empty() {
+            "（本轮无成功工具回执）".to_string()
+        } else {
+            receipts.join("\n")
+        }
+    }
+
+    /// 某产物是否由本 turn 的成功 write/edit 回执明确写出（回执摘要按完整路径
+    /// 边界匹配；只读/列举/失败回执不算）。
+    pub(crate) fn successful_write_receipt_mentions(&self, token: &str) -> bool {
+        let needle = token.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.status.receipts.iter().any(|receipt| {
+            receipt.succeeded
+                && matches!(receipt.tool.as_str(), "write" | "edit")
+                && artifact_token_mentioned(&receipt.summary, needle)
+        })
+    }
+
+    /// 本 turn 已记录的成功副作用回执的语义身份（工具名+规范入参指纹，不含迭代/序号）：
+    /// 相同操作跨迭代重复执行不会因回执 id 变化被当成新进展。
+    pub(crate) fn successful_effect_receipt_ids(&self) -> Vec<String> {
+        self.status
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.succeeded && receipt.effectful)
+            .map(|receipt| {
+                let call = ToolCall {
+                    id: String::new(),
+                    name: receipt.tool.clone(),
+                    input: receipt.input.clone(),
+                };
+                format!("{}\u{0}{}", receipt.tool, tool_call_fingerprint(&call))
+            })
+            .collect()
+    }
+
     /// 本 turn 已记录的成功副作用回执（turn 末尾归档进跨 turn 账本的原料）。
     /// 动作类别按【完整输入】逐一判定后随条目冻结——账本入账会缩减 input，用
     /// 缩减值重新判定会改变回执能证明什么（见 [`ArchivedEffect`]）。
@@ -851,7 +1517,58 @@ impl<A: RunAdapter> Run<A> {
     }
 
     /// 是否存在尚未解决的副作用工具错误（过程验证的输入之一）。
-    #[cfg(test)]
+    /// 是否仍有结构化待办（后台任务/等待确认），以及其说明。
+    pub(crate) fn pending_goal_work(&self) -> Option<String> {
+        if let Some((key, summary)) = self.status.pending_work.iter().next() {
+            return Some(format!("仍有等待中/后台任务（{key}）：{summary}"));
+        }
+        if let Some((key, summary)) = self.status.unresolved_execution_failures.iter().next() {
+            return Some(format!("仍有未解决的子任务执行失败（{key}）：{summary}"));
+        }
+        if self.has_unresolved_effect_errors() {
+            return Some("仍有未解决的工具副作用错误".to_string());
+        }
+        None
+    }
+
+    /// 消费工具返回的结构化生命周期元数据（渲染/脱敏/截断之前捕获的事实）。
+    pub(crate) fn record_tool_metadata(&mut self, metadata: &[Option<serde_json::Value>]) {
+        for value in metadata.iter().flatten() {
+            let Some(pending) = value
+                .get("pending_work")
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            let Some(namespace) = pending.get("namespace").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let tool = pending
+                .get("tool")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("AgentStatus");
+            let existing_only = pending
+                .get("existing_only")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let Some(payload) = pending
+                .get("payload")
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            apply_pending_work_payload(
+                &mut self.status.pending_work,
+                &mut self.status.unresolved_execution_failures,
+                tool,
+                namespace,
+                payload,
+                existing_only,
+            );
+        }
+    }
+
     pub(crate) fn has_unresolved_effect_errors(&self) -> bool {
         !self.status.unresolved_effect_errors.is_empty()
     }

@@ -13,9 +13,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     artifact_chat_key, fork_lineage_key, insert_model_meta, insert_tool_call_metas,
-    parse_tool_call_meta, remove_artifact_dir, session_goal_key, session_id, session_model_key,
-    session_pin_key, session_pin_pending_key, validate_compaction_anchors, CompactionMeta,
-    ModelMetaRecord, SessionStore, SessionSummary, ToolCallMetaRecord,
+    parse_tool_call_meta, remove_artifact_dir, session_goal_confirm_key,
+    session_goal_generation_key, session_goal_key, session_id, session_model_key, session_pin_key,
+    session_pin_pending_key, validate_compaction_anchors, CompactionMeta, ModelMetaRecord,
+    SessionStore, SessionSummary, ToolCallMetaRecord,
 };
 use crate::db::now_ms;
 use crate::{sync_db, Result, StoreError};
@@ -245,6 +246,69 @@ pub fn raw_message(conn: &Connection, message_id: i64) -> Result<Option<RawMessa
             row_to_raw,
         )
         .optional()?)
+}
+
+/// 某条消息的 goal_stage 聚合行引用（仅 source=internal / provenance=goal_stage）。
+pub fn message_goal_stage_of(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT goal_stage_of FROM message_meta \
+             WHERE message_id = ?1 AND session_id = ?2 AND source = 'internal' \
+             AND summary_provenance = 'goal_stage'",
+            params![message_id, session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// 一条聚合回复行抑制的全部阶段进展行（本地 message id 升序）。
+pub fn goal_stage_rows_for_aggregate(
+    conn: &Connection,
+    session_id: i64,
+    aggregate_message_id: i64,
+) -> Result<Vec<i64>> {
+    let aggregate = aggregate_message_id.to_string();
+    let mut stmt = conn.prepare_cached(
+        "SELECT message_id FROM message_meta WHERE session_id = ?1 AND source = 'internal' \
+         AND summary_provenance = 'goal_stage' AND goal_stage_of = ?2 ORDER BY message_id",
+    )?;
+    let rows = stmt.query_map(params![session_id, aggregate], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// 标记一条导入的消息为 goal_stage，并记录聚合行引用（本地行 id 或 gid）。
+pub fn mark_message_goal_stage(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+    aggregate_ref: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, \
+         summary_provenance, goal_stage_of) VALUES (?1, ?2, 'internal', 'tool', 'goal_stage', ?3)",
+        params![message_id, session_id, aggregate_ref],
+    )?;
+    Ok(())
+}
+
+/// 聚合行落地后，把引用了它 gid 的阶段行归一为本地聚合行 id。
+pub fn resolve_goal_stage_reference(
+    conn: &Connection,
+    session_id: i64,
+    aggregate_gid: &str,
+    aggregate_message_id: i64,
+) -> Result<usize> {
+    let changed = conn.execute(
+        "UPDATE message_meta SET goal_stage_of = ?1 WHERE session_id = ?2 AND goal_stage_of = ?3 \
+         AND source = 'internal' AND summary_provenance = 'goal_stage'",
+        params![aggregate_message_id.to_string(), session_id, aggregate_gid],
+    )?;
+    Ok(changed)
 }
 
 /// 一个会话的全部原始行（id 升序 = 链的顺序），含被摘要的中段与所有 boundary。
@@ -1020,6 +1084,40 @@ pub(crate) fn commit_epoch_bump_tx(tx: &Connection, channel: &str, chat_id: &str
     Ok(())
 }
 
+/// 全局会话清空代次（"一键清空全部会话"事务内递增）：用于阻止清空后迟到的
+/// 未保存重试载荷重新写入 pending_commit。
+fn pending_clear_generation_key() -> &'static str {
+    "pending_commit_clear_generation"
+}
+
+pub(crate) fn pending_clear_generation_get_tx(tx: &Connection) -> Result<i64> {
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            params![pending_clear_generation_key()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<i64>(text).ok())
+        .unwrap_or(0))
+}
+
+pub(crate) fn pending_clear_generation_bump_tx(tx: &Connection) -> Result<()> {
+    let next = pending_clear_generation_get_tx(tx)? + 1;
+    tx.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            pending_clear_generation_key(),
+            serde_json::to_string(&next)?,
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
 fn delete_session_tx(
     tx: &Connection,
     channel: &str,
@@ -1040,15 +1138,32 @@ fn delete_session_tx(
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。
     tx.execute(
-        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             session_goal_key(channel, chat_id),
+            session_goal_generation_key(channel, chat_id),
+            session_goal_confirm_key(channel, chat_id),
             fork_lineage_key(channel, chat_id),
             session_title_key(channel, chat_id),
             session_model_key(channel, chat_id),
             session_pin_key(channel, chat_id),
             session_pin_pending_key(channel, chat_id)
         ],
+    )?;
+    // 文档来源随会话删除解除（docs/document-browser-design.md）：独立产物与星标保留，
+    // 只断开关联（同名新建会话也不能接管旧来源——join 里 record_id 校验双保险）。
+    tx.execute(
+        "DELETE FROM document_origin WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
+    )?;
+    // 未保存重试载荷与幂等账本随会话删除：旧提交不得写进重建的新会话。
+    tx.execute(
+        "DELETE FROM pending_commit WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
+    )?;
+    tx.execute(
+        "DELETE FROM persisted_commit WHERE channel = ?1 AND chat_id = ?2",
+        params![channel, chat_id],
     )?;
     // 未完成发送票据随会话一起收口：删除/重建后旧票据不得再写入。
     tx.execute(

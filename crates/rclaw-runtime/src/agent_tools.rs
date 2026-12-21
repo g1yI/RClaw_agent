@@ -2591,6 +2591,7 @@ impl AgentToolRuntime {
                 state.accept_validated_marker(marker);
             }
             run.record_tool_results(&outcome, &tool_execution.tool_result);
+            run.record_tool_metadata(&tool_execution.tool_metadata);
             if let Some(control) = control {
                 self.persist_transcript_tool_chain(
                     &control.agent_id,
