@@ -3218,7 +3218,12 @@ ${event.payload.command}
           let after = cursorByChat.current.get(chatId) ?? 0;
           const epoch = chatEpoch.current.get(chatId) ?? 0;
           if (`${chatId}#${epoch}` !== key) return;
-          for (let page = 0; page < 20; page++) {
+          for (let page = 0; ; page++) {
+            if (page > 0 && page % 20 === 0) {
+              // 长积压分批让出主线程，继续追到服务端游标见底。
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+              if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+            }
             let delta: ChatHistoryDelta;
             try {
               delta = await api.chatHistorySince(
@@ -3382,7 +3387,7 @@ ${event.payload.command}
               });
             }
             if (delta.entries.length > 0) applyCommitted(chatId, delta.entries);
-            if (!delta.more) break;
+            if (!delta.more || delta.cursor <= after) break;
             after = delta.cursor;
           }
           if (!resyncPending.current[key]) return;

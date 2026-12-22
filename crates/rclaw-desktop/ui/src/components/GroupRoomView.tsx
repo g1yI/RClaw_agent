@@ -180,13 +180,15 @@ export default function GroupRoomView({
   const olderLinesRef = useRef<GroupLine[]>([]);
   olderLinesRef.current = olderLines;
   const prevRoomLinesRef = useRef<GroupLine[]>([]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!room) return;
     const instance = room.instance_id ?? "";
     const roomOldest = room.lines[0]?.seq ?? 0;
     if (instanceIdRef.current !== instance) {
       instanceIdRef.current = instance;
       skippedGapTargetsRef.current = new Set();
+      olderPrevHeightRef.current = null;
+      setOlderLoading(false);
       olderExhaustedRef.current = false;
       olderLinesRef.current = [];
       setOlderLines([]);
@@ -231,6 +233,7 @@ export default function GroupRoomView({
 
   const displayLines = useMemo(() => {
     if (!room) return [] as GroupLine[];
+    if (instanceIdRef.current !== (room.instance_id ?? "")) return room.lines;
     return sortUniqueLines([...olderLines, ...room.lines]);
   }, [olderLines, room]);
 
@@ -241,6 +244,8 @@ export default function GroupRoomView({
     // 热窗口跳变可能在已加载页与热窗口之间留下缺口：优先从缺口右边界向前
     // 取缺失区间，而不是只看最老 seq 导致缺口永远补不上、还误报历史完整。
     const skippedGaps = skippedGapTargetsRef.current;
+    const isCurrent = () =>
+      idRef.current === id && instanceIdRef.current === instance && skippedGapTargetsRef.current === skippedGaps;
     const gapInfo = activeGapInfo(loaded, skippedGaps);
     // 已在最老边界穷尽时仍要允许补缺口：后续热窗口跳变可能新暴露中部缺口
     // （上方 effect 已按 gap 置 hasOlder=true），只有既穷尽又无活跃缺口才返回。
@@ -256,13 +261,9 @@ export default function GroupRoomView({
     // 不能用它判断热窗口是否前进（第九百行左右会被误判并发变化而丢弃分页）。
     const hotOldestAtDispatch = room.lines[0]?.seq ?? 0;
     setOlderLoading(true);
-    const el = transcriptRef.current;
-    olderPrevHeightRef.current = el
-      ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
-      : null;
     try {
       let page = await api.groupHistoryBefore(id, instance, before, 200);
-      if (instanceIdRef.current !== instance) return;
+      if (!isCurrent()) return;
       const additional: GroupLine[] = [...page.lines];
       // 只有热窗口边界相对派发时前进了才算并发推进（从当前边界重取，补齐缺口）；
       // 普通归档翻页 before 本来就小于热窗口，不得当成并发变化。两次结果都保留，
@@ -272,7 +273,7 @@ export default function GroupRoomView({
         hotOldestAtDispatch > 0 && currentOldest > hotOldestAtDispatch;
       if (windowAdvanced) {
         const gapPage = await api.groupHistoryBefore(id, instance, currentOldest, 200);
-        if (instanceIdRef.current !== instance) return;
+        if (!isCurrent()) return;
         additional.push(...gapPage.lines);
         page = gapPage;
       }
@@ -280,7 +281,12 @@ export default function GroupRoomView({
       const previousCount = olderLinesRef.current.length;
       const merged = sortUniqueLines([...olderLinesRef.current, ...additional]);
       const added = merged.length - previousCount;
-      olderLinesRef.current = merged;
+      // 响应有效且即将插入时才记录基线，等待期间热窗口可能已经滚动。
+    const el = transcriptRef.current;
+    olderPrevHeightRef.current = el && added > 0
+      ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop }
+      : null;
+    olderLinesRef.current = merged;
       setOlderLines(merged);
       const retained = page.retained_from ?? 0;
       setRetainedFrom(retained);
@@ -315,9 +321,12 @@ export default function GroupRoomView({
       if (!nextHasOlder) olderExhaustedRef.current = true;
       setHasOlder(nextHasOlder);
     } catch (e) {
-      onError(String(e));
+      if (isCurrent()) {
+        olderPrevHeightRef.current = null;
+        onError(String(e));
+      }
     } finally {
-      setOlderLoading(false);
+      if (isCurrent()) setOlderLoading(false);
     }
   };
 

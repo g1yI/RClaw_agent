@@ -54,7 +54,16 @@ const ASK_UNANSWERED_REPLACEMENT_CAP: usize = 128;
 struct AskGoalScope {
     objective: String,
     created_at: i64,
+    #[serde(deserialize_with = "deserialize_goal_generation")]
     generation: i64,
+}
+
+fn deserialize_goal_generation<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
+    let generation = i64::deserialize(de)?;
+    if generation < 0 {
+        return Err(serde::de::Error::custom("问答目标代次不能为负"));
+    }
+    Ok(generation)
 }
 
 /// 一条已收口但未获应答（超时/取消/中止）的决策记录。
@@ -99,9 +108,7 @@ struct AskReplacement {
 /// 持久化的未决/取代状态（`ask-user-unanswered/<channel>/<chat_id>` 的 kv 值）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DurableUnanswered {
-    #[serde(default)]
     entries: Vec<UnansweredDecision>,
-    #[serde(default)]
     replacements: Vec<AskReplacement>,
 }
 
@@ -154,9 +161,10 @@ fn current_ask_goal_scope(
     Some(AskGoalScope {
         objective: goal.get("objective")?.as_str()?.to_string(),
         created_at: goal.get("created_at")?.as_i64()?,
-        generation: generation_value
-            .and_then(|value| value.as_i64())
-            .unwrap_or(0),
+        generation: match generation_value {
+            Some(value) => value.as_i64().filter(|n| *n >= 0)?,
+            None => 0,
+        },
     })
 }
 

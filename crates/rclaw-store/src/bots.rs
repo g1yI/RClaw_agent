@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{atomic_create_private, atomic_write, ensure_dir};
+use crate::fs::{atomic_create_private, atomic_write, atomic_write_group, ensure_dir};
 use crate::{Result, StoreError};
 
 /// 保留名：与群聊 @user 升级语义、主 persona 身份及全量指称冲突，不得用作 bot 名
@@ -3394,10 +3394,14 @@ fn rename_in_dir_handle_relative(
                 },
             ));
         }
-        // 身份取自被改名的同一个句柄（codex R9 #10）：句柄在改名期间锁定该对象，
-        // 身份与改名绑定同一个对象。取不到身份时照常改名，但调用方（暂存清单）
-        // 必须把空身份按「无法核对」拒绝销毁处理。
+        // 取不到句柄身份就不能证明后续还原或清理的对象，改名前拒绝。
         let identity = handle_object_identity(source);
+        if identity.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "改名源对象身份不可核对",
+            ));
+        }
         rename_noreplace(source, current, &dst_u16)?;
         Ok(identity)
     })();
@@ -3827,6 +3831,72 @@ impl GroupStore {
         Ok(true)
     }
 
+    /// 缺失只认真实的 ENOENT。悬空链接、重解析点、非常规文件都不能当成空槽。
+    fn read_group_file(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        let relative = path
+            .strip_prefix(&self.base)
+            .map_err(|_| StoreError::InvalidPath("群聊路径越界".into()))?;
+        let parts: Vec<_> = relative
+            .iter()
+            .map(|part| {
+                part.to_str()
+                    .ok_or_else(|| StoreError::InvalidPath("群聊路径非法".into()))
+            })
+            .collect::<Result<_>>()?;
+        if parts.is_empty() || !self.validate_or_create_chain(&parts[..parts.len() - 1], false)? {
+            return Ok(None);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(0x0020_0000);
+        }
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(StoreError::Io(error)),
+                };
+            }
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let meta = file.metadata()?;
+        let identity = crate::document::file_object_identity_from_handle(&file);
+        if !meta.is_file()
+            || Self::is_redirect_meta(&meta)
+            || identity.is_empty()
+            || !verify_entry_identity_handle_relative(&self.base, &parts, &identity, false)?
+        {
+            return Err(StoreError::Other(format!(
+                "群聊文件身份不可核对: {}",
+                path.display()
+            )));
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok(Some(data))
+    }
+
+    fn read_room(&self, id: &str) -> Result<Option<GroupRoom>> {
+        let Some(raw) = self.read_group_file(&self.room_path(id)?)? else {
+            return Ok(None);
+        };
+        let room: GroupRoom = serde_json::from_slice(&raw)?;
+        if room.id != id {
+            return Err(StoreError::Other("群聊文件与房间身份不一致".into()));
+        }
+        Ok(Some(room))
+    }
+
     fn archive_dir(&self, id: &str) -> Result<PathBuf> {
         if !is_valid_group_id(id) {
             return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
@@ -3845,14 +3915,14 @@ impl GroupStore {
     }
 
     /// 受保护地清理某个归档子目录（重建路径，codex R10 #5）：先重新核对归档代次
-    /// （`expected_meta_instance`：旧实例 id；`None` = 期望无 meta 仅有残留分段）与
+    /// （`expected_meta_instance` 必须是已知旧实例 id）与
     /// 当前新实例不同，再绑定目录身份交由受保护清理——只删除归档拥有的普通文件，
     /// 出现非预期子项/子目录/链接即拒绝（不再无身份递归删除）。
     fn remove_archive_dir_checked(
         &self,
         id: &str,
         dir: &Path,
-        expected_meta_instance: Option<&str>,
+        expected_meta_instance: &str,
         new_instance_id: &str,
     ) -> Result<()> {
         if !is_valid_group_id(id) {
@@ -3875,25 +3945,18 @@ impl GroupStore {
         };
         // 核对归档代次：清理对象必须仍是先前分析的那一代（且绝不是正在创建的新实例）。
         let meta = self.read_archive_meta(id)?;
-        match (expected_meta_instance, meta.as_ref()) {
-            (Some(expected), Some(current)) => {
-                if current.instance_id != expected {
-                    return Err(StoreError::Other(
-                        "群聊归档元数据代次在重建清理前发生变化，已拒绝删除".into(),
-                    ));
-                }
-                if !new_instance_id.trim().is_empty() && current.instance_id == new_instance_id {
-                    return Err(StoreError::Other(
-                        "群聊归档属于正在创建的新实例，已拒绝删除".into(),
-                    ));
-                }
-            }
-            (None, None) => {}
-            _ => {
-                return Err(StoreError::Other(
-                    "群聊归档元数据代次在重建清理前发生变化，已拒绝删除".into(),
-                ));
-            }
+        if expected_meta_instance.trim().is_empty()
+            || meta.as_ref().map(|current| current.instance_id.as_str())
+                != Some(expected_meta_instance)
+        {
+            return Err(StoreError::Other(
+                "群聊归档元数据代次在重建清理前发生变化，已拒绝删除".into(),
+            ));
+        }
+        if expected_meta_instance == new_instance_id {
+            return Err(StoreError::Other(
+                "群聊归档属于正在创建的新实例，已拒绝删除".into(),
+            ));
         }
         let identity_after = match entry_object_identity(dir).map_err(StoreError::Io)? {
             None => return Ok(()),
@@ -3914,19 +3977,15 @@ impl GroupStore {
 
     fn read_archive_meta(&self, id: &str) -> Result<Option<GroupArchiveMeta>> {
         let path = self.archive_dir(id)?.join("meta.json");
-        match std::fs::read(&path) {
-            Ok(raw) => Ok(Some(
-                serde_json::from_slice::<GroupArchiveMeta>(&raw).map_err(StoreError::Json)?,
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(StoreError::Io(error)),
-        }
+        self.read_group_file(&path)?
+            .map(|raw| serde_json::from_slice(&raw).map_err(StoreError::Json))
+            .transpose()
     }
 
     fn write_archive_meta(&self, id: &str, meta: &GroupArchiveMeta) -> Result<()> {
         let dir = self.ensure_archive_dir(id)?;
         let body = serde_json::to_vec(meta).map_err(StoreError::Json)?;
-        atomic_write(&dir.join("meta.json"), &body)
+        atomic_write_group(&dir.join("meta.json"), &body)
     }
 
     fn segment_path(dir: &Path, num: u64) -> PathBuf {
@@ -3959,13 +4018,9 @@ impl GroupStore {
 
     fn read_archive_segment(&self, id: &str, num: u64) -> Result<Option<Vec<GroupLine>>> {
         let path = Self::segment_path(&self.archive_dir(id)?, num);
-        match std::fs::read(&path) {
-            Ok(raw) => Ok(Some(
-                serde_json::from_slice::<Vec<GroupLine>>(&raw).map_err(StoreError::Json)?,
-            )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(StoreError::Io(error)),
-        }
+        self.read_group_file(&path)?
+            .map(|raw| serde_json::from_slice(&raw).map_err(StoreError::Json))
+            .transpose()
     }
 
     /// 读取并校验归档元数据：元数据不完整（instance_id 为空）或缺失但存在分段
@@ -4024,21 +4079,33 @@ impl GroupStore {
         if parent_identity.is_empty() {
             return Err(StoreError::Other("无法核对归档父目录身份".into()));
         }
+        let identity = crate::document::directory_object_identity(dir);
+        if identity.is_empty() {
+            return Err(StoreError::Other("无法核对待隔离归档身份".into()));
+        }
         for _ in 0..16 {
-            let target = parent.join(format!(
-                "{id}.conflict-{:016x}.archive",
-                rand::random::<u64>()
-            ));
-            if std::fs::symlink_metadata(&target).is_ok() {
-                continue;
-            }
+            let target = format!("{id}.conflict-{:016x}.archive", rand::random::<u64>());
             if crate::document::directory_object_identity(parent) != parent_identity {
                 return Err(StoreError::Other(
                     "群聊归档父目录在隔离前身份发生变化，已取消".into(),
                 ));
             }
-            std::fs::rename(dir, &target).map_err(StoreError::Io)?;
-            return Ok(());
+            match rename_in_dir_handle_relative(
+                &self.base,
+                &["bots", "groups", ".archive"],
+                id,
+                &target,
+                true,
+            ) {
+                Ok(Some(moved)) if moved == identity => return Ok(()),
+                Ok(_) => {
+                    return Err(StoreError::Other(
+                        "归档在隔离时消失或身份变化，已停止写入".into(),
+                    ))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(StoreError::Io(error)),
+            }
         }
         Err(StoreError::Other("无法为冲突归档生成唯一隔离目录".into()))
     }
@@ -4081,13 +4148,12 @@ impl GroupStore {
                 existing.clone()
             }
             Some(existing) => {
-                // 归属冲突/损坏：只有“已确认房间不存在”的创建路径才允许清空；
-                // 普通更新必须隔离旧目录保留可恢复数据。
-                if verified_recreation {
+                // 新建也不能销毁归属不明的旧归档。
+                if verified_recreation && !existing.instance_id.trim().is_empty() {
                     self.remove_archive_dir_checked(
                         id,
                         &dir,
-                        Some(existing.instance_id.as_str()),
+                        existing.instance_id.as_str(),
                         instance_id,
                     )?;
                 } else {
@@ -4095,16 +4161,6 @@ impl GroupStore {
                 }
                 segments_present.clear();
                 let _ = existing;
-                GroupArchiveMeta {
-                    instance_id: instance_id.to_string(),
-                    min_seq: 0,
-                    room_version: target_version,
-                }
-            }
-            None if !existing_segments.is_empty() && verified_recreation => {
-                // 确认房间不存在的新建路径：无归属分段不能带入新房间。
-                self.remove_archive_dir_checked(id, &dir, None, instance_id)?;
-                segments_present.clear();
                 GroupArchiveMeta {
                     instance_id: instance_id.to_string(),
                     min_seq: 0,
@@ -4140,7 +4196,7 @@ impl GroupStore {
         // 空热窗口时边界由 committed next_seq 推出；边界为 0 表示该房间没有已提交
         // 消息，所有残留分段行都属于未提交尾行，必须一律清掉（不能跳过核对）。
         let first_hot_segment = committed_boundary.saturating_sub(1) / ARCHIVE_SEGMENT_LINES;
-        for num in existing_segments
+        for num in segments_present
             .iter()
             .copied()
             .filter(|num| *num >= first_hot_segment)
@@ -4151,18 +4207,10 @@ impl GroupStore {
             let before = lines.len();
             lines.retain(|line| line.seq < committed_boundary);
             if lines.len() != before {
-                if lines.is_empty() {
-                    if let Err(error) = std::fs::remove_file(Self::segment_path(&dir, num)) {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            return Err(StoreError::Io(error));
-                        }
-                    }
-                    segments_present.retain(|existing| *existing != num);
-                } else {
-                    lines.sort_by_key(|line| line.seq);
-                    let body = serde_json::to_vec(&lines).map_err(StoreError::Json)?;
-                    atomic_write(&Self::segment_path(&dir, num), &body)?;
-                }
+                // 空段写入空数组，避免先判断再按路径删除。保留段供后续同序号重试。
+                lines.sort_by_key(|line| line.seq);
+                let body = serde_json::to_vec(&lines).map_err(StoreError::Json)?;
+                atomic_write_group(&Self::segment_path(&dir, num), &body)?;
             }
         }
         let _ = current_version;
@@ -4187,7 +4235,7 @@ impl GroupStore {
             }
             let lines: Vec<GroupLine> = by_seq.into_values().collect();
             let body = serde_json::to_vec(&lines).map_err(StoreError::Json)?;
-            atomic_write(&Self::segment_path(&dir, num), &body)?;
+            atomic_write_group(&Self::segment_path(&dir, num), &body)?;
             if !segments_present.contains(&num) {
                 segments_present.push(num);
             }
@@ -4305,12 +4353,9 @@ impl GroupStore {
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
         Self::check_not_delete_blocked(self, id)?;
-        let path = self.room_path(id)?;
-        let raw = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::Other(format!("群聊不存在: {id}")),
-            _ => StoreError::Io(e),
-        })?;
-        let room: GroupRoom = serde_json::from_slice(&raw).map_err(StoreError::Json)?;
+        let room = self
+            .read_room(id)?
+            .ok_or_else(|| StoreError::Other(format!("群聊不存在: {id}")))?;
         if let Some(expected) = instance_id {
             if room.instance_id != expected {
                 return Err(StoreError::Other(
@@ -4451,11 +4496,16 @@ impl GroupStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            match std::fs::read(&path)
-                .map_err(StoreError::Io)
-                .and_then(|b| serde_json::from_slice::<GroupRoom>(&b).map_err(StoreError::Json))
-            {
-                Ok(mut room) => {
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|id| is_valid_group_id(id))
+            else {
+                continue;
+            };
+            match self.read_room(id) {
+                Ok(None) => continue,
+                Ok(Some(mut room)) => {
                     // 直接核对本房间的删除事务清单（不只依赖目录枚举出来的 blocked 集）。
                     if let Err(error) = self.ensure_not_delete_blocked(&room.id, &blocked) {
                         tracing::warn!(
@@ -4484,12 +4534,8 @@ impl GroupStore {
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
         let blocked = self.recover_delete_transactions_locked()?;
         self.ensure_not_delete_blocked(id, &blocked)?;
-        let path = self.room_path(id)?;
-        let raw = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::Other(format!("群聊不存在: {id}")),
-            _ => StoreError::Io(e),
-        })?;
-        serde_json::from_slice(&raw).map_err(StoreError::Json)
+        self.read_room(id)?
+            .ok_or_else(|| StoreError::Other(format!("群聊不存在: {id}")))
     }
 
     /// 新建房间：只在文件**明确不存在**时创建（`version` 必须为 0，写入 1）。
@@ -4521,12 +4567,8 @@ impl GroupStore {
             )));
         }
         let path = self.room_path(&room.id)?;
-        ensure_dir(&self.groups_dir)?;
-        let current = match std::fs::read(&path) {
-            Ok(raw) => Some(serde_json::from_slice::<GroupRoom>(&raw).map_err(StoreError::Json)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(StoreError::Io(error)),
-        };
+        self.validate_or_create_chain(&["bots", "groups"], true)?;
+        let current = self.read_room(&room.id)?;
         let next = match (current.as_ref(), allow_create) {
             // 新建：目标必须缺席，内存对象必须是未落盘的新房间。
             (None, true) if room.version == 0 => 1,
@@ -4620,7 +4662,7 @@ impl GroupStore {
             )?;
         }
         let body = serde_json::to_vec(&stored).map_err(StoreError::Json)?;
-        atomic_write(&path, &body)?;
+        atomic_write_group(&path, &body)?;
         // 只有磁盘写成功才推进内存版本/实例：写失败时对象仍与磁盘一致，可原样重试。
         room.version = next;
         room.instance_id = stored.instance_id;
@@ -4718,7 +4760,8 @@ impl GroupStore {
     fn write_delete_txn(&self, txn: &GroupDeleteTxn) -> Result<()> {
         validate_delete_txn(&txn.id, txn)?;
         let body = serde_json::to_vec_pretty(txn).map_err(StoreError::Json)?;
-        atomic_write(&self.delete_txn_path(&txn.id), &body)
+        self.validate_or_create_chain(&["bots", "groups"], true)?;
+        atomic_write_group(&self.delete_txn_path(&txn.id), &body)
     }
 
     fn remove_delete_txn(&self, id: &str) -> Result<()> {
@@ -4731,10 +4774,8 @@ impl GroupStore {
 
     fn read_delete_txn(&self, id: &str) -> Result<Option<GroupDeleteTxn>> {
         let path = self.delete_txn_path(id);
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(StoreError::Io(error)),
+        let Some(raw) = self.read_group_file(&path)? else {
+            return Ok(None);
         };
         let txn: GroupDeleteTxn = serde_json::from_slice(&raw).map_err(|error| {
             StoreError::Other(format!(
@@ -4813,16 +4854,26 @@ impl GroupStore {
                     // 目录）。尽量无覆盖改回公共名恢复原状后失败退出；改不回则保留
                     // 清单（原身份不变）供恢复路径 fail-closed 封锁并人工处理。
                     if !moved.is_empty() && !expected.is_empty() && moved != expected {
-                        let restored = rename_in_dir_handle_relative(
+                        // 只能尝试还原实际移走的 B，不能把后来占据隐藏名的 C 发布到公共名。
+                        let mut parts = slot.dir_parts().to_vec();
+                        parts.push(&hidden);
+                        let restored = verify_entry_identity_handle_relative(
                             &self.base,
-                            slot.dir_parts(),
-                            &hidden,
-                            &public,
+                            &parts,
+                            &moved,
                             slot.expect_dir(),
                         )
-                        .ok()
-                        .flatten()
-                        .is_some();
+                        .unwrap_or(false)
+                            && matches!(
+                                rename_in_dir_handle_relative(
+                                    &self.base,
+                                    slot.dir_parts(),
+                                    &hidden,
+                                    &public,
+                                    slot.expect_dir(),
+                                ),
+                                Ok(Some(actual)) if actual == moved
+                            );
                         if restored {
                             let entry = slot.slot_mut(txn);
                             entry.pending = None;
@@ -4920,8 +4971,12 @@ impl GroupStore {
                 Err(error) => return Err(StoreError::Io(error)),
             }
         }
-        txn.state = "committed".to_string();
-        self.write_delete_txn(txn)
+        // 提交写失败时回滚仍须以 staging 记录各槽的恢复进度。
+        let mut committed = txn.clone();
+        committed.state = "committed".to_string();
+        self.write_delete_txn(&committed)?;
+        *txn = committed;
+        Ok(())
     }
 
     /// 还原（staging 恢复 / 暂存失败回滚）：把已暂存（或已选名未改名）的对象恢复
@@ -4931,6 +4986,9 @@ impl GroupStore {
     /// 只移除我们自己的隐藏链接。
     fn restore_delete_staging_locked(&self, txn: &mut GroupDeleteTxn) -> Result<Vec<String>> {
         validate_delete_txn(&txn.id, txn)?;
+        if txn.state != "staging" {
+            return Err(StoreError::Other("拒绝回滚已提交的群聊删除事务".into()));
+        }
         let mut failures: Vec<String> = Vec::new();
         for slot in [DeleteSlot::Room, DeleteSlot::Legacy, DeleteSlot::Archive] {
             let (hidden, expected) = {
@@ -5270,6 +5328,9 @@ impl GroupStore {
     /// 核对一律保留（fail closed）。返回是否全部清理完成。
     fn cleanup_delete_staging_locked(&self, txn: &mut GroupDeleteTxn) -> Result<bool> {
         validate_delete_txn(&txn.id, txn)?;
+        if txn.state != "committed" {
+            return Err(StoreError::Other("拒绝清理未提交的群聊删除事务".into()));
+        }
         let mut all_cleared = true;
         for slot in [DeleteSlot::Archive, DeleteSlot::Legacy, DeleteSlot::Room] {
             let Some(hidden) = slot.slot(txn).staged.clone() else {
@@ -5348,6 +5409,9 @@ impl GroupStore {
     /// committed → 核验身份后清理。返回恢复失败、需要 fail-closed 封锁的房间 id。
     fn recover_delete_transactions_locked(&self) -> Result<std::collections::HashSet<String>> {
         let mut blocked = std::collections::HashSet::new();
+        if !self.validate_or_create_chain(&["bots", "groups"], false)? {
+            return Ok(blocked);
+        }
         let entries = match std::fs::read_dir(&self.groups_dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(blocked),
@@ -5396,26 +5460,9 @@ impl GroupStore {
         if !is_valid_group_id(id) {
             return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
         }
-        let raw = match std::fs::read(self.delete_txn_path(id)) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(StoreError::Io(error)),
+        let Some(mut txn) = self.read_delete_txn(id)? else {
+            return Ok(true);
         };
-        let mut txn: GroupDeleteTxn = serde_json::from_slice(&raw).map_err(|error| {
-            StoreError::Other(format!(
-                "群聊 {id} 的删除事务清单损坏（{error}），请人工处理 {}",
-                self.delete_txn_path(id).display()
-            ))
-        })?;
-        if txn.id != id {
-            return Err(StoreError::Other(format!(
-                "群聊 {id} 的删除事务清单 id 不匹配（清单记录 {}）",
-                txn.id
-            )));
-        }
-        // 清单内容校验（state / 槽组合 / 精确生成的单段暂存名 / 身份形态）先于
-        // restore/cleanup 中任何文件系统操作（codex R10 #4）。
-        validate_delete_txn(id, &txn)?;
         match txn.state.as_str() {
             "staging" => {
                 let failures = self.restore_delete_staging_locked(&mut txn)?;

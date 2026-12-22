@@ -184,51 +184,7 @@ const ALLOWED_BLOCK_TYPES: &[&str] = &["text", "media_url", "reasoning", "tool_u
 /// 时间戳上限：2100-01-01。
 const TS_MAX: i64 = 4_102_444_800;
 
-/// 内容块是否是可在历史里展示的正文（codex R8 #38 / R9 #44）：与桌面历史渲染器
-/// （commands.rs 的 history_entries：text / reasoning / tool_use 三条展示路径）同一
-/// 口径——仅 `media_url` 不会渲染成可见条目，纯媒体聚合行不得抑制阶段进展。
-fn block_is_displayable(block: &serde_json::Value) -> bool {
-    match block.get("type").and_then(|v| v.as_str()) {
-        Some("text") => block
-            .get("text")
-            .and_then(|v| v.as_str())
-            .is_some_and(|text| {
-                !text
-                    .trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-                    .is_empty()
-            }),
-        Some("reasoning") => block
-            .get("reasoning_content")
-            .and_then(|v| v.as_str())
-            .is_some_and(|text| {
-                !text
-                    .trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-                    .is_empty()
-            }),
-        Some("tool_use") => true,
-        _ => false,
-    }
-}
-
-/// assistant 行是否可回放（codex R7 #37 / R8 #38 / R9 #44）：content 非空、不含
-/// tool_result 载体块，且至少有一个可展示正文块（非空 text / reasoning / tool_use；
-/// 仅 media_url 不计）。与 store 回放过滤（session 的 REPLAYABLE_FILTER_SQL）同一
-/// 语义——不可回放的行不得充当目标阶段的聚合行，否则被它抑制的阶段内容会在回放里
-/// 整体消失；`content: []` 的空聚合行会吞掉阶段正文且自身不可见，同样不得作为
-/// 聚合行。
-pub fn assistant_row_replayable(data: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-        return false;
-    };
-    let Some(blocks) = value.get("content").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    !blocks.is_empty()
-        && !blocks
-            .iter()
-            .any(|block| block.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
-        && blocks.iter().any(block_is_displayable)
-}
+pub use rclaw_store::session::assistant_row_replayable;
 
 /// 检查一段 `message.data`（JSON 文本）的形态：`Message` 的反序列化很宽松（content 可以是
 /// 字符串、对象、null），所以对着原始 JSON 值检查，而不是「能反序列化就算过」。
@@ -359,7 +315,7 @@ pub fn check_wire_msg_with(msg: &WireMsg, artifact_inline_max: usize) -> Result<
         }
         // codex R8 #38：阶段行自身必须可回放（无 meta、无 tool_result、有可展示正文），
         // 否则这条阶段关联无法形成有效的抑制关系。
-        if msg.meta.is_some() || !assistant_row_replayable(&msg.data) {
+        if msg.meta.is_some() || !rclaw_store::session::assistant_row_displayable(&msg.data) {
             return Err(SyncError::invalid("阶段进展行不可回放"));
         }
     }
@@ -372,7 +328,7 @@ pub fn check_wire_msg_with(msg: &WireMsg, artifact_inline_max: usize) -> Result<
     // content 或带 meta（compaction/fork 区界）的 assistant 行回放时会被排除，
     // 把它当聚合行会让被抑制的阶段内容整体消失。
     if !msg.goal_stage_gids.is_empty()
-        && (msg.meta.is_some() || !assistant_row_replayable(&msg.data))
+        && (msg.meta.is_some() || !rclaw_store::session::assistant_row_displayable(&msg.data))
     {
         return Err(SyncError::invalid(
             "阶段聚合行不可回放（需可展示正文且无 tool_result/meta）",

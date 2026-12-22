@@ -653,6 +653,11 @@ impl Tool for DeleteFile {
                 path.display()
             ));
         }
+        // 不排队接管另一写操作刚发布的替换件。
+        let path_lock = file_mutation_lock(&path.to_string_lossy());
+        let Ok(_guard) = path_lock.try_lock() else {
+            return ToolResult::err("文件正在操作中，请重新核对后再删除");
+        };
         // 用 symlink_metadata 判类型（不跟随符号链接）：把符号链接本身当作条目删除，
         // 而非顺着链接删除其目标内容。
         let meta = match fs::symlink_metadata(&path) {
@@ -672,17 +677,26 @@ impl Tool for DeleteFile {
         }
         let path = path.to_string_lossy().into_owned();
         let workspace_path = workspace_relative_path(&self.base, Path::new(&path));
-        let before_identity = if meta.is_dir() {
-            String::new()
-        } else {
-            rclaw_store::document::file_object_identity(Path::new(&path))
+        let identity = || {
+            if meta.is_dir() {
+                rclaw_store::document::directory_object_identity(Path::new(&path))
+            } else {
+                rclaw_store::document::file_object_identity(Path::new(&path))
+            }
         };
+        let before_identity = identity();
         let kind = if meta.is_dir() { "目录" } else { "文件" };
         let skill_scripts_before_remove = if meta.is_dir() {
             collect_skill_scripts_under(&path)
         } else {
             Vec::new()
         };
+        if !matches!(fs::symlink_metadata(&path), Ok(now) if now.file_type() == meta.file_type())
+            || ((meta.is_file() || meta.is_dir())
+                && (before_identity.is_empty() || identity() != before_identity))
+        {
+            return ToolResult::err("删除目标已变化或无法核对身份，已取消");
+        }
         let result = if meta.is_dir() {
             fs::remove_dir_all(&path)
         } else if meta.file_type().is_symlink() {

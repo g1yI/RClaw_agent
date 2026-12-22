@@ -436,10 +436,7 @@ fn write_json_file_atomic(
             .map_err(|e| format!("同步清理恢复日志失败: {e}"))?;
         drop(file);
         std::fs::rename(&tmp_path, path).map_err(|e| format!("替换清理恢复日志失败: {e}"))?;
-        if let Ok(dir_file) = std::fs::File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
-        Ok(())
+        sync_journal_dir(dir)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1206,6 +1203,27 @@ fn ensure_journal_dir(journal_dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn sync_journal_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("同步下载日志目录失败: {e}"))
+}
+
+// 先持久替换为无候选身份的终态。即使随后清理失败，恢复也不会接管用户改过的成品。
+fn retire_download_journal(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    if write_json_file_atomic(dir, path, &serde_json::json!({"settled": true})).is_ok() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    // 空间不足等原因可能妨碍新建终态文件，此时直接持久删除私有日志。
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("下载文件已保留，退役恢复日志失败: {e}")),
+    }
+    sync_journal_dir(dir)
+}
+
 /// 直接写最终候选期间的对象守卫：失败/panic 时若路径仍指向本次创建的 (dev,ino)，
 /// 就把它移入同目录隐藏名隔离保留（移动前先把隔离位置持久进 journal，codex
 /// R7 #7）；只有确认候选已隔离/不存在/被替换或已成功发布时才删除私有 journal，
@@ -1240,11 +1258,11 @@ impl Drop for FinalCandidateGuard {
                 journal,
             )
         } else {
-            true
+            return;
         };
         if settled {
-            if let Some(path) = &self.journal_path {
-                let _ = std::fs::remove_file(path);
+            if let (Some(dir), Some(path)) = (&self.journal_dir, &self.journal_path) {
+                let _ = retire_download_journal(dir, path);
             }
         }
     }
@@ -1309,10 +1327,7 @@ fn write_download_journal_atomic(
         drop(file);
         std::fs::rename(&tmp_path, journal_path)
             .map_err(|e| format!("替换下载恢复日志失败: {e}"))?;
-        if let Ok(dir_file) = std::fs::File::open(journal_dir) {
-            let _ = dir_file.sync_all();
-        }
-        Ok(())
+        sync_journal_dir(journal_dir)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1372,10 +1387,7 @@ fn update_journal_with_quarantine(
         drop(file);
         std::fs::rename(&tmp_path, journal_path)
             .map_err(|e| format!("替换下载恢复日志失败: {e}"))?;
-        if let Ok(dir_file) = std::fs::File::open(journal_dir) {
-            let _ = dir_file.sync_all();
-        }
-        Ok(())
+        sync_journal_dir(journal_dir)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1454,7 +1466,7 @@ fn clear_journal_quarantine(
         drop(file);
         std::fs::rename(&tmp_path, journal_path)
             .map_err(|e| format!("替换下载恢复日志失败: {e}"))?;
-        Ok(())
+        sync_journal_dir(journal_dir)
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1827,6 +1839,10 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
             // 损坏/截断的日志可能仍对应一个未完成候选：保留记录，不删除。
             continue;
         };
+        if value == serde_json::json!({"settled": true}) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let (Some(dir), Some(name), Some(len), Some(digest)) = (
             value.get("dir").and_then(|v| v.as_str()),
             value.get("name").and_then(|v| v.as_str()),
@@ -2112,8 +2128,11 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
                                     Some(std::path::Path::new(q_dir)),
                                 ) {
                                     RestoreOutcome::Restored => {
-                                        let _ = clear_journal_quarantine(journal_dir, &path);
-                                        let _ = std::fs::remove_file(&path);
+                                        if let Err(error) =
+                                            retire_download_journal(journal_dir, &path)
+                                        {
+                                            log_cleanup_conflict(&name, &error);
+                                        }
                                     }
                                     RestoreOutcome::Conflict => {
                                         let _ = mark_journal_quarantine_observed_conflict(
@@ -2155,9 +2174,9 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
                         Some(std::path::Path::new(q_dir)),
                     ) {
                         RestoreOutcome::Restored => {
-                            let _ = clear_journal_quarantine(journal_dir, &path);
-                            // 公共名已恢复为 B（A 已被替换）：journal 作废，删日志。
-                            let _ = std::fs::remove_file(&path);
+                            if let Err(error) = retire_download_journal(journal_dir, &path) {
+                                log_cleanup_conflict(&name, &error);
+                            }
                         }
                         RestoreOutcome::Conflict => {
                             let _ = mark_journal_quarantine_observed_conflict(
@@ -2200,7 +2219,9 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
             }
             match check_download_candidate_complete(dest_fd, &c_name, None, None, len, &digest) {
                 DownloadCandidateCheck::Complete => {
-                    let _ = std::fs::remove_file(&path);
+                    if let Err(error) = retire_download_journal(journal_dir, &path) {
+                        log_cleanup_conflict(name, &error);
+                    }
                 }
                 DownloadCandidateCheck::Unverifiable => continue,
                 DownloadCandidateCheck::Mismatch => {
@@ -2232,7 +2253,9 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
             &digest,
         ) {
             DownloadCandidateCheck::Complete => {
-                let _ = std::fs::remove_file(&path);
+                if let Err(error) = retire_download_journal(journal_dir, &path) {
+                    log_cleanup_conflict(name, &error);
+                }
             }
             DownloadCandidateCheck::Unverifiable => {
                 // 暂时打不开/读失败：保留日志与候选，下次再核对。
@@ -2622,6 +2645,7 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_publishDownloadNoReplace(
                 return Err(error);
             }
             candidate_guard.armed = false;
+            retire_download_journal(&journal_dir, &journal_path)?;
             return Ok(format!("ok:{}", candidate.display()));
         }
         Err("同名文件过多".to_string())

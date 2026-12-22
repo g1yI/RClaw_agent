@@ -815,22 +815,7 @@ impl SessionStore {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![key, text, now_ms()],
             )?;
-            // 目标与本地单调代次同一事务递增：同值同毫秒重设不会留下旧完成删新目标窗口。
-            let gen_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    params![gen_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let current_gen = gen_text
-                .and_then(|value| serde_json::from_str::<i64>(&value).ok())
-                .unwrap_or(0);
-            let next_gen = current_gen.saturating_add(1);
-            tx.execute(
-                "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3)                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                params![gen_key, serde_json::to_string(&next_gen)?, now_ms()],
-            )?;
+            crate::journal::increment_goal_generation_tx(tx, gen_key)?;
             // 同票执行结果与目标同事务：先于回执/路由持久化，重投可据此判断。
             tx.execute(
                 "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \

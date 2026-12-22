@@ -2234,19 +2234,28 @@ impl SessionStore {
                 "SELECT id, data FROM message                  WHERE session_id = ?1 AND id > ?2 AND {REPLAYABLE_FILTER_SQL}                  ORDER BY id LIMIT ?3"
             ))?;
             let mut rows = stmt.query(params![sid, after_id, limit.max(1) as i64])?;
+            const DELTA_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+            let mut bytes = 0usize;
+            let mut byte_cut = false;
             let mut messages = Vec::new();
             let mut raw_count = 0usize;
             let mut last_raw_id = after_id;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
                 let data: String = row.get(1)?;
+                // 首条即使超限也交付；未交付行不能计入本页的消费游标。
+                if !messages.is_empty() && bytes.saturating_add(data.len()) > DELTA_BYTE_LIMIT {
+                    byte_cut = true;
+                    break;
+                }
                 raw_count += 1;
                 last_raw_id = id;
                 if let Some(m) = parse_message(id, &data) {
+                    bytes = bytes.saturating_add(data.len());
                     messages.push(m);
                 }
             }
-            let full = raw_count >= limit.max(1);
+            let full = byte_cut || raw_count >= limit.max(1);
             let cursor = match raw_count {
                 0 => max_message_id(conn, sid)?,
                 _ if full => last_raw_id,
@@ -4010,38 +4019,70 @@ fn parse_message(id: i64, data: &str) -> Option<Message> {
     }
 }
 
-/// 目标阶段行的【有效】抑制判据（SQL 片段，codex R7 #37/#38 / R8 #37/#38 / R9 #44）：
-/// 回放、导出与增量抑制共用同一判定。阶段行只有在聚合行【存在、顺序在其后、自身
-/// 可回放（assistant 行、meta IS NULL、不含 tool_result 载体块、且有可展示正文）】
-/// 且关联是精确规范本地 id（`goal_stage_of = CAST(agg.id AS TEXT)`，未解析 GID 带
-/// `gid:` 前缀永不 CAST 命中）时才被抑制——遗留的未解析引用、聚合行被替换/损坏
-/// 或空 content 聚合行时，阶段行保持可见，绝不静默消失。可展示正文统一按桌面历史
-/// 渲染器的可见口径：非空 text / reasoning 或含 tool_use；仅 media_url 的聚合行
-/// 不渲染任何条目，不得作为可见聚合行抑制阶段正文。空白按 ASCII 空白集
-/// （space / \t / \n / \x0b / \x0c / \r）判定，与 Rust 侧 `str::trim` 的渲染器
-/// 可展示判定对齐（codex R10 #56：SQLite 单参 `trim` 只裁空格，含制表/换行的
-/// 聚合行会被误判为空、把仍可见的阶段行静默隐藏）。与 [`REPLAYABLE_FILTER_SQL`]
-/// 内联的同一判定保持一致（SQL 片段不支持嵌套常量插值，两处以注释互指，改动必须
-/// 成对）。
-const GOAL_STAGE_SUPPRESSED_SQL: &str = "EXISTS (SELECT 1 FROM message_meta mm \
-     JOIN message agg ON agg.id = CAST(mm.goal_stage_of AS INTEGER) \
-     WHERE mm.message_id = message.id AND mm.session_id = message.session_id \
-       AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage' \
-       AND message.meta IS NULL AND message.role = 'assistant' \
-       AND mm.goal_stage_of = CAST(agg.id AS TEXT) \
-       AND agg.session_id = message.session_id AND agg.role = 'assistant' \
-       AND agg.meta IS NULL AND agg.id > message.id \
-       AND CASE WHEN json_valid(agg.data) \
-                THEN NOT EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS ab \
-                                 WHERE CASE WHEN ab.type = 'object' \
-                                            THEN json_extract(ab.value, '$.type') END = 'tool_result') \
-                 AND EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS db \
-                             WHERE db.type = 'object' AND CASE json_extract(db.value, '$.type') \
-                               WHEN 'text' THEN length(trim(CAST(json_extract(db.value, '$.text') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 \
-                               WHEN 'reasoning' THEN length(trim(CAST(json_extract(db.value, '$.reasoning_content') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 \
-                               WHEN 'tool_use' THEN 1 \
-                               ELSE 0 END = 1) \
-                ELSE 0 END)";
+/// 线上旧版允许降级占位随消息链传输，但占位永远不能作为阶段抑制依据。
+pub fn assistant_row_displayable(data: &str) -> bool {
+    displayable_assistant(data).is_some()
+}
+
+/// 只有可完整解码且桌面能展示的真实助手正文才可吸收阶段行。同步和本机查询共用。
+pub fn assistant_row_replayable(data: &str) -> bool {
+    displayable_assistant(data).is_some_and(|message| {
+        !matches!(message.content.as_slice(), [ContentBlock::Text { text }] if text == "（这条消息的内容无法同步）")
+    })
+}
+
+fn displayable_assistant(data: &str) -> Option<Message> {
+    // Message 兼容老式字符串/对象正文，但它们不能充当阶段聚合证明。
+    #[derive(serde::Deserialize)]
+    struct BlockArray {
+        content: Vec<HashMap<String, serde::de::IgnoredAny>>,
+    }
+    if serde_json::from_str::<BlockArray>(data)
+        .ok()?
+        .content
+        .is_empty()
+    {
+        return None;
+    }
+    let message = serde_json::from_str::<Message>(data).ok()?;
+    if message.role != Role::Assistant
+        || message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+    {
+        return None;
+    }
+    let visible = message.content.iter().any(|block| match block {
+        ContentBlock::Text { text }
+        | ContentBlock::Reasoning {
+            reasoning_content: text,
+            ..
+        } => !text
+            .trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+            .is_empty(),
+        ContentBlock::ToolUse { .. } => true,
+        _ => false,
+    });
+    visible.then_some(message)
+}
+
+// 回放、导出与增量共用同一判定。只认同会话内严格在后的聚合行与规范十进制 id。
+// 未解析的 gid、损坏或不可见的聚合行都不能隐藏阶段正文。
+macro_rules! goal_stage_suppressed_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM message_meta mm \
+         JOIN message agg ON agg.id = CAST(mm.goal_stage_of AS INTEGER) \
+         WHERE mm.message_id = message.id AND mm.session_id = message.session_id \
+           AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage' \
+           AND message.meta IS NULL AND message.role = 'assistant' \
+           AND mm.goal_stage_of = CAST(agg.id AS TEXT) \
+           AND agg.session_id = message.session_id AND agg.role = 'assistant' \
+           AND agg.meta IS NULL AND agg.id > message.id \
+           AND rclaw_assistant_replayable(agg.data))"
+    };
+}
+const GOAL_STAGE_SUPPRESSED_SQL: &str = goal_stage_suppressed_sql!();
 
 /// 某会话当前被聚合回复吸收隐藏的【完整】阶段行 id 集合（升序）。快照与行级增量
 /// 共用同一查询（codex R10 #64）：必须与调用方处于同一读快照/连接，保证
@@ -4061,11 +4102,16 @@ fn suppressed_stage_ids_on(conn: &Connection, session_id: i64) -> Result<Vec<i64
 
 /// 「可回放行」筛选（SQL 片段）：排除 compaction boundary（`meta IS NOT NULL`）、
 /// `role=tool` 与 tool_result 载体。回放 / 面板历史 / 快照 / 增量共用同一口径，
-/// 消费游标才成立——被它筛掉的行视为已消费，不进任何批次。goal_stage 抑制段与
-/// [`GOAL_STAGE_SUPPRESSED_SQL`] 是同一判定（聚合行还必须自身可回放、无 meta 且有
-/// 可展示正文——非空 text / reasoning / tool_use，仅 media_url 不算；规范 id 精确
-/// 相等，codex R7 #37 / R8 #37/#38 / R9 #44）；两处文本必须成对修改。
-const REPLAYABLE_FILTER_SQL: &str = "meta IS NULL    AND role IN ('user', 'assistant')    AND NOT EXISTS (SELECT 1 FROM message_meta mm JOIN message agg ON agg.id = CAST(mm.goal_stage_of AS INTEGER) WHERE mm.message_id = message.id AND mm.session_id = message.session_id AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage' AND message.meta IS NULL AND message.role = 'assistant' AND mm.goal_stage_of = CAST(agg.id AS TEXT) AND agg.session_id = message.session_id AND agg.role = 'assistant' AND agg.meta IS NULL AND agg.id > message.id AND CASE WHEN json_valid(agg.data) THEN NOT EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS ab WHERE CASE WHEN ab.type = 'object' THEN json_extract(ab.value, '$.type') END = 'tool_result') AND EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS db WHERE db.type = 'object' AND CASE json_extract(db.value, '$.type') WHEN 'text' THEN length(trim(CAST(json_extract(db.value, '$.text') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 WHEN 'reasoning' THEN length(trim(CAST(json_extract(db.value, '$.reasoning_content') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 WHEN 'tool_use' THEN 1 ELSE 0 END = 1) ELSE 0 END)    AND CASE WHEN json_valid(message.data)             THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b                              WHERE CASE WHEN b.type = 'object'                                         THEN json_extract(b.value, '$.type') END = 'tool_result')             ELSE 0 END";
+/// 消费游标才成立——被它筛掉的行视为已消费，不进任何批次。
+const REPLAYABLE_FILTER_SQL: &str = concat!(
+    "meta IS NULL AND role IN ('user', 'assistant') AND NOT ",
+    goal_stage_suppressed_sql!(),
+    " AND CASE WHEN json_valid(message.data) \
+        THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b \
+                         WHERE CASE WHEN b.type = 'object' \
+                         THEN json_extract(b.value, '$.type') END = 'tool_result') \
+        ELSE 0 END"
+);
 
 /// 尾部窗口查询（连接上执行，不含字节裁剪）：最近 `max_msgs` 条可回放行，id 升序。
 fn transcript_tail_on(conn: &Connection, session_id: i64, max_msgs: usize) -> Result<Vec<Message>> {

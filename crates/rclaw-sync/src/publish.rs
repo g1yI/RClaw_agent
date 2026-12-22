@@ -151,8 +151,38 @@ pub fn check_attr(field: &str, value: &serde_json::Value) -> bool {
         "title" => value.is_null() || value.as_str().is_some_and(|t| t.len() <= 1024),
         "archived" => value.is_boolean(),
         "pinned" => value.is_boolean(),
-        "goal" => value.is_null() || clean_goal(value).is_some(),
+        "goal" => {
+            value.is_null()
+                || value.as_object().is_some_and(|object| {
+                    // 与运行时目标快照及完整 JSON 条件删除保持一致。
+                    object.len() == 2
+                        && object
+                            .get("created_at")
+                            .is_some_and(serde_json::Value::is_i64)
+                        && object
+                            .get("objective")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| {
+                                !text.trim().is_empty() && text.chars().count() <= 2000
+                            })
+                        && value.to_string().len() <= GOAL_MAX
+                })
+        }
         _ => false,
+    }
+}
+
+// 只有键确实缺席才表示本地清除。损坏的原值沿用发布基线，不传播为 null。
+fn local_goal(
+    raw: Option<String>,
+    baseline: impl FnOnce() -> Result<Option<serde_json::Value>>,
+) -> Result<Option<serde_json::Value>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(value) if !value.is_null() && check_attr("goal", &value) => Ok(Some(value)),
+        _ => baseline(),
     }
 }
 
@@ -169,9 +199,13 @@ pub fn local_attrs(conn: &Connection, channel: &str, chat_id: &str) -> Result<At
         )
         .optional()?
         .unwrap_or(false);
-    let goal = sync_db::kv_get(conn, &session_goal_key(channel, chat_id))?
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|value| clean_goal(&value));
+    let goal = local_goal(
+        sync_db::kv_get(conn, &session_goal_key(channel, chat_id))?,
+        || {
+            Ok(map::session_map_by_key(conn, channel, chat_id)?
+                .and_then(|session| published_attrs(&session).goal))
+        },
+    )?;
     let pinned = sync_db::kv_get(conn, &session_pin_key(channel, chat_id))?
         .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
         .unwrap_or(false);
@@ -220,6 +254,10 @@ fn write_local_attr(
         }
         _ => {
             let key = session_goal_key(channel, chat_id);
+            rclaw_store::journal::increment_goal_generation_tx(
+                conn,
+                &rclaw_store::session::session_goal_generation_key(channel, chat_id),
+            )?;
             match &attrs.goal {
                 Some(goal) => sync_db::kv_put(conn, &key, &goal.to_string())?,
                 None => sync_db::kv_del(conn, &key)?,
@@ -496,7 +534,7 @@ pub fn publish_attrs(
             continue;
         }
         let value = current.get(field);
-        if value == published.get(field) {
+        if (field == "goal" && !check_attr(field, &value)) || value == published.get(field) {
             continue;
         }
         let hlc = if publish {
@@ -699,6 +737,10 @@ pub fn apply_effective(conn: &Connection, session: &SessionMap) -> Result<bool> 
         else {
             continue;
         };
+        // 升级前已登记的非法对象也不能胜出，更不能被折叠为显式清除。
+        if field == "goal" && !check_attr(field, &value) {
+            continue;
+        }
         if best[slot].as_ref().is_none_or(|(hlc, _)| row.hlc > *hlc) {
             best[slot] = Some((row.hlc, value));
         }
@@ -1187,9 +1229,7 @@ fn scan_attrs_pending(ctx: &Ctx, s: &Settings) -> Result<Vec<i64>> {
                     .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
                     .and_then(|title| portable::clean_title(&title)),
                 archived,
-                goal: goal
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .and_then(|value| clean_goal(&value)),
+                goal: local_goal(goal, || Ok(published.goal.clone()))?,
                 pinned: pin
                     .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
                     .unwrap_or(false),

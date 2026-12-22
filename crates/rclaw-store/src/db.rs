@@ -442,6 +442,17 @@ fn register_functions(conn: &Connection) -> Result<()> {
             Ok(text.map(str::to_lowercase))
         },
     )?;
+    conn.create_scalar_function(
+        "rclaw_assistant_replayable",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(ctx
+                .get_raw(0)
+                .as_str()
+                .is_ok_and(crate::session::assistant_row_replayable))
+        },
+    )?;
     Ok(())
 }
 

@@ -234,13 +234,13 @@ pub fn init_layout(layout: &Layout) -> Result<()> {
 /// 与本函数的持久化保证相矛盾。因此这里用 `f.sync_all()?` 传播错误（而不是 `let _ =`）。
 /// 会话 / journal 数据不走本函数：它们在 `agent/state.sqlite` 里由 SQLite 事务保证落盘。
 pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
-    atomic_write_mode(path.as_ref(), data, false, None)
+    atomic_write_mode(path.as_ref(), data, false, None, true)
 }
 
 /// 返回实际写入的文件身份。目标改名后即使被同内容文件替换，也不能改认新对象。
 pub fn atomic_write_with_identity(path: impl AsRef<Path>, data: &[u8]) -> Result<String> {
     let mut identity = String::new();
-    atomic_write_mode(path.as_ref(), data, false, Some(&mut identity))?;
+    atomic_write_mode(path.as_ref(), data, false, Some(&mut identity), true)?;
     Ok(identity)
 }
 
@@ -250,7 +250,12 @@ pub fn atomic_write_with_identity(path: impl AsRef<Path>, data: &[u8]) -> Result
 /// 先写后收紧权限是不够的：内容落盘到收紧之间别的本机用户读得到；这中间进程退出，留下
 /// 的临时文件还一直可读。Windows 上文件权限随用户目录的 ACL，与 [`atomic_write`] 相同。
 pub fn atomic_write_private(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
-    atomic_write_mode(path.as_ref(), data, true, None)
+    atomic_write_mode(path.as_ref(), data, true, None, true)
+}
+
+/// 群聊恢复依据正式文件名判断提交状态，不允许先把原件移到备份名。
+pub(crate) fn atomic_write_group(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_mode(path, data, true, None, false)
 }
 
 /// 配置文件的跨进程写锁（与 `toml_file::CrossProcessLock` 使用同一个
@@ -516,6 +521,7 @@ fn atomic_write_mode(
     data: &[u8],
     private: bool,
     written_identity: Option<&mut String>,
+    allow_backup: bool,
 ) -> Result<()> {
     ensure_parent_dir(path)?;
 
@@ -537,7 +543,9 @@ fn atomic_write_mode(
 
     // 0) 崩溃自愈：若存在上次崩溃遗留的 sidecar 备份、且目标缺失，先把备份还原为目标
     //    （见上文「兜底路径的崩溃窗口」）。
-    recover_stale_backup(path);
+    if allow_backup {
+        recover_stale_backup(path);
+    }
 
     // 1) 写【唯一】sidecar 临时文件：create_new 保证【绝不覆盖】已存在文件。
     //    每次 nonce 不同，并发写互不抢名；即便上次崩溃残留了某个 .tmp sidecar，
@@ -573,9 +581,15 @@ fn atomic_write_mode(
 
     // 2) 主路径：直接 rename。Unix 与现代 Windows（MOVEFILE_REPLACE_EXISTING）都是
     //    崩溃安全的原子替换；目标不存在时同样成功。
-    if fs::rename(&tmp, path).is_ok() {
+    let replaced = fs::rename(&tmp, path);
+    if !allow_backup {
+        replaced?;
         tmp_guard.armed = false;
-        // 主路径成功：顺带清理可能残留的旧 sidecar 备份（无残留时 remove_file 返回 Err，忽略）。
+        sync_parent_dir(path);
+        return Ok(());
+    }
+    if replaced.is_ok() {
+        tmp_guard.armed = false;
         let _ = fs::remove_file(&backup);
         // P3：rename 与备份 remove 改的是父目录项，sync 临时文件内容并不保证它们落盘——
         // 同步父目录收口，避免断电后 rename 看似成功实则未持久化。

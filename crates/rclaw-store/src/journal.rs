@@ -719,7 +719,7 @@ impl JournalStore {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![key, text, now_ms()],
             )?;
-            increment_kv_tx(tx, gen_key)
+            increment_goal_generation_tx(tx, gen_key)
         })
     }
 
@@ -745,7 +745,7 @@ impl JournalStore {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![key, text, now_ms()],
             )?;
-            Ok(Some(increment_kv_tx(tx, gen_key)?))
+            Ok(Some(increment_goal_generation_tx(tx, gen_key)?))
         })
     }
 
@@ -835,16 +835,22 @@ impl JournalStore {
 }
 
 /// 事务内递增整数 kv（不存在按 0 起算）。
-fn increment_kv_tx(tx: &Transaction<'_>, key: &str) -> Result<i64> {
+/// 调用方在写目标的同一事务内推进本机代次，坏值或溢出时一并回滚。
+pub fn increment_goal_generation_tx(tx: &Connection, key: &str) -> Result<i64> {
     let current: Option<String> = tx
         .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
             row.get(0)
         })
         .optional()?;
     let current = current
-        .and_then(|text| serde_json::from_str::<i64>(&text).ok())
+        .as_deref()
+        .map(serde_json::from_str::<i64>)
+        .transpose()?
         .unwrap_or(0);
-    let next = current.saturating_add(1);
+    let next = current
+        .checked_add(1)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| crate::StoreError::Other("目标代次无效或已溢出".into()))?;
     let text = serde_json::to_string(&next)?;
     tx.execute(
         "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \

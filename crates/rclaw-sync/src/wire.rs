@@ -398,8 +398,13 @@ pub fn row_to_wire(
             }
         }
     }
+    let staged_marker_ok = row.role == "assistant"
+        && row.meta.is_none()
+        && wire_meta.is_none()
+        && portable::assistant_row_replayable(&data)
+        && (data == row.data || portable::assistant_row_replayable(&row.data));
     let mut goal_stage_gids = Vec::new();
-    if row.role == "assistant" {
+    if staged_marker_ok {
         for stage_id in raw::goal_stage_rows_for_aggregate(conn, row.session_id, row.id)? {
             if let Some(stage_gid) = map::gid_of(conn, row.session_id, stage_id)? {
                 if !goal_stage_gids.contains(&stage_gid) {
@@ -413,9 +418,7 @@ pub fn row_to_wire(
     // 接收端才会在聚合行到达后接受其反向关联（不再把已隐藏阶段重复显示）。线上用
     // 自指 gid 作为暂存候选标记（见 land_msg 的识别分支）；只有满足线上校验（无
     // wire meta 且可回放）的阶段行才带标记，避免让整条同步 op 校验失败。
-    let staged_marker_ok =
-        row.role == "assistant" && wire_meta.is_none() && portable::assistant_row_replayable(&data);
-    let goal_stage_of = if row.role != "assistant" {
+    let goal_stage_of = if !staged_marker_ok {
         None
     } else {
         let reference = raw::message_goal_stage_of(conn, row.session_id, row.id)?;
@@ -425,7 +428,7 @@ pub fn row_to_wire(
             None => raw::message_goal_stage_pending(conn, row.session_id, row.id)?,
         };
         if pending {
-            staged_marker_ok.then(|| mapped.gid.clone())
+            Some(mapped.gid.clone())
         } else {
             match reference {
                 Some(value) => {
@@ -438,6 +441,7 @@ pub fn row_to_wire(
                         match value.parse::<i64>() {
                             Ok(aggregate_id) => {
                                 let valid = aggregate_id > row.id
+                                    && value == aggregate_id.to_string()
                                     && raw::raw_message(conn, aggregate_id)?.is_some_and(
                                         |aggregate| {
                                             aggregate.role == "assistant"
@@ -448,9 +452,7 @@ pub fn row_to_wire(
                                         },
                                     );
                                 if valid {
-                                    map::gid_of(conn, row.session_id, aggregate_id)
-                                        .ok()
-                                        .flatten()
+                                    map::gid_of(conn, row.session_id, aggregate_id)?
                                 } else {
                                     None
                                 }
@@ -1003,15 +1005,15 @@ pub fn land_msg(
         raw::insert_model_meta_for_message(conn, landing.session_id, message_id, model)?;
     }
     if let Some(goal_stage_of) = msg.goal_stage_of.as_deref() {
-        if msg.role == "assistant" {
+        if msg.role == "assistant" && meta.is_none() && portable::assistant_row_replayable(&data) {
             if goal_stage_of == msg.gid.as_str() {
                 // codex R10 #55：初始暂存候选标记（见 row_to_wire）——只落 goal_stage
                 // 出处、暂不绑定聚合行；后续聚合行的反向清单到达时经
                 // goal_stage_association_compatible 升级为正式关联。
                 raw::mark_message_goal_stage_pending(conn, landing.session_id, message_id)?;
             } else {
-                match map::message_of(conn, landing.session_id, goal_stage_of) {
-                    Ok(Some(aggregate_id)) => {
+                match map::message_of(conn, landing.session_id, goal_stage_of)? {
+                    Some(aggregate_id) => {
                         // codex R7 #37/#43：聚合行【存在且可回放】才登记抑制关系——
                         // 带 tool_result 载体的聚合行回放时自身会被排除，把阶段行
                         // 挂到它上面会让阶段内容整体消失。聚合行先于阶段行落地
@@ -1034,7 +1036,7 @@ pub fn land_msg(
                     // codex R7 #43：聚合行还没到——保留【未解析前向引用】（goal_stage_of
                     // 存原始 gid），聚合行落地时由 resolve_goal_stage_reference 归一。
                     // 不保留的话，后到的聚合行除非自带反向清单，否则这条关联永远丢失。
-                    Ok(None) | Err(_) => {
+                    None => {
                         raw::mark_message_goal_stage(
                             conn,
                             landing.session_id,
@@ -1056,7 +1058,7 @@ pub fn land_msg(
                 if stage_gid == &msg.gid {
                     continue;
                 }
-                if let Ok(Some(stage_id)) = map::message_of(conn, landing.session_id, stage_gid) {
+                if let Some(stage_id) = map::message_of(conn, landing.session_id, stage_gid)? {
                     let stage_ok = stage_id < message_id
                         && raw::raw_message(conn, stage_id)?.is_some_and(|stage| {
                             stage.role == "assistant"

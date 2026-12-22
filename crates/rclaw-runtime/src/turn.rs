@@ -4944,7 +4944,13 @@ fn goal_clauses(text: &str) -> Vec<String> {
 }
 
 fn goal_clause_prohibitive(clause: &str) -> bool {
-    let mut cleaned = clause.to_lowercase();
+    // 只规范语态匹配用的副本，文件名与操作数仍按原文匹配。
+    let mut cleaned = clause
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace('’', "'");
     for forgiving in [
         "不要忘记",
         "别忘了",
@@ -4964,6 +4970,9 @@ fn goal_clause_prohibitive(clause: &str) -> bool {
         "不可",
         "勿",
         "不许",
+        "不允许",
+        "不准",
+        "未经许可",
         "无需",
         "不用",
         "不必",
@@ -4972,6 +4981,15 @@ fn goal_clause_prohibitive(clause: &str) -> bool {
         "never",
         "avoid",
         "must not",
+        "mustn't",
+        "cannot",
+        "couldn't",
+        "wouldn't",
+        "won't",
+        "can't",
+        "may not",
+        "should not",
+        "shouldn't",
         "not allowed",
         "no need",
     ]
@@ -5041,7 +5059,7 @@ fn goal_next_step_authorized(objective: &str, user_authorized: &str, next_step: 
     // 只信原始目标与用户显式授权（含本轮插队）；按子句区分肯定授权与禁止子句，
     // 禁止子句里的操作永远不能为下一步背书（“只生成 a.md，不要删除 a.md”）。
     // codex R9 #26：引号内的指令文本先置空（不是授权）；条件句（If I approve …）
-    // 与解释句（Explain how to …）不是肯定可执行指令，既不授权也不禁止——
+    // 与解释句（Explain how to …）不是肯定可执行指令，明确的条件禁令仍能收紧授权——
     // 动词+操作数齐备但不构成授权语境。
     let source = goal_blank_executable_quotes(&format!("{objective}\n{user_authorized}"));
     let clauses = goal_clauses(&source);
@@ -5052,7 +5070,12 @@ fn goal_next_step_authorized(objective: &str, user_authorized: &str, next_step: 
         .collect();
     let prohibitive: Vec<String> = clauses
         .iter()
-        .filter(|clause| goal_clause_prohibitive(clause) && !goal_clause_non_executable(clause))
+        // 条件不是正向授权，但条件中的明确禁令仍应约束旧授权。
+        .filter(|clause| {
+            goal_clause_prohibitive(clause)
+                && !goal_clause_explanatory(clause)
+                && !goal_clause_is_question(clause)
+        })
         .cloned()
         .collect();
     if positive.is_empty() {
@@ -5542,18 +5565,6 @@ fn goal_message_relevant(snapshot: &GoalSnapshot, content: &str) -> bool {
     })
 }
 
-fn absorb_effective_intent(effective: &mut String, interjections: &[String]) {
-    for text in interjections {
-        if text.trim().is_empty() {
-            continue;
-        }
-        if !effective.is_empty() {
-            effective.push('\n');
-        }
-        effective.push_str(text);
-    }
-}
-
 /// 审计调用结果（区别于「审计给出的决策」：超时/失败/不可解析都不能当可继续）。
 enum GoalAuditOutcome {
     Decision(GoalAuditDecision),
@@ -5640,56 +5651,61 @@ fn goal_blank_quoted(text: &str) -> String {
 fn goal_requires_stage_confirmation(objective: &str) -> bool {
     goal_confirmation_directives(objective)
         .iter()
-        .any(|directive| {
-            if goal_confirmation_revoked(directive) {
-                return false;
-            }
-            let lower = directive.to_lowercase();
-            let stage = [
-                "每阶段",
-                "每个阶段",
-                "每一步",
-                "每步",
-                "每个步骤",
-                "逐步",
-                "分步",
-                "逐阶段",
-                "阶段确认",
-                "每完成一个阶段",
-                "每完成一步",
-                "每次阶段",
-                "each stage",
-                "every stage",
-                "each step",
-                "every step",
-                "each phase",
-                "every phase",
-                "stage by stage",
-                "step by step",
-                "after each stage",
-                "after every stage",
-            ]
-            .iter()
-            .any(|word| lower.contains(word));
-            let confirm = [
-                "确认",
-                "等我",
-                "我同意",
-                "允许后",
-                "批准",
-                "过目",
-                "confirmation",
-                "confirm",
-                "my approval",
-                "wait for me",
-                "wait for my",
-                "before proceeding",
-                "ask me before",
-            ]
-            .iter()
-            .any(|word| lower.contains(word));
-            stage && confirm
-        })
+        .any(|directive| goal_positive_confirmation(directive))
+}
+
+fn goal_positive_confirmation(directive: &str) -> bool {
+    if goal_confirmation_revoked(directive)
+        || goal_confirmation_is_question(directive)
+        || goal_clause_explanatory(directive)
+    {
+        return false;
+    }
+    let lower = directive.to_lowercase();
+    let stage = [
+        "每阶段",
+        "每个阶段",
+        "每一步",
+        "每步",
+        "每个步骤",
+        "逐步",
+        "分步",
+        "逐阶段",
+        "阶段确认",
+        "每完成一个阶段",
+        "每完成一步",
+        "每次阶段",
+        "each stage",
+        "every stage",
+        "each step",
+        "every step",
+        "each phase",
+        "every phase",
+        "stage by stage",
+        "step by step",
+        "after each stage",
+        "after every stage",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let confirm = [
+        "确认",
+        "等我",
+        "我同意",
+        "允许后",
+        "批准",
+        "过目",
+        "confirmation",
+        "confirm",
+        "my approval",
+        "wait for me",
+        "wait for my",
+        "before proceeding",
+        "ask me before",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    stage && confirm
 }
 
 /// 用户本轮消息是否明确要求暂停/停止推进：按时间顺序解析指令，解释/问答行
@@ -6073,6 +6089,12 @@ fn goal_confirmation_directives(text: &str) -> Vec<String> {
     ];
     let mut split_parts: Vec<String> = Vec::new();
     for part in parts {
+        // 问句保留整句语气。说明、条件的后半句不能独立撤销已有确认要求。
+        if goal_confirmation_is_question(&part) {
+            continue;
+        }
+        let guarded = goal_clause_explanatory(&part)
+            || (goal_confirmation_revoked(&part) && goal_clause_conditional(&part));
         // 在小写副本上切分：确认判定的关键词匹配本身就大小写不敏感。
         let mut rest = part.to_lowercase();
         loop {
@@ -6087,11 +6109,11 @@ fn goal_confirmation_directives(text: &str) -> Vec<String> {
             let head = rest[..pos].trim().to_string();
             rest = rest[pos + marker.len()..].trim().to_string();
             if !head.is_empty() {
-                split_parts.push(head);
+                push_confirmation_part(&mut split_parts, head, guarded);
             }
         }
         if !rest.is_empty() {
-            split_parts.push(rest);
+            push_confirmation_part(&mut split_parts, rest, guarded);
         }
     }
     split_parts
@@ -6099,6 +6121,24 @@ fn goal_confirmation_directives(text: &str) -> Vec<String> {
         .map(|part| part.trim().to_string())
         .filter(|part| !part.is_empty())
         .collect()
+}
+
+// 只有独立点名阶段并明确要求确认的逗号分句才能脱离上下文。
+// “文件名不用确认，每阶段等我确认”保留后者；“查天气，不用确认”不能撤销策略。
+fn push_confirmation_part(out: &mut Vec<String>, part: String, guarded: bool) {
+    if guarded || goal_confirmation_revoked(&part) {
+        let mut found = false;
+        for clause in part.split(['，', ',']).map(str::trim) {
+            if goal_positive_confirmation(clause) {
+                out.push(clause.to_string());
+                found = true;
+            }
+        }
+        if found || guarded {
+            return;
+        }
+    }
+    out.push(part);
 }
 
 fn goal_confirmation_scope_text(text: &str) -> bool {
@@ -6110,6 +6150,9 @@ fn goal_confirmation_scope_text(text: &str) -> bool {
         "每一步",
         "每步",
         "每个步骤",
+        "每完成一个阶段",
+        "每完成一步",
+        "每次阶段",
         "逐步确认",
         "分步确认",
         "逐阶段",
@@ -6236,7 +6279,10 @@ fn goal_confirmation_instruction_applicable(snapshot: &GoalSnapshot, text: &str)
     if !revoked && !requires {
         return false;
     }
-    if goal_confirmation_is_question(&cleaned) {
+    if goal_confirmation_is_question(&cleaned)
+        || goal_clause_explanatory(&cleaned)
+        || (revoked && goal_clause_conditional(&cleaned))
+    {
         return false;
     }
     // 只有明确指向阶段确认/当前目标的指令或纯确认命令才改持久化策略；
@@ -10450,65 +10496,63 @@ impl TurnManager {
         let _ = self.outbound_tx.send(reply).await;
     }
 
-    /// 解析审计输出里的唯一 JSON 对象（要求严格：只允许一个对象，可带代码围栏；
-    /// 不忽略后续冲突对象/散文）。
-    fn parse_single_goal_json_object(text: &str) -> Option<Value> {
-        let mut body = text.trim();
-        if body.starts_with("```") {
-            let rest = body.find('\n').map(|nl| &body[nl + 1..])?;
-            body = rest.strip_suffix("```")?.trim();
-        }
-        if !body.starts_with('{') || !body.ends_with('}') {
-            return None;
-        }
-        let value: Value = serde_json::from_str(body).ok()?;
-        value.is_object().then_some(value)
-    }
-
     /// 解析阶段审计输出：`decision` / `completed` / `remaining` / `evidence` /
     /// `next_step` / `reason` 六个字段全部存在且类型正确，否则返回 None（目标保持）。
     /// 严格决策不变量：met 要求非空 completed/evidence、empty remaining、null next_step、
     /// 非空 reason；continue 要求非空 completed/evidence/remaining/next_step/reason；
     /// blocked 要求非空 reason。所有文本先剥离媒体控制行。
     fn parse_goal_audit_decision(text: &str) -> Option<GoalAuditDecision> {
-        let value = Self::parse_single_goal_json_object(text)?;
-        let decision = match value.get("decision")?.as_str()? {
+        // 直接反序列化具名字段，避免 Value 在重复键时静默保留最后一项。
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Audit {
+            decision: String,
+            completed: Vec<String>,
+            remaining: Vec<String>,
+            evidence: Vec<String>,
+            next_step: Value,
+            reason: String,
+        }
+        let mut body = text.trim();
+        if body.starts_with("```") {
+            let (label, rest) = body.split_once('\n')?;
+            if !matches!(
+                label.trim().to_ascii_lowercase().as_str(),
+                "```" | "```json"
+            ) {
+                return None;
+            }
+            body = rest.strip_suffix("```")?.trim();
+        }
+        if !body.starts_with('{') || !body.ends_with('}') {
+            return None;
+        }
+        let value: Audit = serde_json::from_str(body).ok()?;
+        let decision = match value.decision.as_str() {
             "continue" => GoalDecisionKind::Continue,
             "blocked" => GoalDecisionKind::Blocked,
             "met" => GoalDecisionKind::Met,
             _ => return None,
         };
-        let string_array = |key: &str| -> Option<Vec<String>> {
-            let items = value.get(key)?.as_array()?;
-            let mut out = Vec::new();
-            for item in items {
-                let text = item.as_str()?;
-                let cleaned = goal_sanitize_text(text);
-                if !cleaned.is_empty() {
-                    out.push(cleaned);
-                }
-            }
-            Some(out)
+        let clean = |text: &str| {
+            let cleaned = goal_sanitize_text(text);
+            (!cleaned.is_empty()).then_some(cleaned)
         };
-        let completed = string_array("completed")?;
-        let remaining = string_array("remaining")?;
-        let evidence = string_array("evidence")?;
-        let next_step = match value.get("next_step") {
-            Some(Value::Null) => None,
-            Some(v) => {
-                let cleaned = goal_sanitize_text(v.as_str()?);
-                (!cleaned.is_empty()).then_some(cleaned)
-            }
-            None => return None,
+        let string_array = |items: Vec<String>| {
+            items
+                .iter()
+                .map(|text| clean(text))
+                .collect::<Option<Vec<_>>>()
         };
-        let reason = match value.get("reason") {
-            Some(Value::Null) => return None,
-            Some(v) => goal_sanitize_text(v.as_str()?),
-            None => return None,
+        let completed = string_array(value.completed)?;
+        let remaining = string_array(value.remaining)?;
+        let evidence = string_array(value.evidence)?;
+        let next_step = match value.next_step {
+            Value::Null => None,
+            Value::String(text) => Some(clean(&text)?),
+            _ => return None,
         };
-        if reason.is_empty() {
-            return None;
-        }
+        let reason = clean(&value.reason)?;
         match decision {
             GoalDecisionKind::Met => {
                 if completed.is_empty()
@@ -10579,10 +10623,80 @@ impl TurnManager {
                 .to_owned(),
             created_at: goal.get("created_at").and_then(Value::as_i64).ok_or(())?,
             generation: match generation_value {
-                Some(value) => value.as_i64().ok_or(())?,
+                Some(value) => value.as_i64().filter(|n| *n >= 0).ok_or(())?,
                 None => 0,
             },
         }))
+    }
+
+    // 插话可在本轮第一次自动推进前替换目标。只把最后一次替换及后续原文
+    // 用于新目标的授权和确认，模型消息与已发生的工具事实仍按原顺序保留。
+    fn absorb_goal_interjections(
+        &self,
+        msg: &BusMessage,
+        bound: &mut Result<Option<GoalSnapshot>, ()>,
+        effective: &mut String,
+        interjections: &[String],
+        progress: &mut GoalTurnProgress,
+        record_id: Option<i64>,
+    ) -> Result<String, String> {
+        // 瞬时失败时保留原绑定重读，仍不确定则明确暂停，不把本批限制当成空输入。
+        let journal = self.session.journal();
+        let read = || Self::goal_snapshot_at_checked(&journal, &msg.channel, &msg.chat_id);
+        let current = read().or_else(|_| read()).map_err(|_| {
+            "无法核对插话对应的会话目标，已暂停自动推进。请核对目标并重申本次要求。".to_string()
+        })?;
+        let replacement = interjections
+            .iter()
+            .rposition(|text| commands::is_goal_replacement_command(text));
+        if replacement.is_some() || bound.as_ref().ok() != Some(&current) {
+            effective.clear();
+        }
+        let mut batch = &interjections[replacement.unwrap_or(0)..];
+        if replacement.is_some() {
+            let GoalCommand::Set(objective) = parse_goal_command(&batch[0]) else {
+                return Err("无法核对新的目标命令，已暂停自动推进。".to_string());
+            };
+            if current
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.objective != objective)
+            {
+                return Err("插话对应的目标已变化，已暂停自动推进。请核对当前目标。".to_string());
+            }
+            batch = &batch[1..];
+            effective.push_str(objective);
+        }
+        let latest = batch.join("\n");
+        if !latest.trim().is_empty() {
+            if !effective.is_empty() {
+                effective.push('\n');
+            }
+            effective.push_str(&latest);
+        }
+        let latest = if replacement.is_some() {
+            effective.clone()
+        } else {
+            latest
+        };
+        if let Some(snapshot) = current.as_ref() {
+            self.sync_goal_confirmation(snapshot, &msg.channel, &msg.chat_id, &latest, record_id);
+            // 新插话自己的确认策略已按当前快照处理；初读失败时无法判定
+            // 原指令（含禁令）是否同属此目标，只有显式替换才有新的授权起点。
+            if bound.is_err() && replacement.is_none() {
+                return Err("无法核对原指令与插话是否属于同一目标，已暂停自动推进。请核对目标并重申本次要求。".to_string());
+            }
+            if user_message_pauses_goal(&latest) {
+                progress.bind(snapshot, record_id);
+                progress.pause_reason = Some("用户要求暂停自动推进".to_string());
+                return Err(compose_goal_pause_note(
+                    progress,
+                    None,
+                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
+                ));
+            }
+        }
+        *bound = Ok(current);
+        Ok(latest)
     }
 
     fn goal_generation_key(channel: &str, chat_id: &str) -> String {
@@ -10642,7 +10756,7 @@ impl TurnManager {
             value
                 .get("generation")
                 .and_then(Value::as_i64)
-                .is_some_and(|generation| generation < snapshot.generation)
+                .is_some_and(|generation| generation >= 0 && generation < snapshot.generation)
         };
         let mut maps = match ledger {
             Some(value) if Self::goal_pending_value_matches_snapshot(&value, snapshot) => {
@@ -10696,6 +10810,60 @@ impl TurnManager {
         GoalPendingLedger::Data(pending, failures)
     }
 
+    // 正常提交、失败补记和确认策略在各自写事务内使用同一套会话与目标见证。
+    fn goal_write_matches(
+        tx: &rusqlite::Transaction<'_>,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+    ) -> rclaw_store::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let goal_key = Self::goal_key(channel, chat_id);
+        let gen_key = Self::goal_generation_key(channel, chat_id);
+        let current_session: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                rusqlite::params![channel, chat_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match record_id {
+            Some(expected) if current_session != Some(expected) => return Ok(false),
+            None if current_session.is_none() => return Ok(false),
+            _ => {}
+        }
+        let goal_text: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                rusqlite::params![goal_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let goal_matches = goal_text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(|goal| {
+                goal.get("objective").and_then(Value::as_str) == Some(snapshot.objective.as_str())
+                    && goal.get("created_at").and_then(Value::as_i64) == Some(snapshot.created_at)
+            });
+        if !goal_matches {
+            return Ok(false);
+        }
+        let gen_text: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                rusqlite::params![gen_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let gen_matches = match gen_text {
+            Some(text) => serde_json::from_str::<i64>(&text).ok() == Some(snapshot.generation),
+            None => snapshot.generation == 0,
+        };
+        Ok(gen_matches)
+    }
+
     /// 在同一写事务里复核会话行、目标快照与既有账本后写入/删除待办账本
     /// （codex R8 #31）：任何一项在核对与写入之间变化都放弃本次写入（`Ok(false)`），
     /// 不覆盖/不清理新目标或重建会话的账本。`ledger = None` 表示删除账本。
@@ -10709,8 +10877,6 @@ impl TurnManager {
         ledger: Option<&Value>,
     ) -> rclaw_store::Result<bool> {
         use rusqlite::OptionalExtension;
-        let goal_key = Self::goal_key(channel, chat_id);
-        let gen_key = Self::goal_generation_key(channel, chat_id);
         let pending_key = Self::goal_pending_key(channel, chat_id);
         let uncertain_key = Self::goal_pending_uncertain_key(channel, chat_id);
         let ledger_text = match ledger {
@@ -10720,49 +10886,7 @@ impl TurnManager {
             None => None,
         };
         journal.db().transaction(|tx| {
-            let current_session: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
-                    rusqlite::params![channel, chat_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match record_id {
-                Some(expected) if current_session != Some(expected) => return Ok(false),
-                None if current_session.is_none() => return Ok(false),
-                _ => {}
-            }
-            let goal_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    rusqlite::params![goal_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let goal_matches = goal_text
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|goal| {
-                    goal.get("objective").and_then(Value::as_str)
-                        == Some(snapshot.objective.as_str())
-                        && goal.get("created_at").and_then(Value::as_i64)
-                            == Some(snapshot.created_at)
-                });
-            if !goal_matches {
-                return Ok(false);
-            }
-            let gen_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    rusqlite::params![gen_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let gen_matches = match gen_text {
-                Some(text) => serde_json::from_str::<i64>(&text).ok() == Some(snapshot.generation),
-                None => snapshot.generation == 0,
-            };
-            if !gen_matches {
+            if !Self::goal_write_matches(tx, snapshot, channel, chat_id, record_id)? {
                 return Ok(false);
             }
             // 既有账本：同快照或更早代次的陈旧账本允许覆盖/删除；若账本代次
@@ -10782,7 +10906,7 @@ impl TurnManager {
                         (Self::goal_pending_value_matches_snapshot(&value, snapshot)
                             && Self::goal_pending_maps(&value).is_some())
                             || value.get("generation").and_then(Value::as_i64)
-                                .is_some_and(|generation| generation < snapshot.generation)
+                                .is_some_and(|generation| generation >= 0 && generation < snapshot.generation)
                     });
                 if !allowed {
                     return Ok(false);
@@ -10900,101 +11024,91 @@ impl TurnManager {
                 // 工作；重启后空内存 + has_work 标记不得被空提交解除阻塞。
                 tracing::warn!("目标待办持久化失败（{key}）: {error}");
                 run.mark_pending_ledger_uncertain();
-                let _ = journal.kv_set(
-                    &uncertain_key,
-                    &serde_json::json!({
-                        "uncertain": true,
-                        "reason": "write_failed",
-                        "has_work": ledger_has_work,
-                        "objective": &snapshot.objective,
-                        "created_at": snapshot.created_at,
-                        "generation": snapshot.generation,
-                        "delta": {
-                            "pending": &pending,
-                            "failures": &failures,
-                        },
-                    }),
-                );
+                let marker = serde_json::json!({
+                    "uncertain": true,
+                    "reason": "write_failed",
+                    "has_work": ledger_has_work,
+                    "objective": &snapshot.objective,
+                    "created_at": snapshot.created_at,
+                    "generation": snapshot.generation,
+                    "delta": {
+                        "pending": &pending,
+                        "failures": &failures,
+                    },
+                });
+                let _ = journal.db().transaction(|tx| {
+                    if Self::goal_write_matches(tx, snapshot, channel, chat_id, record_id)? {
+                        journal.kv_set_tx(tx, &uncertain_key, &marker)?;
+                    }
+                    Ok(())
+                });
             }
         }
     }
 
-    fn clear_goal_pending_work(&self, channel: &str, chat_id: &str) {
+    // 跨连接可能在旧命令提交后立刻建立新目标。只清除已无目标或可证实过期的状态。
+    fn clear_goal_confirmation(&self, channel: &str, chat_id: &str) {
+        use rusqlite::OptionalExtension;
         let journal = self.session.journal();
-        let pending_key = Self::goal_pending_key(channel, chat_id);
-        let uncertain_key = Self::goal_pending_uncertain_key(channel, chat_id);
-        let goal_key = Self::goal_key(channel, chat_id);
-        let gen_key = Self::goal_generation_key(channel, chat_id);
-        // codex R8 #31：清理与当前目标代次对比在同一事务里完成——不误删新目标的
-        // 账本/不确定标记；目标已清除（或无当前目标）时一并清掉。
-        let _ = journal.db().transaction(|tx| {
-            use rusqlite::OptionalExtension;
-            let goal_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    rusqlite::params![goal_key],
-                    |row| row.get(0),
+        let key = (channel.to_string(), chat_id.to_string());
+        let previous = self
+            .goal_confirmation_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|entry| entry.snapshot.clone());
+        let result = journal.db().transaction(|tx| {
+            let read = |key: String| -> rclaw_store::Result<Option<String>> {
+                Ok(tx
+                    .query_row(
+                        "SELECT value FROM kv WHERE key = ?1",
+                        rusqlite::params![key],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            };
+            let current = if read(Self::goal_key(channel, chat_id))?.is_some() {
+                let raw = read(Self::goal_generation_key(channel, chat_id))?;
+                Some(
+                    raw.as_deref()
+                        .map(serde_json::from_str::<i64>)
+                        .transpose()?
+                        .unwrap_or(0),
                 )
-                .optional()?;
-            let gen_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    rusqlite::params![gen_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let ledger_text: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key = ?1",
-                    rusqlite::params![pending_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if goal_text.is_none() {
-                // 目标已清除/达成/会话重建：账本与不确定标记同生命周期。
-                tx.execute(
-                    "DELETE FROM kv WHERE key = ?1",
-                    rusqlite::params![pending_key],
-                )?;
-                tx.execute(
-                    "DELETE FROM kv WHERE key = ?1",
-                    rusqlite::params![uncertain_key],
-                )?;
-                return Ok(());
-            }
-            if let Some(ledger_text) = ledger_text.as_deref() {
-                let goal_value = goal_text
-                    .as_deref()
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
-                let ledger_value = serde_json::from_str::<Value>(ledger_text).ok();
-                let current_gen = gen_text
-                    .as_deref()
-                    .and_then(|text| serde_json::from_str::<i64>(text).ok())
-                    .unwrap_or(0);
-                let belongs_to_current_goal = match (goal_value, ledger_value) {
-                    (Some(goal), Some(ledger)) => {
-                        goal.get("objective").and_then(Value::as_str)
-                            == ledger.get("objective").and_then(Value::as_str)
-                            && goal.get("created_at").and_then(Value::as_i64)
-                                == ledger.get("created_at").and_then(Value::as_i64)
-                            && ledger
-                                .get("generation")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(-1)
-                                == current_gen
+            } else {
+                None
+            };
+            for name in [
+                Self::goal_confirm_key(channel, chat_id),
+                Self::goal_pending_key(channel, chat_id),
+                Self::goal_pending_uncertain_key(channel, chat_id),
+            ] {
+                if let Some(generation) = current {
+                    let older = read(name.clone())?
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|value| value.get("generation")?.as_i64())
+                        .is_some_and(|old| old >= 0 && old < generation);
+                    if !older {
+                        continue;
                     }
-                    _ => false,
-                };
-                if !belongs_to_current_goal {
-                    // 旧目标的陈旧账本：只清账本，不动可能属于新目标的读失败/写失败标记。
-                    tx.execute(
-                        "DELETE FROM kv WHERE key = ?1",
-                        rusqlite::params![pending_key],
-                    )?;
                 }
+                journal.kv_delete_tx(tx, &name)?;
             }
-            Ok(())
+            Ok(current)
         });
+        if let (Ok(current), Some(previous)) = (result, previous) {
+            let mut memory = self
+                .goal_confirmation_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if current.is_none_or(|generation| previous.generation < generation)
+                && memory
+                    .get(&key)
+                    .is_some_and(|entry| entry.snapshot == previous)
+            {
+                memory.remove(&key);
+            }
+        }
     }
 
     /// 内存里的有效确认策略（快照匹配才生效）：(required, 持久化不确定, 读取未解决)。
@@ -11065,12 +11179,19 @@ impl TurnManager {
         };
         let objective = value.get("objective").and_then(Value::as_str).ok_or(())?;
         let created_at = value.get("created_at").and_then(Value::as_i64).ok_or(())?;
-        let generation = value.get("generation").and_then(Value::as_i64).ok_or(())?;
-        if objective != snapshot.objective
-            || created_at != snapshot.created_at
-            || generation != snapshot.generation
-        {
+        let generation = value
+            .get("generation")
+            .and_then(Value::as_i64)
+            .filter(|generation| *generation >= 0)
+            .ok_or(())?;
+        if generation < snapshot.generation {
             return Ok(None);
+        }
+        if generation != snapshot.generation
+            || objective != snapshot.objective
+            || created_at != snapshot.created_at
+        {
+            return Err(());
         }
         value
             .get("required")
@@ -11085,39 +11206,49 @@ impl TurnManager {
         channel: &str,
         chat_id: &str,
         required: bool,
+        record_id: Option<i64>,
+        initialize: bool,
     ) {
-        if let Some((existing, uncertain, _read_unresolved)) =
-            self.goal_confirmation_memory_get(snapshot, channel, chat_id)
-        {
-            if existing == required && !uncertain {
-                return;
-            }
-        } else if let Ok(Some(existing)) =
-            self.goal_confirmation_policy_persisted(snapshot, channel, chat_id)
-        {
-            if existing == required {
-                self.set_goal_confirmation_memory(
-                    snapshot, channel, chat_id, required, false, false,
-                );
-                return;
-            }
-        }
+        let journal = self.session.journal();
+        let key = Self::goal_confirm_key(channel, chat_id);
         let value = serde_json::json!({
             "objective": &snapshot.objective,
             "created_at": snapshot.created_at,
             "generation": snapshot.generation,
             "required": required,
         });
-        match self
-            .session
-            .journal()
-            .kv_set(&Self::goal_confirm_key(channel, chat_id), &value)
-        {
-            Ok(_) => {
-                self.set_goal_confirmation_memory(
-                    snapshot, channel, chat_id, required, false, false,
-                );
+        let result = journal.db().transaction(|tx| {
+            use rusqlite::OptionalExtension;
+            if !Self::goal_write_matches(tx, snapshot, channel, chat_id, record_id)? {
+                return Ok(false);
             }
+            // 推断初值不能覆盖另一连接在初读之后刚提交的指令或未知状态。
+            if initialize {
+                let raw: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM kv WHERE key = ?1",
+                        rusqlite::params![key],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = raw {
+                    let old = serde_json::from_str::<Value>(&raw)?;
+                    if !old
+                        .get("generation")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n >= 0 && n < snapshot.generation)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            journal.kv_set_tx(tx, &key, &value)?;
+            Ok(true)
+        });
+        match result {
+            Ok(true) => self
+                .set_goal_confirmation_memory(snapshot, channel, chat_id, required, false, false),
+            Ok(false) => {}
             Err(error) => {
                 tracing::warn!("每阶段确认策略持久化失败（策略保留在内存并阻止自动续跑）: {error}");
                 self.set_goal_confirmation_memory(
@@ -11125,18 +11256,6 @@ impl TurnManager {
                 );
             }
         }
-    }
-
-    fn clear_goal_confirmation(&self, channel: &str, chat_id: &str) {
-        self.goal_confirmation_memory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(channel.to_string(), chat_id.to_string()));
-        let _ = self
-            .session
-            .journal()
-            .kv_delete(&Self::goal_confirm_key(channel, chat_id));
-        self.clear_goal_pending_work(channel, chat_id);
     }
 
     /// 每轮请求前同步「每阶段确认」显式策略：按目标代次初始化，只有适用的用户
@@ -11148,56 +11267,20 @@ impl TurnManager {
         channel: &str,
         chat_id: &str,
         latest_user: &str,
+        record_id: Option<i64>,
     ) {
+        // 只有尚未落盘的策略需要重试。健康缓存不能代替另一连接的新决定。
         let memory = self.goal_confirmation_memory_get(snapshot, channel, chat_id);
-        let (mut required, mut persistence_uncertain, had_memory, mut read_unresolved) =
-            match memory {
-                Some((required, uncertain, read_unresolved)) => {
-                    (required, uncertain, true, read_unresolved)
-                }
-                None => match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
-                    Ok(Some(required)) => {
-                        self.set_goal_confirmation_memory(
-                            snapshot, channel, chat_id, required, false, false,
-                        );
-                        (required, false, false, false)
-                    }
-                    Ok(None) => (
-                        goal_requires_stage_confirmation(&snapshot.objective),
-                        false,
-                        false,
-                        false,
-                    ),
-                    Err(()) => {
-                        let fallback = goal_requires_stage_confirmation(&snapshot.objective);
-                        self.set_goal_confirmation_memory(
-                            snapshot, channel, chat_id, fallback, true, true,
-                        );
-                        (fallback, true, false, true)
-                    }
-                },
-            };
-        // 上次持久化读取失败（read_unresolved）：每轮重试一次，存储恢复后立即
-        // 采用真实持久化值（codex R7 #39：缓存标志不得让策略永远卡在 fallback）。
-        if read_unresolved {
-            match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
-                Ok(Some(persisted)) => {
-                    read_unresolved = false;
-                    persistence_uncertain = false;
-                    required = persisted;
-                    self.set_goal_confirmation_memory(
-                        snapshot, channel, chat_id, persisted, false, false,
-                    );
-                }
-                Ok(None) => {
-                    // 读取已恢复且确实没有该代次的持久化记录：按当前 fallback
-                    // 写回一次，让不确定标记立即收敛。
-                    read_unresolved = false;
-                    persistence_uncertain = true;
-                }
-                Err(()) => {}
-            }
-        }
+        let retry = memory.and_then(|(required, uncertain, unreadable)| {
+            (uncertain && !unreadable).then_some(required)
+        });
+        let persisted = self.goal_confirmation_policy_persisted(snapshot, channel, chat_id);
+        let mut required = retry
+            .or_else(|| persisted.ok().flatten())
+            .unwrap_or_else(|| {
+                memory.is_some_and(|(required, _, _)| required)
+                    || goal_requires_stage_confirmation(&snapshot.objective)
+            });
         let mut changed = false;
         for directive in goal_confirmation_directives(latest_user) {
             if !goal_confirmation_instruction_applicable(snapshot, &directive) {
@@ -11215,19 +11298,41 @@ impl TurnManager {
                 changed = true;
             }
         }
-        // 持久化读取失败且没有新的适用指令：不要用保守 fallback 覆盖未知的
-        // 既有策略，保持不确定并让续跑闸门阻塞（直到读取恢复或有明确新指令）。
-        if read_unresolved && !changed {
+        if !changed {
+            match persisted {
+                Err(()) => {
+                    if retry.is_none() {
+                        self.set_goal_confirmation_memory(
+                            snapshot, channel, chat_id, required, true, true,
+                        );
+                    }
+                    return;
+                }
+                // 先前写失败的撤销不覆盖后来读到的确认要求。
+                Ok(Some(current)) if retry != Some(true) || current => {
+                    self.set_goal_confirmation_memory(
+                        snapshot, channel, chat_id, current, false, false,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if persisted == Ok(Some(required)) {
+            self.set_goal_confirmation_memory(snapshot, channel, chat_id, required, false, false);
             return;
         }
-        // 首次同步也要持久化初始策略；内存标记不确定（写入失败）时重试写入。
-        if !had_memory || changed || persistence_uncertain {
-            self.store_goal_confirmation(snapshot, channel, chat_id, required);
-        }
+        self.store_goal_confirmation(
+            snapshot,
+            channel,
+            chat_id,
+            required,
+            record_id,
+            !changed && retry != Some(true),
+        );
     }
 
-    /// 自动续跑前的确认策略闸门：内存策略优先；持久化状态不确定或读取失败时
-    /// 一律返回阻止原因（不能回退到原目标重新推断而放宽要求）。
+    /// 续跑前复核持久策略；未写入的指令与不可读策略都阻止自动推进。
     fn goal_confirmation_continuation_block(
         &self,
         snapshot: &GoalSnapshot,
@@ -11235,44 +11340,16 @@ impl TurnManager {
         chat_id: &str,
     ) -> Option<&'static str> {
         const CONFIRM_REQUIRED: &str = "目标要求每阶段等待确认，当前阶段完成后停下等待用户确认";
-        if let Some((required, uncertain, read_unresolved)) =
-            self.goal_confirmation_memory_get(snapshot, channel, chat_id)
-        {
-            if uncertain {
-                // 读取未解决时重试持久化读取：存储恢复后采用真实值并收敛
-                // （codex R7 #39：不得因一次瞬时读失败永久阻塞续跑）。
-                if read_unresolved {
-                    match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
-                        Ok(Some(persisted)) => {
-                            self.set_goal_confirmation_memory(
-                                snapshot, channel, chat_id, persisted, false, false,
-                            );
-                            return persisted.then_some(CONFIRM_REQUIRED);
-                        }
-                        Ok(None) => {
-                            self.set_goal_confirmation_memory(
-                                snapshot, channel, chat_id, required, false, false,
-                            );
-                            return required.then_some(CONFIRM_REQUIRED);
-                        }
-                        Err(()) => {
-                            return Some("无法确认每阶段确认策略（持久化读取失败），暂停自动推进")
-                        }
-                    }
-                }
-                return Some("每阶段确认策略的持久化状态不确定，暂停自动推进");
-            }
-            return required.then_some(CONFIRM_REQUIRED);
+        let memory = self.goal_confirmation_memory_get(snapshot, channel, chat_id);
+        if let Some((_, true, false)) = memory {
+            return Some("每阶段确认策略的持久化状态不确定，暂停自动推进");
         }
         match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
-            Ok(Some(true)) => Some(CONFIRM_REQUIRED),
-            Ok(Some(false)) => None,
+            Ok(Some(required)) => required.then_some(CONFIRM_REQUIRED),
             Ok(None) => {
-                if goal_requires_stage_confirmation(&snapshot.objective) {
-                    Some(CONFIRM_REQUIRED)
-                } else {
-                    None
-                }
+                let required = memory.is_some_and(|(required, _, _)| required)
+                    || goal_requires_stage_confirmation(&snapshot.objective);
+                required.then_some(CONFIRM_REQUIRED)
             }
             Err(()) => Some("无法确认每阶段确认策略（持久化读取失败），暂停自动推进"),
         }
@@ -11541,18 +11618,13 @@ impl TurnManager {
             GoalCommand::Clear => {
                 // 未设定时也按成功回执（幂等，不制造错误噪音）。
                 let (expected, absent) = record_witness(witness);
-                let removed = if matches!(witness, commands::RecordWitness::Any) {
-                    let _ = journal.kv_delete(&key);
-                    true
-                } else {
-                    journal
-                        .kv_delete_if_session(&key, channel, chat_id, expected, absent)
-                        .unwrap_or(false)
-                };
-                if !removed {
-                    return GoalCommandOutcome::Reply(
-                        "会话记录已变化，命令未执行".to_string(),
-                    );
+                match journal.kv_delete_if_session(&key, channel, chat_id, expected, absent) {
+                    Ok(true) => {}
+                    Ok(false) => return GoalCommandOutcome::Reply("会话记录已变化，命令未执行".to_string()),
+                    Err(error) => {
+                        tracing::warn!("清除会话目标失败: {error}");
+                        return GoalCommandOutcome::Reply("清除目标失败，请稍后重试。".to_string());
+                    }
                 }
                 self.clear_goal_confirmation(channel, chat_id);
                 GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
@@ -13830,6 +13902,8 @@ impl TurnManager {
         // 存在性未知 ≠ 无目标，先阻塞自动推进直至成功重读。
         let goal_pending_snapshot_read =
             Self::goal_snapshot_at_checked(&self.session.journal(), &msg.channel, &msg.chat_id);
+        // 授权与待办分别记录首次核实；插话可以先核实目标，也可以核实当前无目标。
+        let mut intent_snapshot = goal_pending_snapshot_read.clone();
         // codex R10 #47：首轮目标读取失败 ⇒ 初始绑定不确定；后续首次成功读取时
         // 必须保留/对账这段窗口里观察到的生命周期事件，不能直接清空。
         let mut initial_goal_binding_uncertain = goal_pending_snapshot_read.is_err();
@@ -14383,12 +14457,23 @@ impl TurnManager {
         let mut final_reasoning: Option<String> = None;
         // 会话在审计/落库期间被删除重建：丢弃旧候选交付（不得写进新会话）。
         let mut stale_session_discard = false;
-        // 本轮有效用户意图（初始消息 + 各安全点插队）：暂停判断、目标相关性与审计都用它。
         let mut effective_user_content = msg.content.clone();
         // 最后一次推理迭代收到新用户输入：输入延后到下一轮，旧候选/审计不得交付。
         let mut deferred_takeover = false;
         // 最近一条用户指令（初始消息或最新插队）：暂停/确认等按最新指令判断。
         let mut latest_user_instruction = msg.content.clone();
+        // 每份用户指令只应用一次，后续迭代不能重放旧撤销来覆盖外部的新策略。
+        if !is_cron && msg.source() == MessageSource::User {
+            if let Ok(Some(snapshot)) = intent_snapshot.as_ref() {
+                self.sync_goal_confirmation(
+                    snapshot,
+                    &msg.channel,
+                    &msg.chat_id,
+                    &latest_user_instruction,
+                    turn_record_id,
+                );
+            }
+        }
         // 已批准继续后的冻结见证（目标快照 + 路由 revision + 会话记录），跨压缩/重试复核。
         let mut continuation_witness: Option<(GoalSnapshot, Option<u64>, Option<i64>)> = None;
         let mut completed_successfully = false;
@@ -14466,38 +14551,24 @@ impl TurnManager {
                         // 补充并入 turn 目标：完成闸门对「目标点名的动作必须本 turn
                         // 回执证明」的约束要覆盖 turn 中新到达的请求。
                         run.extend_goal(&interjections);
-                        absorb_effective_intent(&mut effective_user_content, &interjections);
-                        latest_user_instruction = interjections.join("\n");
-                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
-                            self.sync_goal_confirmation(
-                                snapshot,
-                                &msg.channel,
-                                &msg.chat_id,
-                                &latest_user_instruction,
-                            );
-                        }
-                        if user_message_pauses_goal(&latest_user_instruction) {
-                            if let Some(snapshot) = Self::goal_snapshot_at(
-                                &self.session.journal(),
-                                &msg.channel,
-                                &msg.chat_id,
-                            ) {
-                                goal_progress.bind(&snapshot, turn_record_id);
-                                goal_progress.pause_reason =
-                                    Some("用户要求暂停自动推进".to_string());
+                        latest_user_instruction = match self.absorb_goal_interjections(
+                            &msg,
+                            &mut intent_snapshot,
+                            &mut effective_user_content,
+                            &interjections,
+                            &mut goal_progress,
+                            turn_record_id,
+                        ) {
+                            Ok(latest) => latest,
+                            Err(note) => {
                                 state.validated_media_markers.clear();
-                                let note = compose_goal_pause_note(
-                                    &goal_progress,
-                                    None,
-                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
-                                );
                                 final_text = Some(goal_append_stage_bodies(
                                     &note,
                                     &goal_progress.stage_bodies,
                                 ));
                                 break 'react;
                             }
-                        }
+                        };
                         if !state.validated_media_markers.is_empty() {
                             // marker 只是待随最终回复交给 channel 的发送意图，发布脚本成功并不
                             // 等于已经发送。用户在此期间可能取消、改名或改变交付范围，因此旧
@@ -14628,37 +14699,6 @@ impl TurnManager {
                         cancelled = true;
                         break 'retry;
                     }
-                    // 继续推进的冻结见证必须在每次重试/压缩后、重新取目标快照前复核：
-                    // 防止压缩窗口内目标被清除/替换或路由切换后仍用新快照继续旧续轮。
-                    if let Some((bound_snapshot, bound_route, bound_record)) =
-                        continuation_witness.as_ref()
-                    {
-                        let now_snapshot = Self::goal_snapshot_at(
-                            &self.session.journal(),
-                            &msg.channel,
-                            &msg.chat_id,
-                        );
-                        let now_route = self
-                            .slash
-                            .as_ref()
-                            .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
-                        let now_record = self
-                            .session
-                            .session_row_id(&msg.channel, &msg.chat_id)
-                            .ok()
-                            .flatten();
-                        if now_snapshot.as_ref() != Some(bound_snapshot)
-                            || now_route != *bound_route
-                            || now_record != *bound_record
-                        {
-                            tracing::info!("继续推进期间目标/路由/会话变化，停止旧目标自动推进");
-                            final_text = Some(goal_append_stage_bodies(
-                                "（目标或会话设置已变化，已停止自动推进。）",
-                                &goal_progress.stage_bodies,
-                            ));
-                            break 'react;
-                        }
-                    }
 
                     // SSE 片段在完成验证前不得展示给用户，否则一个随后被 result/process gate
                     // 拒绝的“外部动作已完成”声明已经泄露。provider 仍走 streaming 协议并组装
@@ -14724,11 +14764,41 @@ impl TurnManager {
                     // codex R9 #36：请求期目标读取失败 ≠ 目标消失——保留最后已验证
                     // 绑定（goal_snapshot_for_request 不被读失败改成 None），不重绑、
                     // 不清账本；尚无任何绑定时标记存在性未知并阻塞自动推进。
-                    match Self::goal_snapshot_at_checked(
+                    // 重试和压缩后，冻结见证与本次请求必须使用同一次读取。
+                    // 在重绑账本或清空旧阶段正文前拦截换代和读取失败。
+                    let request_snapshot_read = Self::goal_snapshot_at_checked(
                         &self.session.journal(),
                         &msg.channel,
                         &msg.chat_id,
-                    ) {
+                    );
+                    route_revision_for_request = self
+                        .slash
+                        .as_ref()
+                        .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
+                    if let Some((bound_snapshot, bound_route, bound_record)) =
+                        continuation_witness.as_ref()
+                    {
+                        let now_snapshot =
+                            request_snapshot_read.as_ref().ok().and_then(Option::as_ref);
+                        let now_record = self
+                            .session
+                            .session_row_id(&msg.channel, &msg.chat_id)
+                            .ok()
+                            .flatten();
+                        if now_snapshot != Some(bound_snapshot)
+                            || route_revision_for_request != *bound_route
+                            || now_record != *bound_record
+                        {
+                            tracing::info!("继续推进期间目标/路由/会话变化，停止旧目标自动推进");
+                            final_text = Some(goal_append_stage_bodies(
+                                "（目标或会话设置已变化或无法核实，已停止自动推进。）",
+                                &goal_progress.stage_bodies,
+                            ));
+                            break 'react;
+                        }
+                    }
+                    let apply_initial_instruction = intent_snapshot.is_err();
+                    match request_snapshot_read {
                         Err(()) => {
                             // codex R10 #48：已有请求快照时读失败同样标记未解决——
                             // 保留最后绑定供恢复，但在重验证成功前阻塞所有推进/完成决策。
@@ -14739,6 +14809,13 @@ impl TurnManager {
                             goal_snapshot_for_request = latest_snapshot;
                             let first_binding_was_uncertain =
                                 initial_goal_binding_uncertain && goal_pending_snapshot.is_none();
+                            if intent_snapshot.as_ref().ok() != Some(&goal_snapshot_for_request) {
+                                if !apply_initial_instruction {
+                                    effective_user_content.clear();
+                                    latest_user_instruction.clear();
+                                }
+                                intent_snapshot = Ok(goal_snapshot_for_request.clone());
+                            }
                             initial_goal_binding_uncertain = false;
                             // codex R8 #32：请求期刷新到不同目标快照（首轮读取瞬时失败后恢复、
                             // 或轮内插队/设定了新目标）时，待办跟踪与阶段进度一起重绑：
@@ -14806,18 +14883,49 @@ impl TurnManager {
                     if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
                         goal_progress.bind(snapshot, turn_record_id);
                         if !is_cron && msg.source() == MessageSource::User {
+                            let input = if apply_initial_instruction {
+                                latest_user_instruction.as_str()
+                            } else {
+                                ""
+                            };
                             self.sync_goal_confirmation(
                                 snapshot,
                                 &msg.channel,
                                 &msg.chat_id,
-                                &latest_user_instruction,
+                                input,
+                                turn_record_id,
                             );
                         }
+                        // 发送进度、等待重试或插话期间，用户可能收紧授权或要求逐阶段确认。
+                        if continuation_witness.is_some() {
+                            let authorized =
+                                goal_progress.next_step.as_deref().is_some_and(|next| {
+                                    goal_next_step_authorized(
+                                        &snapshot.objective,
+                                        &effective_user_content,
+                                        next,
+                                    )
+                                });
+                            let block = if authorized {
+                                self.goal_confirmation_continuation_block(
+                                    snapshot,
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                )
+                            } else {
+                                Some("最新指令不再授权原定下一步，已停止自动推进")
+                            };
+                            if let Some(reason) = block {
+                                goal_progress.pause_reason = Some(reason.to_string());
+                                let note = compose_goal_pause_note(&goal_progress, None, reason);
+                                final_text = Some(goal_append_stage_bodies(
+                                    &note,
+                                    &goal_progress.stage_bodies,
+                                ));
+                                break 'react;
+                            }
+                        }
                     }
-                    route_revision_for_request = self
-                        .slash
-                        .as_ref()
-                        .map(|slash| slash.session_revision_of(&msg.channel, &msg.chat_id));
                     let goal_relevant_request =
                         goal_snapshot_for_request.as_ref().is_some_and(|snapshot| {
                             goal_message_relevant(snapshot, &latest_user_instruction)
@@ -15110,38 +15218,24 @@ impl TurnManager {
                         let interjections = drained.appended;
                         if !interjections.is_empty() {
                             run.extend_goal(&interjections);
-                            absorb_effective_intent(&mut effective_user_content, &interjections);
-                            latest_user_instruction = interjections.join("\n");
-                            if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
-                                self.sync_goal_confirmation(
-                                    snapshot,
-                                    &msg.channel,
-                                    &msg.chat_id,
-                                    &latest_user_instruction,
-                                );
-                            }
-                            if user_message_pauses_goal(&latest_user_instruction) {
-                                if let Some(snapshot) = Self::goal_snapshot_at(
-                                    &self.session.journal(),
-                                    &msg.channel,
-                                    &msg.chat_id,
-                                ) {
-                                    goal_progress.bind(&snapshot, turn_record_id);
-                                    goal_progress.pause_reason =
-                                        Some("用户要求暂停自动推进".to_string());
+                            latest_user_instruction = match self.absorb_goal_interjections(
+                                &msg,
+                                &mut intent_snapshot,
+                                &mut effective_user_content,
+                                &interjections,
+                                &mut goal_progress,
+                                turn_record_id,
+                            ) {
+                                Ok(latest) => latest,
+                                Err(note) => {
                                     state.validated_media_markers.clear();
-                                    let note = compose_goal_pause_note(
-                                        &goal_progress,
-                                        None,
-                                        "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
-                                    );
                                     final_text = Some(goal_append_stage_bodies(
                                         &note,
                                         &goal_progress.stage_bodies,
                                     ));
                                     break 'react;
                                 }
-                            }
+                            };
                             state.validated_media_markers.clear();
                             if cancel.is_cancelled() {
                                 cancelled = true;
@@ -15307,41 +15401,25 @@ impl TurnManager {
                                     let interjections = drained.appended;
                                     if !interjections.is_empty() {
                                         run.extend_goal(&interjections);
-                                        absorb_effective_intent(
-                                            &mut effective_user_content,
-                                            &interjections,
-                                        );
-                                        latest_user_instruction = interjections.join("\n");
-                                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
-                                            self.sync_goal_confirmation(
-                                                snapshot,
-                                                &msg.channel,
-                                                &msg.chat_id,
-                                                &latest_user_instruction,
-                                            );
-                                        }
-                                        if user_message_pauses_goal(&latest_user_instruction) {
-                                            if let Some(snapshot) = Self::goal_snapshot_at(
-                                                &self.session.journal(),
-                                                &msg.channel,
-                                                &msg.chat_id,
+                                        latest_user_instruction = match self
+                                            .absorb_goal_interjections(
+                                                &msg,
+                                                &mut intent_snapshot,
+                                                &mut effective_user_content,
+                                                &interjections,
+                                                &mut goal_progress,
+                                                turn_record_id,
                                             ) {
-                                                goal_progress.bind(&snapshot, turn_record_id);
-                                                goal_progress.pause_reason =
-                                                    Some("用户要求暂停自动推进".to_string());
+                                            Ok(latest) => latest,
+                                            Err(note) => {
                                                 state.validated_media_markers.clear();
-                                                let note = compose_goal_pause_note(
-                                                    &goal_progress,
-                                                    None,
-                                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
-                                                );
                                                 final_text = Some(goal_append_stage_bodies(
                                                     &note,
                                                     &goal_progress.stage_bodies,
                                                 ));
                                                 break 'react;
                                             }
-                                        }
+                                        };
                                         state.validated_media_markers.clear();
                                         if cancel.is_cancelled() {
                                             cancelled = true;
@@ -16095,38 +16173,24 @@ impl TurnManager {
                     let interjections = drained.appended;
                     if !interjections.is_empty() {
                         run.extend_goal(&interjections);
-                        absorb_effective_intent(&mut effective_user_content, &interjections);
-                        latest_user_instruction = interjections.join("\n");
-                        if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
-                            self.sync_goal_confirmation(
-                                snapshot,
-                                &msg.channel,
-                                &msg.chat_id,
-                                &latest_user_instruction,
-                            );
-                        }
-                        if user_message_pauses_goal(&latest_user_instruction) {
-                            if let Some(snapshot) = Self::goal_snapshot_at(
-                                &self.session.journal(),
-                                &msg.channel,
-                                &msg.chat_id,
-                            ) {
-                                goal_progress.bind(&snapshot, turn_record_id);
-                                goal_progress.pause_reason =
-                                    Some("用户要求暂停自动推进".to_string());
+                        latest_user_instruction = match self.absorb_goal_interjections(
+                            &msg,
+                            &mut intent_snapshot,
+                            &mut effective_user_content,
+                            &interjections,
+                            &mut goal_progress,
+                            turn_record_id,
+                        ) {
+                            Ok(latest) => latest,
+                            Err(note) => {
                                 state.validated_media_markers.clear();
-                                let note = compose_goal_pause_note(
-                                    &goal_progress,
-                                    None,
-                                    "已按你的要求暂停自动推进；目标保留，回复继续即可接着推进。",
-                                );
                                 final_text = Some(goal_append_stage_bodies(
                                     &note,
                                     &goal_progress.stage_bodies,
                                 ));
                                 break 'react;
                             }
-                        }
+                        };
                         // 这里已经消费了补充消息，下一轮顶部不会再次看到它；因此必须在
                         // 本安全点同步废弃此前工具留下的待发送标记。否则用户此时说
                         // “不要发了”，旧 marker 仍会在新回复收尾时被自动附加并真正外发。

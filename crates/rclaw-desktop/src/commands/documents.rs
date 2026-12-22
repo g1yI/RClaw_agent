@@ -865,7 +865,7 @@ fn revalidate_locked_path(
     }
     if !expected_identity.is_empty() {
         let actual = file_identity_at(&full);
-        if !actual.is_empty() && actual != expected_identity {
+        if actual != expected_identity {
             return Err("文件对象已被替换，已取消操作；请重新扫描后再试".to_string());
         }
     }
@@ -5142,11 +5142,10 @@ fn delete_verified_file(
     if !super::same_path_key(&real, &canon) {
         return Err("删除目标在确认前被替换，已取消".to_string());
     }
-    if !expected_identity.is_empty() {
-        let actual = file_identity_at(&canon);
-        if !actual.is_empty() && actual != expected_identity {
-            return Err("文件对象已被替换，已取消删除".to_string());
-        }
+    if expected_identity.is_empty()
+        || rclaw_store::document::file_object_identity_from_handle(&file) != expected_identity
+    {
+        return Err("无法核对原文件身份，已取消删除".to_string());
     }
     if hash_regular_handle(&file)? != expected_version.trim().to_ascii_lowercase() {
         return Err("文件版本已变化，请重新打开后再确认删除".to_string());
@@ -5208,24 +5207,14 @@ fn delete_verified_file(
         return Err("删除目标在确认前被替换，已取消".to_string());
     }
     let dev_ino = format!("{}:{}", meta.dev(), meta.ino());
-    if !expected_identity.is_empty() {
-        let expected_ino = expected_identity
-            .split(':')
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(":");
-        if expected_ino != dev_ino {
-            return Err("文件对象已被替换，已取消删除".to_string());
-        }
+    if expected_identity != dev_ino {
+        return Err("文件对象已被替换，已取消删除".to_string());
     }
     let expected = expected_version.trim().to_ascii_lowercase();
     if hash_regular_handle(&file)? != expected {
         return Err("文件版本已变化，请重新打开后再确认删除".to_string());
     }
-    // 核对通过后执行经过验证的永久删除（codex R8 #1）：先释放校验句柄，再由
-    // 独占隔离目录协议（私有 0700 同设备目录内 renameat → 隔离内核对身份与
-    // SHA-256 → unlinkat）删除；不再在同目录随机名隔离后做二次路径 stat+unlink。
-    drop(file);
+    // 保持核验句柄存活至隔离完成，防止原对象释放后 inode 被复用。
     quarantine_delete_verified(&canon, &dev_ino, Some(&expected)).map_err(|error| {
         if error.contains("修改或替换") {
             "删除目标在确认期间被修改或替换，已取消删除并保留原对象".to_string()
