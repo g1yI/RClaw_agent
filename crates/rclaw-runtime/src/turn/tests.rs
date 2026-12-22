@@ -5573,6 +5573,69 @@ async fn distinct_cron_jobs_for_same_external_session_run_concurrently() {
 }
 
 #[tokio::test]
+async fn first_send_reports_created_record_before_reply_only_on_success() {
+    struct Observer(mpsc::UnboundedSender<(String, i64)>);
+    impl TurnObserver for Observer {
+        fn turn_begun(&self, _: &BusMessage) {}
+        fn session_created(&self, msg: &BusMessage, record_id: i64) {
+            let _ = self.0.send((msg.client_ref().unwrap().into(), record_id));
+        }
+        fn turn_terminal(&self, _: &BusMessage, _: &str) {}
+        fn turn_ended(&self, _: &BusMessage) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let release = Arc::new(Notify::new());
+    let (outbound_tx, _rx) = mpsc::channel(8);
+    let mgr = Arc::new(TurnManager::new(
+        Arc::new(FirstCallGateProvider {
+            requests: Default::default(),
+            release: release.clone(),
+            entered_first: Arc::new(AtomicBool::new(false)),
+            calls: AtomicU32::new(0),
+            replies: vec!["完成".into()],
+        }),
+        None,
+        session.clone(),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(ToolRegistry::new()),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    let (tx, mut receipts) = mpsc::unbounded_channel();
+    assert!(mgr.set_turn_observer(Arc::new(Observer(tx))));
+    let first = BusMessage::new("desktop", "c1", "分析")
+        .with_client_ref("c1#1")
+        .with_submit_record_absent(true);
+    mgr.route(first.clone()).await;
+    let receipt = tokio::time::timeout(Duration::from_secs(5), receipts.recv())
+        .await
+        .expect("不应等模型回复才通知建行")
+        .unwrap();
+    let row = session.session_row_id("desktop", "c1").unwrap().unwrap();
+    assert_eq!(receipt, ("c1#1".into(), row));
+    assert!(mgr.is_session_busy("desktop", "c1"));
+    release.notify_one();
+    wait_idle(&mgr).await;
+
+    // 再次要求同键缺席会被写事务拒绝，不能给现存行补发建行凭据。
+    mgr.route(first.with_client_ref("c1#2")).await;
+    wait_idle(&mgr).await;
+    assert!(receipts.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn normal_turn_persists_user_and_assistant() {
     // happy path：ScriptedProvider 立即返回 Stop，正常落盘 user + assistant。
     let dir = tempfile::tempdir().unwrap();

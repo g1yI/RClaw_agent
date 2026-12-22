@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import type { ChatMeta, ProjectMemberChange, ProjectMeta } from "../lib/api.ts";
 import { api } from "../lib/api.ts";
+import type { PendingProjects } from "../lib/projectView.ts";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import { PlusIcon } from "./NavIcons";
 
@@ -30,12 +31,12 @@ export interface ProjectEditorDialogProps {
   /** 占位代次读取（App 的 chatEpochLiveRef）：点选占位时捕获，保存对账与回执
    *  复核（r2 P1-5：草稿不得改到同键重建后的会话）。 */
   getChatEpoch: (chatId: string) => number;
-  /** 首发凭据查询（App receiptChats，r4-2：turn_ended 权威事件授予、换代清除）：
+  /** 首发凭据查询（建行事务回执，换代清除）：
    *  占位转正式 added 的身份凭据——无凭据的落库行（同键外部建行）不转正，草稿
    *  原样交给 App 按统一扫描入口裁决。 */
-  hasReceipt: (chatId: string) => boolean;
+  hasReceipt: (chatId: string, recordId: number) => boolean;
   /** 前端待归属（占位期不落库）：本项目条目按成员渲染、可移除。 */
-  pending: Record<string, number>;
+  pending: PendingProjects;
   busy: boolean;
   onClose: () => void;
   onCreate: (name: string, dir?: string) => Promise<boolean>;
@@ -150,12 +151,10 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
         if (chat && chat.record_id === m.record_id) set.add(m.chat_id);
       }
     }
-    for (const [chatId, projectId] of Object.entries(pending)) {
+    for (const [chatId, { projectId, recordId }] of Object.entries(pending)) {
       if (project && projectId === project.id) continue;
-      // 残留 pending 不排除已落库行（r3 P2）：落库行的归属由 DB 成员关系决定
-      // （pending 只是占位期事实，提交失败/未提交时不应挡住候选）。
       const chat = byChatId.get(chatId);
-      if (chat && chat.record_id !== undefined) continue;
+      if (chat?.record_id !== undefined && chat.record_id !== recordId) continue;
       set.add(chatId);
     }
     return set;
@@ -178,10 +177,11 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
         chat && chat.record_id === m.record_id ? chat.title || m.chat_id : m.chat_id;
       list.push({ chatId: m.chat_id, title, recordId: m.record_id, source: "db" });
     }
-    for (const [chatId, projectId] of Object.entries(pending)) {
+    for (const [chatId, { projectId, recordId }] of Object.entries(pending)) {
       if (projectId !== project.id) continue;
       if (list.some((m) => m.chatId === chatId)) continue;
       const chat = byChatId.get(chatId);
+      if (chat?.record_id !== undefined && chat.record_id !== recordId) continue;
       list.push({ chatId, title: chat?.title || chatId, recordId: null, source: "pending" });
     }
     return list;
@@ -285,9 +285,9 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
    *  对两者的语义都是撤销移除草稿，不得产生新增（否则「移除→加回→再移除」
    *  的最后一次移除会被净结算吞掉）。 */
   const isInitialMember = (chatId: string, recordId?: number) =>
-    (project?.members ?? []).some(
-      (m) => m.chat_id === chatId && (recordId === undefined || m.record_id === recordId),
-    ) || pending[chatId] === project?.id;
+    initialMembers.some(
+      (m) => m.chatId === chatId && (m.source === "pending" || recordId === undefined || m.recordId === recordId),
+    );
 
   const addChat = (chat: ChatMeta) => {
     const recordId = chat.record_id;
@@ -397,7 +397,7 @@ export default function ProjectEditorDialog(props: ProjectEditorDialogProps) {
         // 占位已落库：只有带首发凭据（r4-2）才转正为正式 added；无凭据（同键
         // 外部建行）的草稿【原样透传】给 App（r4-3：不提前消费，App 的统一扫描
         // 入口按凭据裁决——凭据可能在保存 IPC 期间到达）。
-        if (hasReceipt(chatId)) {
+        if (hasReceipt(chatId, chat.record_id)) {
           if (addedNow.some((a) => a.chat_id === chatId)) continue;
           addedNow.push({ chat_id: chatId, record_id: chat.record_id });
           continue;

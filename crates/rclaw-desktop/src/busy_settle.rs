@@ -11,7 +11,7 @@
 
 use std::sync::OnceLock;
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use rclaw_runtime::turn::TurnObserver;
 
@@ -35,6 +35,27 @@ impl TurnObserver for BusySettleObserver {
                     "chat_id": msg.chat_id,
                     "client_ref": msg.client_ref(),
                     "is_cron": msg.is_cron_task(),
+                }),
+            );
+        }
+    }
+
+    fn session_created(&self, msg: &rclaw_core::BusMessage, record_id: i64) {
+        if msg.channel != crate::agent::CHANNEL_DESKTOP {
+            return;
+        }
+        if let (Some(app), Some(client_ref)) = (APP.get(), msg.client_ref()) {
+            // 安卓后台可能漏收事件。让下一次包含该行的列表回读也能确认首发。
+            let state = app.state::<crate::state::AppState>();
+            if let Ok(mut created) = state.created_sessions.lock() {
+                created.insert(record_id, client_ref.to_owned());
+            }
+            let _ = app.emit(
+                "turn_session_created",
+                serde_json::json!({
+                    "chat_id": msg.chat_id,
+                    "client_ref": client_ref,
+                    "record_id": record_id,
                 }),
             );
         }

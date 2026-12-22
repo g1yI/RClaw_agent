@@ -9,6 +9,64 @@ fn store() -> (tempfile::TempDir, SessionStore) {
     (dir, SessionStore::new(layout))
 }
 
+#[test]
+fn retry_first_message_returns_same_record_as_commit_ledger() {
+    let (_dir, s) = store();
+    // 让会话行号和消息行号不同，防止两者被误换。
+    raw_insert_msg(&s, "desktop", "old", &Message::plain(Role::User, "one"));
+    raw_insert_msg(&s, "desktop", "old", &Message::plain(Role::Assistant, "two"));
+    s.save_pending_commit(&PendingCommitRecord {
+        commit_key: "first".into(),
+        channel: "desktop".into(),
+        chat_id: "new".into(),
+        role: "user".into(),
+        message: Message::plain(Role::User, "hello"),
+        payload_sha256: String::new(),
+        record_id: None,
+        require_absent: true,
+        tail_message_id: 0,
+        meta_kind: Some("user_chat".into()),
+        model_meta: None,
+        reason: "user_append_failed".into(),
+        created_at: 1,
+        clear_epoch: 0,
+        clear_generation: 0,
+        stage_row_ids: vec![],
+        document_producer_facts: None,
+    })
+    .unwrap();
+    let p = s.load_pending_commit("first").unwrap().unwrap();
+    let retry = || {
+        s.append_idempotent_commit(
+            &p.channel,
+            &p.chat_id,
+            &p.message,
+            &p.commit_key,
+            None,
+            true,
+            p.meta_kind.as_deref(),
+            None,
+            &p.payload_sha256,
+            0,
+            &[],
+        )
+        .unwrap()
+    };
+    let (row, message) = retry();
+    assert_eq!(s.session_row_id("desktop", "new").unwrap(), Some(row));
+    assert_eq!(s.session_tail_message_id("desktop", "new").unwrap(), message);
+    assert_eq!(retry(), (row, message));
+    assert_eq!(
+        s.lookup_persisted_commit("desktop", "new", "first").unwrap(),
+        Some((row, message))
+    );
+    s.delete_session("desktop", "new").unwrap();
+    assert_eq!(
+        s.lookup_persisted_commit("desktop", "new", "first").unwrap(),
+        None
+    );
+}
+
 /// 绕过 `append`，直接写一行原始 `data`（模拟旧数据 / 手工编辑 / 损坏行）。
 fn raw_insert(s: &SessionStore, channel: &str, chat_id: &str, role: &str, data: &str) -> i64 {
     s.db()

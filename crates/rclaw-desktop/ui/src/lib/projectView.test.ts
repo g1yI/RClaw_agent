@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildProjectsView } from "./projectView.ts";
+import { buildProjectsView, isCurrentCreation } from "./projectView.ts";
 import type { ChatMeta, ProjectMeta } from "./api.ts";
 
 let seq = 0;
@@ -85,12 +85,80 @@ test("前端待归属（pending）把占位渲染进项目；占位无 record_id
   const view = buildProjectsView({
     projects,
     chats: [placeholder, persisted],
-    pending: { "fresh-1": 1 },
+    pending: { "fresh-1": { projectId: 1 } },
     query: "",
   });
   assert.deepEqual(view.projects[0].members.map((c) => c.chat_id), ["fresh-1", "old-1"]);
   assert.deepEqual(view.projects[0].placeholders.map((c) => c.chat_id), ["fresh-1"]);
   assert.equal(view.tasks.length, 0);
+});
+
+test("项目首发已落库、成员写入尚未完成时，多个运行中的会话仍各归原项目", () => {
+  const a = chat({ chat_id: "a" });
+  const b = chat({ chat_id: "b" });
+  const c = chat({ chat_id: "c" });
+  const task = chat({ chat_id: "task" });
+  const view = buildProjectsView({
+    projects: [project({ id: 1, members: [] }), project({ id: 2, members: [] })],
+    chats: [c, b, a, task],
+    pending: {
+      a: { projectId: 1, recordId: a.record_id },
+      b: { projectId: 2, recordId: b.record_id },
+      c: { projectId: 1, recordId: c.record_id },
+    },
+    query: "",
+  });
+  assert.deepEqual(view.projects[0].members, [c, a]);
+  assert.deepEqual(view.projects[1].members, [b]);
+  assert.deepEqual(view.projects[0].placeholders, []);
+  assert.deepEqual(view.tasks, [task]);
+});
+
+test("正式归属优先于待归属，目标已删除或意图已撤销时不留在原项目", () => {
+  const moved = chat({ chat_id: "moved" });
+  const deleted = chat({ chat_id: "deleted" });
+  const removed = chat({ chat_id: "removed" });
+  const view = buildProjectsView({
+    projects: [
+      project({ id: 1, members: [] }),
+      project({ id: 2, members: [{ chat_id: "moved", record_id: moved.record_id! }] }),
+      project({ id: 3, members: [], deleted_at: 123 }),
+    ],
+    chats: [moved, deleted, removed],
+    pending: {
+      moved: { projectId: 1, recordId: moved.record_id },
+      deleted: { projectId: 3, recordId: deleted.record_id },
+    },
+    query: "",
+  });
+  assert.deepEqual(view.projects[0].members, []);
+  assert.deepEqual(view.projects[1].members, [moved]);
+  assert.deepEqual(view.tasks, [deleted, removed]);
+});
+
+test("实时、后台补领与重试的建行回执须匹配本次提交的会话和代次", () => {
+  const sent = new Map([["a#1", 0], ["b#1", 0], ["a#2", 1]]);
+  assert.equal(isCurrentCreation("a", "a#1", sent, 0), true);
+  assert.equal(isCurrentCreation("a", "b#1", sent, 0), false);
+  assert.equal(isCurrentCreation("a", "a#1", sent, 1), false);
+  assert.equal(isCurrentCreation("a", "a#2", sent, 1), true);
+  assert.equal(isCurrentCreation("a", "a#3", sent, 1), false);
+});
+
+test("同键外部建行无回执、换代行与首发回执不匹配时均不继承旧项目", () => {
+  const external = chat({ chat_id: "external" });
+  const rebuilt = chat({ chat_id: "rebuilt" });
+  const view = buildProjectsView({
+    projects: [project({ id: 1, members: [] })],
+    chats: [external, rebuilt],
+    pending: {
+      external: { projectId: 1 },
+      rebuilt: { projectId: 1, recordId: 999 },
+    },
+    query: "",
+  });
+  assert.deepEqual(view.projects[0].members, []);
+  assert.deepEqual(view.tasks, [external, rebuilt]);
 });
 
 test("搜索先过滤再分页（本模块产出过滤后的清单）", () => {

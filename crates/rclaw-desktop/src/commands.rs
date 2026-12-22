@@ -2535,6 +2535,9 @@ pub struct ChatDto {
     pub chat_id: String,
     /// `session.id` 行主键：同 chat_id 重建后变化，删除时用来拒绝旧确认。
     pub record_id: i64,
+    /// 本机首发建行的提交关联，供错过实时通知的前端补领一次。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     /// 用户自定义名（存在库里，经 chat_rename 写入，跟着会话同步）优先；
     /// 无自定义名时 = 首条用户消息截断。
     pub title: String,
@@ -2561,7 +2564,9 @@ where
 pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, String> {
     let session = state.session().ok_or("agent 尚未启动")?;
     let layout = state.layout();
-    run_blocking("读取会话列表", move || {
+    // 查询开始前已有回执的行若不在快照里，说明已删除。查询期间新建的行留待下次。
+    let before = state.created_sessions.lock().ok().and_then(|m| m.keys().copied().max());
+    let mut chats = run_blocking("读取会话列表", move || {
         // 用户自定义会话名（存在库里）优先于派生标题。标题、置顶、摘要、派生标题
         // 在同一读事务里取：删除并重建同一 chat_id 时，分几次读会互相串新旧记录。
         let (custom_titles, pins, summaries, derived_titles) = session
@@ -2590,6 +2595,7 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
             out.push(ChatDto {
                 chat_id,
                 record_id: summary.row_id,
+                created_by: None,
                 title,
                 updated_at: summary.updated_at.max(0) as u64,
                 archived: summary.archived,
@@ -2600,7 +2606,27 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
         out.sort_by_key(|c| (std::cmp::Reverse(c.pinned), std::cmp::Reverse(c.updated_at)));
         Ok(out)
     })
-    .await
+    .await?;
+    if let Ok(mut created) = state.created_sessions.lock() {
+        attach_creation_receipts(&mut chats, &mut created, before);
+    }
+    Ok(chats)
+}
+
+fn attach_creation_receipts(
+    chats: &mut [ChatDto],
+    created: &mut std::collections::HashMap<i64, String>,
+    before: Option<i64>,
+) {
+    for chat in chats {
+        if created.is_empty() {
+            return;
+        }
+        chat.created_by = created.remove(&chat.record_id);
+    }
+    if let Some(last) = before {
+        created.retain(|&id, _| id > last);
+    }
 }
 
 /// 重命名会话（双击 / 右键菜单触发行内编辑）。标题去空白后为空 = 恢复自动派生标题。
@@ -5078,6 +5104,7 @@ pub async fn goal_stage_released_rows(
 /// 「未保存」消息重试写入结果。
 #[derive(Debug, Serialize)]
 pub struct RetryPersistDto {
+    pub record_id: i64,
     pub message_id: i64,
 }
 
@@ -5108,11 +5135,14 @@ pub async fn chat_retry_persist(
     let result = run_blocking("重试保存未保存消息", move || {
         // 先查幂等账本：上次已提交但响应丢失时，即使待重试载荷已消费也能幂等返回；
         // 账本内校验会话行身份，删除/重建后的旧提交不会被当成功。
-        if let Some(message_id) = session
+        if let Some((record_id, message_id)) = session
             .lookup_persisted_commit(CHANNEL_DESKTOP, &chat, &key)
             .map_err(|e| format!("重试保存失败: {e}"))?
         {
-            return Ok(RetryPersistDto { message_id });
+            return Ok(RetryPersistDto {
+                record_id,
+                message_id,
+            });
         }
         let pending = session
             .load_pending_commit(&key)
@@ -5121,7 +5151,7 @@ pub async fn chat_retry_persist(
         if pending.channel != CHANNEL_DESKTOP || pending.chat_id != chat {
             return Err("待重试保存的消息与会话不匹配".to_string());
         }
-        let message_id = session
+        let (record_id, message_id) = session
             .append_idempotent_commit(
                 CHANNEL_DESKTOP,
                 &chat,
@@ -5170,7 +5200,10 @@ pub async fn chat_retry_persist(
                 );
             }
         }
-        Ok(RetryPersistDto { message_id })
+        Ok(RetryPersistDto {
+            record_id,
+            message_id,
+        })
     })
     .await?;
     notify_sync_local_change(&state);
@@ -7581,6 +7614,27 @@ fn describe_cron(job: &rclaw_store::CronJob) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::merge_archived_skills;
+
+    #[test]
+    fn chat_list_recovers_creation_receipts_by_record() {
+        let mut created = [(1, "a#1".into()), (2, "b#1".into()), (4, "c#1".into())].into();
+        let chat = |id: &str, record_id| super::ChatDto {
+            chat_id: id.into(),
+            record_id,
+            created_by: None,
+            title: id.into(),
+            archived: false,
+            pinned: false,
+            updated_at: 0,
+        };
+        // a 已重建，b 同一行，c 在查询期间创建还不在快照里。
+        let mut chats = [chat("a", 3), chat("b", 2)];
+        super::attach_creation_receipts(&mut chats, &mut created, Some(2));
+        assert_eq!(chats[0].created_by, None);
+        assert_eq!(chats[1].created_by.as_deref(), Some("b#1"));
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[&4], "c#1");
+    }
 
     /// R8-P1-01：project_list 回包字段必须是 camelCase（Tauri 返回值不做参数
     /// 那样的自动转换），前端按 `membershipVersions` 解构。

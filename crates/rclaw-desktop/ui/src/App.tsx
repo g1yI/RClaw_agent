@@ -84,6 +84,7 @@ import SyncPanel from "./components/SyncPanel";
 import { SyncConfirm, SyncMarkTags } from "./components/SyncBits";
 import { SyncChatBar, clearAttachmentChanged, isAttachmentChangedError, markAttachmentChanged, refreshSyncAttachments, useSyncAttachmentLoader } from "./components/SyncAttachments";
 import { syncTitle } from "./lib/syncUi";
+import { isCurrentCreation, type PendingProjects } from "./lib/projectView";
 import {
   isCancelCommand,
   menuIdentityStillValid,
@@ -866,11 +867,19 @@ export default function App() {
     [readerId, upsertDocReader, docReaders],
   );
 
+  /** 同键外部建行没有本代首发凭据，不能继承占位的工作目录。 */
+  const pendingForWorkspace = useCallback((chatId: string) => {
+    const entry = pendingProjectRef.current.get(chatId);
+    if (!entry || entry.epoch !== (chatEpochLiveRef.current.get(chatId) ?? 0)) return undefined;
+    const record = chatsRef.current.find((c) => c.chat_id === chatId)?.record_id;
+    return record === undefined || record === receiptRowIds.current.get(chatId) ? entry : undefined;
+  }, []);
+
   const workspaceHintFor = useCallback(
     (
       chatId: string,
     ): { dir: string; projectId: number; version: number } | undefined => {
-      const entry = pendingProjectRef.current.get(chatId);
+      const entry = pendingForWorkspace(chatId);
       if (!entry) return undefined;
       // R4-P1-01 + R7-P2-01：与面板同一纯函数判定（挂起、目标失效、纯分组 →
       // 不携带；version 是条目登记时冻结值，非发送时刻 live 缓存）。仅自动
@@ -879,7 +888,7 @@ export default function App() {
       const target = projectsRef.current.find((p) => p.id === entry.projectId);
       return workspaceHintOf(entry, !!target && target.deleted_at === null);
     },
-    [],
+    [pendingForWorkspace],
   );
 
   /** P2-04（codex R3）：菜单动作/直接打开的归属窗口守卫谓词（Chat 与
@@ -2044,10 +2053,8 @@ ${event.payload.command}
   //   口径）；`projects` state 只投影活跃项目给视图。请求序号拒收旧响应（r1 P1-8）。
   // - 待归属：ref-first Map 是唯一事实（同步领取，消费与发起写原子——r1 P1-2；
   //   Map 还避免 chat_id 为 constructor/toString 时读到继承属性），
-  //   `pendingProjectByChat` 只是展示镜像。条目绑定占位代次；提交资格 =
-  //  【首发终局回执】（r3 P1-1）：receiptRowIds 在总线终局回执后的回读里记录该
-  //   会话落库行主键——「本应用运行时确实在这个会话里跑过 turn」才有归属资格，
-  //   同键导入/同步先落库、发送失败（票据被拒无终态）都拿不到资格。提交带在途
+  //   `pendingProjectByChat` 只是展示镜像。条目绑定占位代次，建行事务回执绑定
+  //   会话行主键。同键导入/同步先落库、首发失败都拿不到提交资格。提交带在途
   //   标记 + 唯一令牌（r2 P1-2）：并发扫描不重复发 IPC，回执按令牌结算、不误伤
   //   重新登记的新意图；job 登记带令牌（r3 P2：旧 job 的 finally 不删新 job）。
   //   占位期不写 DB，落库后由 refreshChats 的提交点入账（失败有界重试 3 次），
@@ -2055,7 +2062,7 @@ ${event.payload.command}
   // ---------------------------------------------------------------------
   const [projects, setProjects] = useState<ProjectMeta[]>([]);
   const projectsRef = useRef<ProjectMeta[]>([]);
-  const [pendingProjectByChat, setPendingProjectByChat] = useState<Record<string, number>>({});
+  const [pendingProjectByChat, setPendingProjectByChat] = useState<PendingProjects>({});
   const pendingProjectRef = useRef<
     Map<
       string,
@@ -2083,16 +2090,14 @@ ${event.payload.command}
     >
   >(new Map());
   const pendingTokenSeq = useRef(0);
-  /** 首发凭据（按 chat_id）：turn_ended 权威事件（非 cron、带本代 client_ref）
-   *  = 本应用运行时确实在这个会话里跑过 turn，落库行才有归属资格。拒票不开
-   *  turn → 无凭据（r4-2）；换代在 bumpChatEpoch 里清除（末注：旧凭据不误导
-   *  新代意图）。
-   *  已接受残余（r5-3/r6 复核）：① web 首发开轮后拒票——turn_ended 照常发出，
-   *  凭据会授予，但此时行内已落库用户自己的消息，按「用户分组了自己正在写的
-   *  会话」语义归组是正确行为；运行时回执携带核验 record_id 的改造属独立战役。
-   *  ② 导入复用空闲键 + sessionRevive 间隙的窄窗口（bump 未及到达时扫描可能
-   *  读到导入行）——发生概率与影响面极小，注释记录在案。 */
-  const receiptChats = useRef<Set<string>>(new Set());
+  /** 本代首发建行事务返回的 record_id。仅开轮或结束均不能证明创建了哪一行。 */
+  const receiptRowIds = useRef<Map<string, number>>(new Map());
+  const rememberCreation = useCallback((chatId: string, clientRef: string, recordId: number) => {
+    const epoch = chatEpochLiveRef.current.get(chatId) ?? 0;
+    if (!isCurrentCreation(chatId, clientRef, submissionEpochs.current, epoch)) return false;
+    receiptRowIds.current.set(chatId, recordId);
+    return true;
+  }, []);
   /** 在途提交的 {令牌, 结算结果?, Promise}（按 chat_id）：弹窗保存的占位移除与
    *  它串行结算（r2 P1-4）；finally 按令牌比对清理（r3 P2：不删换代后的新
    *  job）。ok = 提交成功与否（r4-4：补偿依据提交结果，不读可能过期的成员
@@ -2120,12 +2125,15 @@ ${event.payload.command}
   const refreshProjectsSeq = useRef(0);
   /** 把 ref 镜像发布到展示 state（null-prototype 对象，chat_id 键不踩原型链）。 */
   const publishPending = useCallback(() => {
-    const mirror: Record<string, number> = Object.create(null);
-    for (const [chatId, entry] of pendingProjectRef.current) mirror[chatId] = entry.projectId;
+    const mirror: PendingProjects = Object.create(null);
+    for (const [chatId, entry] of pendingProjectRef.current) {
+      if (entry.epoch !== (chatEpochLiveRef.current.get(chatId) ?? 0)) continue;
+      mirror[chatId] = { projectId: entry.projectId, recordId: receiptRowIds.current.get(chatId) };
+    }
     setPendingProjectByChat(mirror);
   }, []);
   /** 项目内新建的占位登记 / 摘除（占位期不写 DB）。登记时捕获占位代次；提交
-   *  资格由首发凭据（receiptChats）授予。同代同目标的既有条目原样保留（r5-4：
+   *  资格由首发凭据（receiptRowIds）授予。同代同目标的既有条目原样保留（r5-4：
    *  「移除→加回」重复登记不得重置在途状态——inflight/令牌被覆盖会引发双重
    *  提交）；换目标才覆盖。 */
   const setPendingProject = useCallback(
@@ -2247,7 +2255,7 @@ ${event.payload.command}
     deletedChatIds.current.delete(chatId);
     // 换代同时清首发凭据（r4 末注）、提交结算结果（r5-2）与手动移动的已确认
     // 来源（r12）：旧代凭据/结果/来源不得放行或误判新代行的归属。
-    receiptChats.current.delete(chatId);
+    receiptRowIds.current.delete(chatId);
     settledCommits.current.delete(chatId);
     lastConfirmedSource.current.delete(chatId);
     // 旧代的 ask 卡片/墓碑一并作废（codex r2 P3-04）：同键重建后旧提问不复活。
@@ -2338,6 +2346,10 @@ ${event.payload.command}
       // 后端已确认的会话不再是本地占位（标题此后以服务端为准）；批量清空补回的
       // 「已首发未落库」临时行同理——后端列出了它的正式行。
       backend.forEach((c) => {
+        // 必须绑定原始行号，不能把在途旧回包的凭据套到下方校准后的新行。
+        if (c.created_by && c.record_id !== undefined) {
+          rememberCreation(c.chat_id, c.created_by, c.record_id);
+        }
         localChatIds.current.delete(c.chat_id);
         pendingFirstSend.current.delete(c.chat_id);
         delete localTitles.current[c.chat_id];
@@ -2421,8 +2433,7 @@ ${event.payload.command}
       // - 淘汰 B：键曾是落库行、现在不在列表也不再是本地占位（单删/全清等；
       //   /clear 对「从未落库占位」的残留为已接受的边界——占位本体在 /clear 后
       //   仍存活于 UI，保留其归属与之一致，r4 P2 收窄后不再按空列表整体误清）；
-      // - 提交资格 = 首发凭据 receiptChats（r4-1/r4-2：turn_ended 权威事件、非
-      //   cron、带本代 client_ref 才登记——拒票不开 turn 拿不到资格；换代清除）。
+      // - 提交资格 = 本代首发凭据与回读行主键一致。
       //   在途标记 + 唯一令牌（r2 P1-2）：并发扫描不重复发 IPC，回执按令牌结算；
       //   job 带 ok 结算结果（r4-4）。成功出队；失败计数有界重试，3 次后放弃 +
       //   toast。提交来源预期 = null：新行的归属在提交前不可能被别人改写。
@@ -2444,14 +2455,14 @@ ${event.payload.command}
           !localChatIds.current.has(chatId)
         ) {
           pendingMap.delete(chatId);
-          receiptChats.current.delete(chatId);
+          receiptRowIds.current.delete(chatId);
           settledCommits.current.delete(chatId);
           continue;
         }
         if (entry.suspended) continue; // 事务窗口暂停（r11-P1）：调用方恢复或消费
         if (entry.inflight) continue; // 在途：回执按令牌结算（r2 P1-2）
         if (chat && chat.record_id !== undefined) {
-          if (!receiptChats.current.has(chatId)) continue; // 无首发凭据：行来历不明
+          if (receiptRowIds.current.get(chatId) !== chat.record_id) continue;
           // 目标项目已软删（r17-P3-4）：静默暂停本行提交、不计失败——待归属
           // 保留，项目在 设置›项目管理 恢复后意图自动续跑；不拦会让提交连吃
           // PROJECT_GONE 烧完重试额度并弹错误提示。
@@ -2550,13 +2561,13 @@ ${event.payload.command}
       // 凭据/结算的全量补扫（r7-P2-1）：已出队（无 pending 条目）或在途跳过的
       // 会话不在上面循环里——按同一口径独立清一遍，/clear 后旧登记不留到同键
       // 重现（在途迟到的结算回写服从「行消失即失效」，见下）。
-      for (const chatId of [...receiptChats.current]) {
+      for (const chatId of [...receiptRowIds.current.keys()]) {
         if (
           seenChatIds.current.has(chatId) &&
           !nextIds.has(chatId) &&
           !localChatIds.current.has(chatId)
         ) {
-          receiptChats.current.delete(chatId);
+          receiptRowIds.current.delete(chatId);
           settledCommits.current.delete(chatId);
           lastConfirmedSource.current.delete(chatId);
         }
@@ -2578,7 +2589,7 @@ ${event.payload.command}
     const safe = run.catch(() => chatsRef.current);
     refreshQueue.current = safe;
     return opts?.throwOnError ? run : safe;
-  }, [activeId, bumpChatEpoch, publishPending, refreshProjects]);
+  }, [activeId, bumpChatEpoch, publishPending, refreshProjects, rememberCreation]);
   // ask 提交回调（空依赖 useCallback）用的最新刷新入口（R13-P2-03：身份未知时
   // 触发一次列表复核，不写终态墓碑）。
   const refreshChatsRef = useRef(refreshChats);
@@ -3651,6 +3662,14 @@ ${event.payload.command}
       setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: true }));
       busyOwnerRef.current.set(payload.chat_id, payload.client_ref);
     });
+    // 首条用户消息一落库就提交项目归属，不等长任务收尾。若列表先返回，
+    // 立即发布行号，让侧栏在成员 IPC 完成前也能按同一行显示。
+    const unSessionCreated = api.onTurnSessionCreated(({ chat_id, client_ref, record_id }) => {
+      if (rememberCreation(chat_id, client_ref, record_id) && pendingProjectRef.current.has(chat_id)) {
+        publishPending();
+        void refreshChats();
+      }
+    });
     const unTurnEnded = api.onTurnEnded((payload) => {
       if (payload.is_cron) return;
       setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: false }));
@@ -3659,19 +3678,13 @@ ${event.payload.command}
       // 取消确认行没有 bus 终态消息（/cancel 由路由层即时回执，不再重复 outbound）：
       // turn_ended 里补一次增量同步，确认行及其模型信息才能落到面板上（codex r1）。
       void resyncChat(payload.chat_id).catch(() => {});
-      // 项目待归属的首发凭据（r4-1/r4-2）：turn_ended 权威事件 = 运行时确实在
-      // 这个会话跑过 turn（拒票不开 turn，拿不到凭据）；client_ref 须仍属当前
-      // 代（submissionEpochs 比对）。登记后立即触发一次刷新——让同一凭据窗口内
-      // 的提交扫描消费它（r4-1：不再依赖下一次无关刷新）。
+      // 终局刷新也会补跑建行后尚未成功的归属提交。
       if (
         payload.client_ref != null &&
         submissionEpochs.current.get(payload.client_ref) ===
           (chatEpochLiveRef.current.get(payload.chat_id) ?? 0)
       ) {
-        receiptChats.current.add(payload.chat_id);
-        // 失败回执不吞提交（r5 P2）：throwOnError 让回读失败显式暴露；凭据已
-        // 登记，任何后续刷新（事件/窗口恢复/用户操作）都会补跑扫描。
-        void refreshChats({ throwOnError: true }).catch(() => {});
+        void refreshChats();
       }
     });
   const unTools = api.onToolCalls(handleToolCalls);
@@ -3817,6 +3830,7 @@ ${event.payload.command}
       unBus.then((fn) => fn());
       unTools.then((fn) => fn());
       unTurnBegun.then((fn) => fn());
+      unSessionCreated.then((fn) => fn());
       unTurnEnded.then((fn) => fn());
       if (askUnlisten) {
         try {
@@ -3831,7 +3845,7 @@ ${event.payload.command}
       }
       document.removeEventListener("visibilitychange", onAskVisible);
     };
-  }, [appendEntries, appendBusFinalReply, mergeThinking, refreshChats, applyStatus, resyncChat, handleToolCalls, settleRunningTools]);
+  }, [appendEntries, appendBusFinalReply, mergeThinking, publishPending, refreshChats, rememberCreation, applyStatus, resyncChat, handleToolCalls, settleRunningTools]);
 
   // 窗口重新可见（移动端切回 / 桌面最小化恢复）时给当前会话增量补一轮：隐藏期间
   // 收尾的 turn、后台会话的 outbound 事件可能被系统丢弃，按游标续读自愈。
@@ -4091,7 +4105,7 @@ ${event.payload.command}
    *  - 已提交归属：按实时 projects（同样排除软删）取配置值。 */
   const nextWorkspaceDir = useCallback(
     (chatId: string): string | null => {
-      const entry = pendingProjectRef.current.get(chatId);
+      const entry = pendingForWorkspace(chatId);
       if (entry) {
         // R5-P2-01 + R7-P2-01：面板与发送同口径（workspaceHintOf 纯函数：
         // 挂起/目标失效/纯分组 → 不显示；目录与版本冻结在条目登记时刻）。
@@ -4104,7 +4118,7 @@ ${event.payload.command}
       if (!project || project.deleted_at !== null) return null;
       return project.dir ?? null;
     },
-    [projects, resolveChatSource],
+    [pendingForWorkspace, projects, resolveChatSource],
   );
 
   /** 发送路径的 hint：仅 pending 意图携带冻结快照；目标项目不活跃时不带
@@ -6019,7 +6033,11 @@ ${event.payload.command}
       const key = entry?.persistKey;
       if (!key) return;
       try {
+        const firstSend = entry.role === "user" && localChatIds.current.has(chatId);
         const result = await api.chatRetryPersist(chatId, key);
+        if (firstSend && entry.clientRef) {
+          rememberCreation(chatId, entry.clientRef, result.record_id);
+        }
         setEntriesByChat((prev) => {
           const existing = prev.get(chatId);
           if (!existing) return prev;
@@ -6067,7 +6085,7 @@ ${event.payload.command}
         setErrorToast(`重试保存失败: ${String(e)}`);
       }
     },
-    [setErrorToast, refreshChats, resyncChat],
+    [setErrorToast, refreshChats, rememberCreation, resyncChat],
   );
 
   // 一键清空 / 归档全部会话（侧栏批量入口，入口先弹确认框）。后端按当场读的库内
@@ -9666,7 +9684,7 @@ ${event.payload.command}
           /** 全量清单（含软删）：assignedElsewhere 与 DB 单项目不变式同口径（r2 P1-3）。 */
           projects={projectsRef.current}
           getChatEpoch={chatEpochOf}
-          hasReceipt={(chatId) => receiptChats.current.has(chatId)}
+          hasReceipt={(chatId, recordId) => receiptRowIds.current.get(chatId) === recordId}
           pending={pendingProjectByChat}
           busy={projectEditorBusy}
           onClose={() => setProjectEditor(null)}

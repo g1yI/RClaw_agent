@@ -9004,6 +9004,8 @@ fn parse_goal_command(content: &str) -> GoalCommand<'_> {
 /// 是否存在：
 /// - [`turn_begun`](Self::turn_begun)：turn 任务实际启动（active map 登记时；普通 turn
 ///   的回调处于 active map 锁内，`/compact` 的在锁外）；
+/// - [`session_created`](Self::session_created)：要求会话缺席的首发成功写入，携带
+///   同一事务返回的会话行主键；开轮本身不能证明写入成功；
 /// - [`turn_terminal`](Self::turn_terminal)：终局回复**即将**写入 outbound（成功 / 失败
 ///   形态，含历史加载 / 消息落盘失败的早期终局；取消轮没有终局，panic 的 cron 轮按失败
 ///   形态有终局）；总在 `turn_ended` 之前；正常每个 turn 至多一次——唯一例外是 cron 轮
@@ -9041,6 +9043,7 @@ fn parse_goal_command(content: &str) -> GoalCommand<'_> {
 /// 收尾时的增量拉取兜底（见 [`TurnManager::deliver_control`]）。
 pub trait TurnObserver: Send + Sync {
     fn turn_begun(&self, msg: &BusMessage);
+    fn session_created(&self, _msg: &BusMessage, _record_id: i64) {}
     fn turn_terminal(&self, msg: &BusMessage, reply: &str);
     fn turn_ended(&self, msg: &BusMessage);
     fn wants_tool_events(&self, msg: &BusMessage) -> bool {
@@ -14316,6 +14319,11 @@ impl TurnManager {
                 Ok(id) => {
                     user_msg.id = id;
                     own_writes.record(id);
+                    if let (true, Some(record_id)) = (require_absent, committed_record) {
+                        self.observe("session_created", |observer| {
+                            observer.session_created(&msg, record_id)
+                        });
+                    }
                 }
                 Err(e) => {
                     tracing::error!("user 消息持久化失败，中止本轮以避免历史残缺: {e}");

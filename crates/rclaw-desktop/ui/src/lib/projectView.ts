@@ -10,9 +10,22 @@
  * - bot 会话（`bot-` 前缀）不进项目视图（群聊 / 多模型对比是独立数据源，chat_list
  *   也不含它们）；
  * - 搜索先过滤再分页（本模块产出过滤后的清单，分页在组件层做）。
- * - 前端待归属（pending，占位期不落库）按归属渲染占位会话。
+ * - 首发建行后到成员写入前，待归属仅对建行回执中的同一行生效。
  */
 import type { ChatMeta, ProjectMeta } from "./api.ts";
+
+/** 未发送的占位只有项目 id，建行后须携带首发回执的行号。 */
+export type PendingProjects = Record<string, { projectId: number; recordId?: number }>;
+
+/** 建行事件、列表补领和重试保存共用，仅接受本机同会话、同代的提交。 */
+export function isCurrentCreation(
+  chatId: string,
+  clientRef: string,
+  submissionEpochs: ReadonlyMap<string, number>,
+  currentEpoch: number,
+): boolean {
+  return clientRef.startsWith(`${chatId}#`) && submissionEpochs.get(clientRef) === currentEpoch;
+}
 
 /** 一个项目在视图里的展开内容。 */
 export interface ProjectBucket {
@@ -42,8 +55,7 @@ export interface BuildProjectsViewInput {
   projects: ProjectMeta[];
   /** chat_list 全量。 */
   chats: ChatMeta[];
-  /** 前端待归属：chat_id → project_id（占位期不落库，见设计 §5.8）。 */
-  pending: Record<string, number>;
+  pending: PendingProjects;
   /** 搜索词（空串 = 不过滤；先过滤再分页）。 */
   query: string;
 }
@@ -79,14 +91,12 @@ export function buildProjectsView({
       }
     }
   }
-  // pending 是占位期的唯一归属事实（DB 无行，不冲突；提交后 pending 即被消费）。
-  // 仅当目标项目仍活跃（r1 P1-6：软删项目的占位按真实状态回任务区）且会话仍是
-  // 占位（已落库行由上面的 DB join 规则裁决，r1 P1-5）时生效。
+  // 正式归属始终优先。建行回执与列表到达顺序不定，未建行的占位仍按意图显示。
   const activeIds = new Set(active.map((p) => p.id));
-  for (const [chatId, projectId] of Object.entries(pending)) {
-    if (!activeIds.has(projectId)) continue;
+  for (const [chatId, { projectId, recordId }] of Object.entries(pending)) {
+    if (!activeIds.has(projectId) || assignedProject.has(chatId)) continue;
     const chat = byChatId.get(chatId);
-    if (chat && chat.record_id !== undefined) continue;
+    if (!chat || (chat.record_id !== undefined && chat.record_id !== recordId)) continue;
     assignedProject.set(chatId, projectId);
   }
 

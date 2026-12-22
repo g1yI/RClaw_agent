@@ -230,6 +230,12 @@ impl TurnObserver for CompositeObserver {
         }
     }
 
+    fn session_created(&self, msg: &BusMessage, record_id: i64) {
+        for observer in &self.0 {
+            observer.session_created(msg, record_id);
+        }
+    }
+
     fn turn_terminal(&self, msg: &BusMessage, reply: &str) {
         for observer in &self.0 {
             observer.turn_terminal(msg, reply);

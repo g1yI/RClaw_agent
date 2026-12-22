@@ -19,6 +19,7 @@ import type {
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import { formatRelativeTime } from "../lib/projectTime";
+import type { PendingProjects } from "../lib/projectView";
 import { syncTitle } from "../lib/syncUi";
 import { SyncMarkTags } from "./SyncBits";
 import ScrollingTitle from "./ScrollingTitle";
@@ -172,8 +173,7 @@ export interface SidebarProps {
   loadBots: () => Promise<BotEntry[]>;
   // ---- 侧栏项目分组（docs/projects-sidebar-design.md）----
   projects: ProjectMeta[];
-  /** 前端待归属：chat_id → project_id（占位期不落库）。 */
-  pendingProjectByChat: Record<string, number>;
+  pendingProjectByChat: PendingProjects;
   /** 会话当前归属查询（App 的 resolveChatSource：全量清单 + pending，r2 P1-3）。 */
   sourceOf: (chatId: string) => number | null;
   /** 会话代次查询（App 的 chatEpochLiveRef）：占位拖拽载荷携带起拖时代次凭据

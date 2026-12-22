@@ -218,6 +218,8 @@ pub struct AppState {
     pub web_captcha: crate::web_login::WebCaptchaWindows,
     /// 发送身份票据（点击时签发，出队/提交时消费）。
     pub send_tickets: Mutex<std::collections::HashMap<String, SendTicket>>,
+    /// 首发已建行但 chat_list 尚未回读的凭据（session.id → client_ref）。
+    pub created_sessions: Mutex<std::collections::HashMap<i64, String>>,
     /// 登录/验证码共用的宿主启动槽（同一时刻只允许一个外部登录窗口）。
     pub web_auth_owner: Mutex<Option<String>>,
 }
@@ -234,6 +236,7 @@ impl AppState {
             multi_runs: crate::multi_chat::MultiRuns::default(),
             web_captcha: crate::web_login::WebCaptchaWindows::default(),
             send_tickets: Mutex::new(std::collections::HashMap::new()),
+            created_sessions: Mutex::default(),
             web_auth_owner: Mutex::new(None),
         }
     }

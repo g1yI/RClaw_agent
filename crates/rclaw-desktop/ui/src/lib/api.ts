@@ -45,6 +45,12 @@ export interface AgentEvent {
   error?: string;
 }
 
+export interface TurnSessionCreated {
+  chat_id: string;
+  client_ref: string;
+  record_id: number;
+}
+
 export interface CronEntry {
   id: string;
   name: string;
@@ -58,6 +64,8 @@ export interface ChatMeta {
   chat_id: string;
   /** `session.id` 行主键：同 chat_id 重建后变化（删除前置校验）。 */
   record_id?: number;
+  /** 本机首发的 client_ref，建行后首次回读携带。 */
+  created_by?: string;
   title: string;
   updated_at: number;
   archived: boolean;
@@ -2105,7 +2113,7 @@ export const api = {
 
   /** 「未保存」消息重试写入：按提交身份幂等，只补写消息行（不重放模型/工具）。 */
   chatRetryPersist: (chatId: string, commitKey: string) =>
-    invoke<{ message_id: number }>("chat_retry_persist", { chatId, commitKey }),
+    invoke<{ record_id: number; message_id: number }>("chat_retry_persist", { chatId, commitKey }),
 
   /** 工具调用行的展开详情（完整入参 + 结果正文 + 写入前快照）：按落库行 id 懒加载。 */
   chatToolDetail: (chatId: string, msgId: number) =>
@@ -3097,6 +3105,10 @@ export const api = {
       is_cron: boolean;
     }) => void,
   ): Promise<UnlistenFn> => listen<{ channel: string; chat_id: string; client_ref: string | null; is_cron: boolean }>("turn_begun", (event) => cb(event.payload)),
+
+  /** 首条用户消息写入成功，record_id 来自建行事务。 */
+  onTurnSessionCreated: (cb: (payload: TurnSessionCreated) => void): Promise<UnlistenFn> =>
+    listen<TurnSessionCreated>("turn_session_created", (event) => cb(event.payload)),
 
   /** turn 结束权威事件（r10）：覆盖全部退出路径（正常/取消/panic/早退）。
    *  busy 结算按 client_ref 精确归属；cron（is_cron）不带关联，不参与用户 busy。 */

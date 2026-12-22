@@ -884,13 +884,13 @@ impl SessionStore {
     }
 
     /// 查询已提交的幂等账本（丢失回执后重试不需要待重试载荷仍在）。账本绑定
-    /// 会话行身份：会话删除/重建后拒绝把旧 message_id 当成成功。
+    /// 会话行身份，返回 (session_id, message_id)，删除/重建后拒绝旧提交。
     pub fn lookup_persisted_commit(
         &self,
         channel: &str,
         chat_id: &str,
         commit_key: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<(i64, i64)>> {
         self.db.transaction(|tx| {
             let row = tx
                 .query_row(
@@ -914,12 +914,12 @@ impl SessionStore {
                 return Err(StoreError::Other("提交身份不属于该会话".into()));
             }
             let current = session_id(tx, channel, chat_id)?;
-            if row_session.is_none() || current != row_session {
+            let Some(sid) = row_session.filter(|&id| current == Some(id)) else {
                 return Err(StoreError::Other(
                     "会话记录已变化（删除或重建），旧提交不能写回".into(),
                 ));
-            }
-            Ok(Some(message_id))
+            };
+            Ok(Some((sid, message_id)))
         })
     }
 
@@ -1221,6 +1221,7 @@ impl SessionStore {
     /// 按提交身份幂等追加一条消息（「未保存」重试写入用，docs/chat-history-replay.md）：
     /// 同一 `commit_key` 只写一次；账本绑定会话行/通道/角色/载荷摘要；`expected_record_id`
     /// 与 `require_absent` 在事务内强制，迟到恢复（会话已有新消息）直接拒绝。
+    /// 返回同一事务确认的 (session_id, message_id)，首发重试可据此提交项目归属。
     #[allow(clippy::too_many_arguments)]
     pub fn append_idempotent_commit(
         &self,
@@ -1235,7 +1236,7 @@ impl SessionStore {
         payload_sha256: &str,
         tail_message_id: i64,
         stage_row_ids: &[i64],
-    ) -> Result<i64> {
+    ) -> Result<(i64, i64)> {
         if expected_record_id.is_none() && !require_absent {
             return Err(StoreError::Other(
                 "待重试提交缺少已验证的会话身份条件，已拒绝写回".into(),
@@ -1269,11 +1270,11 @@ impl SessionStore {
                     return Err(StoreError::Other("提交身份与已落库记录不一致".into()));
                 }
                 let current = session_id(tx, channel, chat_id)?;
-                if row_session.is_none() || current != row_session {
+                let Some(sid) = row_session.filter(|&id| current == Some(id)) else {
                     return Err(StoreError::Other(
                         "会话记录已变化（删除或重建），旧提交不能写回".into(),
                     ));
-                }
+                };
                 // 同一 commit_key 已成功落库：幂等重试直接返回首次 message_id
                 // （require_absent 的首条消息提交正是由它自己创建会话行）。
                 if let Some(expected) = expected_record_id {
@@ -1283,10 +1284,8 @@ impl SessionStore {
                         ));
                     }
                 }
-                if let Some(session_id) = row_session {
-                    mark_goal_stage_rows_tx(tx, session_id, message_id, stage_row_ids)?;
-                }
-                return Ok(message_id);
+                mark_goal_stage_rows_tx(tx, sid, message_id, stage_row_ids)?;
+                return Ok((sid, message_id));
             }
             // 待重试提交必须仍在受保护表里且参数一致：一键清空/删除会话会清除
             // pending_commit，迟到的重试不得凭内存载荷复活已清空的会话。
@@ -1408,7 +1407,7 @@ impl SessionStore {
                 "DELETE FROM pending_commit WHERE commit_key = ?1",
                 params![commit_key],
             )?;
-            Ok(message_id)
+            Ok((sid, message_id))
         })
     }
 

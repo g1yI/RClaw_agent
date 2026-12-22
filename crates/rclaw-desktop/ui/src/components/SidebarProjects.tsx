@@ -10,7 +10,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useBackClose } from "../lib/backNav";
 import type { ChatMeta, ProjectMeta } from "../lib/api.ts";
-import { buildProjectsView } from "../lib/projectView.ts";
+import { buildProjectsView, type PendingProjects } from "../lib/projectView.ts";
 import {
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
@@ -80,8 +80,7 @@ function saveExpanded(map: Record<string, boolean>) {
 export interface SidebarProjectsProps {
   chats: ChatMeta[];
   projects: ProjectMeta[];
-  /** 前端待归属：chat_id → project_id（占位期不落库）。 */
-  pending: Record<string, number>;
+  pending: PendingProjects;
   /** 搜索词（先过滤再分页）。 */
   query: string;
   /** 会话行渲染（Sidebar.chatRow 的项目视图形态：相对时间 + 可拖拽；source =
