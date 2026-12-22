@@ -3,7 +3,7 @@
  * 桌面常驻（可收起为图标栏）；移动端放进抽屉（compact=true 时不渲染收起逻辑与用量卡
  * 之外的桌面噪音）。聊天/房间/菜单状态仍由 App 持有，这里只负责呈现与触发。
  * 「按项目」视图（docs/projects-sidebar-design.md）渲染在 SidebarProjects，
- * 搜索行右侧的筛选按钮切换。
+ * 通过侧栏顶部的筛选按钮切换。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -1244,6 +1244,34 @@ export default function Sidebar({
     );
   }
 
+  const actionClass = compact
+    ? "flex h-11 min-w-0 flex-1 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29] [&>svg]:h-[18px] [&>svg]:w-[18px]"
+    : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200";
+  const sessionSearch = (
+    <label className="relative flex min-w-[5.5rem] flex-1 items-center">
+      <span className="pointer-events-none absolute left-2 text-gray-400">
+        <SearchIcon />
+      </span>
+      <input
+        ref={searchRef}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            setSearch("");
+            e.currentTarget.blur();
+          }
+        }}
+        aria-label="搜索会话"
+        placeholder="搜索会话"
+        className={`w-full min-w-0 rounded-lg border border-[#2a2f3a] bg-[#10141c] pl-7 pr-2 text-xs text-gray-200 outline-none transition focus:border-indigo-500/50 ${
+          compact ? "h-11" : "h-8"
+        }`}
+      />
+    </label>
+  );
+
   return (
     <div className="relative flex h-full min-h-0 flex-col">
       <input
@@ -1307,10 +1335,10 @@ export default function Sidebar({
         </div>
       )}
       {compact && (
-        <div className="flex items-center gap-1.5 px-3 pb-1.5">
+        <div className="grid grid-cols-5 items-center gap-1.5 px-3 pb-1.5">
           <button
             onClick={onNewChat}
-            className="flex h-11 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-[13px] font-medium text-indigo-200 transition active:bg-indigo-500/20"
+            className={`flex h-11 min-w-0 items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-[13px] font-medium text-indigo-200 transition active:bg-indigo-500/20 ${syncOn ? "col-span-2" : "col-span-3"}`}
           >
             <PlusIcon />
             新建对话
@@ -1319,7 +1347,7 @@ export default function Sidebar({
             <button
               onClick={onNewLocalChat}
               title="新对话只保存在本机、不参与多端同步"
-              className="flex h-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] px-2.5 text-[13px] text-gray-300 transition active:bg-[#1a1f29]"
+              className={`${actionClass} text-xs`}
             >
               仅本机
             </button>
@@ -1329,7 +1357,7 @@ export default function Sidebar({
             disabled={importBusy}
             title={importBusy ? "导入中…" : "导入会话包"}
             aria-label={importBusy ? "导入中" : "导入会话包"}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29] disabled:opacity-50"
+            className={`${actionClass} disabled:opacity-50`}
           >
             <ImportIcon />
           </button>
@@ -1338,7 +1366,7 @@ export default function Sidebar({
             onClick={onOpenMultiChat}
             title="多模型对比（一次广播多个免费网页模型 + 总结）"
             aria-label="多模型对比"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+            className={actionClass}
           >
             <svg
               width={18}
@@ -1356,117 +1384,94 @@ export default function Sidebar({
           </button>
         </div>
       )}
-      <div className="relative flex items-center gap-1.5 px-3 pb-1">
-        <input
-          ref={searchRef}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              setSearch("");
-              (e.target as HTMLInputElement).blur();
-            }
-          }}
-          placeholder="搜索会话"
-          className={`min-w-0 flex-1 rounded-lg border border-[#2a2f3a] bg-[#141821] px-2.5 text-xs text-gray-200 outline-none transition focus:border-indigo-500/50 ${
-            compact ? "h-11" : "py-1.5"
-          }`}
-        />
-        <button
-          ref={viewBtnRef}
-          onClick={() => setViewMenuOpen((v) => !v)}
-          title="筛选视图"
-          aria-label="筛选视图"
-          aria-expanded={viewMenuOpen}
-          className={
-            compact
-              ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
-              : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
-          }
-        >
-          <FilterIcon />
-        </button>
-        {viewMenuOpen && (
-          <div
-            ref={viewMenuRef}
-            className="absolute right-3 top-full z-50 min-w-36 rounded-xl border border-[#2a2f3a] bg-[#141821] py-1 shadow-2xl"
-          >
-            {(
-              [
-                ["type", "按类型"],
-                ["projects", "按项目"],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                onClick={() => {
-                  setViewMenuOpen(false);
-                  switchView(value);
-                }}
-                className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
-              >
-                <span>{label}</span>
-                {sidebarView === value && <span className="text-indigo-400">✓</span>}
-              </button>
-            ))}
-          </div>
-        )}
-        {onOpenDocuments && (
+      {/* 抽屉的两排按钮共用五列，搜索独占一行。桌面侧栏拖窄时整组按钮换行。 */}
+      <div className="flex flex-wrap items-center gap-1.5 px-3 pb-1.5">
+        {!compact && sessionSearch}
+        <div className={compact ? "relative flex w-full gap-1.5" : "relative ml-auto flex gap-1"}>
           <button
-            onClick={onOpenDocuments}
-            title="文档：全部文档与收藏夹"
-            aria-label="文档"
-            className={
-              compact
-                ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
-                : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-indigo-300"
-            }
+            ref={viewBtnRef}
+            onClick={() => setViewMenuOpen((v) => !v)}
+            title="筛选视图"
+            aria-label="筛选视图"
+            aria-expanded={viewMenuOpen}
+            className={actionClass}
           >
-            <DocIcon />
+            <FilterIcon />
           </button>
-        )}
-        <button
-          onClick={onBulkCleanup}
-          title="清空 / 归档全部会话"
-          aria-label="清空 / 归档全部会话"
-          className={
-            compact
-              ? "flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
-              : "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-[#1a1f29] hover:text-gray-200"
-          }
-        >
-          <SweepIcon />
-        </button>
-        {compact && (
+          {viewMenuOpen && (
+            <div
+              ref={viewMenuRef}
+              className="absolute right-0 top-full z-50 min-w-36 rounded-xl border border-[#2a2f3a] bg-[#141821] py-1 shadow-2xl"
+            >
+              {(
+                [
+                  ["type", "按类型"],
+                  ["projects", "按项目"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  onClick={() => {
+                    setViewMenuOpen(false);
+                    switchView(value);
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+                >
+                  <span>{label}</span>
+                  {sidebarView === value && <span className="text-indigo-400">✓</span>}
+                </button>
+              ))}
+            </div>
+          )}
+          {onOpenDocuments && (
+            <button
+              onClick={onOpenDocuments}
+              title="文档：全部文档与收藏夹"
+              aria-label="文档"
+              className={actionClass}
+            >
+              <DocIcon />
+            </button>
+          )}
           <button
-            onClick={onOpenActivity}
-            title={activityCount > 0 ? `活动，${activityCount} 项活跃任务` : "活动"}
-            aria-label={activityCount > 0 ? `活动，${activityCount} 项活跃任务` : "活动"}
-            className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
+            onClick={onBulkCleanup}
+            title="清空 / 归档全部会话"
+            aria-label="清空 / 归档全部会话"
+            className={actionClass}
           >
-            <ActivityIcon />
-            {activityCount > 0 && (
-              <span
-                className={`absolute -right-1 -top-1 min-w-3.5 rounded-full bg-amber-400 px-1 text-[9px] leading-[14px] text-black ${
-                  activityPulse ? "animate-pulse" : ""
-                }`}
-              >
-                {activityCount}
-              </span>
-            )}
+            <SweepIcon />
           </button>
-        )}
-        {compact && onOpenBrowser && (
-          <button
-            onClick={onOpenBrowser}
-            title="浏览器"
-            aria-label="浏览器"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#2a2f3a] text-gray-300 transition active:bg-[#1a1f29]"
-          >
-            <GlobeIcon />
-          </button>
-        )}
+          {compact && (
+            <button
+              onClick={onOpenActivity}
+              title={activityCount > 0 ? `活动，${activityCount} 项活跃任务` : "活动"}
+              aria-label={activityCount > 0 ? `活动，${activityCount} 项活跃任务` : "活动"}
+              className={`relative ${actionClass}`}
+            >
+              <ActivityIcon />
+              {activityCount > 0 && (
+                <span
+                  className={`absolute -right-1 -top-1 min-w-3.5 rounded-full bg-amber-400 px-1 text-[9px] leading-[14px] text-black ${
+                    activityPulse ? "animate-pulse" : ""
+                  }`}
+                >
+                  {activityCount}
+                </span>
+              )}
+            </button>
+          )}
+          {compact && onOpenBrowser && (
+            <button
+              onClick={onOpenBrowser}
+              title="浏览器"
+              aria-label="浏览器"
+              className={actionClass}
+            >
+              <GlobeIcon />
+            </button>
+          )}
+        </div>
+        {compact && sessionSearch}
       </div>
       {bulkSelect.mode ? (
         // 多选模式的操作条：勾选数量 / 全选 / 归档 / 删除 / 取消。归档与删除分别

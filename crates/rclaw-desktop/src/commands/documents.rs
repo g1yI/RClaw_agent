@@ -2794,6 +2794,9 @@ struct DocumentsScanState {
     history_cursor: i64,
     #[serde(default)]
     history_pending: bool,
+    /// 旧版只读助手正文，升级后从头补一次成功工具回执。
+    #[serde(default)]
+    receipts_started: bool,
     #[serde(default)]
     output_stack: Option<Vec<(String, usize, usize)>>,
     #[serde(default)]
@@ -2819,13 +2822,33 @@ struct DocumentsScanState {
 }
 
 fn load_scan_state(session: &rclaw_store::SessionStore) -> DocumentsScanState {
-    session
+    let mut state = session
         .journal()
         .kv_get(DOCUMENTS_SCAN_KV)
         .ok()
         .flatten()
         .and_then(|value| serde_json::from_value::<DocumentsScanState>(value).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !state.receipts_started {
+        state.history_cursor = 0;
+        state.history_offset_message = 0;
+        state.history_offset = 0;
+        state.history_pending = true;
+    }
+    state
+}
+
+fn new_document_history(session: &rclaw_store::SessionStore, cursor: i64) -> bool {
+    session
+        .db()
+        .with(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message WHERE id > ?1 AND role = 'assistant')",
+                [cursor],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap_or(false)
 }
 
 fn save_scan_state(session: &rclaw_store::SessionStore, state: &DocumentsScanState) {
@@ -2957,6 +2980,7 @@ pub async fn documents_list(
         scan_state_pending(&st)
             || (sync_available && !st.sync_enabled_seen)
             || SCAN_BG_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+            || new_document_history(&session, st.history_cursor)
     };
     if scan_pending && !SCAN_BG_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let session_bg = session.clone();
@@ -2966,8 +2990,9 @@ pub async fn documents_list(
             for _ in 0..200 {
                 let _guard = SCAN_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut st = load_scan_state(&session_bg);
-                let needs_work =
-                    scan_state_pending(&st) || (sync_available && !st.sync_enabled_seen);
+                let needs_work = scan_state_pending(&st)
+                    || (sync_available && !st.sync_enabled_seen)
+                    || new_document_history(&session_bg, st.history_cursor);
                 if st.at > 0 && !needs_work {
                     break;
                 }
@@ -3028,6 +3053,10 @@ pub async fn documents_list(
                 .documents()
                 .list_all_origins()
                 .map_err(|e| format!("读取文档来源失败: {e}"))?;
+            let mut display_sources = session_scan
+                .documents()
+                .list_display_sources()
+                .map_err(|e| format!("读取工具产出会话失败: {e}"))?;
             // codex R7 #44 / R8 #17：持久编辑信任按 doc_id（文档代次）一次性
             // 载入，清空会话后仍生效，但不会跨同路径替换文件传承。
             let edit_trust_set: std::collections::HashSet<String> = session_scan
@@ -3090,11 +3119,10 @@ pub async fn documents_list(
                     let primary = primary_origin(&origins);
                     let session_origin = primary
                         .filter(|origin| origin.session_exists && !origin.chat_id.is_empty());
-                    let source_label = session_origin
+                    let mut source_label = session_origin
                         .map(|origin| origin_label(Some(origin), None))
                         .unwrap_or_default();
-                    let has_source = !source_label.is_empty();
-                    let source_identity = primary
+                    let mut source_identity = primary
                         .map(|origin| {
                             format!(
                                 "{}:{}:{}",
@@ -3104,6 +3132,12 @@ pub async fn documents_list(
                             )
                         })
                         .unwrap_or_default();
+                    if origins.is_empty() && record.status == "available" {
+                        if let Some(source) = display_sources.remove(&record.display_source_key()) {
+                            (source_label, source_identity) = source;
+                        }
+                    }
+                    let has_source = !source_label.is_empty();
                     let key = SortKey {
                         name: record.name.clone(),
                         modified_at: record.modified_at,
@@ -3120,9 +3154,15 @@ pub async fn documents_list(
             let mut items = Vec::with_capacity(rows.len());
             let mut keys = Vec::with_capacity(rows.len());
             for (record, origins, sort_key) in rows {
-                keys.push(sort_key);
                 let edit_trusted = edit_trust_set.contains(&record.doc_id);
-                items.push(build_item(&session_scan, record, origins, edit_trusted));
+                let mut item = build_item(&session_scan, record, origins, edit_trusted);
+                // 仅补展示和排序。权限、消息绑定和删除确认仍使用原始可信来源。
+                if item.origins.is_empty() && sort_key.has_source {
+                    item.origin_label.clone_from(&sort_key.source_label);
+                    item.session_label.clone_from(&sort_key.source_label);
+                }
+                keys.push(sort_key);
+                items.push(item);
             }
             match fingerprint {
                 Some(key) => {
@@ -3816,6 +3856,212 @@ fn session_allowed_roots(
         .collect()
 }
 
+/// 只从成功工具的实际落点补展示归属。模型输入、最终回复和目录差异均不能证明生产者。
+struct OutputReceipt {
+    path: String,
+    digest: Option<String>,
+    started: i64,
+    finished: i64,
+}
+
+const REPORT_VERDICT: &str = "skill__ai_berkshire__report_verdict";
+
+fn output_receipts(
+    session: &rclaw_store::SessionStore,
+    channel: &str,
+    chat_id: &str,
+    record_id: i64,
+    message_id: i64,
+    message: &rclaw_core::Message,
+) -> rclaw_store::Result<Vec<OutputReceipt>> {
+    use rclaw_core::ContentBlock;
+    let mut receipts = Vec::new();
+    let calls = message.content.iter().filter_map(|block| match block {
+        ContentBlock::ToolUse { id, name, .. }
+            if matches!(name.as_str(), "write" | "edit" | REPORT_VERDICT) =>
+        {
+            Some((id, name.as_str()))
+        }
+        _ => None,
+    });
+    let mut calls = calls.peekable();
+    if calls.peek().is_none() {
+        return Ok(receipts);
+    }
+    let Some(carrier) = session.local_document_tool_result(record_id, message_id)? else {
+        return Ok(receipts);
+    };
+    let mut by_message = session.load_tool_call_metas(channel, chat_id, message_id, message_id)?;
+    let Some(metas) = by_message.remove(&message_id) else {
+        return Ok(receipts);
+    };
+    for (id, name) in calls {
+        let mut results = carrier.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } if tool_use_id == id => Some((content.as_str(), *is_error)),
+            _ => None,
+        });
+        let Some((text, false)) = results.next() else {
+            continue;
+        };
+        if results.next().is_some() {
+            continue;
+        }
+        let Some(meta) = metas.iter().find(|m| m.tool_use_id == *id) else {
+            continue;
+        };
+        let (Some(started), Some(duration)) = (meta.started_ms, meta.duration_ms) else {
+            continue;
+        };
+        if meta.is_error || meta.aborted || started <= 0 {
+            continue;
+        }
+        let Some(finished) = i64::try_from(duration)
+            .ok()
+            .and_then(|ms| started.checked_add(ms))
+        else {
+            continue;
+        };
+        let (path, digest) = if name == REPORT_VERDICT {
+            // 只认准出工具实际写出的旁路凭证，不把被审计的旧报告认作这次生成。
+            if meta.skill.as_deref() != Some("ai-berkshire") {
+                continue;
+            }
+            let mut paths = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("准出凭证："));
+            let Some(path) = paths.next() else { continue };
+            if paths.next().is_some() || !path.ends_with(".md.audit-pass.json") {
+                continue;
+            }
+            (path, None)
+        } else {
+            let parsed = if name == "write" {
+                text.strip_prefix("OK: 已写入 ")
+                    .and_then(|s| s.split_once(" 字节到 "))
+                    .and_then(|(_, s)| s.rsplit_once("; sha256="))
+            } else {
+                text.strip_prefix("OK: 已编辑 ")
+                    .and_then(|s| s.rsplit_once("）；sha256="))
+                    .and_then(|(s, hash)| s.rsplit_once("（替换 ").map(|(path, _)| (path, hash)))
+            };
+            let Some((path, hash)) = parsed else { continue };
+            if !is_sha256_hex(hash) {
+                continue;
+            }
+            (path, Some(hash.to_owned()))
+        };
+        if Path::new(path).is_absolute() && !path.contains(['\r', '\n']) {
+            receipts.push(OutputReceipt {
+                path: path.to_string(),
+                digest,
+                started,
+                finished,
+            });
+        }
+    }
+    Ok(receipts)
+}
+
+/// 子代理 transcript 的 chat_id 是执行 ID。只按运行时注入的来源和执行创建边界
+/// 回查发起会话，拒绝清空后重建的同名会话、缺失的执行快照和分叉复制的旧回执。
+fn receipt_owner(
+    session: &rclaw_store::SessionStore,
+    channel: &str,
+    chat_id: &str,
+    record_id: i64,
+    started: i64,
+) -> rclaw_store::Result<Option<rclaw_store::SessionSummary>> {
+    let Some(owner) = session.session_summary(channel, chat_id)? else {
+        return Ok(None);
+    };
+    if owner.row_id != record_id || owner.created_at > started {
+        return Ok(None);
+    }
+    if channel != rclaw_runtime::agent_tools::SUBAGENT_CHANNEL {
+        return Ok(Some(owner));
+    }
+    let Some(event) = session
+        .journal()
+        .latest(rclaw_store::JOURNAL_EXEC_LOG, chat_id)?
+    else {
+        return Ok(None);
+    };
+    let snapshot = &event["snapshot"];
+    let spec = &snapshot["spec"];
+    let (Some(source), Some(chat), Some(created)) = (
+        spec["source_channel"].as_str(),
+        spec["origin_chat_id"].as_str(),
+        snapshot["created_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()),
+    ) else {
+        return Ok(None);
+    };
+    let created = created.timestamp_millis();
+    if snapshot["agent_id"] != chat_id || source.is_empty() || chat.is_empty() || created > started
+    {
+        return Ok(None);
+    }
+    Ok(session
+        .session_summary(source, chat)?
+        .filter(|parent| parent.row_id < record_id && parent.created_at < created))
+}
+
+fn matches_output_receipt(
+    receipt: &OutputReceipt,
+    root: &Path,
+    canon: &Path,
+    version: &str,
+    modified_at: i64,
+    identity: &str,
+) -> bool {
+    // 时间只用于排除后续重写；归属必须有精确路径和写入摘要或结构化准出凭证。
+    if !super::same_path_key(Path::new(&receipt.path), canon)
+        || !(receipt.started..=receipt.finished.saturating_add(1)).contains(&modified_at)
+    {
+        return false;
+    }
+    if let Some(digest) = &receipt.digest {
+        return digest == version;
+    }
+    let Ok((file, _)) = open_regular_checked(canon, root, identity) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(16 * 1024).read_to_end(&mut bytes).is_err()
+        || rclaw_store::document::sha256_hex(&bytes) != version
+    {
+        return false;
+    }
+    let Ok(data) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let path = super::path_key(canon);
+    let Some(report) = path.strip_suffix(".audit-pass.json") else {
+        return false;
+    };
+    let hash_matches =
+        |s: &str| data["report_path_sha256"] == rclaw_store::document::sha256_hex(s.as_bytes());
+    let path_matches = hash_matches(report);
+    // Python realpath 会保留输入已有的 Windows 长路径前缀。只兼容同一规范路径的两种表示。
+    #[cfg(windows)]
+    let path_matches = path_matches
+        || canon
+            .to_string_lossy()
+            .to_lowercase()
+            .strip_suffix(".audit-pass.json")
+            .is_some_and(hash_matches);
+    data["verdict"] == "PASS"
+        && path_matches
+        && data["issued_at_unix"].as_i64().is_some_and(|issued| {
+            (receipt.started / 1000..=receipt.finished.saturating_add(1) / 1000).contains(&issued)
+        })
+}
+
 const SCAN_HASH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 fn file_stat_generation(path: &Path) -> (u64, u64) {
@@ -4483,7 +4729,8 @@ fn scan_documents_batch(
         .as_ref()
         .is_some_and(|stack| !stack.is_empty());
 
-    // 4) 历史消息交付链接补录（按消息行 id 断点续扫，每批 300 行；技能短路径唯一命中绑定）。
+    // 4) 历史交付链接和工具回执按同一消息游标分批补录，纯工具调用也可能没有正文。
+    state.receipts_started = true;
     let history_rows = session
         .scan_assistant_messages_batch(state.history_cursor, 300)
         .map_err(|e| e.to_string())?;
@@ -4501,27 +4748,49 @@ fn scan_documents_batch(
                     text.push('\n');
                 }
             }
-            if text.is_empty() {
+            let receipts =
+                output_receipts(session, &channel, &chat_id, record_id, message_id, &message)
+                    .map_err(|e| e.to_string())?;
+            if text.is_empty() && receipts.is_empty() {
                 break 'row;
             }
-            let allowed = allowed_roots_cache
-                .entry((channel.clone(), chat_id.clone()))
-                .or_insert_with(|| {
-                    session_allowed_roots(layout, roots, session, &channel, &chat_id)
-                })
-                .clone();
-            let candidates = extract_delivery_document_candidates(&text);
+            let links = extract_delivery_document_candidates(&text);
+            let candidates = links.iter().map(|path| (path, None)).chain(
+                receipts
+                    .iter()
+                    .map(|receipt| (&receipt.path, Some(receipt))),
+            );
             let start_offset = if state.history_offset_message == message_id {
                 state.history_offset
             } else {
                 0
             };
-            for (candidate_index, raw) in candidates.into_iter().enumerate() {
+            for (candidate_index, (raw, receipt)) in candidates.enumerate() {
                 if candidate_index < start_offset {
                     continue;
                 }
-                // 历史文本提及只是启发式：只认约定输出位置，且只在该会话的根里解析。
-                match resolve_historical_candidate(&raw, &allowed, false) {
+                let owner = if let Some(receipt) = receipt {
+                    let Some(source) =
+                        receipt_owner(session, &channel, &chat_id, record_id, receipt.started)
+                            .map_err(|e| e.to_string())?
+                    else {
+                        continue;
+                    };
+                    Some(source)
+                } else {
+                    None
+                };
+                let (source_channel, source_chat) = owner
+                    .as_ref()
+                    .map(|source| (&source.channel, &source.chat_id))
+                    .unwrap_or((&channel, &chat_id));
+                let allowed = allowed_roots_cache
+                    .entry((source_channel.clone(), source_chat.clone()))
+                    .or_insert_with(|| {
+                        session_allowed_roots(layout, roots, session, source_channel, source_chat)
+                    });
+                // 只认约定输出位置，且只在该会话的根里解析。
+                match resolve_historical_candidate(raw, allowed, false) {
                     CandidateResolution::Ambiguous => {
                         result.ambiguous += 1;
                     }
@@ -4567,11 +4836,24 @@ fn scan_documents_batch(
                         // 消息核对，不能用会话内任意时间点的 checkpoint 把当前
                         // 文件代次挂到旧消息上）；否则只做无来源发现，避免把
                         // 随口提及/警告或后来被替换的当前文件挂到旧会话名下。
-                        let verified = session
-                            .checkpoint_verified_for_message(
-                                record_id, message_id, &version, &root_key, &rel,
-                            )
-                            .unwrap_or(false);
+                        if let Some(receipt) = receipt {
+                            if !matches_output_receipt(
+                                receipt,
+                                &root,
+                                &canon,
+                                &version,
+                                modified_at,
+                                &observed_identity,
+                            ) {
+                                continue;
+                            }
+                        }
+                        let verified = receipt.is_none()
+                            && session
+                                .checkpoint_verified_for_message(
+                                    record_id, message_id, &version, &root_key, &rel,
+                                )
+                                .unwrap_or(false);
                         let origin = verified.then(|| {
                             rclaw_store::document::NewDocumentOrigin::conversation(
                                 &channel,
@@ -4602,9 +4884,16 @@ fn scan_documents_batch(
                                 result.skipped += 1;
                                 continue;
                             }
-                            if current.status == "available" && current.version == version {
+                            if current.status == "available"
+                                && current.version == version
+                                && (owner.is_none() || current.modified_at == modified_at)
+                            {
                                 if let Some(origin) = origin.as_ref() {
                                     let _ = documents.add_origin(&current.doc_id, origin);
+                                } else if let Some(source) = owner.as_ref() {
+                                    documents
+                                        .note_display_source(&current, source.row_id)
+                                        .map_err(|e| e.to_string())?;
                                 }
                                 continue;
                             }
@@ -4639,7 +4928,14 @@ fn scan_documents_batch(
                             ),
                         };
                         match upserted {
-                            Ok(_) => result.indexed += 1,
+                            Ok(record) => {
+                                if let Some(source) = owner.as_ref() {
+                                    documents
+                                        .note_display_source(&record, source.row_id)
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                result.indexed += 1;
+                            }
                             Err(_) => result.skipped += 1,
                         }
                     }

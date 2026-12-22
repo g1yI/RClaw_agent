@@ -674,8 +674,9 @@ export default function App() {
   const otherOverlayOpen =
     settings !== null || activity !== null || roomId !== null || multiOpen;
   /** 供空依赖 effect（桌面快捷键）读取的最新可见性。 */
-  const docReaderVisibleRef = useRef(false);
-  docReaderVisibleRef.current = docReaderVisible;
+  const docsVisible = docReaderVisible || docBrowserOpen;
+  const docsVisibleRef = useRef(false);
+  docsVisibleRef.current = docsVisible;
   /** 打开阅读器时的触发元素（关闭时归还焦点）。 */
   const docTriggerRef = useRef<HTMLElement | null>(null);
   const restoreDocFocusOnCloseRef = useRef(false);
@@ -1429,7 +1430,7 @@ ${event.payload.command}
       !settings &&
       !activity &&
       !roomId &&
-      !docReaderVisible,
+      !docsVisible,
   });
 
   // 安卓返回键导航（原生侧 MainActivity 把返回键翻译成 __rclawBack 调用）：
@@ -1448,12 +1449,12 @@ ${event.payload.command}
     drawerViaBack.current = false;
     setDrawerOpen(false);
   }, []);
-  /** 侧栏「文档」一级入口：打开文档浏览器，先过设置文件脏稿守卫，再收起其它覆盖层。 */
+  /** 从侧栏进入文档时保留群聊草稿、活动详情和对比页，返回后继续使用。 */
   const openDocumentsBrowser = useCallback(() => {
     const open = () => {
+      fgEpochRef.current += 1;
+      multiCreatePendingRef.current = null;
       setSettings(null);
-      setActivity(null);
-      setRoomId(null);
       closeDrawer();
       setDocBrowserOpen(true);
     };
@@ -1753,7 +1754,7 @@ ${event.payload.command}
     el.setAttribute("inert", "");
     el.setAttribute("aria-hidden", "true");
   }, [overlayOpenForChat]);
-  // 全屏文档阅读器可见时：主体区域（侧栏 + 聊天 + 覆盖层容器）与顶栏（桌面标题栏 /
+  // 文档浏览器或阅读器可见时：主体区域（侧栏 + 聊天 + 覆盖层容器）与顶栏（桌面标题栏 /
   // 移动端顶栏，带 data-rclaw-chrome）对交互与读屏隔离；施加/解除同样分相。
   const inertDocTargets = () => {
     const targets: HTMLElement[] = [];
@@ -1765,19 +1766,19 @@ ${event.payload.command}
     return targets;
   };
   useLayoutEffect(() => {
-    if (docReaderVisible) return;
+    if (docsVisible) return;
     for (const el of inertDocTargets()) {
       el.removeAttribute("inert");
       el.removeAttribute("aria-hidden");
     }
-  }, [docReaderVisible, compactLayout, showWizard]);
+  }, [docsVisible, compactLayout, showWizard]);
   useEffect(() => {
-    if (!docReaderVisible) return;
+    if (!docsVisible) return;
     for (const el of inertDocTargets()) {
       el.setAttribute("inert", "");
       el.setAttribute("aria-hidden", "true");
     }
-  }, [docReaderVisible, compactLayout, showWizard]);
+  }, [docsVisible, compactLayout, showWizard]);
   // 关闭阅读器后把焦点还给触发元素（layout 阶段已解除 inert，触发卡片恢复可聚焦）。
   useEffect(() => {
     if (!restoreDocFocusOnCloseRef.current) return;
@@ -7052,6 +7053,11 @@ ${event.payload.command}
   const [forwardChooserOpen, setForwardChooserOpen] = useState(false);
   const forwardChooserOpenRef = useRef(false);
   forwardChooserOpenRef.current = forwardChooserOpen;
+  const docChooserRef = useFocusTrap<HTMLDivElement>(
+    docBrowserOpen && !permQueue.length
+      ? forwardChooserOpen ? "forward" : shareChooserOpen ? "share" : null
+      : null,
+  );
   useEffect(() => {
     // 环形上下文按钮 + 侧栏用量卡都复用同一快照；ready 即轮询（设置覆盖层打开时
     // Chat 仍挂载，侧栏也可能可见）。
@@ -7211,12 +7217,11 @@ ${event.payload.command}
         // 等待窗口的新增脏文件终判用（codex r13 dsh P1）。
         const dirtyAtEntry = fileDirtyRef.current;
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
-        if (
-          target !== "new" &&
-          (!chatsRef.current.some((c) => c.chat_id === target) ||
-            (chatEpoch.current.get(target) ?? 0) !== epochAtPick ||
-            chatsRef.current.find((c) => c.chat_id === target)?.record_id !== recordAtPick)
-        ) {
+        const targetStillValid = () => target === "new" || (
+          (chatEpoch.current.get(target) ?? 0) === epochAtPick &&
+          chatsRef.current.some((c) => c.chat_id === target && c.record_id === recordAtPick)
+        );
+        if (!targetStillValid()) {
           setErrorToast("目标会话已经不存在了，请重新选择");
           void refreshChats();
           setShareChooserPending(true);
@@ -7230,7 +7235,8 @@ ${event.payload.command}
         const actualText = actual.map((q) => q.text).join("\n");
         // 「新会话」：许可与取消接纳都完成后再消费与建号（codex r1-r10）：
         // 拒绝/取消失败时保留载荷并恢复选择器，不把文本写进旧会话草稿。
-        if (target === "new") {
+        // 文档覆盖对比页时，投递到已有会话也要先取得离开对比页的许可。
+        if (target === "new" || (docBrowserOpen && multiOpenRef.current)) {
           // 分享「新会话」也是前景导航（codex r13 dsh P2）：与其它入口共用
           // 取消回执时，后发起的入口让前一个许可过期，防止双建空白会话。
           // 副作用：若随后的文件 gate 被拒绝，这次推进仍会让先前在途的
@@ -7246,9 +7252,11 @@ ${event.payload.command}
             const latestText = latest.map((q) => q.text).join("\n");
             const remaining = consumeShare(new Set(latest.map((q) => q.id)));
             if (remaining > 0) setShareChooserPending(true);
-            createChatPlain(freshChatId());
+            if (target === "new") createChatPlain(freshChatId());
+            else void openChat(target, { preserveDraft: target === activeIdRef.current });
             setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
-          }, () => shareQueueRef.current.some((q) => ids.has(q.id)), makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
+          }, () => targetStillValid() && shareQueueRef.current.some((q) => ids.has(q.id)),
+          makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
             (admitted) => {
               if (!admitted) setShareChooserPending(true);
             },
@@ -7267,6 +7275,7 @@ ${event.payload.command}
     [
       consumeShare,
       createChatPlain,
+      docBrowserOpen,
       makeFileLeaveGate,
       openChat,
       refreshChats,
@@ -7423,12 +7432,11 @@ ${event.payload.command}
         // 等待窗口的新增脏文件终判用（codex r13 dsh P1）。
         const dirtyAtEntry = fileDirtyRef.current;
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
-        if (
-          target !== "new" &&
-          (!chatsRef.current.some((c) => c.chat_id === target) ||
-            (chatEpoch.current.get(target) ?? 0) !== epochAtPick ||
-            chatsRef.current.find((c) => c.chat_id === target)?.record_id !== recordAtPick)
-        ) {
+        const targetStillValid = () => target === "new" || (
+          (chatEpoch.current.get(target) ?? 0) === epochAtPick &&
+          chatsRef.current.some((c) => c.chat_id === target && c.record_id === recordAtPick)
+        );
+        if (!targetStillValid()) {
           setErrorToast("目标会话已经不存在了，请重新选择");
           void refreshChats();
           setForwardChooserPending(true);
@@ -7445,7 +7453,8 @@ ${event.payload.command}
           .filter((attachment): attachment is ForwardAttachment => !!attachment);
         // 「新会话」：同分享路径（codex r1-r10）——许可与取消接纳都完成后
         // 再消费与建号。
-        if (target === "new") {
+        // 文档覆盖对比页时，投递到已有会话也要先取得离开对比页的许可。
+        if (target === "new" || (docBrowserOpen && multiOpenRef.current)) {
           // 同分享路径（codex r13 dsh P2）：推进前景代次防许可并存。
           // gate 拒绝时该推进只造成保守放弃（同分享路径注释），接受。
           fgEpochRef.current += 1;
@@ -7461,13 +7470,15 @@ ${event.payload.command}
               .filter((attachment): attachment is ForwardAttachment => !!attachment);
             const remaining = consumeForward(new Set(latest.map((q) => q.id)));
             if (remaining > 0) setForwardChooserPending(true);
-            const newId = freshChatId();
-            createChatPlain(newId);
-            queuePendingAttachments(newId, latestAttachments);
+            const chatId = target === "new" ? freshChatId() : target;
+            if (target === "new") createChatPlain(chatId);
+            else void openChat(chatId, { preserveDraft: chatId === activeIdRef.current });
+            queuePendingAttachments(chatId, latestAttachments);
             if (latestText) {
               setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
             }
-          }, () => forwardQueueRef.current.some((q) => ids.has(q.id)), makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
+          }, () => targetStillValid() && forwardQueueRef.current.some((q) => ids.has(q.id)),
+          makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
             (admitted) => {
               if (!admitted) setForwardChooserPending(true);
             },
@@ -7488,6 +7499,7 @@ ${event.payload.command}
     [
       consumeForward,
       createChatPlain,
+      docBrowserOpen,
       makeFileLeaveGate,
       openChat,
       queuePendingAttachments,
@@ -8200,9 +8212,8 @@ ${event.payload.command}
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-      // 全屏文档阅读器打开时，快捷键不得在背后打开抽屉/新建会话/设置（焦点会被
-      // 移进阅读器遮住的背景控件）。
-      if (docReaderVisibleRef.current) return;
+      // 文档全屏时，快捷键不得在背后打开抽屉、新建会话或打开设置。
+      if (docsVisibleRef.current) return;
       // 授权弹窗在顶层时不让快捷键打开背景抽屉/新会话/设置；批量确认框同理
       // （Ctrl+K 会把焦点移进被对话框盖住的背景搜索框）。
       if (permQueueRef.current.length > 0 || bulkOpenRef.current) return;
@@ -8573,7 +8584,7 @@ ${event.payload.command}
                   void dispatchQueuedItem(activeId, item, true);
                 }}
                 suspended={
-                  settings !== null || activity !== null || roomId !== null || docReaderVisible
+                  settings !== null || activity !== null || roomId !== null || docsVisible
                 }
                 futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
                 onToggleThinking={(collapsed) =>
@@ -8581,21 +8592,6 @@ ${event.payload.command}
                 }
               />
             </div>
-            )}
-            {docBrowserOpen && (
-              <div className="absolute inset-0 z-40 flex flex-col bg-[#0f131b]">
-                <DocumentBrowser
-                  onClose={() => setDocBrowserOpen(false)}
-                  onOpenDoc={openDocReader}
-                  onForwardFile={forwardFileToChat}
-                  hasUnsavedDoc={hasUnsavedDoc}
-                  saveUnsavedDoc={saveUnsavedDoc}
-                  active={!docReaderVisible && !otherOverlayOpen && !settings && !activity && !roomId && !multiOpen}
-                  onFavoriteChanged={updateDocFavorite}
-                  onDocumentDeleted={handleDocDeleted}
-                  onError={setErrorToast}
-                />
-              </div>
             )}
             {roomId && (
               <div className="absolute top-0 right-0 bottom-0 left-0 z-40 flex flex-col bg-[#0f131b]">
@@ -8658,7 +8654,7 @@ ${event.payload.command}
                 // r6 基线 P2：安卓右滑抽屉叠在对比页上时，底层不得先消费
                 // 返回；抽屉自身的菜单返回处理不受影响）。
                 suspendBack={
-                  settings !== null || activity !== null || drawerOpen
+                  settings !== null || activity !== null || drawerOpen || docsVisible
                 }
                 // 抽屉 scrim 与本页同为 z-40 且本页后渲染：抽屉开时本页
                 // 不接收指针，点击落到遮罩上收起抽屉（codex r7 基线 P1）。
@@ -8870,6 +8866,19 @@ ${event.payload.command}
         />
       )}
       <div ref={appBodyWrapRef} className="min-h-0 flex-1">{body}</div>
+      {docBrowserOpen && (
+        <DocumentBrowser
+          onClose={() => setDocBrowserOpen(false)}
+          onOpenDoc={openDocReader}
+          onForwardFile={forwardFileToChat}
+          hasUnsavedDoc={hasUnsavedDoc}
+          saveUnsavedDoc={saveUnsavedDoc}
+          active={!docReaderVisible && !forwardChooserOpen && !shareChooserOpen && !permQueue.length}
+          onFavoriteChanged={updateDocFavorite}
+          onDocumentDeleted={handleDocDeleted}
+          onError={setErrorToast}
+        />
+      )}
       {leaveConfirm && permQueue.length === 0 && (
         <div className="fixed bottom-0 left-0 right-0 top-0 z-[65] flex items-center justify-center bg-black/50">
           <div
@@ -8940,7 +8949,7 @@ ${event.payload.command}
               doc={entry.target}
               minimized={entry.minimized}
               forceMinimize={
-                otherOverlayOpen ||
+                (otherOverlayOpen && !docBrowserOpen) ||
                 (!entry.minimized && id !== newestVisibleReaderId)
               }
               onEditingStateChange={(editing, dirty, confirmOpen) => {
@@ -8976,7 +8985,13 @@ ${event.payload.command}
       )}
       {/* 系统分享目标选择：多会话时选择发送到哪个会话或新会话。 */}
       {shareChooserOpen && permQueue.length === 0 && (
-        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+        <div
+          ref={docBrowserOpen ? docChooserRef : undefined}
+          role="dialog"
+          aria-modal="true"
+          aria-label="分享到 RClaw"
+          className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50"
+        >
           <div className="mx-4 w-[20rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 shadow-2xl max-md:w-[calc(100%-2rem)]">
             <h2 className="text-sm font-semibold text-gray-100">分享到 RClaw</h2>
             <p className="mt-1 text-[11px] text-gray-500">选择发送到哪个会话：</p>
@@ -9012,7 +9027,13 @@ ${event.payload.command}
       )}
       {/* 消息选择「发送到会话」目标选择器：并入目标会话草稿（可编辑后发送）。 */}
       {forwardChooserOpen && permQueue.length === 0 && (
-        <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
+        <div
+          ref={docBrowserOpen ? docChooserRef : undefined}
+          role="dialog"
+          aria-modal="true"
+          aria-label="发送到会话"
+          className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50"
+        >
           <div className="mx-4 w-[20rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 shadow-2xl max-md:w-[calc(100%-2rem)]">
             <h2 className="text-sm font-semibold text-gray-100">发送到会话</h2>
             <p className="mt-1 text-[11px] text-gray-500">

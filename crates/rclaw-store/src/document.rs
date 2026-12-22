@@ -42,6 +42,16 @@ pub struct DocumentRecord {
     pub file_identity: String,
 }
 
+impl DocumentRecord {
+    /// 列表和来源分次读取，按完整代次匹配，防止并发改写时串用新版本的来源。
+    pub fn display_source_key(&self) -> String {
+        format!(
+            "document-source/{}/{}/{}/{}",
+            self.doc_id, self.file_identity, self.version, self.modified_at
+        )
+    }
+}
+
 /// 新增来源（生成会话 / 任务 / 导出）。
 #[derive(Debug, Clone)]
 pub struct NewDocumentOrigin {
@@ -828,6 +838,71 @@ impl DocumentStore {
             set_edit_trust_tx(tx, doc_id)?;
             bump_list_revision(tx)?;
             Ok(())
+        })
+    }
+
+    /// 工具回执只能补列表归属，不能写 document_origin（该表同时授予编辑、删除信任）。
+    /// 同一代同一版本若有不同会话认领，记为 0；重扫顺序或删除其中一个会话都不能消除歧义。
+    pub fn note_display_source(&self, record: &DocumentRecord, session_id: i64) -> Result<()> {
+        self.db.transaction(|tx| {
+            let changed = tx.execute(
+                "INSERT INTO kv(key, value, updated_at) \
+                 SELECT ?7, ?5, ?6 \
+                 FROM document d WHERE doc_id = ?1 AND file_identity = ?2 AND version = ?3 AND modified_at = ?4 \
+                   AND kind = 'file' AND status = 'available' AND file_identity <> '' \
+                   AND EXISTS (SELECT 1 FROM session WHERE id = ?5) \
+                   AND NOT EXISTS (SELECT 1 FROM document_tombstone t WHERE t.root_key = d.root_key AND t.rel_path = d.rel_path) \
+                 ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at \
+                 WHERE kv.value <> excluded.value AND kv.value <> '0'",
+                params![
+                    record.doc_id, record.file_identity, record.version, record.modified_at,
+                    session_id.to_string(), now_ms(), record.display_source_key()
+                ],
+            )?;
+            if changed != 0 {
+                bump_list_revision(tx)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 只返回当前代次的展示标题和排序身份。会话行删除后自动失效，同名新会话不会接管。
+    pub fn list_display_sources(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT k.key, s.id, s.channel, s.chat_id, title.value FROM document d \
+                 JOIN kv k ON k.key = 'document-source/' || d.doc_id || '/' || d.file_identity || '/' || d.version || '/' || d.modified_at \
+                 JOIN session s ON s.id = k.value \
+                 LEFT JOIN kv title ON title.key = 'session-title/' || s.channel || '/' || s.chat_id \
+                 WHERE d.kind = 'file' AND d.status = 'available' AND d.hidden = 0 \
+                   AND NOT EXISTS (SELECT 1 FROM document_origin o WHERE o.doc_id = d.doc_id) \
+                   AND NOT EXISTS (SELECT 1 FROM document_tombstone t WHERE t.root_key = d.root_key AND t.rel_path = d.rel_path)",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = std::collections::HashMap::new();
+            let mut titles = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(1)?;
+                let channel: String = row.get(2)?;
+                let chat_id: String = row.get(3)?;
+                let title = match titles.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let custom = row.get::<_, Option<String>>(4)?
+                            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+                            .filter(|value| !value.trim().is_empty());
+                        let name = match custom {
+                            Some(name) => name,
+                            None => crate::session::first_user_title_from_conn(conn, &channel, &chat_id)?,
+                        };
+                        entry.insert(if name.is_empty() { "未命名会话".to_string() } else { name })
+                    }
+                };
+                out.insert(row.get(0)?, (title.clone(), format!("{channel}:{chat_id}:{id}")));
+            }
+            Ok(out)
         })
     }
 

@@ -1135,6 +1135,36 @@ impl SessionStore {
         })
     }
 
+    /// 文档索引只需要本机工具回执，不读详情中的 checkpoint 文件正文。
+    pub fn local_document_tool_result(
+        &self,
+        sid: i64,
+        assistant_id: i64,
+    ) -> Result<Option<Message>> {
+        self.db.with(|conn| {
+            let carrier = conn
+                .query_row(
+                    "SELECT id, data FROM message WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT 1",
+                    params![sid, assistant_id],
+                    row_to_message,
+                )
+                .optional()?
+                .flatten()
+                .filter(|m| m.is_tool_result_carrier());
+            let Some(carrier) = carrier else { return Ok(None) };
+            // land_msg 对导入/同步行总写 refs（即使为空对象）。封段后的本机行也可能
+            // 有 refs，无法区分时保守跳过，已有本机 checkpoint 和可信来源不受影响。
+            if crate::sync_db::sync_tables_exist(conn)? && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_msg WHERE message_id IN (?1, ?2) AND refs IS NOT NULL)",
+                params![assistant_id, carrier.id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(None);
+            }
+            Ok(Some(carrier))
+        })
+    }
+
     /// 文档索引补录：按会话行 id 分批读取会话身份（同步附件只读引用扫描）。
     pub fn scan_sessions_batch(
         &self,

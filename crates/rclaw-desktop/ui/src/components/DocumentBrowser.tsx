@@ -5,10 +5,11 @@
  * 长按菜单，两端都有可见的「更多」按钮。点文件名进入阅读器（App 级数组保留，
  * 返回时本组件不卸载，筛选/排序/滚动位置都在）。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DocumentItem, DocumentOpenTarget, ExternalSnapshotInfo } from "../lib/api";
 import { api } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
+import { useFocusTrap } from "../lib/focusTrap";
 import type { DocTarget } from "./DocViewer";
 
 type ViewMode = "all" | "favorites";
@@ -36,6 +37,10 @@ function formatTime(ms?: number | null): string {
   const mm = String(date.getMonth() + 1).padStart(2, "0");
   const dd = String(date.getDate()).padStart(2, "0");
   return `${mm}-${dd} ${time}`;
+}
+
+function sourceText(item: DocumentItem): string {
+  return item.session_label ? `来源: ${item.session_label}` : item.origin_label;
 }
 
 function formatSize(size: number): string {
@@ -113,6 +118,10 @@ export default function DocumentBrowser({
   onDocumentDeleted?: (docId: string) => void;
   onError: (message: string) => void;
 }) {
+  const rootRef = useFocusTrap<HTMLDivElement>();
+  useLayoutEffect(() => {
+    rootRef.current?.toggleAttribute("inert", !active);
+  }, [active, rootRef]);
   const [view, setView] = useState<ViewMode>("all");
   const [sortByView, setSortByView] = useState<
     Record<ViewMode, { sort: SortMode; direction: "asc" | "desc" }>
@@ -254,21 +263,13 @@ export default function DocumentBrowser({
   const dismiss = useCallback(() => {
     if (menu) setMenu(null);
     else if (pendingUnsaved) setPendingUnsaved(null);
+    else if (shareFallback) setShareFallback(null);
+    else if (confirmCleanupSnapshots) setConfirmCleanupSnapshots(false);
     else if (confirmDelete) setConfirmDelete(null);
     else onClose();
-  }, [menu, pendingUnsaved, confirmDelete, onClose]);
+  }, [menu, pendingUnsaved, shareFallback, confirmCleanupSnapshots, confirmDelete, onClose]);
+  // Esc 与安卓返回统一由 App 按栈顶分派，避免越过转发选择器或权限弹窗。
   useBackClose(active, dismiss);
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        dismiss();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [active, dismiss]);
 
   const refresh = useCallback(async (boundGeneration?: number) => {
     const viewNow = viewRef.current;
@@ -286,7 +287,9 @@ export default function DocumentBrowser({
     if (el) {
       const rectTop = el.getBoundingClientRect().top;
       const nodes = Array.from(el.querySelectorAll<HTMLElement>("[data-doc-id]"));
-      const anchor = nodes.find((node) => node.getBoundingClientRect().bottom > rectTop + 1);
+      const anchor = nodes.find(
+        (node) => node.getClientRects().length > 0 && node.getBoundingClientRect().bottom > rectTop + 1,
+      );
       preserve = {
         count: itemsRef.current.length,
         scrollTop: el.scrollTop,
@@ -332,7 +335,7 @@ export default function DocumentBrowser({
         if (saved.anchorId) {
           const node = Array.from(
             container.querySelectorAll<HTMLElement>("[data-doc-id]"),
-          ).find((candidate) => candidate.dataset.docId === saved.anchorId);
+          ).find((candidate) => candidate.dataset.docId === saved.anchorId && candidate.getClientRects().length > 0);
           if (node) {
             const delta = node.getBoundingClientRect().top - container.getBoundingClientRect().top;
             if (saved.anchorOffset !== undefined) {
@@ -406,9 +409,11 @@ export default function DocumentBrowser({
     const openedAt = Date.now();
     try {
       const target = await api.documentOpen(item.doc_id);
+      // 文件核对期间用户可能已返回，旧列表不能再把阅读器或外部应用带到前台。
+      if (!rootRef.current) return;
       if (target.reader_kind === "external") {
         await api.documentOpenExternal(item.doc_id, target.version);
-        showHint(`已交给系统应用打开：${target.name}`);
+        if (rootRef.current) showHint(`已交给系统应用打开：${target.name}`);
         return;
       }
       onOpenDoc({
@@ -422,7 +427,7 @@ export default function DocumentBrowser({
         favoriteHint: target.favorite,
       });
     } catch (e) {
-      onError(`打开文档失败: ${String(e)}`);
+      if (rootRef.current) onError(`打开文档失败: ${String(e)}`);
     }
   };
 
@@ -515,10 +520,12 @@ export default function DocumentBrowser({
       }
       if (action === "systemOpen") {
         const target = await freshOpen(item);
+        if (!rootRef.current) return;
         await api.documentOpenExternal(item.doc_id, target.version);
-        showHint("已交给系统应用打开");
+        if (rootRef.current) showHint("已交给系统应用打开");
       }
     } catch (e) {
+      if (action === "systemOpen" && !rootRef.current) return;
       const label = ACTION_LABEL[action];
       onError(`${label}失败: ${String(e)}`);
     }
@@ -599,7 +606,7 @@ export default function DocumentBrowser({
     try {
       const result = await api.documentsScan();
       showHint(
-        `扫描完成：新收录 ${result.indexed}，来源未知 ${result.unknown_origin}，缺失 ${result.missing}，待核对 ${result.ambiguous ?? 0}，跳过 ${result.skipped}${result.pending ? "（仍有历史/目录待继续补录）" : ""}`,
+        `${result.pending ? "后台继续补录" : "扫描完成"}，新收录 ${result.indexed}，缺失 ${result.missing}，待核对 ${result.ambiguous ?? 0}，跳过 ${result.skipped}`,
       );
       await refresh(scanGeneration);
     } catch (e) {
@@ -733,10 +740,13 @@ export default function DocumentBrowser({
 
   return (
     <div
+      ref={rootRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="文档浏览器"
-      className="flex h-full min-h-0 flex-col bg-[#0f131b] text-gray-200"
+      className="fixed inset-0 z-50 flex min-h-0 flex-col bg-[#0f131b] text-gray-200"
+      style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
     >
       <div
         className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#2a2f3a] bg-[#10141c] px-3 py-2 text-xs"
@@ -883,8 +893,8 @@ export default function DocumentBrowser({
                         </span>
                       </div>
                     </td>
-                    <td className="max-w-[16rem] truncate px-2 py-2 text-gray-400" title={item.origin_label}>
-                      {item.origin_label}
+                    <td className="max-w-[16rem] truncate px-2 py-2 text-gray-400" title={sourceText(item)}>
+                      {sourceText(item)}
                     </td>
                     <td className="whitespace-nowrap px-2 py-2 text-gray-500">
                       {formatTime(item.modified_at)}
@@ -928,8 +938,11 @@ export default function DocumentBrowser({
                         </span>
                         <span className="truncate text-sm text-gray-200">{item.name}</span>
                       </div>
-                      <div className="mt-1 text-[11px] text-gray-500">
-                        {item.origin_label} · 修改 {formatTime(item.modified_at)} · 查看{" "}
+                      <div className="mt-1 truncate text-[11px] text-gray-400" title={sourceText(item)}>
+                        {sourceText(item)}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-gray-500">
+                        修改 {formatTime(item.modified_at)} · 查看{" "}
                         {formatTime(item.last_viewed_at)}
                       </div>
                     </div>
@@ -1180,14 +1193,16 @@ export default function DocumentBrowser({
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50">
           <div className="mx-4 w-[25rem] max-w-full rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 text-xs shadow-2xl">
             <h2 className="text-sm font-semibold text-gray-100">
-              {confirmDelete.kind === "sync_ref"
+              {confirmDelete.kind === "sync_ref" || !isProvenanceConfirmed(confirmDelete)
                 ? "移出列表"
                 : "移除或删除文档"}
             </h2>
             <p className="mt-2 text-gray-300">
               {confirmDelete.kind === "sync_ref"
                 ? "只读引用仅从「全部文档」与「收藏夹」隐藏，不会删除同步对象："
-                : "默认仅从「全部文档」与「收藏夹」移除并隐藏，不删除源文件；如需同时删除磁盘上的源文件，请选择「同时删除源文件」："}
+                : !isProvenanceConfirmed(confirmDelete)
+                  ? "从「全部文档」与「收藏夹」隐藏，磁盘上的源文件会保留。"
+                  : "默认仅从「全部文档」与「收藏夹」移除并隐藏，不删除源文件；如需同时删除磁盘上的源文件，请选择「同时删除源文件」："}
             </p>
             <div className="mt-2 space-y-1 rounded-lg bg-[#10141c] p-2 text-[11px] text-gray-400">
               <div className="break-all text-gray-200">{confirmDelete.name}</div>
@@ -1212,8 +1227,9 @@ export default function DocumentBrowser({
             )}
             {confirmDelete.kind === "file" && !isProvenanceConfirmed(confirmDelete) && (
               <p className="mt-2 text-[11px] text-amber-300">
-                该文档来源尚未确认（启发式发现），为避免误删只能移出列表，不能永久删除源文件；
-                请先核对来源或从「来源未知」确认后再操作。
+                {confirmDelete.session_label
+                  ? "工具记录可用于显示来源会话，尚不足以授权删除源文件。"
+                  : "该文档来源尚未确认，只能移出列表。"}
               </p>
             )}
             <div className="mt-4 flex flex-wrap justify-end gap-2">
