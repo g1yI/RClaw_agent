@@ -476,6 +476,8 @@ export default function DocViewer({
   // ---- md 编辑：进入/退出/保存/放弃确认 ----
   const normalizeLF = (text: string) => text.replace(/\r\n?/g, "\n");
   const isDirty = editing && draft !== savedText;
+  // 复核可能只改变编辑权限。保留草稿并暂停写回，已核对的阅读绑定仍有效。
+  const editRevoked = editing && docReadEditable === false;
   const dirtyNow = () => editingRef.current && draft !== savedText;
   const enterEdit = () => {
     if (!editingAllowed || mdText === null) return;
@@ -506,6 +508,7 @@ export default function DocViewer({
     if (!editing || saving || draft === savedText || baselineSha === null) {
       return !saving && !(editing && draft !== savedText);
     }
+    if (editRevoked) return false;
     // P2-02（codex R5）：复核在途时进入的编辑，落地时复核失败——保留草稿但
     // 暂停保存（绑定可信度存疑），退出编辑后按只读+重试口径处理。
     if (recheckFailed) {
@@ -654,7 +657,7 @@ export default function DocViewer({
       return;
     }
     if ((e.ctrlKey || e.metaKey) && (e.key === "e" || e.key === "E")) {
-      if (!editingAllowed) return;
+      if (!editing && !editingAllowed) return;
       e.preventDefault();
       if (editing) requestExitEdit();
       else enterEdit();
@@ -943,8 +946,10 @@ export default function DocViewer({
     const seq = ++recheckSeqRef.current;
     try {
       let unchanged: boolean;
+      let editable: boolean | undefined;
       if (docIdMode && doc.docId) {
         const r = await api.documentRead(doc.docId);
+        editable = r.editable;
         unchanged = r.version === lastShaRef.current;
       } else {
         const r = await api.docRead(
@@ -959,24 +964,22 @@ export default function DocViewer({
           // 复核与首读同代数绑定（codex R7 #11）。
           doc.docIdHint,
         );
+        editable = r.writable;
         unchanged =
           (r.workspace ?? null) === (docWorkspace ?? null) &&
           (r.resolvedPath ?? null) === (docResolvedPath ?? null) &&
           (!!doc.blob || (r.identity ?? null) === docIdentity) &&
           (!!doc.blob || r.sha256 === lastShaRef.current);
       }
-      // 编辑/保存/确认中：只更新失败结论，绝不整卡重载（保护草稿）。
-      if (busyRef.current) {
-        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return false;
-        if (unchanged) setRecheckFailed(false);
-        else setRecheckFailed(true);
-        return unchanged;
-      }
       if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return false;
       if (!unchanged) {
-        setRetryNonce((n) => n + 1);
+        // 编辑/保存/确认中不整卡重载，避免丢失草稿。
+        if (busyRef.current) setRecheckFailed(true);
+        else setRetryNonce((n) => n + 1);
         return false;
       }
+      // 补扫可在文件内容不变时确认来源。只采纳同一绑定、同一版本的最新编辑权限。
+      if (typeof editable === "boolean") setDocReadEditable(editable);
       setRecheckFailed(false);
       return true;
     } catch {
@@ -1288,21 +1291,20 @@ export default function DocViewer({
                 {saveErrorHint}
               </span>
             )}
-            {recheckFailed && (
+            {(recheckFailed || editRevoked) && (
               <button
                 className={headerBtn}
-                aria-label="重试复核"
-                title="工作区状态待复核，点此重试（复核通过后可继续保存）"
+                title="重新核对文档和编辑权限，恢复可写后可继续保存"
                 onClick={() => void runSilentRecheck()}
               >
-                重试复核
+                {editRevoked ? "当前只读，重试复核" : "重试复核"}
               </button>
             )}
             <button
               className={headerBtn}
               aria-label="保存"
               title="保存（Ctrl+S）"
-              disabled={!isDirty || saving}
+              disabled={!isDirty || saving || editRevoked}
               onClick={() => void doSave()}
             >
               {saving ? "保存中…" : "保存"}
@@ -1516,7 +1518,7 @@ export default function DocViewer({
                     : doc.blob
                     ? "同步附件引用的文档在阅读器中只读（原地编辑会破坏消息内容校验）；长按可选择复制。"
                     : !docIdMode && docReadEditable === false
-                      ? "当前文件系统不支持安全的原子交换保存，编辑只读。"
+                      ? "当前文档只读，可能是来源尚未确认或文件系统不支持安全原子保存。"
                       : recheckFailed
                         ? "工作区状态待复核，编辑暂停；点上方重试复核后可继续编辑。"
                         : writable
