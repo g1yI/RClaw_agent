@@ -6,7 +6,7 @@
  * 返回时本组件不卸载，筛选/排序/滚动位置都在）。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DocumentItem, DocumentOpenTarget } from "../lib/api";
+import type { DocumentItem, DocumentOpenTarget, ExternalSnapshotInfo } from "../lib/api";
 import { api } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import type { DocTarget } from "./DocViewer";
@@ -55,6 +55,16 @@ function extBadge(ext: string): string {
   if (!ext) return "文件";
   if (ext === "md" || ext === "markdown") return "MD";
   return ext.toUpperCase().slice(0, 4);
+}
+
+/** 是否具有已确认来源或持久编辑信任（codex R8 #18）：未确认的启发式发现只能
+ *  移出列表，不能永久删除源文件（与后端 document_delete 的校验一致）。 */
+function isProvenanceConfirmed(item: DocumentItem): boolean {
+  const candidate = item as DocumentItem & { provenance_confirmed?: boolean };
+  if (typeof candidate.provenance_confirmed === "boolean") {
+    return candidate.provenance_confirmed;
+  }
+  return item.origins.length > 0;
 }
 
 type PendingAction =
@@ -142,6 +152,14 @@ export default function DocumentBrowser({
   } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DocumentItem | null>(null);
   const [confirmCleanupSnapshots, setConfirmCleanupSnapshots] = useState(false);
+  const [cleanupInfo, setCleanupInfo] = useState<{
+    dir: string;
+    snapshots: ExternalSnapshotInfo[];
+    inspection_token: string;
+    cleanup_supported?: boolean;
+  } | null>(null);
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [snapshotBusy, setSnapshotBusy] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [pendingUnsaved, setPendingUnsaved] = useState<{
     item: DocumentItem;
@@ -154,6 +172,17 @@ export default function DocumentBrowser({
   } | null>(null);
   const listSeq = useRef(0);
   const appendSeq = useRef(0);
+  /** 当前视图/排序状态与代次：异步刷新/迟到动作必须绑定发起时的代次，不能
+   *  用旧闭包里的 view/sort 覆盖用户后来切换的视图。 */
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const sortRef = useRef(sort);
+  sortRef.current = sort;
+  const directionRef = useRef(direction);
+  directionRef.current = direction;
+  const viewGenerationRef = useRef(0);
+  const itemsRef = useRef<DocumentItem[]>([]);
+  itemsRef.current = items;
   const pressTimerRef = useRef<number | undefined>(undefined);
   const suppressClickRef = useRef(false);
   const hintTimerRef = useRef<number | undefined>(undefined);
@@ -176,6 +205,7 @@ export default function DocumentBrowser({
     async (cursor: string | null, append: boolean) => {
       const seq = ++listSeq.current;
       const myAppendSeq = append ? ++appendSeq.current : 0;
+      const generation = viewGenerationRef.current;
       if (append) {
         setLoadingMore(true);
       } else {
@@ -186,7 +216,7 @@ export default function DocumentBrowser({
       }
       try {
         const page = await api.documentsList(view, sort, direction, cursor, 100);
-        if (seq !== listSeq.current) return;
+        if (seq !== listSeq.current || generation !== viewGenerationRef.current) return;
         if (append && myAppendSeq !== appendSeq.current) return;
         setLoadError(null);
         if (append) {
@@ -200,16 +230,22 @@ export default function DocumentBrowser({
         setNextCursor(page.next_cursor ?? null);
         setScanning(!!page.scanning);
       } catch (e) {
-        if (seq !== listSeq.current) return;
+        if (seq !== listSeq.current || generation !== viewGenerationRef.current) return;
         if (append && myAppendSeq !== appendSeq.current) return;
         setLoadError(String(e));
       } finally {
-        if (seq === listSeq.current) setLoading(false);
+        if (seq === listSeq.current && generation === viewGenerationRef.current) {
+          setLoading(false);
+        }
         if (append && myAppendSeq === appendSeq.current) setLoadingMore(false);
       }
     },
     [view, sort, direction],
   );
+
+  useEffect(() => {
+    viewGenerationRef.current += 1;
+  }, [view, sort, direction]);
 
   useEffect(() => {
     void fetchPage(null, false);
@@ -234,18 +270,30 @@ export default function DocumentBrowser({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [active, dismiss]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (boundGeneration?: number) => {
+    const viewNow = viewRef.current;
+    const sortNow = sortRef.current;
+    const directionNow = directionRef.current;
+    const generation = viewGenerationRef.current;
+    if (boundGeneration !== undefined && boundGeneration !== generation) return;
+    let preserve: {
+      count: number;
+      scrollTop: number;
+      anchorId?: string;
+      anchorOffset?: number;
+    } | null = null;
     const el = listRef.current;
     if (el) {
       const rectTop = el.getBoundingClientRect().top;
       const nodes = Array.from(el.querySelectorAll<HTMLElement>("[data-doc-id]"));
       const anchor = nodes.find((node) => node.getBoundingClientRect().bottom > rectTop + 1);
-      preserveRef.current = {
-        count: items.length,
+      preserve = {
+        count: itemsRef.current.length,
         scrollTop: el.scrollTop,
         anchorId: anchor?.dataset.docId,
         anchorOffset: anchor ? anchor.getBoundingClientRect().top - rectTop : undefined,
       };
+      preserveRef.current = preserve;
     }
     const seq = ++listSeq.current;
     // 刷新分页列表：在途追加请求的结果与 loadingMore 归属一并作废；同时结算被
@@ -253,26 +301,33 @@ export default function DocumentBrowser({
     appendSeq.current += 1;
     setLoading(false);
     setLoadingMore(false);
+    const stillCurrent = () =>
+      seq === listSeq.current &&
+      generation === viewGenerationRef.current &&
+      viewRef.current === viewNow &&
+      sortRef.current === sortNow &&
+      directionRef.current === directionNow;
     try {
       let collected: DocumentItem[] = [];
       let cursor: string | null = null;
-      const targetCount = Math.max(100, preserveRef.current?.count ?? 0);
+      const targetCount = Math.max(100, preserve?.count ?? 0);
       for (let pageNo = 0; pageNo < 100; pageNo++) {
-        const page = await api.documentsList(view, sort, direction, cursor, 100);
-        if (seq !== listSeq.current) return;
+        const page = await api.documentsList(viewNow, sortNow, directionNow, cursor, 100);
+        if (!stillCurrent()) return;
         const seen = new Set(collected.map((item) => item.doc_id));
         collected = [...collected, ...page.items.filter((item) => !seen.has(item.doc_id))];
         cursor = page.next_cursor ?? null;
         setScanning(!!page.scanning);
         if (!cursor || collected.length >= targetCount) break;
       }
+      if (!stillCurrent()) return;
       setLoadError(null);
       setItems(collected);
       setNextCursor(cursor);
       requestAnimationFrame(() => {
         const container = listRef.current;
-        const saved = preserveRef.current;
-        preserveRef.current = null;
+        const saved = preserve;
+        if (preserveRef.current === preserve) preserveRef.current = null;
         if (!container || !saved) return;
         if (saved.anchorId) {
           const node = Array.from(
@@ -289,15 +344,15 @@ export default function DocumentBrowser({
         container.scrollTop = saved.scrollTop;
       });
     } catch (e) {
-      if (seq !== listSeq.current) return;
+      if (!stillCurrent()) return;
       setLoadError(String(e));
     } finally {
-      if (seq === listSeq.current) {
+      if (seq === listSeq.current && generation === viewGenerationRef.current) {
         setLoading(false);
         setLoadingMore(false);
       }
     }
-  }, [view, sort, direction, items.length]);
+  }, []);
 
   const prevActiveRef = useRef(active);
   useEffect(() => {
@@ -391,6 +446,7 @@ export default function DocumentBrowser({
     await api.documentOpen(item.doc_id);
 
   const runItemAction = async (item: DocumentItem, action: PendingAction) => {
+    const actionGeneration = viewGenerationRef.current;
     try {
       if (action === "delete") {
         // 只读引用/已不可用的本地文件不要求内容可访问：直接按索引元数据打开
@@ -415,7 +471,7 @@ export default function DocumentBrowser({
         const target = await freshOpen(item);
         const copied = await api.documentCopy(item.doc_id, target.version);
         showHint(`已创建副本：${copied.name}`);
-        await refresh();
+        await refresh(actionGeneration);
         return;
       }
       if (action === "forwardSession") {
@@ -437,8 +493,9 @@ export default function DocumentBrowser({
           await api.documentShareSystem(item.doc_id, target.version);
           showHint("已交给系统分享");
         } catch (shareError) {
-          if (String(shareError).includes("仅安卓")) {
-            // 桌面不支持系统分享：不静默另存副本，交由用户明确选择。
+          const message = String(shareError);
+          if (message.includes("系统分享不可用") || message.includes("仅安卓")) {
+            // 当前平台无可用系统分享入口：不静默另存副本，交由用户明确选择。
             setShareFallback({ item, version: target.version });
           } else {
             throw shareError;
@@ -514,16 +571,22 @@ export default function DocumentBrowser({
     try {
       // 必须使用确认框中展示过的版本，不能静默采用确认后的新版本。
       // 本地文件只有用户点「同时删除源文件」才传 deleteSource=true。
-      await api.documentDelete(
+      const outcome = await api.documentDelete(
         confirmDelete.doc_id,
         confirmDelete.version,
         confirmDelete.kind === "file" && deleteSource,
       );
-      // 仅源文件删除才销毁阅读器/草稿；索引移出保留打开的阅读器与未保存稿。
-      if (deleteSource) onDocumentDeleted?.(confirmDelete.doc_id);
+      // codex R7 #19：只有后端确认「源文件已核验删除」才销毁阅读器/草稿并宣告
+      // 源删除；「退役索引记录」（记录早已缺失/只移出列表）不销毁阅读器，
+      // 也不得声称源文件已被删除（文件可能仍在或已回归）。
+      if (outcome.source_deleted) {
+        onDocumentDeleted?.(confirmDelete.doc_id);
+        showHint("已删除文档并移除源文件");
+      } else {
+        showHint("已移出列表（阅读器与草稿保留）");
+      }
       setItems((prev) => prev.filter((row) => row.doc_id !== confirmDelete.doc_id));
       setConfirmDelete(null);
-      showHint(deleteSource ? "已删除文档并移除源文件" : "已移出列表（阅读器与草稿保留）");
     } catch (e) {
       onError(`${deleteSource ? "删除源文件" : "移出列表"}失败: ${String(e)}`);
     } finally {
@@ -532,14 +595,71 @@ export default function DocumentBrowser({
   };
 
   const rescans = async () => {
+    const scanGeneration = viewGenerationRef.current;
     try {
       const result = await api.documentsScan();
       showHint(
         `扫描完成：新收录 ${result.indexed}，来源未知 ${result.unknown_origin}，缺失 ${result.missing}，待核对 ${result.ambiguous ?? 0}，跳过 ${result.skipped}${result.pending ? "（仍有历史/目录待继续补录）" : ""}`,
       );
-      await refresh();
+      await refresh(scanGeneration);
     } catch (e) {
       onError(`重新扫描失败: ${String(e)}`);
+    }
+  };
+
+  const openCleanupSnapshots = async () => {
+    setConfirmCleanupSnapshots(true);
+    setCleanupInfo(null);
+    setCleanupLoading(true);
+    try {
+      const info = await api.documentsExternalSnapshotsInspect();
+      setCleanupInfo(info);
+    } catch (e) {
+      onError(`读取外部编辑快照失败: ${String(e)}`);
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
+  const importExternalSnapshot = async (snapshot: ExternalSnapshotInfo) => {
+    if (!snapshot.doc_id) {
+      onError("快照缺少归属文档，无法导回；可另存副本");
+      return;
+    }
+    const inspectionToken = cleanupInfo?.inspection_token;
+    if (!inspectionToken) {
+      onError("缺少快照检查令牌，请重新打开清理面板检查后再导回");
+      return;
+    }
+    setSnapshotBusy(`import:${snapshot.snapshot_id}`);
+    try {
+      const result = await api.documentsExternalSnapshotImport(
+        snapshot.snapshot_id,
+        snapshot.doc_id,
+        inspectionToken,
+      );
+      showHint(`已导回文档：${snapshot.name}（新版本 ${result.version.slice(0, 12)}…）`);
+      await refresh(viewGenerationRef.current);
+    } catch (e) {
+      onError(`导回外部编辑失败: ${String(e)}`);
+    } finally {
+      setSnapshotBusy(null);
+    }
+  };
+
+  const saveExternalSnapshotAs = async (snapshot: ExternalSnapshotInfo) => {
+    setSnapshotBusy(`save:${snapshot.snapshot_id}`);
+    try {
+      const result = await api.documentsExternalSnapshotSaveAs(
+        snapshot.snapshot_id,
+        snapshot.doc_id ?? null,
+      );
+      showHint(`已另存副本：${result.name}`);
+      await refresh(viewGenerationRef.current);
+    } catch (e) {
+      onError(`另存外部编辑副本失败: ${String(e)}`);
+    } finally {
+      setSnapshotBusy(null);
     }
   };
 
@@ -640,7 +760,12 @@ export default function DocumentBrowser({
           ).map(([value, label]) => (
             <button
               key={value}
-              onClick={() => setView(value)}
+              onClick={() => {
+                if (viewRef.current === value) return;
+                viewRef.current = value;
+                viewGenerationRef.current += 1;
+                setView(value);
+              }}
               className={`rounded-md px-2.5 py-1 transition ${
                 view === value
                   ? "bg-indigo-500/20 text-indigo-200"
@@ -658,6 +783,9 @@ export default function DocumentBrowser({
               value={sort}
               onChange={(e) => {
                 const next = e.target.value as SortMode;
+                sortRef.current = next;
+                directionRef.current = defaultDirection(next);
+                viewGenerationRef.current += 1;
                 setSort(next);
               }}
               className="rounded-md border border-[#2a2f3a] bg-[#141821] px-2 py-1 text-xs text-gray-200 outline-none"
@@ -670,7 +798,12 @@ export default function DocumentBrowser({
             </select>
           </label>
           <button
-            onClick={() => setDirection((prev) => (prev === "asc" ? "desc" : "asc"))}
+            onClick={() => {
+              const next = directionRef.current === "asc" ? "desc" : "asc";
+              directionRef.current = next;
+              viewGenerationRef.current += 1;
+              setDirection(() => next);
+            }}
             title={direction === "asc" ? "升序（点击切换降序）" : "降序（点击切换升序）"}
             aria-label="切换排序方向"
             className="rounded-md border border-[#2a2f3a] bg-[#141821] px-2 py-1 text-gray-300 transition hover:border-indigo-500/50"
@@ -842,7 +975,7 @@ export default function DocumentBrowser({
             {menuButton("转发到其他应用", () => requestAction(menu.item, "forwardSystem"))}
             {menuButton("下载到本地", () => requestAction(menu.item, "download"))}
             {menuButton("系统打开", () => requestAction(menu.item, "systemOpen"))}
-            {menuButton("清理系统打开副本…", () => setConfirmCleanupSnapshots(true))}
+            {menuButton("清理系统打开副本…", () => void openCleanupSnapshots())}
             <div className="my-1 border-t border-[#252b36]" />
             {menuButton(
               menu.item.kind === "sync_ref" ? "移出列表…" : "移除 / 删除文档…",
@@ -891,12 +1024,60 @@ export default function DocumentBrowser({
       )}
       {confirmCleanupSnapshots && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50">
-          <div className="mx-4 w-[23rem] max-w-full rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 text-xs shadow-2xl">
+          <div className="mx-4 max-h-[80vh] w-[27rem] max-w-full overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 text-xs shadow-2xl">
             <h2 className="text-sm font-semibold text-gray-100">清理系统打开副本</h2>
             <p className="mt-2 text-[11px] text-gray-400">
-              将删除系统打开时生成的受控过渡副本（media/cache/doc_open），不影响原文档。
-              若外部应用里还有未导回的重要修改，请先另存后再清理。
+              {cleanupInfo?.cleanup_supported === false
+                ? "当前平台不支持安全删除外部打开副本，不会删除任何副本（仅核对后保留），不影响原文档。若外部应用里还有未导回的重要修改，请先导回原文档或另存独立副本。"
+                : "将删除系统打开时生成、保存在应用私有数据目录里的受控过渡副本，不影响原文档。若外部应用里还有未导回的重要修改，请先导回原文档或另存独立副本后再清理。"}
             </p>
+            <div className="mt-2 break-all rounded-lg bg-[#10141c] p-2 text-[11px] text-gray-400">
+              清理目录：
+              <span className="text-gray-200">
+                {cleanupLoading
+                  ? "正在读取…"
+                  : cleanupInfo?.dir ?? "应用私有数据目录 .doc_open"}
+              </span>
+            </div>
+            {cleanupInfo && cleanupInfo.snapshots.length > 0 && (
+              <div className="mt-2 space-y-2">
+                <div className="text-[11px] text-gray-500">
+                  外部编辑快照（{cleanupInfo.snapshots.length}）：
+                </div>
+                {cleanupInfo.snapshots.map((snapshot) => (
+                  <div
+                    key={snapshot.snapshot_id}
+                    className="rounded-lg border border-[#2a2f3a] bg-[#10141c] p-2"
+                  >
+                    <div className="break-all text-gray-200">{snapshot.name}</div>
+                    <div className="mt-1 break-all text-[10px] text-gray-500">
+                      基线版本：{(snapshot.baseline_version ?? "").slice(0, 12) || "未知"}…
+                      {snapshot.doc_id ? "" : "（缺少归属文档）"}
+                    </div>
+                    <div className="mt-2 flex justify-end gap-2">
+                      <button
+                        disabled={snapshotBusy !== null || !snapshot.doc_id}
+                        onClick={() => void importExternalSnapshot(snapshot)}
+                        className="rounded-md border border-[#2a2f3a] px-2 py-1 text-[11px] text-gray-200 transition hover:border-indigo-500/50 disabled:opacity-50"
+                      >
+                        {snapshotBusy === `import:${snapshot.snapshot_id}`
+                          ? "导回中…"
+                          : "导回文档"}
+                      </button>
+                      <button
+                        disabled={snapshotBusy !== null}
+                        onClick={() => void saveExternalSnapshotAs(snapshot)}
+                        className="rounded-md border border-[#2a2f3a] px-2 py-1 text-[11px] text-gray-200 transition hover:border-indigo-500/50 disabled:opacity-50"
+                      >
+                        {snapshotBusy === `save:${snapshot.snapshot_id}`
+                          ? "另存中…"
+                          : "另存副本"}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 onClick={() => setConfirmCleanupSnapshots(false)}
@@ -905,16 +1086,53 @@ export default function DocumentBrowser({
                 取消
               </button>
               <button
+                disabled={
+                  snapshotBusy !== null || cleanupInfo?.cleanup_supported === false
+                }
                 onClick={() => {
+                  // 导回/另存进行中不得清理（codex R8 #22）：避免删除唯一的外部
+                  // 编辑副本；后端也因此把清理与导回全程串行。
+                  if (snapshotBusy !== null) return;
+                  // 平台不支持安全删除时后端只核对保留，不提交无意义的清理请求（R11-c）。
+                  if (cleanupInfo?.cleanup_supported === false) return;
+                  // 只清理检查面板确认过的快照集合（codex R7 #22 / R8 #21）：面板
+                  // 展示之后被改写/新建/未列入清单的条目后端一律保留。
+                  const confirmedIds = (cleanupInfo?.snapshots ?? []).map(
+                    (snapshot) => snapshot.snapshot_id,
+                  );
+                  const inspectionToken = cleanupInfo?.inspection_token ?? "";
+                  if (confirmedIds.length === 0 || !inspectionToken) {
+                    onError("没有可清理的外部打开副本（请先刷新检查面板）");
+                    return;
+                  }
                   setConfirmCleanupSnapshots(false);
                   void api
-                    .documentsCleanupExternalSnapshots()
-                    .then((count) => showHint(`已清理 ${count} 个外部打开副本`))
+                    .documentsCleanupExternalSnapshots(confirmedIds, inspectionToken)
+                    .then((result) => {
+                      const platformUnsupported = result.platform_unsupported ?? 0;
+                      if (platformUnsupported > 0) {
+                        const otherRetained = Math.max(
+                          0,
+                          result.retained - platformUnsupported,
+                        );
+                        showHint(
+                          `已清理 ${result.removed} 个外部打开副本；当前平台不支持安全删除外部打开副本，已保留 ${platformUnsupported} 个${otherRetained > 0 ? `；另有 ${otherRetained} 个无法核对或已变化，已保留` : ""}`,
+                        );
+                      } else {
+                        showHint(
+                          `已清理 ${result.removed} 个外部打开副本${result.retained > 0 ? `；${result.retained} 个无法核对或已变化，已保留` : ""}`,
+                        );
+                      }
+                    })
                     .catch((e) => onError(`清理外部打开副本失败: ${String(e)}`));
                 }}
-                className="rounded-lg bg-red-500/80 px-3 py-1.5 font-medium text-white transition hover:bg-red-500"
+                className="rounded-lg bg-red-500/80 px-3 py-1.5 font-medium text-white transition hover:bg-red-500 disabled:opacity-50"
               >
-                确认清理
+                {snapshotBusy !== null
+                  ? "处理中…"
+                  : cleanupInfo?.cleanup_supported === false
+                    ? "当前平台不支持删除"
+                    : "确认清理"}
               </button>
             </div>
           </div>
@@ -985,11 +1203,17 @@ export default function DocumentBrowser({
               <div>收藏状态：{confirmDelete.favorite ? "已收藏（将一并移除星标）" : "未收藏"}</div>
               <div>文件版本：{confirmDelete.version.slice(0, 12)}…</div>
             </div>
-            {confirmDelete.kind === "file" && (
+            {confirmDelete.kind === "file" && isProvenanceConfirmed(confirmDelete) && (
               <p className="mt-2 text-[11px] text-amber-300">
                 {confirmDeleteDirty
-                  ? "同时删除源文件将丢弃阅读器中未保存的修改，且不可恢复；聊天记录会保留，旧文档链接会提示文件已删除。"
-                  : "同时删除源文件后不可恢复；聊天记录会保留，旧文档链接会提示文件已删除。"}
+                  ? "同时删除源文件将丢弃阅读器中未保存的修改，并永久删除源文件（不留隐藏恢复副本），不可恢复；聊天记录会保留，旧文档链接会提示文件已删除。"
+                  : "同时删除源文件会永久移除源文件（不留隐藏恢复副本），不可恢复；聊天记录会保留，旧文档链接会提示文件已删除。"}
+              </p>
+            )}
+            {confirmDelete.kind === "file" && !isProvenanceConfirmed(confirmDelete) && (
+              <p className="mt-2 text-[11px] text-amber-300">
+                该文档来源尚未确认（启发式发现），为避免误删只能移出列表，不能永久删除源文件；
+                请先核对来源或从「来源未知」确认后再操作。
               </p>
             )}
             <div className="mt-4 flex flex-wrap justify-end gap-2">
@@ -1007,7 +1231,7 @@ export default function DocumentBrowser({
               >
                 {deleting ? "处理中…" : "移出列表"}
               </button>
-              {confirmDelete.kind === "file" && (
+              {confirmDelete.kind === "file" && isProvenanceConfirmed(confirmDelete) && (
                 <button
                   onClick={() => void performDelete(true)}
                   disabled={deleting}

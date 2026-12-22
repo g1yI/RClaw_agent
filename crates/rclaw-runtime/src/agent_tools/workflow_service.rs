@@ -620,17 +620,17 @@ impl WorkflowService {
 
     /// 重启时无法再调度的 queued 后继：这是宿主中断（§13.1 `interrupted`），不是用户取消——
     /// 标成 user + fresh-auth 会让它没有任何人签得出 token、永远不可 resume。
+    /// codex R9 #40：状态记录为 stopped 时必须以 interrupted 作为 stop_reason/stop_origin
+    /// 上报（不能继承行上可能残留的 user），否则上游会把宿主中断误当「用户显式停止」
+    /// 而按终态成功收口；既有的 fresh-auth 要求仍只升不降地保留。
     fn finish_queued_aborted(&self, row: &RunRow, detail: &str) -> Result<(), String> {
-        let origin = row
-            .stop_origin
-            .clone()
-            .unwrap_or_else(|| STOP_INTERRUPTED.to_string());
-        let requires_fresh_auth = row.requires_fresh_auth || origin == STOP_USER;
+        let requires_fresh_auth =
+            row.requires_fresh_auth || row.stop_origin.as_deref() == Some(STOP_USER);
         let event = json!({
             "event": "run_stopped",
             "exec_generation": row.exec_generation,
             "reason": STOP_INTERRUPTED,
-            "stop_origin": origin,
+            "stop_origin": STOP_INTERRUPTED,
             "requires_fresh_auth": requires_fresh_auth as i64,
             "detail": detail,
         });
@@ -639,7 +639,7 @@ impl WorkflowService {
             STATUS_STOPPED,
             &event,
             Some(STOP_INTERRUPTED),
-            Some(&origin),
+            Some(STOP_INTERRUPTED),
             requires_fresh_auth,
             None,
             Some(detail),
@@ -672,19 +672,20 @@ impl WorkflowService {
             .inner
             .store
             .blocking_effects(&row.run_id, next_generation)?;
-        // 文档 §13.1：崩在 stopping 窗口的 run 保留原 stop_origin / fresh-auth 要求——用户
-        // 取消过的 run 不能因为宿主重启就变成模型可自行 Resume 的 interrupted。要求按
-        // stop_origin 兜底推导，不只信行上的标志位（投影重放后标志位可能落后于 origin）。
-        let origin = row
-            .stop_origin
-            .clone()
-            .unwrap_or_else(|| STOP_INTERRUPTED.to_string());
-        let requires_fresh_auth = row.requires_fresh_auth || origin == STOP_USER;
+        // codex R10 #52：宿主重启打断 stopping 窗口 → reason/stop_origin 成对上报
+        // interrupted（与 finish_queued_aborted 同一口径；不再产出 reason=interrupted +
+        // stop_origin=user 的分裂对，上游账本据此把未解决中断工作保留为阻塞直至显式
+        // 对账）。用户取消留下的 fresh-auth 要求仍只升不降：从行上的标志位与旧
+        // stop_origin/stop_reason 推导（不只信标志位——投影重放后标志位可能落后于
+        // origin），要求 fresh-auth 的 run 不能被模型自行 Resume。
+        let prior_user_stop = row.stop_origin.as_deref() == Some(STOP_USER)
+            || row.stop_reason.as_deref() == Some(STOP_USER);
+        let requires_fresh_auth = row.requires_fresh_auth || prior_user_stop;
         let event = json!({
             "event": "run_stopped",
             "exec_generation": row.exec_generation,
             "reason": STOP_INTERRUPTED,
-            "stop_origin": origin,
+            "stop_origin": STOP_INTERRUPTED,
             "requires_fresh_auth": requires_fresh_auth as i64,
             "detail": if blocked.is_empty() { "host restarted" } else { "host restarted with unresolved effects" },
         });
@@ -693,7 +694,7 @@ impl WorkflowService {
             STATUS_STOPPED,
             &event,
             Some(STOP_INTERRUPTED),
-            Some(&origin),
+            Some(STOP_INTERRUPTED),
             requires_fresh_auth,
             blocked.is_empty().then_some(true),
             None,
@@ -1201,8 +1202,7 @@ impl WorkflowService {
                 "run 正在补洞（hole filling），稍后再 amend",
             ));
         }
-        if predecessor.stop_origin.as_deref() == Some(STOP_USER)
-            && predecessor.requires_fresh_auth
+        if predecessor.requires_fresh_auth
             && !self.consume_auth_token(run_id, auth_token.as_deref())
         {
             return Err(WorkflowError::new(
@@ -2413,33 +2413,126 @@ impl WorkflowService {
             .map_err(internal_error)?;
         let now = rclaw_store::db::now_ms();
         let mut filtered = 0usize;
-        let runs: Vec<Value> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let config = row.execution_config();
-                let snapshot_access = access_from_config(&config);
-                if tool_access < snapshot_access {
-                    filtered += 1;
-                    return None;
+        let include_legacy_effective = include_legacy && tool_access == ToolAccess::Unrestricted;
+        let mut visible: Vec<RunRow> = Vec::new();
+        for row in rows {
+            let snapshot_access = access_from_config(&row.execution_config());
+            if tool_access < snapshot_access {
+                filtered += 1;
+                continue;
+            }
+            visible.push(row);
+        }
+        // codex R9 #39：过滤列表（statuses 过滤 / SQL LIMIT 截断 / 权限过滤）不得静默
+        // 丢掉后继。沿可见行的 superseded_by 链补入同项目、调用方权限可见的后继行
+        // （忽略 statuses 过滤；活跃后继必须继续被跟踪，终态后继也要可达以便上游核验
+        // 终态并收口阻塞；权限更高的后继不泄露，仅通过前驱的 superseded_by ID 保持
+        // 链可达）。后继再被取代时同一循环继续追踪，传递链不会中断。
+        let mut seen: HashSet<String> = visible.iter().map(|row| row.run_id.clone()).collect();
+        let mut pending_successors: Vec<String> = visible
+            .iter()
+            .filter_map(|row| row.superseded_by.clone())
+            .collect();
+        while let Some(successor_id) = pending_successors.pop() {
+            let successor_id = successor_id.trim().to_string();
+            if successor_id.is_empty() || !seen.insert(successor_id.clone()) {
+                continue;
+            }
+            let next = match self
+                .inner
+                .store
+                .get_run(&successor_id)
+                .map_err(internal_error)?
+            {
+                Some(next) => next,
+                None => continue,
+            };
+            let in_scope =
+                next.cwd == cwd || (include_legacy_effective && next.legacy && next.cwd.is_empty());
+            let accessible = tool_access >= access_from_config(&next.execution_config());
+            if in_scope && accessible {
+                if let Some(chain_next) = next.superseded_by.clone() {
+                    pending_successors.push(chain_next);
                 }
-                Some(json!({
-                    "run_id": row.run_id,
-                    "label": row.label,
-                    "status": row.status,
-                    "stop_reason": row.stop_reason,
-                    "resumed_from": row.resumed_from,
-                    "superseded_by": row.superseded_by,
-                    "owned_by_this_session": row.session_key == session,
-                    "possibly_interrupted": row.status == STATUS_RUNNING && now - row.heartbeat_at > 45_000,
-                    "legacy": row.legacy,
-                    "resumable": row.resumable && row.superseded_by.is_none(),
-                    "created_at": row.created_at,
-                    "updated_at": row.updated_at,
-                    "spent_tokens": row.spent_tokens,
-                }))
+                visible.push(next);
+            }
+        }
+        visible.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        // codex R10 #51：除把传递可达的后继补入 runs 外，每条记录还暴露完整后继链 id
+        // （successor_chain）：上游账本即使按 newest-first 顺序处理，也能从起点一次
+        // 拿到 A→B→C 全部传递后继并授权/对账，不再只看到直接后继。
+        let successor_chains: HashMap<String, Vec<String>> = {
+            let by_id: HashMap<&str, &RunRow> = visible
+                .iter()
+                .map(|row| (row.run_id.as_str(), row))
+                .collect();
+            visible
+                .iter()
+                .map(|row| {
+                    let mut chain: Vec<String> = Vec::new();
+                    let mut chain_seen: HashSet<String> = HashSet::new();
+                    chain_seen.insert(row.run_id.clone());
+                    let mut next = row.superseded_by.clone();
+                    while let Some(next_id) = next {
+                        let next_id = next_id.trim().to_string();
+                        if next_id.is_empty() || !chain_seen.insert(next_id.clone()) {
+                            break;
+                        }
+                        let Some(next_row) = by_id.get(next_id.as_str()) else {
+                            break;
+                        };
+                        next = next_row.superseded_by.clone();
+                        chain.push(next_id);
+                    }
+                    (row.run_id.clone(), chain)
+                })
+                .collect()
+        };
+        let runs: Vec<Value> = visible
+            .into_iter()
+            .map(|row| {
+                let mut brief = run_brief_json(&row, &session, now);
+                if let Some(chain) = successor_chains.get(&row.run_id) {
+                    brief["successor_chain"] = json!(chain);
+                }
+                brief
             })
             .collect();
         Ok(json!({"runs": runs, "truncated": filtered > 0, "filtered": filtered}))
+    }
+
+    /// 沿 `superseded_by` 链解析传递可达的后继行（codex R10 #51；不含起点自己）：
+    /// 跳过空 id 与环；后继必须同项目（含 legacy 规则）且调用方权限可见，越权/
+    /// 跨项目的后继不泄露也不继续穿透。存储读错误传播，不静默截断链。
+    fn successor_chain_rows(
+        &self,
+        start: &RunRow,
+        cwd: &str,
+        include_legacy_effective: bool,
+        tool_access: ToolAccess,
+    ) -> Result<Vec<RunRow>, WorkflowError> {
+        let mut chain: Vec<RunRow> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(start.run_id.clone());
+        let mut next_id = start.superseded_by.clone();
+        while let Some(raw_id) = next_id {
+            let id = raw_id.trim().to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(next) = self.inner.store.get_run(&id).map_err(internal_error)? else {
+                break;
+            };
+            let in_scope =
+                next.cwd == cwd || (include_legacy_effective && next.legacy && next.cwd.is_empty());
+            let accessible = tool_access >= access_from_config(&next.execution_config());
+            if !in_scope || !accessible {
+                break;
+            }
+            next_id = next.superseded_by.clone();
+            chain.push(next);
+        }
+        Ok(chain)
     }
 
     /// 从 answer / ask_replayed 事件收集未解决错误披露（去重、保序）。
@@ -2477,6 +2570,23 @@ impl WorkflowService {
                 "legacy run 需要 Unrestricted + include_legacy",
             ));
         }
+        // codex R10 #51：Get 单快照同样暴露【完整后继链】（传递可达）：`successor_chain`
+        // 是 id 数组（含顺序），`successors` 是每条后继的摘要记录（status/stop_reason/
+        // stop_origin/resumed_from/superseded_by 等，与 list 行同形状）。上游账本拿到
+        // A→B→C 全链后可以传递解析终态，不依赖只看到直接后继。
+        let brief_session = session_key(channel, chat_id);
+        let brief_now = rclaw_store::db::now_ms();
+        let include_legacy_effective = include_legacy && tool_access == ToolAccess::Unrestricted;
+        let successor_rows =
+            self.successor_chain_rows(&row, &row.cwd, include_legacy_effective, tool_access)?;
+        let successor_chain: Vec<String> = successor_rows
+            .iter()
+            .map(|successor| successor.run_id.clone())
+            .collect();
+        let successors: Vec<Value> = successor_rows
+            .iter()
+            .map(|successor| run_brief_json(successor, &brief_session, brief_now))
+            .collect();
         let journal = EventLog::workflow(self.inner.store.journal(), run_id);
         let events = journal.load().map_err(internal_error)?;
         let mut logs: Vec<Value> = Vec::new();
@@ -2735,6 +2845,15 @@ impl WorkflowService {
                 "status": row.status,
                 "stop_reason": row.stop_reason,
                 "stop_origin": row.stop_origin,
+                // codex R7 #34 / R8 #35：快照携带取代关系（resumed_from = 被其取代的
+                // 前驱；superseded_by = 取代本 run 的后继），pending 账本随每次轮询
+                // 对账前驱的挂起/失败条目，并把已被后继取代的前驱自身条目收口，不再
+                // 无限期阻塞目标。
+                "resumed_from": row.resumed_from,
+                "superseded_by": row.superseded_by.clone(),
+                // codex R10 #51：完整后继链（传递可达）——id 列表 + 摘要记录。
+                "successor_chain": successor_chain.clone(),
+                "successors": successors.clone(),
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,
                 "spent_tokens": row.spent_tokens,
@@ -3048,18 +3167,17 @@ impl WorkflowService {
             }),
         );
         if row.status == STATUS_STOPPING {
-            // 保留行上已有的 stop_origin / fresh-auth（用户取消后崩溃的 run 不因确认进程树而
-            // 降级成模型可自行 Resume）。
-            let origin = row
-                .stop_origin
-                .clone()
-                .unwrap_or_else(|| STOP_INTERRUPTED.to_string());
-            let requires_fresh_auth = row.requires_fresh_auth || origin == STOP_USER;
+            // codex R10 #52：reason/stop_origin 成对一致——用户确认进程树退出是显式
+            // 收口：行上原停止来源是 user 时按 user/user 收口（fresh-auth 要求保留），
+            // 其余沿用行上的成对停止类别（宿主中断/模型取消/被取代），不再产出
+            // reason=interrupted + origin=user 的分裂对。
+            let paired = paired_stop_label(&row);
+            let requires_fresh_auth = row.requires_fresh_auth || paired == STOP_USER;
             let event = json!({
                 "event": "run_stopped",
                 "exec_generation": row.exec_generation,
-                "reason": STOP_INTERRUPTED,
-                "stop_origin": origin,
+                "reason": paired,
+                "stop_origin": paired,
                 "requires_fresh_auth": requires_fresh_auth as i64,
                 "detail": "process tree confirmed gone by the user",
             });
@@ -3067,8 +3185,8 @@ impl WorkflowService {
                 &row,
                 STATUS_STOPPED,
                 &event,
-                Some(STOP_INTERRUPTED),
-                Some(&origin),
+                Some(&paired),
+                Some(&paired),
                 requires_fresh_auth,
                 Some(true),
                 None,
@@ -4443,6 +4561,51 @@ fn project_phases(events: &[(u32, String, i64)], status: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// 一条 run 的清单摘要（list 行与 get.successors 共用同一形状，codex R10 #51）。
+fn run_brief_json(row: &RunRow, session: &str, now: i64) -> Value {
+    json!({
+        "run_id": row.run_id.clone(),
+        "label": row.label.clone(),
+        "status": row.status.clone(),
+        "stop_reason": row.stop_reason.clone(),
+        // codex R9 #40：停止来源必须与 stop_reason 一起上报，上游才能区分用户显式停止
+        // （user）与宿主/模型中断（interrupted 等）；缺失字段会把中断误当终态成功消费。
+        "stop_origin": row.stop_origin.clone(),
+        "resumed_from": row.resumed_from.clone(),
+        "superseded_by": row.superseded_by.clone(),
+        "owned_by_this_session": row.session_key == session,
+        "possibly_interrupted": row.status == STATUS_RUNNING && now - row.heartbeat_at > 45_000,
+        "legacy": row.legacy,
+        "resumable": row.resumable && row.superseded_by.is_none(),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "spent_tokens": row.spent_tokens,
+    })
+}
+
+/// codex R10 #52：从行上已有停止信息推导成对一致的停止类别（reason 与 stop_origin
+/// 取同一值，供 confirm_process_gone 等显式收口路径上报；用户停止优先保留 user，
+/// 以维持 fresh-auth 语义）。
+fn paired_stop_label(row: &RunRow) -> String {
+    let reason = row
+        .stop_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let origin = row
+        .stop_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (reason, origin) {
+        (Some(STOP_USER), _) | (_, Some(STOP_USER)) => STOP_USER.to_string(),
+        (Some(r), Some(o)) if r == o => r.to_string(),
+        (Some(r), _) => r.to_string(),
+        (None, Some(o)) => o.to_string(),
+        (None, None) => STOP_INTERRUPTED.to_string(),
+    }
 }
 
 /// §5.12：`recovery` 只给一句下一步（ZCode 的 recoveryActions 多动作数组不在本期），无则 null。

@@ -234,7 +234,14 @@ pub fn init_layout(layout: &Layout) -> Result<()> {
 /// 与本函数的持久化保证相矛盾。因此这里用 `f.sync_all()?` 传播错误（而不是 `let _ =`）。
 /// 会话 / journal 数据不走本函数：它们在 `agent/state.sqlite` 里由 SQLite 事务保证落盘。
 pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
-    atomic_write_mode(path.as_ref(), data, false)
+    atomic_write_mode(path.as_ref(), data, false, None)
+}
+
+/// 返回实际写入的文件身份。目标改名后即使被同内容文件替换，也不能改认新对象。
+pub fn atomic_write_with_identity(path: impl AsRef<Path>, data: &[u8]) -> Result<String> {
+    let mut identity = String::new();
+    atomic_write_mode(path.as_ref(), data, false, Some(&mut identity))?;
+    Ok(identity)
 }
 
 /// 同 [`atomic_write`]，用于只该本用户读的文件（密钥、凭据）：Unix 上临时文件从创建起就
@@ -243,7 +250,7 @@ pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
 /// 先写后收紧权限是不够的：内容落盘到收紧之间别的本机用户读得到；这中间进程退出，留下
 /// 的临时文件还一直可读。Windows 上文件权限随用户目录的 ACL，与 [`atomic_write`] 相同。
 pub fn atomic_write_private(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
-    atomic_write_mode(path.as_ref(), data, true)
+    atomic_write_mode(path.as_ref(), data, true, None)
 }
 
 /// 配置文件的跨进程写锁（与 `toml_file::CrossProcessLock` 使用同一个
@@ -504,7 +511,12 @@ pub fn atomic_create_private(path: impl AsRef<Path>, data: &[u8]) -> Result<()> 
     }
 }
 
-fn atomic_write_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
+fn atomic_write_mode(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    written_identity: Option<&mut String>,
+) -> Result<()> {
     ensure_parent_dir(path)?;
 
     let backup = backup_path_for(path);
@@ -554,6 +566,9 @@ fn atomic_write_mode(path: &Path, data: &[u8], private: bool) -> Result<()> {
         f.write_all(data)?;
         // 传播 fsync 错误：ENOSPC/EIO 时让整轮失败，而非谎报成功。
         f.sync_all()?;
+        if let Some(identity) = written_identity {
+            *identity = crate::document::file_object_identity_from_handle(&f);
+        }
     }
 
     // 2) 主路径：直接 rename。Unix 与现代 Windows（MOVEFILE_REPLACE_EXISTING）都是

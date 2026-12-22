@@ -199,14 +199,18 @@ fn current_file_hash(path: &Path) -> std::io::Result<Option<String>> {
 
 /// 与文件工具 `resolve_path` 同一套路径语义（绝对路径原义；相对路径基于 agent 根；
 /// 显式带 agent 根目录名的旧式相对路径基于其父目录），再做纯词法规范化（`.` / `..`
-/// 折叠，不访问文件系统）。工具在 Unrestricted 权限下放行的 `..` 路径同样被折叠记录，
-/// 沙箱模式下工具会拒绝它们（执行失败 → 不入账），两边都不会记错文件。
-fn resolve_like_file_tool(raw: &Path, base: &Path) -> Option<PathBuf> {
+/// 折叠，不访问文件系统）。`project_mode` = Project 态：相对路径直接基于 `base`
+/// （项目 cwd），不套用 Storage 的「根目录名前缀」兼容分支（与文件工具
+/// `join_project_path` 一致，项目内与根同名的子目录不得被吞）。工具在 Unrestricted
+/// 权限下放行的 `..` 路径同样被折叠记录，沙箱模式下工具会拒绝它们（执行失败 →
+/// 不入账），两边都不会记错文件。
+fn resolve_like_file_tool(raw: &Path, base: &Path, project_mode: bool) -> Option<PathBuf> {
     let joined = if raw.is_absolute() || raw.starts_with(base) {
         raw.to_path_buf()
-    } else if base
-        .file_name()
-        .is_some_and(|base_name| raw.starts_with(base_name))
+    } else if !project_mode
+        && base
+            .file_name()
+            .is_some_and(|base_name| raw.starts_with(base_name))
     {
         match base.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(raw),
@@ -280,6 +284,30 @@ pub(crate) fn capture_before(
     input: &Value,
     base: &Path,
 ) -> Option<FileCheckpoint> {
+    capture_before_with(tool_name, input, base, false, None)
+}
+
+/// Project 态入口：相对路径一律基于项目工作目录 `cwd` 解析（与文件工具
+/// `join_project_path` 同口径；codex R11 B1 #4），使 checkpoint 记录路径与文档
+/// 来源绑定查询键 `root_key + rel`（root_key = 项目 cwd）一致。`storage_base`
+/// 仅用于可读性门禁：Project 态允许读 {cwd ∪ storage_base}（写 storage_base 仍需
+/// 用户放行），读取 before 的授权判定须与文件工具同一口径。
+pub(crate) fn capture_before_in_project(
+    tool_name: &str,
+    input: &Value,
+    cwd: &Path,
+    storage_base: &Path,
+) -> Option<FileCheckpoint> {
+    capture_before_with(tool_name, input, cwd, true, Some(storage_base))
+}
+
+fn capture_before_with(
+    tool_name: &str,
+    input: &Value,
+    base: &Path,
+    project_mode: bool,
+    storage_base: Option<&Path>,
+) -> Option<FileCheckpoint> {
     if !matches!(tool_name, "write" | "edit" | "delete") {
         return None;
     }
@@ -287,8 +315,11 @@ pub(crate) fn capture_before(
     if raw_path.is_empty() {
         return None;
     }
-    let resolved = resolve_like_file_tool(Path::new(raw_path), base)?;
-    if !rclaw_tools::access::path_readable_now(base, &resolved) {
+    let resolved = resolve_like_file_tool(Path::new(raw_path), base, project_mode)?;
+    let readable = rclaw_tools::access::path_readable_now(base, &resolved)
+        || storage_base
+            .is_some_and(|storage| rclaw_tools::access::path_readable_now(storage, &resolved));
+    if !readable {
         tracing::debug!(
             "rewind：{} 在工作区外且未放行，不记录 checkpoint",
             resolved.display()

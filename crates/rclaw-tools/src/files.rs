@@ -418,11 +418,39 @@ impl Tool for Read {
 // write
 // ===========================================================================
 
-fn file_write_effect_metadata(path: &str, version: &str, before_identity: &str) -> Option<Value> {
+/// 当前工作区根下的相对路径（正斜杠）：Project 态相对项目目录、Storage 态相对存储根；
+/// 不在根内或工作区不可用时返回 None（codex R8 #27）。效果元数据同时携带解析后的
+/// 绝对 `path` 与这个 `workspace_path`，让运行时把目标文本里的相对 token
+/// （`output/note`）与工具捕获的绝对路径归一成同一比较身份。
+fn workspace_relative_path(base: &Path, path: &Path) -> Option<String> {
+    let root = match crate::access::current_turn_workspace() {
+        crate::access::TurnWorkspace::Project(cwd) => cwd,
+        crate::access::TurnWorkspace::Storage => base.to_path_buf(),
+        crate::access::TurnWorkspace::Unavailable(_) => return None,
+    };
+    let rel = path.strip_prefix(&root).ok()?;
+    let text = rel.to_string_lossy().replace('\\', "/");
+    let text = text.trim_start_matches('/');
+    if text.is_empty()
+        || text
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+fn file_write_effect_metadata(
+    base: &Path,
+    path: &str,
+    version: &str,
+    before_identity: &str,
+    identity: &str,
+) -> Option<Value> {
     let full = Path::new(path);
     let meta = fs::metadata(full).ok()?;
-    let identity = rclaw_store::document::file_object_identity(full);
-    if identity.is_empty() {
+    if identity.is_empty() || rclaw_store::document::file_object_identity(full) != identity {
         return None;
     }
     let modified_at = meta
@@ -431,14 +459,18 @@ fn file_write_effect_metadata(path: &str, version: &str, before_identity: &str) 
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
-    Some(serde_json::json!({
+    let mut metadata = serde_json::json!({
         "path": path,
         "version": version,
         "size": meta.len(),
         "modified_at": modified_at,
         "identity": identity,
         "before_identity": before_identity,
-    }))
+    });
+    if let Some(rel) = workspace_relative_path(base, full) {
+        metadata["workspace_path"] = Value::String(rel);
+    }
+    Some(metadata)
 }
 
 pub struct WriteFile {
@@ -519,15 +551,21 @@ impl Tool for WriteFile {
             return ToolResult::err(format!("无法创建父目录: {e}"));
         }
         let before_identity = rclaw_store::document::file_object_identity(Path::new(&path));
-        match rclaw_store::atomic_write(&path, content.as_bytes()) {
-            Ok(_) => {
+        match rclaw_store::fs::atomic_write_with_identity(&path, content.as_bytes()) {
+            Ok(identity) => {
                 crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
                 let version = sha256_bytes(content.as_bytes());
                 let mut result = ToolResult::ok(format!(
                     "OK: 已写入 {} 字节到 {path}; sha256={version}",
                     content.len(),
                 ));
-                result.metadata = file_write_effect_metadata(&path, &version, &before_identity);
+                result.metadata = file_write_effect_metadata(
+                    &self.base,
+                    &path,
+                    &version,
+                    &before_identity,
+                    &identity,
+                );
                 result
             }
             Err(StoreError::Io(e)) => ToolResult::err(format!("写入失败: {e}")),
@@ -633,6 +671,7 @@ impl Tool for DeleteFile {
             ));
         }
         let path = path.to_string_lossy().into_owned();
+        let workspace_path = workspace_relative_path(&self.base, Path::new(&path));
         let before_identity = if meta.is_dir() {
             String::new()
         } else {
@@ -662,11 +701,28 @@ impl Tool for DeleteFile {
                     crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
                 }
                 let mut ok = ToolResult::ok(format!("OK: 已删除{kind} {path}"));
-                if !meta.is_dir() && !before_identity.is_empty() {
-                    ok.metadata = Some(serde_json::json!({
+                if meta.is_dir() {
+                    // codex R7 #26：目录删除也登记效果元数据（dir_deleted 标记）。
+                    // 运行时据此使其下产物的写入回执失效——写文件后经父目录删除
+                    // 的产物不得继续凭历史写入回执为完成背书。codex R8 #27 同时
+                    // 携带工作区相对路径（workspace_path），与目标文本相对 token 同口径。
+                    let mut metadata = serde_json::json!({
+                        "path": path,
+                        "dir_deleted": true,
+                    });
+                    if let Some(rel) = workspace_path {
+                        metadata["workspace_path"] = Value::String(rel);
+                    }
+                    ok.metadata = Some(metadata);
+                } else if !before_identity.is_empty() {
+                    let mut metadata = serde_json::json!({
                         "path": path,
                         "before_identity": before_identity,
-                    }));
+                    });
+                    if let Some(rel) = workspace_path {
+                        metadata["workspace_path"] = Value::String(rel);
+                    }
+                    ok.metadata = Some(metadata);
                 }
                 ok
             }
@@ -758,9 +814,10 @@ impl Tool for EditFile {
             r => r,
         };
         let before_identity = rclaw_store::document::file_object_identity(Path::new(&path));
-        if let Err(e) = rclaw_store::atomic_write(&path, result.as_bytes()) {
-            return ToolResult::err(format!("写回失败: {e}"));
-        }
+        let identity = match rclaw_store::fs::atomic_write_with_identity(&path, result.as_bytes()) {
+            Ok(identity) => identity,
+            Err(e) => return ToolResult::err(format!("写回失败: {e}")),
+        };
         crate::skill_entrypoint::notify_skill_script_changed(Path::new(&path));
         let version = sha256_bytes(result.as_bytes());
         let mut ok = ToolResult::ok(format!(
@@ -768,7 +825,8 @@ impl Tool for EditFile {
             old_str.len(),
             new_str.len(),
         ));
-        ok.metadata = file_write_effect_metadata(&path, &version, &before_identity);
+        ok.metadata =
+            file_write_effect_metadata(&self.base, &path, &version, &before_identity, &identity);
         ok
     }
 }

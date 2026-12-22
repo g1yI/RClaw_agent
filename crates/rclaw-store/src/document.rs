@@ -86,6 +86,82 @@ pub struct DocumentOriginView {
     pub session_title: Option<String>,
 }
 
+/// 可信保存对既有索引行的更新结果（codex R7 #45）：区分「该路径没有索引行」
+/// （桌面端不得为它登记无法解析的对账条目——对账回放要求存在匹配的既有前驱
+/// 记录，普通未索引文件的保存条目会在每次列表请求时被空转处理）与「有记录但
+/// 身份/状态失配被拒」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedExistingUpdate {
+    /// 既有可用记录已按新身份刷新。
+    Updated,
+    /// 该路径没有任何索引行（从未登记 / 删除后重建）：不是「更新失败」。
+    NoIndexRow,
+    /// 有既有记录但写前身份失配或记录处于 missing 状态：可信更新被拒。
+    Rejected,
+}
+
+/// 编辑信任的 kv 键（codex R7 #44 / R8 #17/#43）：文档编辑权限此前只从
+/// document_origin 行推导，清空会话解除来源关联后会永久禁用先前可信交付物的
+/// 编辑。编辑信任单独持久化（kv，不随会话删除 / 全清清理），并且按文档代次
+/// `doc_id` 建键（R8 #17：按 root_key + rel_path 建键会让退役可信文档后被
+/// 启发式发现的无关替换文件继承编辑权限）。文档被外部替换时分配新 doc_id，
+/// 旧信任不会迁移；只有可信原地更新（同一 doc_id）或已核验来源才授予信任。
+const EDIT_TRUST_KEY_PREFIX: &str = "document-edit-trust/";
+
+fn edit_trust_key(doc_id: &str) -> String {
+    format!("{EDIT_TRUST_KEY_PREFIX}{doc_id}")
+}
+
+/// 在事务内写入持久编辑信任（可信写入/可信保存/已核验来源路径调用）。
+fn set_edit_trust_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![edit_trust_key(doc_id), now_ms().to_string(), now_ms()],
+    )?;
+    Ok(())
+}
+
+/// 既有文档是否已有可信来源或持久编辑信任（codex R9 #23/#24）。
+fn document_is_trusted_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<bool> {
+    let origins: i64 = tx.query_row(
+        "SELECT count(*) FROM document_origin WHERE doc_id = ?1",
+        params![doc_id],
+        |row| row.get(0),
+    )?;
+    if origins > 0 {
+        return Ok(true);
+    }
+    let trusted: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM kv WHERE key = ?1",
+            params![edit_trust_key(doc_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(trusted.is_some())
+}
+
+/// 文档列表快照的变更修订号（codex R8 #44）：同一连接内的写入不会推进
+/// `PRAGMA data_version`，且按行数/时间戳相加的指纹会互相抵消；任何改动
+/// 列表成员/排序/展示字段的 DocumentStore 事务都递增这个 kv 修订号。
+const DOCUMENT_LIST_REVISION_KV: &str = "document-list-revision";
+
+fn bump_list_revision(conn: &rusqlite::Connection) -> Result<()> {
+    let updated = conn.execute(
+        "UPDATE kv SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ?2 \
+         WHERE key = ?1",
+        params![DOCUMENT_LIST_REVISION_KV, now_ms()],
+    )?;
+    if updated == 0 {
+        conn.execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES (?1, '1', ?2)",
+            params![DOCUMENT_LIST_REVISION_KV, now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
 /// 文档索引存储。
 #[derive(Debug, Clone)]
 pub struct DocumentStore {
@@ -135,44 +211,10 @@ pub fn file_object_identity_from_handle(file: &std::fs::File) -> String {
     }
     #[cfg(windows)]
     {
+        // 复用 bots::nt 的句柄身份查询（同 volume_serial:file_index 口径），
+        // 避免同 crate 内重复声明同一 Win32 符号。
         use std::os::windows::io::AsRawHandle;
-        #[repr(C)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-        #[repr(C)]
-        struct ByHandleFileInformation {
-            attributes: u32,
-            creation_time: FileTime,
-            last_access_time: FileTime,
-            last_write_time: FileTime,
-            volume_serial_number: u32,
-            file_size_high: u32,
-            file_size_low: u32,
-            number_of_links: u32,
-            file_index_high: u32,
-            file_index_low: u32,
-        }
-        extern "system" {
-            fn GetFileInformationByHandle(
-                handle: *mut core::ffi::c_void,
-                info: *mut ByHandleFileInformation,
-            ) -> i32;
-        }
-        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
-        let ok = unsafe {
-            GetFileInformationByHandle(
-                file.as_raw_handle() as *mut core::ffi::c_void,
-                info.as_mut_ptr(),
-            )
-        };
-        if ok == 0 {
-            return String::new();
-        }
-        let info = unsafe { info.assume_init() };
-        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
-        format!("{}:{}", info.volume_serial_number, index)
+        crate::bots::nt::handle_object_identity(file.as_raw_handle() as isize)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -337,6 +379,7 @@ impl DocumentStore {
                     record.favorite as i64
                 ],
             )?;
+            bump_list_revision(conn)?;
             Ok(())
         })
     }
@@ -438,6 +481,7 @@ impl DocumentStore {
             if let Some(origin) = origin {
                 insert_origin_tx(tx, &doc_id, origin)?;
             }
+            bump_list_revision(tx)?;
             tx.query_row(
                 &format!("{DOCUMENT_SELECT} WHERE doc_id = ?1"),
                 params![doc_id],
@@ -486,6 +530,7 @@ impl DocumentStore {
             allow_missing_revive,
             None,
             None,
+            false,
         )
     }
 
@@ -517,6 +562,40 @@ impl DocumentStore {
             allow_missing_revive,
             Some(file_identity),
             None,
+            false,
+        )
+    }
+
+    /// 历史来源补录专用登记（codex R10 #30/#31）：在 upsert 事务内强制既有活跃
+    /// 记录的对象身份必须与本次观察身份一致（或该记录没有可用身份时拒绝绑定），
+    /// 绝不在同一事务里退役旧记录并把历史来源授予同路径替换件；路径已有历史
+    /// 墓碑时同样拒绝把历史来源绑定到新对象。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_historical_file_with_identity(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        name: &str,
+        ext: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        file_identity: &str,
+        origin: &NewDocumentOrigin,
+    ) -> Result<DocumentRecord> {
+        self.upsert_file_inner(
+            root_key,
+            rel_path,
+            name,
+            ext,
+            size,
+            version,
+            modified_at,
+            Some(origin),
+            true,
+            Some(file_identity),
+            None,
+            true,
         )
     }
 
@@ -548,6 +627,7 @@ impl DocumentStore {
             allow_missing_revive,
             Some(file_identity),
             Some(source_doc_id),
+            false,
         )
     }
 
@@ -565,6 +645,7 @@ impl DocumentStore {
         allow_missing_revive: bool,
         explicit_identity: Option<&str>,
         copy_origins_from: Option<&str>,
+        reject_historical_identity_conflict: bool,
     ) -> Result<DocumentRecord> {
         let base_doc_id = document_id(root_key, rel_path);
         let file_identity = if root_key == "sync" {
@@ -606,19 +687,47 @@ impl DocumentStore {
                         return Ok(current.clone());
                     }
                     needs_fresh_identity = true;
-                } else if current.kind == "file"
-                    && !current.file_identity.is_empty()
-                    && !file_identity.is_empty()
-                    && current.file_identity != file_identity
-                {
-                    // 同路径对象被外部替换：旧身份移入墓碑，新对象分配全新 ID，
-                    // 不继承收藏/来源/旧链接。
-                    needs_fresh_identity = true;
+                } else if current.kind == "file" && !file_identity.is_empty() {
+                    if current.file_identity.is_empty() {
+                        // 既有可信记录缺少对象身份（codex R10 #31）：同路径 + 同内容
+                        // 摘要的历史 checkpoint 证据无法区分原件与同内容替换件，
+                        // 因此不再沿用原 doc_id 采纳身份；可信记录一律退役并分配
+                        // 全新代次，绝不继承旧来源/编辑信任。历史来源补录更不得把
+                        // 来源绑定到无法核对代次的既有记录。
+                        let trusted = document_is_trusted_tx(tx, &current.doc_id)?;
+                        if reject_historical_identity_conflict && origin.is_some() {
+                            return Err(StoreError::Other(
+                                "既有文档缺少对象身份，历史来源不能绑定到该记录".into(),
+                            ));
+                        }
+                        if trusted {
+                            needs_fresh_identity = true;
+                        }
+                    } else if current.file_identity != file_identity {
+                        // 同路径对象被外部替换：旧身份移入墓碑，新对象分配全新 ID，
+                        // 不继承收藏/来源/旧链接。历史来源补录在事务内再次拒绝把
+                        // 历史来源授予活跃替换件（codex R10 #30：防 find_by_path
+                        // 与 upsert 之间记录变化的历史身份约束）。
+                        if reject_historical_identity_conflict
+                            && origin.is_some()
+                            && current.status != "missing"
+                        {
+                            return Err(StoreError::Other(
+                                "文件对象已被替换，历史来源不能绑定到替换件".into(),
+                            ));
+                        }
+                        needs_fresh_identity = true;
+                    }
                 }
             } else if tombstone_path.is_some() {
                 if !allow_missing_revive {
                     return Err(StoreError::Other(
                         "文件已被删除，旧登记不自动指向同路径新文件".into(),
+                    ));
+                }
+                if reject_historical_identity_conflict && origin.is_some() {
+                    return Err(StoreError::Other(
+                        "路径存在历史删除记录，历史来源不能绑定到新对象".into(),
                     ));
                 }
                 needs_fresh_identity = true;
@@ -671,6 +780,15 @@ impl DocumentStore {
             if let Some(origin) = origin {
                 insert_origin_tx(tx, &doc_id, origin)?;
             }
+            if origin.is_some() || copy_origins_from.is_some() {
+                // codex R7 #44 / R8 #17/#43：有已核验来源（可信写入 / 可信保存 /
+                // 历史 checkpoint 已核验来源 / 用户另存副本）的登记按本次分配的
+                // doc_id 写入持久编辑信任——它不随会话删除/来源解除消失，清空
+                // 会话后先前可信交付物仍可编辑。无来源的启发式发现（输出目录
+                // 扫描 / 未核验历史提及）不授予信任，保持只读直到确认；同路径
+                // 被外部替换时这里已分配新 doc_id，旧信任不会传承给替换件。
+                set_edit_trust_tx(tx, &doc_id)?;
+            }
             if let Some(source_doc_id) = copy_origins_from {
                 tx.execute(
                     "INSERT INTO document_origin(doc_id, origin_type, channel, chat_id, record_id, \
@@ -680,6 +798,7 @@ impl DocumentStore {
                     params![source_doc_id, doc_id],
                 )?;
             }
+            bump_list_revision(tx)?;
             tx.query_row(
                 &format!("{DOCUMENT_SELECT} WHERE doc_id = ?1"),
                 params![doc_id],
@@ -702,7 +821,13 @@ impl DocumentStore {
             if exists.is_none() {
                 return Err(StoreError::Other(format!("文档不存在: {doc_id}")));
             }
-            insert_origin_tx(tx, doc_id, origin).map_err(Into::into)
+            insert_origin_tx(tx, doc_id, origin)?;
+            // codex R8 #43：已核验来源（例如历史 checkpoint 扫描确认的旧产物）
+            // 通过 add_origin 确认来源时同样持久化该文档代次的编辑信任，
+            // 清空会话后不会退回只读。
+            set_edit_trust_tx(tx, doc_id)?;
+            bump_list_revision(tx)?;
+            Ok(())
         })
     }
 
@@ -767,6 +892,7 @@ impl DocumentStore {
                  primary_origin, created_at FROM document_origin WHERE doc_id = ?1",
                 params![from_doc_id, to_doc_id],
             )?;
+            bump_list_revision(conn)?;
             Ok(())
         })
     }
@@ -821,7 +947,80 @@ impl DocumentStore {
                 "UPDATE document SET favorite = ?2 WHERE doc_id = ?1",
                 params![doc_id, enabled as i64],
             )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
             Ok(changed > 0)
+        })
+    }
+
+    /// 显式授予/撤销一条文档代次（doc_id）的持久编辑信任（codex R7 #44 / R8 #17）。
+    /// 信任存在 kv 里，不随会话删除 / 清空会话消失。
+    pub fn set_edit_trusted(&self, doc_id: &str, trusted: bool) -> Result<()> {
+        self.db.with(|conn| {
+            if trusted {
+                conn.execute(
+                    "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![edit_trust_key(doc_id), now_ms().to_string(), now_ms()],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM kv WHERE key = ?1",
+                    params![edit_trust_key(doc_id)],
+                )?;
+            }
+            bump_list_revision(conn)?;
+            Ok(())
+        })
+    }
+
+    /// 文档代次（doc_id）是否持有一条独立的持久编辑信任（不随会话删除消失）。
+    /// 桌面端编辑权限判定应为「有来源关联 或 本信任为真」。旧的
+    /// `document-edit-trust/<root>\x1f<rel>` 路径键不再被信任（R8 #17：
+    /// 按路径的信任会被同路径替换文件继承），自然失效。
+    pub fn edit_trusted(&self, doc_id: &str) -> Result<bool> {
+        self.db.with(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM kv WHERE key = ?1",
+                    params![edit_trust_key(doc_id)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+
+    /// 全部持久编辑信任清单（列表页批量装配用）：返回 doc_id 列表。
+    pub fn list_edit_trusted(&self) -> Result<Vec<String>> {
+        self.db.with(|conn| {
+            let prefix_len = EDIT_TRUST_KEY_PREFIX.len();
+            let mut stmt =
+                conn.prepare_cached("SELECT key FROM kv WHERE key >= ?1 AND key < ?2")?;
+            let mut upper = EDIT_TRUST_KEY_PREFIX.to_string();
+            // 前缀上界：把最后一个字节进一位，等价于「同前缀且更大」的上界。
+            let mut bytes = upper.clone().into_bytes();
+            let last = bytes.last_mut().expect("前缀非空");
+            *last = last
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Other("document-edit-trust 前缀上界溢出".into()))?;
+            upper = String::from_utf8(bytes).map_err(|_| {
+                StoreError::Other("document-edit-trust 前缀上界不是合法 UTF-8".into())
+            })?;
+            let rows = stmt.query_map(params![EDIT_TRUST_KEY_PREFIX, upper], |row| {
+                let key: String = row.get(0)?;
+                Ok(key[prefix_len..].to_string())
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let doc_id = row?;
+                // 旧版路径键含 0x1f 分隔符，已被 R8 #17 废弃，不参与授权。
+                if !doc_id.is_empty() && !doc_id.contains('\u{1f}') {
+                    out.push(doc_id);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -852,6 +1051,7 @@ impl DocumentStore {
                      ELSE last_viewed_at END WHERE doc_id = ?1",
                     params![doc_id, at_ms],
                 )?;
+                bump_list_revision(tx)?;
             }
             Ok(inserted > 0)
         })
@@ -865,13 +1065,16 @@ impl DocumentStore {
         modified_at: i64,
         observed_identity: &str,
     ) -> Result<bool> {
-        let changed = self.db.with(|conn| {
-            Ok(conn.execute(
+        self.db.with(|conn| {
+            let changed = conn.execute(
                 "UPDATE document SET size = ?2, version = ?3, modified_at = ?4,                  file_identity = CASE WHEN ?5 = '' THEN file_identity ELSE ?5 END,                  status = 'available' WHERE doc_id = ?1",
                 params![doc_id, size, version, modified_at, observed_identity],
-            )?)
-        })?;
-        Ok(changed > 0)
+            )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     /// 可信保存路径（内置阅读器/任务窗/文件工具）刷新既有文档记录：同路径既有
@@ -890,8 +1093,35 @@ impl DocumentStore {
         new_identity: &str,
         origin: Option<&NewDocumentOrigin>,
     ) -> Result<bool> {
+        Ok(self.update_trusted_existing_outcome(
+            root_key,
+            rel_path,
+            size,
+            version,
+            modified_at,
+            previous_identity,
+            new_identity,
+            origin,
+        )? == TrustedExistingUpdate::Updated)
+    }
+
+    /// [`Self::update_trusted_existing`] 的细分结果版（codex R7 #45）：区分
+    /// 「该路径没有索引行」（桌面端不得为它登记永远无法解析的对账条目——
+    /// 对账回放要求存在匹配的既有前驱记录）与「有既有记录但被拒」。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_trusted_existing_outcome(
+        &self,
+        root_key: &str,
+        rel_path: &str,
+        size: i64,
+        version: &str,
+        modified_at: i64,
+        previous_identity: &str,
+        new_identity: &str,
+        origin: Option<&NewDocumentOrigin>,
+    ) -> Result<TrustedExistingUpdate> {
         if previous_identity.trim().is_empty() {
-            return Ok(false);
+            return Ok(TrustedExistingUpdate::Rejected);
         }
         let full = Path::new(root_key).join(rel_path);
         let identity = if new_identity.trim().is_empty() {
@@ -900,7 +1130,7 @@ impl DocumentStore {
             new_identity.to_string()
         };
         if identity.trim().is_empty() {
-            return Ok(false);
+            return Ok(TrustedExistingUpdate::Rejected);
         }
         self.db.transaction(|tx| {
             let existing: Option<(String, String, String)> = tx
@@ -914,11 +1144,16 @@ impl DocumentStore {
                 )
                 .optional()?;
             let Some((doc_id, status, current_identity)) = existing else {
-                return Ok(false);
+                // 索引行不存在（未登记 / 删除后重建）：不是「既有记录更新失败」。
+                return Ok(TrustedExistingUpdate::NoIndexRow);
             };
             if status == "missing" || current_identity != previous_identity {
-                return Ok(false);
+                return Ok(TrustedExistingUpdate::Rejected);
             }
+            // codex R9 #24：保存/身份转换不得凭保存动作新增编辑信任——只保留
+            // 该文档代次保存前已有的信任态（来源或持久信任）；未知来源文档即使
+            // 经聊天卡保存成功也不会获得可写信任并据此物理删除源文件。
+            let was_trusted = document_is_trusted_tx(tx, &doc_id)?;
             tx.execute(
                 "UPDATE document SET name = ?6, size = ?2, version = ?3, modified_at = ?4, \
                  status = 'available', file_identity = ?5 WHERE doc_id = ?1",
@@ -937,7 +1172,11 @@ impl DocumentStore {
             if let Some(origin) = origin {
                 insert_origin_tx(tx, &doc_id, origin)?;
             }
-            Ok(true)
+            if was_trusted {
+                set_edit_trust_tx(tx, &doc_id)?;
+            }
+            bump_list_revision(tx)?;
+            Ok(TrustedExistingUpdate::Updated)
         })
     }
 
@@ -959,13 +1198,16 @@ impl DocumentStore {
             // 观测更新绝不允许替换记录中的对象身份；身份变化交给墓碑/新 ID 流程。
             return Ok(false);
         }
-        let changed = self.db.with(|conn| {
-            Ok(conn.execute(
+        self.db.with(|conn| {
+            let changed = conn.execute(
                 "UPDATE document SET size = ?2, version = ?3, modified_at = ?4,                  status = 'available' WHERE doc_id = ?1 AND file_identity = ?5",
                 params![doc_id, size, version, modified_at, expected_identity],
-            )?)
-        })?;
-        Ok(changed > 0)
+            )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     /// 条件墓碑化：只有数据库仍保存着本次观察到的同一文档 ID 与对象身份时才
@@ -999,6 +1241,7 @@ impl DocumentStore {
                     record.favorite as i64
                 ],
             )?;
+            bump_list_revision(tx)?;
             Ok(true)
         })
     }
@@ -1011,13 +1254,16 @@ impl DocumentStore {
         expected_identity: &str,
         status: &str,
     ) -> Result<bool> {
-        let changed = self.db.with(|conn| {
-            Ok(conn.execute(
+        self.db.with(|conn| {
+            let changed = conn.execute(
                 "UPDATE document SET status = ?3 WHERE doc_id = ?1 AND file_identity = ?2",
                 params![doc_id, expected_identity, status],
-            )?)
-        })?;
-        Ok(changed > 0)
+            )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     pub fn set_status(&self, doc_id: &str, status: &str) -> Result<bool> {
@@ -1026,6 +1272,9 @@ impl DocumentStore {
                 "UPDATE document SET status = ?2 WHERE doc_id = ?1",
                 params![doc_id, status],
             )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
             Ok(changed > 0)
         })
     }
@@ -1036,6 +1285,9 @@ impl DocumentStore {
                 "UPDATE document SET hidden = ?2 WHERE doc_id = ?1",
                 params![doc_id, hidden as i64],
             )?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
             Ok(changed > 0)
         })
     }
@@ -1045,6 +1297,9 @@ impl DocumentStore {
         self.db.with(|conn| {
             let changed =
                 conn.execute("DELETE FROM document WHERE doc_id = ?1", params![doc_id])?;
+            if changed > 0 {
+                bump_list_revision(conn)?;
+            }
             Ok(changed > 0)
         })
     }

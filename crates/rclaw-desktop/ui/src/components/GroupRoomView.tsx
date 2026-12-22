@@ -98,6 +98,9 @@ export default function GroupRoomView({
   // 已确认无法恢复的缺口右边界 seq：不再反复请求同一缺失区间，允许越过缺口继续
   // 向前分页。实例更换时重置。
   const skippedGapTargetsRef = useRef<Set<number>>(new Set());
+  // 服务端/页面已确认没有更早可恢复历史（无进展翻页）后终止循环，避免沿用
+  // 旧 retained_from 重新推导出 hasOlder=true。
+  const olderExhaustedRef = useRef(false);
   const olderPrevHeightRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
@@ -184,6 +187,7 @@ export default function GroupRoomView({
     if (instanceIdRef.current !== instance) {
       instanceIdRef.current = instance;
       skippedGapTargetsRef.current = new Set();
+      olderExhaustedRef.current = false;
       olderLinesRef.current = [];
       setOlderLines([]);
       setHasOlder(!!room.has_older);
@@ -211,11 +215,13 @@ export default function GroupRoomView({
     const combined = sortUniqueLines([...merged, ...room.lines]);
     const oldestLoaded = combined[0]?.seq ?? roomOldest;
     const gap = activeGapInfo(combined, skippedGapTargetsRef.current) !== null;
+    const serverHasOlder = !!room.has_older;
     setHasOlder(
       gap ||
-        (retained > 0 && oldestLoaded > 0
-          ? oldestLoaded > retained
-          : !!room.has_older),
+        (!olderExhaustedRef.current &&
+          (retained > 0 && oldestLoaded > 0
+            ? serverHasOlder && oldestLoaded > retained
+            : serverHasOlder)),
     );
     if (retained > 0) setRetainedFrom(retained);
     setArchiveError(room.archive_error ?? null);
@@ -236,9 +242,13 @@ export default function GroupRoomView({
     // 取缺失区间，而不是只看最老 seq 导致缺口永远补不上、还误报历史完整。
     const skippedGaps = skippedGapTargetsRef.current;
     const gapInfo = activeGapInfo(loaded, skippedGaps);
+    // 已在最老边界穷尽时仍要允许补缺口：后续热窗口跳变可能新暴露中部缺口
+    // （上方 effect 已按 gap 置 hasOlder=true），只有既穷尽又无活跃缺口才返回。
+    if (olderExhaustedRef.current && gapInfo === null) return;
     const gapTarget = gapInfo?.target ?? null;
     const before = gapTarget ?? loaded[0]?.seq ?? 0;
     if (before <= 0) {
+      olderExhaustedRef.current = true;
       setHasOlder(false);
       return;
     }
@@ -276,28 +286,34 @@ export default function GroupRoomView({
       setRetainedFrom(retained);
       const combined = sortUniqueLines([...(roomRef.current?.lines ?? room.lines), ...merged]);
       const oldestLoaded = combined[0]?.seq ?? 0;
-      if (added === 0) {
-        if (gapTarget !== null) {
+      const pageHasOlder = page.has_older === true;
+      let nextHasOlder: boolean;
+      if (added === 0 && gapTarget === null) {
+        // 空页/全重复页或无更早标记：没有取得任何进展就终止，绝不按旧
+        // retained_from 或重复请求重新推导 hasOlder=true 形成死循环。
+        nextHasOlder = false;
+      } else {
+        if (added === 0) {
           // 服务端对缺失归档段无进展：记录该缺口不可恢复，不再反复请求；下一次
           // 翻页从当前最老已加载行继续向前，绝不让 hasOlder 永远卡住。
-          skippedGaps.add(gapTarget);
+          skippedGaps.add(gapTarget as number);
           const detail = gapInfo
             ? `seq ${gapInfo.from}–${gapInfo.to}`
             : `seq ${gapTarget} 之前`;
           setArchiveError(`历史归档存在缺失区间（${detail}），无法恢复；已跳过该缺口`);
-        } else if ((page.lines.length === 0 || !page.has_older) && oldestLoaded <= (retained || 1)) {
-          setHasOlder(false);
-        } else if (oldestLoaded <= 1) {
-          setHasOlder(false);
+        } else {
+          setArchiveError(null);
         }
-      } else {
-        setArchiveError(null);
+        const gap = activeGapInfo(combined, skippedGaps) !== null;
+        nextHasOlder =
+          gap ||
+          (pageHasOlder &&
+            (retained > 0 && oldestLoaded > 0
+              ? oldestLoaded > retained
+              : added > 0 || pageHasOlder));
       }
-      const gap = activeGapInfo(combined, skippedGaps) !== null;
-      setHasOlder(
-        gap ||
-          (retained > 0 && oldestLoaded > 0 ? oldestLoaded > retained : page.has_older),
-      );
+      if (!nextHasOlder) olderExhaustedRef.current = true;
+      setHasOlder(nextHasOlder);
     } catch (e) {
       onError(String(e));
     } finally {

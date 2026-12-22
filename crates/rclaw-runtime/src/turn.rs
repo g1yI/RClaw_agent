@@ -87,7 +87,7 @@ pub(crate) use media::{
 pub(crate) use state::TurnState;
 pub(crate) use tool_execution::{
     execute_tool_batch, is_candidate_patch_tool_allowed, is_subagent_blocked_tool,
-    ToolExecutionContext, ToolExecutionPolicy, WitnessGuard,
+    ToolExecutionContext, ToolExecutionPolicy, ToolMetadataSink, WitnessGuard,
 };
 
 mod compression;
@@ -614,6 +614,26 @@ struct GoalSnapshot {
     generation: i64,
 }
 
+/// 目标重验证三态（codex R10 #48）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalSnapshotRevalidation {
+    Valid,
+    Changed,
+    Unknown,
+}
+
+/// 内存中的有效确认策略：持久化失败时仍保留正确策略，并标记持久化状态不确定
+/// 以阻止自动续跑（避免写失败/读失败静默放宽确认要求）。
+#[derive(Debug, Clone)]
+struct GoalConfirmationMemory {
+    snapshot: GoalSnapshot,
+    required: bool,
+    persistence_uncertain: bool,
+    /// 持久化读取失败且尚未被明确用户指令覆盖：此时的 required 只是保守
+    /// fallback，不得写回数据库覆盖未知的既有策略。
+    read_unresolved: bool,
+}
+
 /// 单 turn 内的阶段进度（不持久化进目标 kv；重启/换设备后以原目标 + 历史重新核验）。
 #[derive(Debug, Clone, Default)]
 struct GoalTurnProgress {
@@ -679,22 +699,35 @@ impl GoalTurnProgress {
         evidence.join("\u{1f}")
     }
 
-    /// 新进展只认三类独立事实：新的成功副作用回执、产物当前版本变化（首次见
-    /// 到或内容摘要变化）、或原始要求覆盖数增加。单纯改写旧证据措辞不再制造
-    /// 新进展（否则同一产物/步骤能反复消耗自动推进预算）。
+    /// 新进展只认三类独立事实：新的成功副作用回执（必须与某个原始要求相关——
+    /// codex R9 #30：无关成功回执不得解锁续跑）、与原始要求相关的证据条目里的
+    /// 产物当前版本变化（首次见到或内容摘要变化）、或原始要求覆盖数增加。单纯
+    /// 改写旧证据措辞不再制造新进展（否则同一产物/步骤能反复消耗自动推进预算）。
     fn has_new_progress(
         &self,
         decision: &GoalAuditDecision,
         layout: &Layout,
-        effect_receipt_ids: &[String],
+        run: &run::Run,
     ) -> bool {
-        if effect_receipt_ids
-            .iter()
-            .any(|id| !self.seen_receipt_ids.contains(id))
+        if run
+            .successful_effect_receipts()
+            .any(|(id, identity, effect)| {
+                !self.seen_receipt_ids.contains(&id)
+                    && self.receipt_relevant_to_objective(&identity, effect)
+            })
         {
             return true;
         }
         for item in &decision.evidence {
+            // codex R9 #30：工件版本变化只在证据条目本身与某个原始要求相关时
+            // 才算新进展（无关条目首次点名既有文件不得解锁续跑）。
+            if !self.objective.is_empty()
+                && !goal_requirement_fragments(&self.objective)
+                    .iter()
+                    .any(|fragment| goal_text_covers_requirement(fragment, item))
+            {
+                continue;
+            }
             for token in goal_artifact_tokens(item) {
                 let key = token.to_lowercase();
                 let Some((version, _, _)) = goal_artifact_facts(&token, layout) else {
@@ -711,7 +744,9 @@ impl GoalTurnProgress {
         let old_covered = goal_completed_coverage_count(&self.objective, &self.completed);
         let mut merged = self.completed.clone();
         for item in &decision.completed {
-            if !merged.contains(item) && goal_claim_backed_by_evidence(item, &decision.evidence) {
+            if !merged.contains(item)
+                && goal_claim_backed_by_evidence(&self.objective, item, &decision.evidence)
+            {
                 merged.push(item.clone());
             }
         }
@@ -719,15 +754,61 @@ impl GoalTurnProgress {
         new_covered > old_covered
     }
 
+    /// 成功副作用回执是否与某个原始要求相关（codex R9 #30）：要求点名产物时，
+    /// 回执效果身份须命中其全部产物；要求无产物时按操作类别相交判定。目标为空
+    /// （无目标上下文）时退回旧语义（回执即进展）。
+    fn receipt_relevant_to_objective(
+        &self,
+        receipt_identity: &str,
+        effect: Option<&run::ArtifactEffect>,
+    ) -> bool {
+        if self.objective.is_empty() {
+            return true;
+        }
+        // codex R10 #40：回执必须被正向识别为匹配某条原始要求——无产物要求仍要求
+        // 要求专属操作数（去动作词后的实质锚点）命中回执身份；回执没有任何可识别
+        // 操作类别时不得当作「匹配任意操作」；空回执/无关副作用不能推进目标。
+        // 首行是实际执行的工具，后面的路径、查询等操作数不能授予动作类别。
+        let receipt_ops = goal_operation_categories(receipt_identity.lines().next().unwrap_or(""));
+        let receipt_anchors = goal_evidence_anchors(receipt_identity);
+        let receipt_anchor_tokens = goal_anchor_token_set(&receipt_anchors);
+        goal_requirement_fragments(&self.objective)
+            .iter()
+            .any(|fragment| {
+                let artifacts = goal_artifact_tokens(fragment);
+                let substantive = goal_substantive_requirement_anchors(fragment);
+                let fragment_ops = goal_operation_categories(fragment);
+                let artifacts_ok = if !artifacts.is_empty() {
+                    artifacts.iter().all(|token| match effect {
+                        Some(effect) => effect.matches_artifact(token),
+                        None => goal_contains_artifact(receipt_identity, token),
+                    })
+                } else if !substantive.is_empty() {
+                    substantive.iter().all(|anchor| {
+                        goal_substantive_anchor_covered(anchor, &receipt_anchor_tokens)
+                    })
+                } else {
+                    true
+                };
+                artifacts_ok
+                    && (!artifacts.is_empty() || !substantive.is_empty())
+                    && !fragment_ops.is_empty()
+                    && fragment_ops.iter().all(|op| receipt_ops.contains(*op))
+                    && goal_text_names_destinations(
+                        receipt_identity,
+                        &goal_destination_recipients(fragment, &artifacts),
+                    )
+            })
+    }
+
     fn record_observed_state(
         &mut self,
         decision: &GoalAuditDecision,
         layout: &Layout,
-        effect_receipt_ids: &[String],
+        run: &run::Run,
     ) {
-        for id in effect_receipt_ids {
-            self.seen_receipt_ids.insert(id.clone());
-        }
+        self.seen_receipt_ids
+            .extend(run.successful_effect_receipts().map(|(id, _, _)| id));
         for item in &decision.evidence {
             for token in goal_artifact_tokens(item) {
                 if let Some((version, _, _)) = goal_artifact_facts(&token, layout) {
@@ -777,8 +858,9 @@ fn goal_evidence_anchors(text: &str) -> HashSet<String> {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
+            // 只剥尾部句读/路径分隔，保留开头点号（.env.json 等 dotfile 不能被改成 env.json）。
             let token = raw
-                .trim_matches(|ch: char| matches!(ch, '.' | '-' | '/'))
+                .trim_end_matches(|ch: char| matches!(ch, '.' | '-' | '/'))
                 .to_string();
             if token.is_empty() {
                 continue;
@@ -804,45 +886,123 @@ fn goal_evidence_anchors(text: &str) -> HashSet<String> {
     out
 }
 
-fn goal_artifact_tokens(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let is_sep = |c: char| {
-        c.is_whitespace()
-            || matches!(
+fn goal_quote_pair(open: char) -> Option<char> {
+    match open {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        '「' => Some('」'),
+        '《' => Some('》'),
+        '【' => Some('】'),
+        _ => None,
+    }
+}
+
+/// 引号内部字符区间（半开区间）。用于保留/剔除被引用的文件名或状态文本。
+fn goal_quoted_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let Some(close) = goal_quote_pair(chars[i]) else {
+            i += 1;
+            continue;
+        };
+        let open = chars[i];
+        if open == '\'' && i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+            // 英文撇号（don't / it's）不是引号边界。
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut end = None;
+        while j < chars.len() {
+            if chars[j] == close {
+                if open == '\''
+                    && j + 1 < chars.len()
+                    && (chars[j + 1].is_alphanumeric() || chars[j + 1] == '_')
+                {
+                    j += 1;
+                    continue;
+                }
+                end = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(end) = end {
+            if end > i + 1 {
+                spans.push((i + 1, end));
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn goal_token_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '<'
+                | '>'
+                | '|'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '《'
+                | '》'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '、'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+        )
+}
+
+/// 清理候选产物 token：只裁尾部句读，保留开头点号（`.env.json`）；剥离前缀/
+/// 后缀中文动词（“生成 report.md”“report.md 已生成”）。不替换内部 `+`/`和`。
+fn goal_clean_artifact_candidate(raw: &str) -> String {
+    // 连写的「检查配置是否过期并生成报告.md」只从后续动作中提取产物。
+    let raw = goal_question_followup(raw).map_or(raw, |(_, action)| action);
+    let mut candidate = raw
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, ',' | ';' | ':' | '。' | '；' | '：'))
+        .trim_end_matches(|c: char| {
+            matches!(
                 c,
-                '"' | '\''
-                    | '`'
-                    | '<'
-                    | '>'
-                    | '|'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '（'
-                    | '）'
-                    | '【'
-                    | '】'
-                    | '「'
-                    | '」'
-                    | '《'
-                    | '》'
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '：'
-                    | '！'
-                    | '？'
-                    | '、'
-                    | ','
-                    | ';'
-                    | ':'
-                    | '!'
-                    | '?'
+                '.' | ',' | ';' | ':' | '。' | '；' | '：' | '!' | '?' | '！' | '？'
             )
-    };
+        })
+        .to_string();
+    if candidate.is_empty() || candidate.contains("://") {
+        return candidate;
+    }
     let prefixes = [
         "已生成",
         "已创建",
@@ -876,48 +1036,527 @@ fn goal_artifact_tokens(text: &str) -> Vec<String> {
         "存在",
         "完成",
     ];
-    let mut out = Vec::new();
+    loop {
+        let before = candidate.clone();
+        for prefix in prefixes {
+            if let Some(rest) = candidate.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    candidate = rest.to_string();
+                    break;
+                }
+            }
+        }
+        for suffix in suffixes {
+            if let Some(rest) = candidate.strip_suffix(suffix) {
+                if !rest.is_empty() {
+                    candidate = rest.to_string();
+                    break;
+                }
+            }
+        }
+        if candidate == before {
+            break;
+        }
+    }
+    candidate.trim().to_string()
+}
+
+/// 引号内产物 token（codex R7 #27 / R8 #28 / R10 #44）：整体已呈产物形态时**字面
+/// 保留**整个引号内容——含空白的引号文件名（`"结果 报告.md"`、`"已生成 报告.md"`、
+/// `"生成 报告.md"`）都不得被清理剥成 `报告.md`。引号内指令（`"删除 report.md"`，
+/// 破坏性动词开头且不是文件名惯用前缀）不算操作数；连词拆分只对非引号上下文生效。
+fn goal_quoted_artifact_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        return None;
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        // 无空格的字面文件名仍保留，生成类前缀后夹带的第二条指令除外。
+        return (goal_looks_like_artifact(trimmed)
+            && !(trimmed.contains('后') && goal_quoted_span_is_instruction(trimmed)))
+        .then(|| trimmed.to_string());
+    }
+    if goal_looks_like_artifact(trimmed) && !goal_quoted_span_is_instruction(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    // 引号内容一旦不是（或是指令）就不做任何动词清理/改写——字面操作数不得被
+    // 改写或抹掉（codex R10 #44）。
+    None
+}
+
+/// 引号内容的起始动作动词（codex R10 #44）：只看修剪掉礼貌前缀后的句首
+/// （中文动词前缀或首个英文词），文件名中间的 `生成` 不把 `报告生成.md` 误判成指令。
+fn goal_quoted_leading_action_verb(trimmed: &str) -> Option<String> {
+    let lower = trimmed.to_lowercase();
+    let verbs = goal_action_verbs(&lower);
+    if verbs.is_empty() {
+        return None;
+    }
+    let mut probe = lower.as_str();
+    for polite in ["请", "麻烦", "please ", "please"] {
+        if let Some(rest) = probe.strip_prefix(polite) {
+            probe = rest.trim_start();
+            break;
+        }
+    }
+    let first_ascii_word = probe
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|word| !word.is_empty())
+        .unwrap_or("");
+    for verb in verbs {
+        if verb.is_ascii() {
+            if first_ascii_word == verb {
+                return Some(verb.to_string());
+            }
+        } else if probe.starts_with(verb) {
+            return Some(verb.to_string());
+        }
+    }
+    None
+}
+
+/// 引号内容是否为「引号内指令」（不是文件系统操作数，codex R10 #44）：句首动作
+/// 动词且不是文件名本身的惯用前缀（`已生成 报告.md` / `生成 报告.md` 这类引号
+/// 文件名仍按字面操作数保留；`报告生成.md` 一类文件名内嵌动词也不误判）。
+fn goal_quoted_span_is_instruction(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    // 文件名惯用前缀（完成体或生成类动词开头）：按字面文件名识别，不视为指令。
+    // codex R11 B2 #3：英文同类前缀一并纳入（`"generated report.md then delete
+    // report.md"` 这类引号指令也要走良性前缀后的残余扫描）。
+    const BENIGN_PREFIXES: &[&str] = &[
+        "已生成",
+        "已经生成",
+        "已创建",
+        "已经创建",
+        "已完成",
+        "已经完成",
+        "已保存",
+        "已经保存",
+        "已输出",
+        "已经写出",
+        "已写入",
+        "生成",
+        "创建",
+        "保存",
+        "输出",
+        "撰写",
+        "编写",
+        "写入",
+        "起草",
+        "导出",
+        "generated",
+        "created",
+        "saved",
+        "written",
+        "output",
+        "exported",
+        "drafted",
+        "produced",
+    ];
+    if let Some(prefix) = BENIGN_PREFIXES
+        .iter()
+        .find(|prefix| lower.starts_with(*prefix))
+    {
+        // codex R11 B2 #7：良性前缀后允许紧跟可选 `了`/空白（`生成了 a.md` 不把
+        // `了` 留作残余）。
+        let mut rest = lower[prefix.len()..].trim_start();
+        if let Some(after_le) = rest.strip_prefix('了') {
+            rest = after_le.trim_start();
+        }
+        // codex R11 B1 #3：良性前缀只豁免「整体是一个产物操作数」的引号内容——
+        // 去掉前缀后若仍夹带其它动作动词或子句连接/分隔（`"生成 报告.md 然后删除
+        // 报告.md"`），整体仍是引号内指令，不能被当字面文件名保留。
+        return goal_quoted_rest_is_instruction(rest);
+    }
+    if goal_quoted_leading_action_verb(trimmed).is_some()
+        || lower
+            .split_once(char::is_whitespace)
+            .is_some_and(|(first, _)| {
+                first.is_ascii() && goal_quoted_token_has_destructive_action(first)
+            })
+    {
+        return true;
+    }
+    // 句首不是动作动词：即使文件名内嵌动词也按引号操作数处理；只有句首是
+    // 动作动词的引号短语（`删除 report.md` / `delete report.md`）才算引号指令。
+    false
+}
+
+/// 良性前缀后按完整产物扫描，不能把「修改后报告.md」「及时修改.md」拆成动作。
+/// 另有独立动作、粘连的删除/外发指令或产物间夹带动作时，整个引号都不能授权。
+fn goal_quoted_rest_is_instruction(rest_lower: &str) -> bool {
+    let mut seen_artifact = false;
+    let mut modifier = false;
+    for token in rest_lower
+        .split(goal_token_separator)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = goal_clean_artifact_candidate(token);
+        if !candidate.contains("://") && goal_looks_like_artifact(&candidate) {
+            // 「后」只看右侧动作。「和/及/与」可在文件名内部，不按单字拆词。
+            if token.match_indices('后').any(|(pos, _)| {
+                let after = &token[pos + '后'.len_utf8()..];
+                goal_quoted_leading_action_verb(after).is_some()
+                    || GOAL_QUOTED_DESTRUCTIVE_CJK
+                        .iter()
+                        .any(|verb| after.starts_with(verb))
+            }) || goal_quoted_token_has_embedded_destructive(token)
+            {
+                return true;
+            }
+            // 第二个产物前粘连的删除、外发等动词仍是指令。修改、更新等
+            // 文件名惯用前缀只有作为独立动词时才算动作。
+            let trailing = token.trim_start_matches(['再', '并', '和', '及', '与']);
+            if seen_artifact
+                && GOAL_QUOTED_DESTRUCTIVE_CJK.iter().any(|&verb| {
+                    !matches!(
+                        verb,
+                        "修改" | "更新" | "编辑" | "写入" | "保存" | "创建" | "生成"
+                    ) && trailing.starts_with(verb)
+                })
+            {
+                return true;
+            }
+            seen_artifact = true;
+            continue;
+        }
+        if goal_quoted_token_has_destructive_action(token) {
+            return true;
+        }
+        if !goal_action_verbs(token).is_empty() || goal_quoted_token_has_extra_verb(token) {
+            if seen_artifact {
+                return true;
+            }
+            // 「测试 报告.md」「运行 日志.log」中的修饰词可保留。
+            modifier = true;
+        }
+    }
+    modifier && !seen_artifact
+}
+
+/// 词表外仍需按动作识别的补充词形（codex R11 B2 #3）。
+fn goal_quoted_token_has_extra_verb(token_lower: &str) -> bool {
+    const EXTRA_EN: &[&str] = &[
+        "overwrite",
+        "overwrites",
+        "overwrote",
+        "overwritten",
+        "append",
+        "appends",
+        "appended",
+        "modify",
+        "modifies",
+        "modified",
+        "modifying",
+        "exec",
+    ];
+    const EXTRA_CJK: &[&str] = &["删掉", "删去", "寄给", "发给", "追加", "写出"];
+    let tokens: Vec<&str> = token_lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.iter().any(|token| EXTRA_EN.contains(token))
+        || EXTRA_CJK.iter().any(|verb| token_lower.contains(verb))
+}
+
+const GOAL_QUOTED_DESTRUCTIVE_CJK: &[&str] = &[
+    "删除",
+    "移除",
+    "删掉",
+    "删去",
+    "发送",
+    "发给",
+    "寄给",
+    "转发",
+    "分享",
+    "上传",
+    "移动",
+    "复制",
+    "重命名",
+    "覆盖",
+    "追加",
+    "修改",
+    "编辑",
+    "更新",
+    "写入",
+    "保存",
+    "创建",
+    "生成",
+    "执行",
+    "安装",
+    "卸载",
+    "下载",
+    "导入",
+];
+
+/// 破坏性/外发动作判定（codex R11 B2 #3、#7）：文件名内嵌的普通动作词
+/// （`总结报告.md`、`更新日志.md` 单产物）不据此判指令；只有破坏性/外发动作词
+/// 出现在分隔后片段或与文件名粘连时才判指令。`运行` 作为文件名修饰词（`运行 日志.log`）
+/// 不列入破坏性集合。
+fn goal_quoted_token_has_destructive_action(token_lower: &str) -> bool {
+    const DESTRUCTIVE_EN: &[&str] = &[
+        "delete",
+        "remove",
+        "send",
+        "share",
+        "upload",
+        "move",
+        "copy",
+        "rename",
+        "overwrite",
+        "append",
+        "edit",
+        "modify",
+        "write",
+        "save",
+        "create",
+        "run",
+        "exec",
+        "execute",
+        "install",
+        "uninstall",
+        "download",
+        "import",
+        "generate",
+        "deleted",
+        "removed",
+        "sent",
+        "wrote",
+        "written",
+        "edited",
+        "moved",
+        "copied",
+        "renamed",
+        "created",
+        "generated",
+        "saved",
+        "uploaded",
+        "downloaded",
+        "ran",
+        "executed",
+        "shared",
+        "installed",
+        "uninstalled",
+        "imported",
+    ];
+    if GOAL_QUOTED_DESTRUCTIVE_CJK
+        .iter()
+        .any(|verb| token_lower.contains(verb))
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = token_lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.iter().any(|token| {
+        DESTRUCTIVE_EN.contains(token)
+            || matches!(
+                *token,
+                "overwrites"
+                    | "overwrote"
+                    | "overwritten"
+                    | "appends"
+                    | "appended"
+                    | "modifies"
+                    | "modified"
+                    | "modifying"
+                    | "exec"
+            )
+    })
+}
+
+/// 单个产物 token 内部夹着「产物片段 + 破坏性动作 + 产物片段」时（如
+/// `报告.md删除报告.md`）仍判指令（codex R11 B2 #3）；单纯以动作词开头/含
+/// 动作词的文件名词干（`修改说明.md` / `更新日志.md`）不算。
+fn goal_quoted_token_has_embedded_destructive(token_lower: &str) -> bool {
+    for &verb in GOAL_QUOTED_DESTRUCTIVE_CJK {
+        let mut search = 0usize;
+        while let Some(rel) = token_lower[search..].find(verb) {
+            let pos = search + rel;
+            if pos > 0 {
+                let left = token_lower[..pos].trim();
+                let right = token_lower[pos + verb.len()..].trim();
+                let left_is_artifact = !left.is_empty()
+                    && goal_looks_like_artifact(&goal_clean_artifact_candidate(left));
+                let right_is_artifact = !right.is_empty()
+                    && goal_looks_like_artifact(&goal_clean_artifact_candidate(right));
+                if left_is_artifact && right_is_artifact {
+                    return true;
+                }
+            }
+            search = pos + verb.len().max(1);
+        }
+    }
+    false
+}
+
+/// 产出 token 内被中文连词（以及/还有/和/及/与）隔开且两侧都是【完整】文件名
+/// token 时拆成多个产物（`生成a.md和b.md` = 两个文件，codex R7 #27）；任一侧
+/// 不完整则整体保留（`报告和总结.md`、`report+final.md` 仍是完整文件名）。
+/// 引号内容不走本拆分（见 [`goal_quoted_artifact_candidate`]）。
+fn goal_conjoined_artifact_parts(candidate: &str) -> Vec<String> {
+    const CONJUNCTIONS: &[&str] = &["以及", "还有", "和", "及", "与"];
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || !trimmed.chars().any(is_cjk_char) {
+        return vec![candidate.to_string()];
+    }
+    for conj in CONJUNCTIONS {
+        let mut search = 0usize;
+        while let Some(rel) = trimmed[search..].find(conj) {
+            let abs = search + rel;
+            let conj_end = abs + conj.len();
+            search = conj_end;
+            if abs == 0 || conj_end >= trimmed.len() {
+                continue;
+            }
+            let (left, right) = (&trimmed[..abs], &trimmed[conj_end..]);
+            if !left.contains("://")
+                && !right.contains("://")
+                && goal_looks_like_artifact(left.trim())
+                && goal_looks_like_artifact(right.trim())
+            {
+                let mut parts = goal_conjoined_artifact_parts(left);
+                parts.extend(goal_conjoined_artifact_parts(right));
+                return parts;
+            }
+        }
+    }
+    vec![candidate.to_string()]
+}
+
+/// 文本中产物 token 区间（引号内产物 + 非分隔符连续路径 token）。
+/// 连词隔开的完整文件名 token 各自成段（codex R7 #27），中间的连词留在正文里。
+fn goal_artifact_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let push_candidate = |ranges: &mut Vec<(usize, usize)>, base: usize, raw: &str| {
+        let candidate = goal_clean_artifact_candidate(raw);
+        if candidate.contains("://") {
+            return;
+        }
+        for part in goal_conjoined_artifact_parts(&candidate) {
+            if part.contains("://") || !goal_looks_like_artifact(&part) {
+                continue;
+            }
+            if let Some(pos) = raw.find(part.as_str()) {
+                let offset = raw[..pos].chars().count();
+                let range_start = base + offset;
+                let range_end = range_start + part.chars().count();
+                if range_end > range_start {
+                    ranges.push((range_start, range_end));
+                }
+            }
+        }
+        // 拆分失败且清理后整体像一个产物时，保底覆盖整个候选子串（沿用旧行为）。
+        if !candidate.contains("://")
+            && goal_looks_like_artifact(&candidate)
+            && !ranges
+                .iter()
+                .any(|(start, end)| *start >= base && *end <= base + raw.chars().count())
+        {
+            if let Some(pos) = raw.find(candidate.as_str()) {
+                let offset = raw[..pos].chars().count();
+                let range_start = base + offset;
+                let range_end = range_start + candidate.chars().count();
+                if range_end > range_start {
+                    ranges.push((range_start, range_end));
+                }
+            } else {
+                let trimmed_chars = raw.trim_end_matches(|c: char| {
+                    matches!(
+                        c,
+                        '.' | ',' | ';' | ':' | '。' | '；' | '：' | '!' | '?' | '！' | '？'
+                    )
+                });
+                let range_end = base + trimmed_chars.chars().count();
+                if range_end > base {
+                    ranges.push((base, range_end));
+                }
+            }
+        }
+    };
+    let quoted = goal_quoted_spans(chars);
+    let mut ranges = Vec::new();
+    for (start, end) in &quoted {
+        let raw: String = chars[*start..*end].iter().collect();
+        // 引号内文件名字面保留（codex R7 #27）。
+        let Some(candidate) = goal_quoted_artifact_candidate(&raw) else {
+            continue;
+        };
+        if let Some(pos) = raw.find(candidate.as_str()) {
+            let offset = raw[..pos].chars().count();
+            let range_start = *start + offset;
+            let range_end = range_start + candidate.chars().count();
+            if range_end > range_start {
+                ranges.push((range_start, range_end));
+            }
+        } else {
+            ranges.push((*start, *end));
+        }
+    }
+    let in_quoted = |idx: usize| quoted.iter().any(|(s, e)| idx >= *s && idx < *e);
     let mut i = 0usize;
     while i < chars.len() {
-        if is_sep(chars[i]) {
+        if in_quoted(i) || goal_token_separator(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !in_quoted(i) && !goal_token_separator(chars[i]) {
+            i += 1;
+        }
+        let raw: String = chars[start..i].iter().collect();
+        // 只保护真正的产物子串：前缀/后缀中文动词（“生成 report.md”“report.md 已生成”）
+        // 必须留在正文里供动作分类识别。
+        push_candidate(&mut ranges, start, &raw);
+    }
+    ranges.sort();
+    ranges
+}
+
+/// 需求拆分时需要整体保留的区间：所有引号内容 + 产物 token。
+fn goal_protected_requirement_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut ranges = goal_quoted_spans(chars);
+    ranges.extend(goal_artifact_ranges(chars));
+    ranges.sort();
+    ranges
+}
+
+fn goal_artifact_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    let mut out = Vec::new();
+    for (start, end) in &quoted {
+        let raw: String = chars[*start..*end].iter().collect();
+        // 引号内文件名字面保留（codex R7 #27），不做连词拆分。
+        if let Some(candidate) = goal_quoted_artifact_candidate(&raw) {
+            out.push(candidate);
+        }
+    }
+    let in_quoted = |idx: usize| quoted.iter().any(|(s, e)| idx >= *s && idx < *e);
+    let mut i = 0usize;
+    while i < chars.len() {
+        if in_quoted(i) || goal_token_separator(chars[i]) {
             i += 1;
             continue;
         }
         let begin = i;
-        while i < chars.len() && !is_sep(chars[i]) {
+        while i < chars.len() && !in_quoted(i) && !goal_token_separator(chars[i]) {
             i += 1;
         }
         let raw: String = chars[begin..i].iter().collect();
-        let mut candidate = raw
-            .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '。' | '；' | '：'))
-            .to_string();
-        if candidate.is_empty() || candidate.contains("://") {
+        let candidate = goal_clean_artifact_candidate(&raw);
+        if candidate.contains("://") {
             continue;
         }
-        loop {
-            let before = candidate.clone();
-            for prefix in prefixes {
-                if let Some(rest) = candidate.strip_prefix(prefix) {
-                    if !rest.is_empty() {
-                        candidate = rest.to_string();
-                        break;
-                    }
-                }
+        // 连词隔开的完整文件名 token 各自成产物（codex R7 #27）。
+        for part in goal_conjoined_artifact_parts(&candidate) {
+            if !part.contains("://") && goal_looks_like_artifact(&part) {
+                out.push(part);
             }
-            for suffix in suffixes {
-                if let Some(rest) = candidate.strip_suffix(suffix) {
-                    if !rest.is_empty() {
-                        candidate = rest.to_string();
-                        break;
-                    }
-                }
-            }
-            if candidate == before {
-                break;
-            }
-        }
-        if goal_looks_like_artifact(&candidate) {
-            out.push(candidate);
         }
     }
     out.sort();
@@ -957,14 +1596,30 @@ fn goal_completed_coverage_count(objective: &str, completed: &[String]) -> usize
         .count()
 }
 
-/// 完整产物 token 边界匹配（宿主大小写规则 + Unicode 感知边界）。
+/// 正文按完整路径匹配。绝对路径回执由结构化元数据补充工作区相对路径。
 fn goal_contains_artifact(haystack: &str, token: &str) -> bool {
-    run::artifact_token_mentioned(haystack, token)
+    let key = run::normalize_artifact_path(token);
+    !key.is_empty()
+        && (run::artifact_token_mentioned(haystack, token)
+            || goal_artifact_tokens(haystack)
+                .iter()
+                .any(|path| run::normalize_artifact_path(path) == key))
 }
 
-/// 按授权根顺序逐段校验父组件后才访问最终对象（先 symlink_metadata 完整路径会
-/// 在拒绝前触发越界/网络重定向查找）；返回 (版本 sha256, 大小, 修改时间)。
-fn goal_artifact_facts(token: &str, layout: &Layout) -> Option<(String, i64, i64)> {
+/// 产物存在性核查的三态（codex R9 #32）：`Existing` = 文件在册（版本/事实可得）；
+/// `ConfirmedAbsent` = 逐段校验成功走到最终段且对象确认不存在（父目录全部为真实
+/// 目录、最终段 NotFound）；`Failed` = 权限错误 / 工作区不可用 / 重定向 / 目录占用
+/// / hash 失败等检查失败——不得当「确认不存在」（删除型目标要求前者）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoalArtifactPresence {
+    Existing(String, i64, i64),
+    ConfirmedAbsent,
+    Failed,
+}
+
+/// 按授权根顺序逐段校验父组件后核查最终对象（先 symlink_metadata 完整路径会
+/// 在拒绝前触发越界/网络重定向查找）；区分「确认不存在」与「检查失败」。
+fn goal_artifact_presence(token: &str, layout: &Layout) -> GoalArtifactPresence {
     let path = Path::new(token);
     if token.is_empty()
         || token.starts_with('/')
@@ -979,66 +1634,104 @@ fn goal_artifact_facts(token: &str, layout: &Layout) -> Option<(String, i64, i64
             )
         })
     {
-        return None;
+        return GoalArtifactPresence::Failed;
     }
-    let components: Vec<&std::ffi::OsStr> = path
+    let Some(components) = path
         .components()
         .map(|component| match component {
             std::path::Component::Normal(segment) => Some(segment),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()
+    else {
+        return GoalArtifactPresence::Failed;
+    };
     if components.is_empty() {
-        return None;
+        return GoalArtifactPresence::Failed;
     }
-    let (storage_root, project_root) = runtime_workspace_roots(layout);
     // 证据只按本轮实际产出工作区核验：项目轮里缺失的文件不能回退到存储根同名文件，
-    // 工作区不可用时直接判为无法核验。
+    // 工作区不可用时判为检查失败（不是确认不存在）。codex R10 #42：接受后代缺席之前
+    // 必须先验证工作区根仍存在且身份一致——项目根被改名/不可用时 canonicalize
+    // 失败不得回退原路径，否则首次子查找的 NotFound 会被误判为 ConfirmedAbsent。
     let roots: Vec<PathBuf> = match rclaw_tools::access::current_turn_workspace() {
         rclaw_tools::access::TurnWorkspace::Project(cwd) => {
-            vec![cwd.canonicalize().unwrap_or(cwd)]
+            let Ok(canon) = std::fs::canonicalize(&cwd) else {
+                return GoalArtifactPresence::Failed;
+            };
+            if !physical_dir_matches_recorded(&cwd.to_string_lossy(), &canon) {
+                return GoalArtifactPresence::Failed;
+            }
+            vec![canon]
         }
-        rclaw_tools::access::TurnWorkspace::Storage => vec![storage_root],
-        rclaw_tools::access::TurnWorkspace::Unavailable(_) => return None,
+        rclaw_tools::access::TurnWorkspace::Storage => {
+            let Ok(canon) = std::fs::canonicalize(&layout.base) else {
+                return GoalArtifactPresence::Failed;
+            };
+            vec![canon]
+        }
+        rclaw_tools::access::TurnWorkspace::Unavailable(_) => {
+            return GoalArtifactPresence::Failed;
+        }
     };
-    let _ = project_root;
     for root in roots {
+        let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+            return GoalArtifactPresence::Failed;
+        };
+        if !root_meta.is_dir() || runtime_is_redirect_meta(&root_meta) {
+            return GoalArtifactPresence::Failed;
+        }
         let mut cur = root.clone();
-        let mut ok = true;
         for (index, segment) in components.iter().enumerate() {
             cur.push(segment);
-            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
-                ok = false;
-                break;
-            };
-            if runtime_is_redirect_meta(&meta) {
-                ok = false;
-                break;
-            }
-            if index + 1 < components.len() {
-                if !meta.is_dir() {
-                    ok = false;
-                    break;
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if runtime_is_redirect_meta(&meta) {
+                        // 重定向跳转：无法核验，按检查失败处理。
+                        return GoalArtifactPresence::Failed;
+                    }
+                    if index + 1 < components.len() {
+                        if !meta.is_dir() {
+                            // 中间段被文件占用：最终对象不可能存在，但命名空间被
+                            // 占用即非「干净缺席」——按检查失败保守处理。
+                            return GoalArtifactPresence::Failed;
+                        }
+                    } else if meta.is_file() {
+                        return match rclaw_store::document::file_version_and_facts(&cur) {
+                            Ok((version, size, modified_at)) => {
+                                GoalArtifactPresence::Existing(version, size, modified_at)
+                            }
+                            // hash 失败：事实不可得，检查失败。
+                            Err(_) => GoalArtifactPresence::Failed,
+                        };
+                    } else {
+                        // 最终段是目录/其它类型（如删除后被目录重建）：无法确认
+                        // 原产物缺席（codex R9 #32），按检查失败处理。
+                        return GoalArtifactPresence::Failed;
+                    }
                 }
-            } else if meta.is_file() {
-                if let Ok((version, size, modified_at)) =
-                    rclaw_store::document::file_version_and_facts(&cur)
-                {
-                    return Some((version, size, modified_at));
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // 之前各段都已真实核验为目录；该段（含最终段）确认不存在，
+                    // 其下对象不可能存在 ⇒ 干净缺席。
+                    return GoalArtifactPresence::ConfirmedAbsent;
                 }
-            } else {
-                ok = false;
+                Err(_) => {
+                    // 权限等访问失败：检查失败。
+                    return GoalArtifactPresence::Failed;
+                }
             }
-        }
-        if !ok {
-            continue;
         }
     }
-    None
+    GoalArtifactPresence::Failed
 }
 
-fn goal_artifact_exists(token: &str, layout: &Layout) -> bool {
-    goal_artifact_facts(token, layout).is_some()
+/// 兼容入口：文件在册时返回 (版本 sha256, 大小, 修改时间)。
+fn goal_artifact_facts(token: &str, layout: &Layout) -> Option<(String, i64, i64)> {
+    match goal_artifact_presence(token, layout) {
+        GoalArtifactPresence::Existing(version, size, modified_at) => {
+            Some((version, size, modified_at))
+        }
+        _ => None,
+    }
 }
 
 /// 每条原始要求都必须有一条可核对证据绑定到对应交付上下文（候选正文/阶段正文），
@@ -1055,17 +1748,27 @@ fn goal_requirements_evidence_bound(
     let contexts: Vec<String> = std::iter::once(candidate.to_string())
         .chain(stage_bodies.iter().cloned())
         .collect();
-    let _ = completed;
     fragments.iter().all(|fragment| {
         let artifacts = goal_artifact_tokens(fragment);
         evidence.iter().any(|item| {
+            if goal_requirement_is_question_check(fragment) {
+                let Some(polarity) = goal_question_answer_polarity(fragment, item) else {
+                    return false;
+                };
+                let mut claims = completed
+                    .iter()
+                    .filter_map(|claim| goal_question_answer_polarity(fragment, claim));
+                if claims.next() != Some(polarity) || claims.any(|value| value != polarity) {
+                    return false;
+                }
+            }
             // 证据条目自身必须直接覆盖该要求（不能只因为交付正文同时提到两个
             // 文件名，就把同一份证据算到两条要求上），且在交付/阶段上下文或成功
             // 回执中有可核对出处。
             if goal_text_covers_requirement(fragment, item)
                 && contexts
                     .iter()
-                    .any(|context| goal_evidence_grounded(item, context, receipts))
+                    .any(|context| goal_evidence_grounded(fragment, item, context, receipts))
             {
                 return true;
             }
@@ -1075,7 +1778,7 @@ fn goal_requirements_evidence_bound(
             artifacts.is_empty()
                 && contexts.iter().any(|context| {
                     goal_text_covers_requirement(fragment, context)
-                        && goal_evidence_grounded(item, context, receipts)
+                        && goal_evidence_grounded(fragment, item, context, receipts)
                 })
         })
     })
@@ -1085,20 +1788,97 @@ fn goal_sanitize_text(text: &str) -> String {
     strip_media_control_lines(text).trim().to_string()
 }
 
-/// 目标要求的每个产物都必须经文件系统存在性核验或本轮成功 write/edit 回执确认。
+/// 条款是否为「删除型」操作（codex R8 #48）：要求最终状态是不存在，而不是存在。
+fn goal_clause_requires_deletion(clause: &str) -> bool {
+    let ops = goal_operation_categories(clause);
+    if !ops.contains("delete") {
+        return false;
+    }
+    // 同一条款还要求生成/编辑/发送等其它非验证性操作时，不把单一「删除」状态
+    // 推广到全部产物（未拆分时保守按非删除处理，避免误判）。
+    !ops.iter().any(|op| {
+        matches!(
+            *op,
+            "create" | "edit" | "send" | "convert" | "translate" | "run" | "fix" | "archive"
+        )
+    })
+}
+
+/// 文本中各条款点名的产物是否满足对应最终状态（codex R8 #48）：删除型条款要求
+/// 目标已不存在且由本 turn 成功 delete 回执证明；其余条款要求文件存在或由本 turn
+/// 成功 write/edit 回执证明。同一段文本里「删除 A 并生成 B」按各自条款分别核验。
+fn goal_text_artifacts_verified(text: &str, layout: &Layout, run: &Run) -> bool {
+    let clauses = goal_clauses(text);
+    let clauses = if clauses.is_empty() {
+        vec![text.to_string()]
+    } else {
+        clauses
+    };
+    clauses.iter().all(|clause| {
+        let artifacts = goal_artifact_tokens(clause);
+        if artifacts.is_empty() {
+            return true;
+        }
+        if goal_clause_requires_deletion(clause) {
+            // codex R9 #32：删除型条款只认「确认不存在」（逐段核验到 NotFound）；
+            // 权限错误 / 重定向 / 目录重建 / hash 失败都是检查失败，不得当缺席。
+            artifacts.iter().all(|token| {
+                goal_artifact_presence(token, layout) == GoalArtifactPresence::ConfirmedAbsent
+                    && run.successful_delete_receipt_mentions(token)
+            })
+        } else {
+            // codex R10 #43：交付物要求当前存在——历史成功 write 回执不能替代已被
+            // 外部删除的产物；检查失败（Failed）与确认缺席同样不算存在。
+            artifacts.iter().all(|token| {
+                matches!(
+                    goal_artifact_presence(token, layout),
+                    GoalArtifactPresence::Existing(..)
+                )
+            })
+        }
+    })
+}
+
+/// 目标要求的每个产物都必须按对应操作核验最终状态（删除型要求核验不存在 + 删除
+/// 回执；其余核验文件系统存在性或本轮成功 write/edit 回执，codex R8 #48）。
 fn goal_required_artifacts_verified(objective: &str, layout: &Layout, run: &Run) -> bool {
     goal_requirement_fragments(objective)
         .iter()
-        .flat_map(|fragment| goal_artifact_tokens(fragment))
-        .all(|token| {
-            goal_artifact_exists(&token, layout) || run.successful_write_receipt_mentions(&token)
-        })
+        .all(|fragment| goal_text_artifacts_verified(fragment, layout, run))
 }
 
 /// 审计声称完成的条目是否至少与一条证据直接对应（防止仅凭一句无证据的
-/// “已完成”推进阶段覆盖计数）。
-fn goal_claim_backed_by_evidence(claim: &str, evidence: &[String]) -> bool {
+/// “已完成”推进阶段覆盖计数）。否定/假设条款与否定声明不作为肯定证据（codex R8 #26）。
+fn goal_claim_backed_by_evidence(objective: &str, claim: &str, evidence: &[String]) -> bool {
+    // 单片段沿用题面。多片段没有唯一匹配时，不借用任一片段的终态豁免。
+    let concern = goal_requirement_fragment_for_text(objective, claim).unwrap_or_default();
+    if goal_requirement_is_question_check(&concern) {
+        let Some(polarity) = goal_question_answer_polarity(&concern, claim) else {
+            return false;
+        };
+        return evidence
+            .iter()
+            .any(|item| goal_question_answer_polarity(&concern, item) == Some(polarity));
+    }
+    if goal_clause_non_affirmative(claim, &concern) {
+        return false;
+    }
+    // codex R11 B2 #4 / R11 B3 #9：claim→evidence 方向必须由 claim 的实质性操作数
+    // 背书；substantive 非空时不再用反向覆盖/任意锚点兜底，CJK 复合操作数放宽为
+    // 尾部核心二元组覆盖（ASCII 仍全覆盖）。
+    let claim_substantive = goal_substantive_requirement_anchors(claim);
+    let destinations = goal_destination_recipients(claim, &goal_artifact_tokens(claim));
     evidence.iter().any(|item| {
+        if goal_clause_non_affirmative(item, &concern)
+            || !goal_operations_cover(claim, item)
+            || !goal_text_names_destinations(item, &destinations)
+        {
+            return false;
+        }
+        if !claim_substantive.is_empty() {
+            let item_anchors = goal_evidence_anchors(item);
+            return goal_claim_substantive_covered(claim, &claim_substantive, &item_anchors, item);
+        }
         goal_text_covers_requirement(claim, item) || goal_text_covers_requirement(item, claim) || {
             let claim_anchors = goal_evidence_anchors(claim);
             let item_anchors = goal_evidence_anchors(item);
@@ -1111,63 +1891,2161 @@ fn goal_claim_backed_by_evidence(claim: &str, evidence: &[String]) -> bool {
     })
 }
 
-/// 下一步必须对应审计列出的未完成事项之一。
+/// 去掉产物 token（文件名/路径）后的文本：用于动作分类、状态词检测，避免
+/// 文件名里的 `proofread` / `todo` / `pending` 被当成操作或未完成状态。
+fn goal_strip_artifacts_for_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let ranges = goal_artifact_ranges(&chars);
+    let mut out = String::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        if ranges
+            .iter()
+            .any(|(start, end)| idx >= *start && idx < *end)
+        {
+            out.push(' ');
+        } else {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
+/// 未完成/待确认状态标记（CJK）：状态声明与状态标题（【待确认】）共用同一清单。
+const GOAL_CJK_STATUS_MARKERS: &[&str] = &[
+    "待确认",
+    "等待确认",
+    "等待用户",
+    "待用户",
+    "尚未完成",
+    "还未完成",
+    "留待",
+    "稍后继续",
+    "待补充",
+    "等待中",
+    "进行中",
+];
+
+/// 去掉引号内容与产物 token 后的文本（未完成状态检测用：引用文本不是状态声明）。
+/// 例外：`【…】` 是中文状态标题惯用括号，内含未完成状态标记时按状态声明保留，
+/// 不当引用剔除（codex R7 #41，否则【待确认】被清空导致漏检）。
+fn goal_strip_quoted_and_artifacts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    let ranges = goal_artifact_ranges(&chars);
+    let status_heading = |span: (usize, usize)| -> bool {
+        let (start, end) = span;
+        start > 0
+            && chars[start - 1] == '【'
+            && GOAL_CJK_STATUS_MARKERS.iter().any(|marker| {
+                chars[start..end]
+                    .iter()
+                    .collect::<String>()
+                    .contains(marker)
+            })
+    };
+    let mut out = String::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        let blank_quoted = quoted
+            .iter()
+            .any(|(start, end)| idx >= *start && idx < *end && !status_heading((*start, *end)));
+        let blank_artifact = ranges
+            .iter()
+            .any(|(start, end)| idx >= *start && idx < *end);
+        if blank_quoted || blank_artifact {
+            out.push(' ');
+        } else {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
+/// 去除动作动词后的要求文本（codex R10 #39）：用于提取「实质性操作数」锚点——
+/// `review budget` 与 `review timeline` 共享的动作词 `review` 不是操作数，不能
+/// 靠它互相覆盖。
+fn goal_requirement_operand_text(requirement: &str) -> String {
+    let lower = requirement.to_lowercase();
+    let verbs = goal_action_verbs(&lower);
+    let mut cleaned = lower.clone();
+    for verb in verbs {
+        if verb.is_ascii() {
+            let mut out = String::new();
+            let mut token = String::new();
+            let flush = |out: &mut String, token: &mut String| {
+                if !token.is_empty() {
+                    if token.as_str() != verb {
+                        out.push_str(token);
+                    }
+                    token.clear();
+                }
+            };
+            for ch in cleaned.chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    token.push(ch);
+                } else {
+                    flush(&mut out, &mut token);
+                    out.push(ch);
+                }
+            }
+            flush(&mut out, &mut token);
+            cleaned = out;
+        } else if !matches!(verb, "合并" | "登录")
+            || goal_cjk_action_position(&lower, verb).is_some()
+        {
+            // 「整理合并报告」「修复登录问题」里的合并、登录限定对象，不能随动作删去。
+            cleaned = cleaned.replace(verb, " ");
+        }
+    }
+    cleaned
+}
+
+/// 只在连接字右侧紧接动作时断开，保留「合并」「和纸」「及时」等词内用法。
+fn goal_action_connector(text: &str, pos: usize) -> bool {
+    let Some(c @ ('并' | '及' | '和' | '与')) = text[pos..].chars().next() else {
+        return false;
+    };
+    let after = text[pos + c.len_utf8()..].trim_start();
+    goal_quoted_leading_action_verb(after).is_some()
+}
+
+fn goal_is_cross_connector_anchor(anchor: &str, reference_lower: &str) -> bool {
+    anchor.chars().count() == 2
+        && anchor.char_indices().any(|(offset, c)| {
+            matches!(c, '并' | '及' | '和' | '与')
+                && reference_lower
+                    .match_indices(anchor)
+                    .all(|(pos, _)| goal_action_connector(reference_lower, pos + offset))
+        })
+}
+
+/// 过滤跨连接词锚点（codex R11 B4 #12）：过滤后若为空则保留原锚点集合，避免
+/// 回落宽松匹配。
+fn goal_filter_cross_connector_anchors(anchors: Vec<String>, reference_lower: &str) -> Vec<String> {
+    let filtered: Vec<String> = anchors
+        .iter()
+        .filter(|anchor| !goal_is_cross_connector_anchor(anchor, reference_lower))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        anchors
+    } else {
+        filtered
+    }
+}
+
+/// 要求的实质性操作数锚点（去除动作动词/泛化词/时间词），codex R10 #39。
+/// codex R11 B2 #3 / R11 B4 #12：仅过滤真正跨连接词的二元组（连接词后接动作
+/// 动词），保留 `合并`/`和纸`/`及时` 等词内连接字。
+fn goal_substantive_requirement_anchors(requirement: &str) -> Vec<String> {
+    let lower = requirement.to_lowercase();
+    let operand_text = goal_requirement_operand_text(requirement);
+    let base: Vec<String> = goal_evidence_anchors(&operand_text)
+        .into_iter()
+        .filter(|anchor| {
+            anchor.chars().count() >= 2
+                && !goal_is_generic_requirement_anchor(anchor)
+                && !goal_incidental_time_anchor(anchor)
+        })
+        .collect();
+    goal_filter_cross_connector_anchors(base, &lower)
+}
+
+/// 锚点归一化比较（codex R11 B2 #8）：`-`/`_` 视同词分隔，使 `customer_data` /
+/// `customer-data` / `customer data` 拆出同一组 token 后可以互相覆盖。
+fn goal_anchor_parts(anchor: &str) -> Vec<&str> {
+    anchor
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn goal_anchor_token_set(anchors: &HashSet<String>) -> HashSet<String> {
+    anchors
+        .iter()
+        .flat_map(|anchor| {
+            goal_anchor_parts(anchor)
+                .into_iter()
+                .map(|part| part.to_string())
+        })
+        .collect()
+}
+
+fn goal_substantive_anchor_covered(anchor: &str, other_tokens: &HashSet<String>) -> bool {
+    let parts = goal_anchor_parts(anchor);
+    !parts.is_empty() && parts.iter().all(|part| other_tokens.contains(*part))
+}
+
+/// claim 操作数的 CJK 尾部核心二元组（codex R11 B2 #9）：`撰写会议纪要` 的核心
+/// 二元组为 `纪要`（证据 `已撰写纪要` 即覆盖）；连接词先当分隔符，避免产生
+/// `置并` 这类跨连接词二元组。
+fn goal_claim_cjk_tail_anchors(claim: &str) -> Vec<String> {
+    let operand = goal_requirement_operand_text(claim);
+    let mut tails: Vec<String> = Vec::new();
+    for run in operand.split(|c: char| !is_cjk_char(c)) {
+        let run = run.trim_end_matches(|c: char| {
+            matches!(c, '并' | '及' | '和' | '与')
+                && claim
+                    .match_indices(run)
+                    .any(|(pos, _)| goal_action_connector(claim, pos + run.len() - c.len_utf8()))
+        });
+        let chars: Vec<char> = run.chars().collect();
+        if chars.len() < 2 {
+            continue;
+        }
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        if !goal_is_generic_requirement_anchor(&tail)
+            && !goal_incidental_time_anchor(&tail)
+            && !tails.contains(&tail)
+        {
+            tails.push(tail);
+        }
+    }
+    tails
+}
+
+/// claim 动作动词（或同义/词干形态）是否在证据中出现（codex R11 B4 #15）。
+fn goal_claim_verb_in_evidence(verb: &str, item_lower: &str) -> bool {
+    if !verb.is_ascii() {
+        return item_lower.contains(verb);
+    }
+    let tokens: Vec<&str> = item_lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.iter().any(|token| {
+        *token == verb
+            || token
+                .strip_prefix(verb)
+                .is_some_and(|tail| matches!(tail, "s" | "es" | "ed" | "d" | "ing"))
+            || (verb == "write" && matches!(*token, "wrote" | "written" | "writing"))
+            || (verb == "run" && *token == "ran")
+            || (verb == "send" && *token == "sent")
+    })
+}
+
+/// claim→evidence 实质锚点覆盖判定（codex R11 B2 #9 / R11 B4 #15）：ASCII/混合
+/// 锚点仍要求全覆盖（归一后）；纯 CJK 仅在全锚点未覆盖时放宽为「尾部核心二元组 +
+/// 动作动词/词干在证据中出现」；无可识别动作动词或尾部锚点为空时要求全锚点覆盖。
+fn goal_claim_substantive_covered(
+    claim: &str,
+    claim_substantive: &[String],
+    item_anchors: &HashSet<String>,
+    item_text: &str,
+) -> bool {
+    let item_anchor_tokens = goal_anchor_token_set(item_anchors);
+    let mut missing_cjk = false;
+    for anchor in claim_substantive {
+        if !goal_substantive_anchor_covered(anchor, &item_anchor_tokens) {
+            if !anchor.chars().any(is_cjk_char) {
+                return false;
+            }
+            missing_cjk = true;
+        }
+    }
+    if !missing_cjk {
+        return true;
+    }
+    let claim_verbs = goal_action_verbs(&claim.to_lowercase());
+    if claim_verbs.is_empty() {
+        return false;
+    }
+    let item_lower = item_text.to_lowercase();
+    if !claim_verbs
+        .iter()
+        .all(|verb| goal_claim_verb_in_evidence(verb, &item_lower))
+    {
+        return false;
+    }
+    let tails = goal_claim_cjk_tail_anchors(claim);
+    if tails.is_empty() {
+        return false;
+    }
+    tails.iter().all(|tail| {
+        item_anchors.contains(tail.as_str()) || item_anchor_tokens.contains(tail.as_str())
+    })
+}
+
+/// 只有明确的检查类问句才接受肯定、否定两种状态结论。
+const GOAL_CHECK_CJK: &[&str] = &[
+    "检查", "验证", "确认", "核对", "判断", "校验", "核实", "测试",
+];
+const GOAL_CHECK_EN: &[&str] = &["check", "verify", "confirm", "validate", "test", "inspect"];
+
+fn goal_requirement_is_question_check(requirement: &str) -> bool {
+    let lower = requirement.to_lowercase();
+    let words = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    (lower.contains("是否") || words.clone().any(|w| w == "whether"))
+        && (GOAL_CHECK_CJK.iter().any(|v| lower.contains(v))
+            || words.into_iter().any(|w| GOAL_CHECK_EN.contains(&w)))
+}
+
+/// 连词后的交付动作仍要单独核验，不能只靠状态结论通过。
+fn goal_question_followup(text: &str) -> Option<(&str, &str)> {
+    let (_, tail) = text.split_once("是否")?;
+    if !goal_requirement_is_question_check(text) {
+        return None;
+    }
+    tail.char_indices().find_map(|(i, c)| {
+        let pos = text.len() - tail.len() + i;
+        goal_action_connector(text, pos).then(|| (&text[..pos], text[pos + c.len_utf8()..].trim()))
+    })
+}
+
+/// 仅去掉检查措辞和状态助词，两侧都保留「任务」「完成」「取消」等对象与谓词。
+fn goal_question_state_anchors(text: &str) -> HashSet<String> {
+    let mut cleaned = text.to_lowercase();
+    for word in GOAL_CHECK_CJK.iter().copied().chain([
+        "是否",
+        "有没有",
+        "已经",
+        "尚未",
+        "还未",
+        "暂未",
+        "并未",
+        "没有",
+        "未曾",
+        "已",
+        "没",
+        "未",
+        "曾",
+        "了",
+        "是",
+        "否",
+        "被",
+    ]) {
+        cleaned = cleaned.replace(word, " ");
+    }
+    let mut anchors = goal_evidence_anchors(&cleaned);
+    anchors.retain(|a| {
+        !GOAL_CHECK_EN.contains(&a.as_str())
+            && !matches!(
+                a.as_str(),
+                "whether"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "is"
+                    | "was"
+                    | "are"
+                    | "were"
+                    | "has"
+                    | "have"
+                    | "had"
+                    | "been"
+                    | "not"
+                    | "already"
+                    | "please"
+            )
+    });
+    goal_anchor_token_set(&anchors)
+}
+
+fn goal_question_answer_covers(requirement: &str, answer: &str) -> bool {
+    goal_question_answer_polarity(requirement, answer).is_some()
+}
+
+/// 返回状态结论的肯否，未作判断或前后矛盾时不出证。
+fn goal_question_answer_polarity(requirement: &str, answer: &str) -> Option<bool> {
+    let question = if let Some((question, action)) = goal_question_followup(requirement) {
+        let artifacts = goal_artifact_tokens(action);
+        let destinations = goal_destination_recipients(action, &artifacts);
+        let delivered = goal_clauses(answer).iter().any(|clause| {
+            if artifacts.is_empty() {
+                return goal_text_covers_requirement(action, clause);
+            }
+            // 连写的「已生成报告.md」按解析后的精确文件名核对，操作和目的地须同句。
+            let actual = goal_artifact_tokens(clause);
+            !goal_clause_non_affirmative(clause, action)
+                && goal_operations_cover(action, clause)
+                && goal_text_names_destinations(clause, &destinations)
+                && artifacts
+                    .iter()
+                    .all(|token| actual.contains(token) || goal_contains_artifact(clause, token))
+        });
+        if !delivered {
+            return None;
+        }
+        question
+    } else {
+        requirement
+    };
+    let required = goal_question_state_anchors(question);
+    let lower = question.to_lowercase();
+    let Some((_, predicate)) = lower
+        .split_once("是否")
+        .or_else(|| lower.split_once("whether"))
+    else {
+        return None;
+    };
+    if goal_question_state_anchors(predicate).is_empty() {
+        return None;
+    }
+    let mut polarity = None;
+    for clause in goal_clauses(answer) {
+        if !required.is_subset(&goal_question_state_anchors(&clause)) {
+            continue;
+        }
+        let lower = clause.to_lowercase();
+        if goal_clause_conditional(&clause)
+            || goal_clause_is_question(&clause)
+            || [
+                "无法",
+                "不能",
+                "未能",
+                "尚不",
+                "未知",
+                "不清楚",
+                "不确定",
+                "无法判断",
+                "可能",
+                "也许",
+                "或许",
+                "假设",
+                "计划",
+                "将会",
+                "尚待",
+                "待确认",
+                "cannot",
+                "can't",
+                "could not",
+                "couldn't",
+                "unable",
+                "unknown",
+                "uncertain",
+                "not sure",
+                "not confirmed",
+                "not verified",
+                "might ",
+                "maybe ",
+                "will ",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+        {
+            continue;
+        }
+        let positive = !lower.contains(['未', '没'])
+            && !lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .any(|word| matches!(word, "not" | "never" | "no") || word.ends_with("n't"));
+        if polarity.is_some_and(|previous| previous != positive) {
+            return None;
+        }
+        polarity = Some(positive);
+    }
+    polarity
+}
+
+/// 从 objective 的 fragments 中选出与给定文本最相关的一条（codex R11 B3 #6）：
+/// 单片段可直接为阶段标签提供语境。多片段按锚点和动作重叠打分，零分或最高分
+/// 并列时不授予任何片段的终态豁免。
+fn goal_requirement_fragment_for_text(objective: &str, text: &str) -> Option<String> {
+    let fragments = goal_requirement_fragments(objective);
+    if fragments.len() <= 1 {
+        return fragments.into_iter().next();
+    }
+    let text_lower = text.to_lowercase();
+    let text_anchors = goal_anchor_token_set(&goal_evidence_anchors(text));
+    let text_actions: HashSet<&str> = goal_action_verbs(&text_lower).into_iter().collect();
+    let mut best_score = 0;
+    let mut best = None;
+    for fragment in fragments {
+        let fragment_lower = fragment.to_lowercase();
+        let fragment_anchors = goal_anchor_token_set(&goal_evidence_anchors(&fragment));
+        let anchor_overlap = fragment_anchors
+            .iter()
+            .filter(|anchor| {
+                let anchor: &String = *anchor;
+                let anchor = anchor.as_str();
+                !goal_is_generic_requirement_anchor(anchor)
+                    && !goal_incidental_time_anchor(anchor)
+                    && text_anchors
+                        .iter()
+                        .any(|text_anchor| text_anchor.as_str() == anchor)
+            })
+            .count();
+        let fragment_actions: HashSet<&str> =
+            goal_action_verbs(&fragment_lower).into_iter().collect();
+        let action_overlap = fragment_actions
+            .iter()
+            .filter(|action| {
+                let action: &str = *action;
+                text_actions
+                    .iter()
+                    .any(|text_action| *text_action == action)
+            })
+            .count();
+        let score = anchor_overlap * 2 + action_overlap * 3;
+        if score > best_score {
+            best_score = score;
+            best = Some(fragment);
+        } else if score == best_score {
+            best = None;
+        }
+    }
+    best
+}
+
+/// 文本中的操作类别集合（跨中英文同义归并）：用于按验收条件要求“操作特定”
+/// 的证据，而不是只凭共享文件名放行。
+fn goal_operation_categories(text: &str) -> HashSet<&'static str> {
+    let cleaned = goal_strip_artifacts_for_text(text).to_lowercase();
+    let tokens: Vec<&str> = cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has_stem = |stems: &[&str]| {
+        tokens
+            .iter()
+            .any(|token| stems.iter().any(|stem| token.starts_with(*stem)))
+    };
+    let has_cjk = |words: &[&str]| words.iter().any(|word| cleaned.contains(*word));
+    let mut ops = HashSet::new();
+    if has_stem(&[
+        "creat", "generat", "writ", "wrot", "produc", "draft", "prepar", "sav", "output",
+    ]) || has_cjk(&[
+        "生成", "创建", "撰写", "编写", "写入", "写出", "产出", "制作", "保存", "输出", "起草",
+    ]) {
+        ops.insert("create");
+    }
+    if has_stem(&[
+        "proofread",
+        "review",
+        "check",
+        "verif",
+        "validat",
+        "audit",
+        "inspect",
+        "examin",
+    ]) || has_cjk(&[
+        "校对", "审阅", "审校", "核对", "检查", "验证", "复核", "审核", "校验", "校订", "审查",
+        "复审", "复查",
+    ]) {
+        ops.insert("verify");
+    }
+    if has_stem(&[
+        "edit", "updat", "modif", "revis", "patch", "adjust", "amend", "rewrit",
+    ]) || has_cjk(&[
+        "修改", "编辑", "更新", "修订", "调整", "改动", "改写", "重写",
+    ]) {
+        ops.insert("edit");
+    }
+    // codex R8 #24：delete 与 clean 拆成独立操作类别——`clean customer data`
+    // 不再与 `delete customer data` 共享 delete 类别，清理类授权不能为删除背书。
+    if has_stem(&["delet", "remov", "eras", "purge", "drop"])
+        || has_cjk(&["删除", "移除", "删去", "删掉"])
+    {
+        ops.insert("delete");
+    }
+    if has_stem(&["clean"]) || has_cjk(&["清理", "清空", "清除", "清洗"]) {
+        ops.insert("clean");
+    }
+    if has_stem(&["read", "summar", "view", "list", "enumerat"])
+        || has_cjk(&[
+            "读取", "阅读", "查看", "总结", "汇总", "摘要", "梳理", "列出", "浏览",
+        ])
+    {
+        ops.insert("read");
+    }
+    if has_stem(&[
+        "send", "sent", "deliver", "shar", "forward", "upload", "mail", "dispatch", "publish",
+    ]) || has_cjk(&[
+        "发送", "发给", "转发", "分享", "上传", "寄给", "寄送", "投递", "发布",
+    ]) {
+        ops.insert("send");
+    }
+    if has_stem(&["translat"]) || has_cjk(&["翻译", "译成"]) {
+        ops.insert("translate");
+    }
+    if has_stem(&[
+        "convert",
+        "transform",
+        "export",
+        "import",
+        "format",
+        "render",
+    ]) || has_cjk(&["转换", "导出", "导入", "格式化", "渲染"])
+    {
+        ops.insert("convert");
+    }
+    if has_stem(&[
+        "analyz",
+        "analys",
+        "evaluat",
+        "assess",
+        "calculat",
+        "statistic",
+        "measur",
+    ]) || has_cjk(&["分析", "评估", "统计", "计算", "测算"])
+    {
+        ops.insert("analyze");
+    }
+    if has_stem(&["run", "exec", "test", "compil", "launch", "deploy", "build"])
+        || has_cjk(&["运行", "执行", "测试", "构建", "编译", "启动", "部署"])
+    {
+        ops.insert("run");
+    }
+    if has_stem(&["fix", "repair", "debug", "troubleshoot", "resolv"])
+        || has_cjk(&["修复", "修正", "排查", "调试", "改正", "解决"])
+    {
+        ops.insert("fix");
+    }
+    if has_stem(&["archiv", "backup", "compress", "zip", "pack"])
+        || has_cjk(&["归档", "存档", "备份", "压缩", "打包"])
+    {
+        ops.insert("archive");
+    }
+    ops
+}
+
+/// 证据必须覆盖要求中点名的全部操作类别（要求无显式操作词时不限制）。
+fn goal_operations_cover(requirement: &str, evidence: &str) -> bool {
+    let req_ops = goal_operation_categories(requirement);
+    if req_ops.is_empty() {
+        return true;
+    }
+    let ev_ops = goal_operation_categories(evidence);
+    req_ops.iter().all(|op| ev_ops.contains(*op))
+}
+
+/// 顺带时间词（今天/today 等）不参与效果身份匹配（codex R7 #24）：已完成回执
+/// 不因提议步骤新增「today / 今天」这类顺带词而匹配失败；它们也不是收件人。
+fn goal_incidental_time_anchor(anchor: &str) -> bool {
+    matches!(
+        anchor,
+        "today"
+            | "tomorrow"
+            | "tonight"
+            | "yesterday"
+            | "now"
+            | "later"
+            | "soon"
+            | "asap"
+            | "今天"
+            | "明天"
+            | "今晚"
+            | "昨天"
+            | "稍后"
+            | "随后"
+            | "马上"
+            | "尽快"
+    )
+}
+
+/// 目的地标记（`to` / `给` / `→`）之后的收件人名称（codex R8 #24/#25 / R9 #27）：
+/// 独立于「描述性锚点」提取真实目的地（`signed` 这类修饰词不再被当成收件人）。
+/// codex R9 #27：多词英文收件人不再坍缩成首 token——后续词只在「空白 + 非停用词
+/// 的 ASCII 名字段」时并入（`to Alice Chen` = `alice chen`）；停用词（and/from/
+/// please/today…）、标点或 CJK 段终止收集（`给张三并通知` 仍按助词截断）。
+fn goal_destination_after_marker(lower: &str, marker_end: usize) -> Option<(String, usize)> {
+    let rest = lower.get(marker_end..)?;
+    let chars: Vec<char> = rest.chars().collect();
+    let is_name_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '@');
+    // 多词并入的终止词：连接词/顺带时间词/礼貌语/介词不是名字的一部分。
+    const CONTINUATION_STOP: &[&str] = &[
+        "and",
+        "or",
+        "the",
+        "a",
+        "an",
+        "to",
+        "from",
+        "please",
+        "today",
+        "tomorrow",
+        "tonight",
+        "yesterday",
+        "now",
+        "later",
+        "soon",
+        "asap",
+        "then",
+        "by",
+        "at",
+        "on",
+        "in",
+        "with",
+        "via",
+        "about",
+        "after",
+        "before",
+        "if",
+        "but",
+        "once",
+        "cc",
+        "bcc",
+    ];
+    let mut name = String::new();
+    let mut word_count = 0usize;
+    let mut i = 0usize;
+    loop {
+        // 段间空白与开引号/开括号跳过。
+        while i < chars.len()
+            && ((chars[i].is_whitespace() && !matches!(chars[i], '\n' | '\r'))
+                || matches!(chars[i], '"' | '\'' | '`' | '“' | '「' | '『' | '(' | '['))
+        {
+            i += 1;
+        }
+        if i >= chars.len() || !is_name_char(chars[i]) {
+            break;
+        }
+        // 收一个名字段（域名/文件名内的点允许；句末点停止）。
+        let word_start = i;
+        let mut word = String::new();
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '.' {
+                if chars
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(|next| next.is_alphanumeric())
+                {
+                    word.push('.');
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if is_name_char(ch) {
+                word.push(ch);
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if word.is_empty() || word.chars().count() > 64 {
+            break;
+        }
+        if word_count > 0 && CONTINUATION_STOP.contains(&word.as_str()) {
+            i = word_start;
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(&word);
+        word_count += 1;
+        if word_count >= 4 || name.chars().count() >= 64 {
+            break;
+        }
+        // 多词并入只对 ASCII 名字段生效；CJK 连写（或下一字符非空白）即停。
+        let ascii_word = word.chars().all(|ch| ch.is_ascii());
+        if !ascii_word || !chars.get(i).copied().is_some_and(|ch| ch.is_whitespace()) {
+            break;
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    // 中文连续文本里收件人后面可能紧跟连词/助词（`张三并通知`）：从第一个助词截断。
+    if let Some((idx, _)) = name.char_indices().skip(1).find(|(_, ch)| {
+        matches!(
+            *ch,
+            '并' | '和' | '与' | '及' | '给' | '的' | '了' | '吧' | '呢' | '再'
+        )
+    }) {
+        i -= name[idx..].chars().count();
+        name.truncate(idx);
+    }
+    let name = name.trim().trim_start_matches('@').to_string();
+    if name.chars().count() < 2 || name.chars().count() > 64 {
+        return None;
+    }
+    let end = marker_end + chars[..i].iter().map(|ch| ch.len_utf8()).sum::<usize>();
+    Some((name, end))
+}
+
+/// 剔除「发送者位置」锚点后的收件人锚点集（codex R9 #27）：`from Alice` /
+/// `via Alice` 里 Alice 是发送方，名字出现在从句任意位置不得作为「发送给
+/// Alice」的支持证据。已知边界：CJK 的 `从张三` 无词界可分，保持原锚点
+/// （fail-open 由显式目的地提取兜底）。
+fn goal_recipient_anchors(text: &str) -> HashSet<String> {
+    let anchors = goal_evidence_anchors(text);
+    if anchors.is_empty() {
+        return anchors;
+    }
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut senders: HashSet<String> = HashSet::new();
+    for pair in words.windows(2) {
+        if matches!(pair[0], "from" | "sender" | "via") {
+            senders.insert(pair[1].to_string());
+        }
+    }
+    anchors
+        .into_iter()
+        .filter(|anchor| !senders.contains(anchor.as_str()))
+        .collect()
+}
+
+// 收件人间的连接词不能切成独立任务。右侧以动作开头时仍按新任务处理。
+fn goal_recipient_list_continues(left: &str, connector: &str, right: &str) -> bool {
+    if !matches!(
+        connector.trim(),
+        "and" | "和" | "与" | "及" | "以及" | "、" | "," | "，" | "&"
+    ) {
+        return false;
+    }
+    let right = right.trim_start();
+    !right.is_empty()
+        && [" to ", "给", "→", "->"]
+            .iter()
+            .any(|marker| left.to_ascii_lowercase().contains(marker))
+        && goal_quoted_leading_action_verb(right).is_none()
+        && !goal_clause_prohibitive(right)
+        && !goal_clause_conditional(right)
+        && !goal_clause_is_question(right)
+        && !goal_operation_categories(right.split_whitespace().next().unwrap_or(""))
+            .contains("send")
+}
+
+/// 仅提取显式目的地收件人（`send report.md to Alice` / `发送 report.md 给 Alice` /
+/// `report.md -> Alice`）；无显式目的地时返回空（codex R8 #24/#25：要求覆盖与
+/// 剩余事项匹配都按真实目的地比较，不再把 `signed` 之类的剩余描述词当收件人）。
+fn goal_destination_recipients(text: &str, artifacts: &[String]) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for marker in [" to ", "->", "→", "给"] {
+        for (start, _) in lower.match_indices(marker) {
+            let mut cursor = start + marker.len();
+            while let Some((name, end)) = goal_destination_after_marker(&lower, cursor) {
+                goal_push_destination(&mut out, artifacts, name);
+                let rest = lower[end..].trim_start_matches([' ', '\t', '"', '\'', '”', '`']);
+                let Some(join) = ["and ", "以及", "和", "与", "及", "、", ",", "，", "&"]
+                    .into_iter()
+                    .find(|join| rest.starts_with(join))
+                else {
+                    break;
+                };
+                let next = rest[join.len()..].trim_start_matches([' ', '\t']);
+                let next = next.strip_prefix("and ").unwrap_or(next);
+                if !goal_recipient_list_continues(&lower[start..end], join, next) {
+                    break;
+                }
+                cursor = lower.len() - next.len();
+            }
+        }
+    }
+    out
+}
+
+/// 目的地名称归一（codex R10 #37）：比较两侧完整目的地时统一小写/折叠空白/裁引号
+/// 与句读——`Alice Smith` 与 `alice  smith` 是同一完整收件人，而 `Alice` 不是。
+fn goal_normalize_destination(name: &str) -> String {
+    name.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | ','
+                    | '，'
+                    | '.'
+                    | '。'
+                    | '!'
+                    | '?'
+                    | '？'
+            )
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn goal_push_destination(out: &mut Vec<String>, artifacts: &[String], name: String) {
+    if goal_is_generic_requirement_anchor(&name)
+        || goal_incidental_time_anchor(&name)
+        || artifacts
+            .iter()
+            .any(|token| token == &name && !name.contains('@'))
+    {
+        return;
+    }
+    let normalized = goal_normalize_destination(&name);
+    if normalized.is_empty() {
+        return;
+    }
+    if !out.contains(&normalized) {
+        out.push(normalized);
+    }
+}
+
+/// 文本中的收件人/对象身份锚点（codex R7 #24/#25 / R8 #24/#25）：优先按显式目的地
+/// 标记提取真实收件人（`send report.md to Bob` → `bob`）；没有显式目的地时才回退到
+/// 「证据锚点剔除产物 token、动作词与顺带时间词后的剩余部分」（用于结构化回执
+/// 身份这类只有值没有语法文本的场景）。
+fn goal_effect_recipients(text: &str, artifacts: &[String]) -> Vec<String> {
+    let destinations = goal_destination_recipients(text, artifacts);
+    if !destinations.is_empty() || !goal_operation_categories(text).contains("send") {
+        return destinations;
+    }
+    let lower = text.to_lowercase();
+    let actions: HashSet<&str> = goal_action_verbs(&lower).into_iter().collect();
+    goal_recipient_anchors(text)
+        .into_iter()
+        .filter(|anchor| anchor.chars().count() >= 2)
+        .filter(|anchor| !goal_is_generic_requirement_anchor(anchor))
+        .filter(|anchor| !goal_incidental_time_anchor(anchor))
+        .filter(|anchor| !actions.contains(anchor.as_str()))
+        .filter(|anchor| {
+            !actions.iter().any(|action| {
+                !action.is_ascii() && (anchor.contains(*action) || action.contains(anchor.as_str()))
+            })
+        })
+        .filter(|anchor| {
+            !artifacts
+                .iter()
+                .any(|token| token.contains(anchor.as_str()) || anchor.contains(token.as_str()))
+        })
+        .collect()
+}
+
+/// 英文/中文否定与假设语气检测（codex R8 #26）：否定陈述（`I did not send invoice
+/// to Bob`）、假设/计划句（`if we send ...` / `will send ...` / `计划发送 ...`）不得
+/// 作为肯定完成证据。`requirement` 为目标/要求文本，用于终态词的语境界定
+/// （codex R11 B1 #2：取消/中止类目标的完成态仍是肯定证据）。
+fn goal_clause_non_affirmative(clause: &str, requirement: &str) -> bool {
+    let mut lower = clause.to_lowercase();
+    // 常见的肯定性收尾短语不是否定（`report.md written, no errors`）。
+    for benign in [
+        "no errors",
+        "no error",
+        "no issues",
+        "no issue",
+        "no problems",
+        "no problem",
+        "without errors",
+        "without error",
+    ] {
+        lower = lower.replace(benign, " ");
+    }
+    // 英文按 ASCII 词检查否定词（含缩写 n't）。codex R9 #28：失败尝试/未成功
+    // 结果（I failed to send X / unable to / unsuccessful）同样是辖域否定——
+    // 不得作为成功完成证据。失败词另按每一次出现的上下文判定。
+    let requirement_lower = requirement.to_lowercase();
+    let english_words = |c: char| !(c.is_ascii_alphanumeric() || c == '\'');
+    for word in lower.split(english_words).filter(|word| !word.is_empty()) {
+        if matches!(
+            word,
+            "not"
+                | "no"
+                | "never"
+                | "none"
+                | "nothing"
+                | "nobody"
+                | "nowhere"
+                | "neither"
+                | "nor"
+                | "without"
+                | "cannot"
+                | "unable"
+                | "unsuccessful"
+                | "reject"
+                | "rejected"
+                | "rejection"
+                | "refuse"
+                | "refused"
+                | "decline"
+                | "declined"
+                | "denied"
+                | "deny"
+                | "attempt"
+                | "attempted"
+                | "attempting"
+        ) || word.ends_with("n't")
+        {
+            if !requirement_lower
+                .split(english_words)
+                .any(|token| token == word)
+            {
+                return true;
+            }
+        }
+        if matches!(
+            word,
+            "will"
+                | "would"
+                | "could"
+                | "should"
+                | "might"
+                | "maybe"
+                | "perhaps"
+                | "probably"
+                | "possibly"
+                | "if"
+                | "whether"
+                | "suppose"
+                | "assuming"
+                | "assume"
+        ) {
+            return true;
+        }
+    }
+    // 英文「计划/打算做…」短语（不把 `plan.md` / `plan` 这类文件名/名词当假设）。
+    for phrase in [
+        "plan to",
+        "plans to",
+        "planned to",
+        "intend to",
+        "intends to",
+        "intended to",
+        "going to",
+        "want to",
+        "wants to",
+        "hope to",
+        "hopes to",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    const CJK_MARKERS: &[&str] = &[
+        "没有",
+        "尚未",
+        "还未",
+        "暂未",
+        "并未",
+        "未曾",
+        "不曾",
+        "不是",
+        "不要",
+        "不能",
+        "不会",
+        "不得",
+        "无法",
+        "未能",
+        "无需",
+        "不用",
+        "不必",
+        "禁止",
+        "严禁",
+        "拒绝",
+        "拒收",
+        "被拒",
+        "未成功",
+        "尝试",
+        "试图",
+        "未发送",
+        "未生成",
+        "未完成",
+        "未执行",
+        "未删除",
+        "未写入",
+        "未创建",
+        "未修改",
+        "未更新",
+        "未通过",
+        "未找到",
+        "未收到",
+        "如果",
+        "假如",
+        "假设",
+        "若是",
+        "若要",
+        "若需",
+        "将要",
+        "将会",
+        "即将",
+    ];
+    if CJK_MARKERS
+        .iter()
+        .any(|marker| lower.contains(*marker) && !requirement_lower.contains(*marker))
+    {
+        return true;
+    }
+    // 中文假设/计划短语只在后面确实跟着动作时判定（`已撰写计划` 里的「计划」是产物名）。
+    for head in [
+        "计划", "打算", "准备", "可能", "也许", "或许", "考虑", "预计",
+    ] {
+        if let Some(pos) = lower.find(head) {
+            let rest = &lower[pos + head.len()..];
+            if !goal_action_verbs(rest).is_empty() {
+                return true;
+            }
+        }
+    }
+    // 发送指令即使点名了文件和收件人，也不代表已投递。
+    if goal_operation_categories(requirement).contains("send")
+        && goal_operation_categories(clause).contains("send")
+    {
+        let result = goal_strip_artifacts_for_text(&lower);
+        if !result
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "sent"
+                        | "delivered"
+                        | "forwarded"
+                        | "shared"
+                        | "uploaded"
+                        | "mailed"
+                        | "dispatched"
+                        | "published"
+                )
+            })
+            && ![
+                "发送", "发给", "转发", "分享", "上传", "寄给", "寄送", "投递", "发布",
+            ]
+            .iter()
+            .any(|verb| {
+                result.contains(&format!("已{verb}"))
+                    || result.contains(&format!("成功{verb}"))
+                    || result.contains(&format!("{verb}成功"))
+                    || result.contains(&format!("{verb}了"))
+                    || result.contains(&format!("{verb}完成"))
+            })
+        {
+            return true;
+        }
+    }
+    if goal_text_terminal_failure_rejected(&lower, requirement) {
+        return true;
+    }
+    false
+}
+
+/// 整段文本是否含「针对该要求的终态失败谓词」（codex R11 B1 #2 / R11 B2 #1、#2、
+/// #5、#6 / R11 B3 #1、#2、#4、#5、#8）：
+/// - 中文否定终态（`未/没/还没/没被/未被 + 族词`）仅在要求允许该族动作时拒绝
+///   （`检查证书是否过期` + `证书未过期` 不拒）；
+/// - 括号作为分句边界保留其中的谓词，再按语境扫描整段文本
+///   （被动式、失败主语短语、`timed out`/句首尾终态词、主动过去式、中文显式
+///   完成/被动态与 `X了`）；命中族必须等于要求的主动作族才放行。
+fn goal_text_terminal_failure_rejected(text: &str, requirement: &str) -> bool {
+    let lower = text.to_lowercase();
+    if goal_failure_reported(&lower, &requirement.to_lowercase())
+        || goal_cjk_negated_terminal(&lower, requirement)
+    {
+        return true;
+    }
+    if goal_operation_categories(requirement).contains("send")
+        && [
+            "delivery rejected",
+            "delivery was rejected",
+            "投递被拒",
+            "发送被拒",
+            "拒收",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    let cleaned = lower.replace(['(', ')', '（', '）'], ",");
+    goal_terminal_predicate_families_for_requirement(&cleaned, requirement)
+        .into_iter()
+        .any(|family| !goal_terminal_family_allowed(requirement, family))
+}
+
+/// 中文否定终态（codex R11 B2 #6 / R11 B3 #8）：族词被 `没/没有/还没/尚未/未/
+/// 没被/未被`（中间可隔 `被/有/曾`）紧跟时视为否定；仅当 requirement 本身
+/// 要求该族动作（[`goal_terminal_family_allowed`]）才判非肯定。
+fn goal_cjk_negated_terminal(text_lower: &str, requirement: &str) -> bool {
+    const FAMILY_STEMS: &[(&str, &'static str)] = &[
+        ("取消", "cancel"),
+        ("中止", "cancel"),
+        ("终止", "cancel"),
+        ("停止", "cancel"),
+        ("叫停", "cancel"),
+        ("过期", "expire"),
+        ("超时", "timeout"),
+        ("中断", "interrupt"),
+        ("跳过", "skip"),
+        ("推迟", "postpone"),
+        ("延期", "postpone"),
+        ("撤销", "revoke"),
+        ("撤回", "revoke"),
+    ];
+    const NEG_PREFIXES: &[&str] = &["没有", "还没", "尚未", "未曾", "没被", "未被", "没", "未"];
+    for &(stem, family) in FAMILY_STEMS {
+        let mut search = 0usize;
+        while let Some(rel) = text_lower[search..].find(stem) {
+            let pos = search + rel;
+            let prefix = &text_lower[..pos];
+            let trimmed = prefix.trim_end_matches(|c: char| matches!(c, '被' | '有' | '曾'));
+            if NEG_PREFIXES.iter().any(|neg| trimmed.ends_with(*neg))
+                && goal_terminal_family_allowed(requirement, family)
+            {
+                return true;
+            }
+            search = pos + stem.len();
+        }
+    }
+    false
+}
+
+/// requirement 是否把 `failed/failure` 当作主题词（codex R11 B3 #2）：
+/// fail 词干 token 或中文 `失败`。
+fn goal_requirement_fail_topic(requirement_lower: &str) -> bool {
+    if requirement_lower.contains("失败") {
+        return true;
+    }
+    requirement_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            matches!(
+                token,
+                "fail" | "fails" | "failed" | "failing" | "failure" | "failures"
+            )
+        })
+}
+
+/// 同一段里可以同时有「失败测试」和「发送失败」。只豁免紧邻名词的主题用法，
+/// 句末、标点、非零计数及 failed to 均按实际失败处理。
+fn goal_failure_reported(lower: &str, requirement: &str) -> bool {
+    for (pos, _) in lower.match_indices("失败") {
+        let after = &lower[pos + "失败".len()..];
+        let noun = after
+            .chars()
+            .take_while(|c| is_cjk_char(*c))
+            .take(2)
+            .collect::<String>();
+        if !requirement.contains("失败")
+            || noun.chars().count() < 2
+            || !(requirement.contains(&format!("失败{noun}"))
+                || matches!(
+                    noun.as_str(),
+                    "原因" | "测试" | "记录" | "请求" | "任务" | "案例" | "日志"
+                ))
+        {
+            return true;
+        }
+    }
+    let topic = goal_requirement_fail_topic(requirement);
+    for part in lower.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, ' ' | '\t')) {
+        let mut words = part.split_ascii_whitespace().peekable();
+        let mut prev = "";
+        while let Some(word) = words.next() {
+            if matches!(word, "failed" | "failing" | "failure") {
+                let next = words.peek().copied().unwrap_or("");
+                let zero = prev == "zero" || (!prev.is_empty() && prev.bytes().all(|b| b == b'0'));
+                let counted = !prev.is_empty() && prev.bytes().all(|b| b.is_ascii_digit());
+                let noun = !next.is_empty()
+                    && !matches!(next, "to" | "the" | "a" | "an" | "and" | "or")
+                    && next.bytes().all(|b| b.is_ascii_alphabetic())
+                    && (requirement.contains(&format!("{word} {next}"))
+                        || matches!(
+                            next,
+                            "test" | "tests" | "request" | "requests" | "records" | "jobs"
+                        ));
+                if next == "to" || !(word == "failed" && zero || topic && !counted && noun) {
+                    return true;
+                }
+            }
+            prev = word;
+        }
+    }
+    false
+}
+
+/// 只有明确要求重启且给出启动结果，才可能把旧进程停止视为附带说明。
+fn goal_requirement_requests_restart(requirement_lower: &str) -> bool {
+    goal_ascii_token_position(requirement_lower, "restart").is_some()
+        || ["重启", "重新启动", "重开"]
+            .iter()
+            .any(|word| goal_cjk_action_position(requirement_lower, word).is_some())
+}
+
+/// 中文终态谓词扫描（codex R11 B1 #2 / R11 B3 #1、#2、#4）：
+/// - `已/被 + 终态词` 仅在句末/标点前（可跟 `了`）或后接动作动词时算失败谓词；
+///   后接名词（`已取消订单`/`已过期列表`/`已停止记录`）视为名词修饰语；
+/// - `取消成功`/`X了`（`取消了`/`停止了`/`跳过了`/`撤销了`…）不受此限；
+/// - 只有已重启且本分句明确指向旧进程，才豁免停止副作用。
+fn goal_cjk_predicate_hits(text_lower: &str, restarted: bool) -> Vec<&'static str> {
+    const BOUNDARY_PREDICATES: &[(&str, &str)] = &[
+        ("已取消", "cancel"),
+        ("被取消", "cancel"),
+        ("已中止", "cancel"),
+        ("被中止", "cancel"),
+        ("已停止", "cancel"),
+        ("被停止", "cancel"),
+        ("已终止", "cancel"),
+        ("被终止", "cancel"),
+        ("已超时", "timeout"),
+        ("已过期", "expire"),
+        ("已中断", "interrupt"),
+        ("被中断", "interrupt"),
+        ("已跳过", "skip"),
+        ("被跳过", "skip"),
+        ("已推迟", "postpone"),
+        ("被推迟", "postpone"),
+        ("已延期", "postpone"),
+        ("被延期", "postpone"),
+        ("已撤销", "revoke"),
+        ("被撤销", "revoke"),
+        ("已撤回", "revoke"),
+        ("被撤回", "revoke"),
+    ];
+    const UNRESTRICTED_PREDICATES: &[(&str, &str)] = &[
+        ("取消成功", "cancel"),
+        ("中止成功", "cancel"),
+        ("停止成功", "cancel"),
+        ("终止成功", "cancel"),
+        ("超时了", "timeout"),
+        ("过期了", "expire"),
+        ("取消了", "cancel"),
+        ("停止了", "cancel"),
+        ("中止了", "cancel"),
+        ("终止了", "cancel"),
+        ("跳过了", "skip"),
+        ("推迟了", "postpone"),
+        ("延期了", "postpone"),
+        ("中断了", "interrupt"),
+        ("撤销了", "revoke"),
+        ("撤回了", "revoke"),
+    ];
+    let old_process_context = ["旧进程", "旧服务", "旧实例", "原进程", "原服务", "原实例"]
+        .iter()
+        .any(|marker| text_lower.contains(marker));
+    let stop_suppressed = |pattern: &str| -> bool {
+        (pattern.contains("停止") || pattern.contains("终止") || pattern.contains("中止"))
+            && restarted
+            && old_process_context
+    };
+    let mut hits: Vec<&'static str> = Vec::new();
+    for &(pattern, family) in BOUNDARY_PREDICATES {
+        let mut search = 0usize;
+        while let Some(rel) = text_lower[search..].find(pattern) {
+            let pos = search + rel;
+            let after = &text_lower[pos + pattern.len()..];
+            if goal_cjk_terminal_boundary_after(after) && !stop_suppressed(pattern) {
+                hits.push(family);
+            }
+            search = pos + pattern.len().max(1);
+        }
+    }
+    for &(pattern, family) in UNRESTRICTED_PREDICATES {
+        if text_lower.contains(pattern) && !stop_suppressed(pattern) {
+            hits.push(family);
+        }
+    }
+    hits
+}
+
+/// `已/被 + 终态词` 后是否为句/子句边界（可跟可选 `了`）；后接动作动词
+/// （`已取消发送`）也算谓词，后接名词（`已取消订单`）视为名词修饰语。
+fn goal_cjk_terminal_boundary_after(rest: &str) -> bool {
+    let rest = rest.strip_prefix('了').unwrap_or(rest);
+    match rest.chars().next() {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '。' | '，'
+                        | '；'
+                        | '：'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '.'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                )
+                || goal_quoted_leading_action_verb(rest).is_some()
+        }
+    }
+}
+
+/// 终态失败谓词扫描（codex R11 B2 #2 / R11 B3 #1、#2、#4、#5）：
+/// 只认谓词/短语语境——被动式（含 have/has/had）、失败主语短语、`timed out`/
+/// 句首 `Timeout`、句子/子句首尾终态词（含主动过去式）、中文显式完成/被动态
+/// 与 `X了`；不裸匹配参数/名词修饰位置。调用方须已剥离括号注释。
+fn goal_terminal_predicate_families_for_requirement(
+    text_lower: &str,
+    requirement: &str,
+) -> Vec<&'static str> {
+    const AUX_WORDS: &[&str] = &[
+        "was", "were", "is", "are", "got", "gets", "get", "been", "be", "being", "have", "has",
+        "had", "having",
+    ];
+    const FAILURE_SUBJECTS: &[&str] = &[
+        "delivery",
+        "operation",
+        "task",
+        "request",
+        "transfer",
+        "send",
+        "upload",
+        "job",
+        "process",
+        "export",
+        "import",
+    ];
+    // 跳过的计数或被动说明必须紧邻本次 skipped，不能豁免同句的另一次失败。
+    fn skipped_detail(before: &[&str]) -> bool {
+        let subject = |s: &str| {
+            matches!(
+                s,
+                "tests"
+                    | "test"
+                    | "checks"
+                    | "check"
+                    | "lines"
+                    | "line"
+                    | "rows"
+                    | "row"
+                    | "entries"
+                    | "entry"
+            )
+        };
+        let count = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        match before {
+            [.., s, "was" | "were" | "is" | "are" | "been"]
+            | [.., s, "have" | "has" | "had", "been"]
+                if subject(s) =>
+            {
+                true
+            }
+            [.., n, s] if count(n) && subject(s) => true,
+            [.., n] => count(n),
+            _ => false,
+        }
+    }
+    fn english_family(word: &str) -> Option<&'static str> {
+        match word {
+            "cancelled" | "canceled" | "aborted" | "stopped" | "terminated" | "killed" => {
+                Some("cancel")
+            }
+            "expired" => Some("expire"),
+            "interrupted" => Some("interrupt"),
+            "skipped" => Some("skip"),
+            "postponed" => Some("postpone"),
+            "revoked" => Some("revoke"),
+            _ => None,
+        }
+    }
+    let restarted = goal_requirement_requests_restart(&requirement.to_lowercase())
+        && (text_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| matches!(token, "restarted" | "started" | "running"))
+            || ["重启", "启动", "运行中"]
+                .iter()
+                .any(|word| text_lower.contains(word)));
+    let mut hits = Vec::new();
+    let segments = text_lower.split(|c: char| {
+        matches!(
+            c,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '。'
+                | '，'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '\n'
+                | '\r'
+        )
+    });
+    for segment in segments {
+        hits.extend(goal_cjk_predicate_hits(segment, restarted));
+        let tokens: Vec<&str> = segment
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let old_process_context = tokens.windows(2).any(|pair| {
+            pair.len() == 2
+                && matches!(pair[0], "old" | "previous" | "prior" | "former")
+                && matches!(pair[1], "process" | "server" | "instance")
+        });
+        for (index, &token) in tokens.iter().enumerate() {
+            let before = &tokens[..index];
+            let prev = before.last().copied().unwrap_or("");
+            let next = tokens.get(index + 1).copied().unwrap_or("");
+            if matches!(token, "timed" | "time") && next == "out" {
+                hits.push("timeout");
+            }
+            if token == "timeout" {
+                // 参数名、赋值和时长不算超时结果，主语后的句末或谓语位置也要查。
+                let parameter = matches!(prev, "with" | "of" | "set" | "a" | "an" | "the")
+                    || matches!(next, "settings" | "config" | "value")
+                    || next.starts_with(|c: char| c.is_ascii_digit())
+                    || segment
+                        .split("timeout")
+                        .nth(1)
+                        .is_some_and(|s| s.trim_start().starts_with('='));
+                if !parameter && (index == 0 || matches!(next, "" | "after" | "occurred")) {
+                    hits.push("timeout");
+                }
+                continue;
+            }
+            let Some(family) = english_family(token) else {
+                continue;
+            };
+            if token == "stopped" && restarted && old_process_context
+                || token == "skipped" && skipped_detail(before)
+            {
+                continue;
+            }
+            // 句首形容词 + 名词 + 被动谓语，或 have + 形容词 + 名词。
+            // 限定词和动名词仍可引出主动宾语，如 cancelled the delivery / sending。
+            let noun = next.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !next.ends_with("ing")
+                && !matches!(
+                    next,
+                    "to" | "the"
+                        | "a"
+                        | "an"
+                        | "this"
+                        | "that"
+                        | "my"
+                        | "our"
+                        | "your"
+                        | "their"
+                        | "it"
+                        | "by"
+                        | "on"
+                        | "at"
+                        | "after"
+                        | "before"
+                );
+            if noun
+                && (matches!(prev, "have" | "has" | "had")
+                    || index == 0
+                        && matches!(tokens.get(2), Some(&("were" | "was" | "are" | "is")))
+                        && tokens.get(3).is_some_and(|w| {
+                            w.ends_with("ed")
+                                || w.ends_with("en")
+                                || matches!(*w, "sent" | "done" | "run" | "made")
+                        }))
+            {
+                continue;
+            }
+            // 句首主动式、助动词、失败主语或句末终态。保留 Verified token revoked。
+            if index == 0
+                || AUX_WORDS.contains(&prev)
+                || FAILURE_SUBJECTS.contains(&prev)
+                || (next.is_empty() && token != "revoked")
+            {
+                hits.push(family);
+            }
+        }
+    }
+    hits
+}
+
+/// 兼容入口（无 requirement 语境）；新代码请用
+/// [`goal_terminal_predicate_families_for_requirement`]。
+#[allow(dead_code)]
+fn goal_terminal_predicate_families(text_lower: &str) -> Vec<&'static str> {
+    goal_terminal_predicate_families_for_requirement(text_lower, "")
+}
+
+/// 动作动词 → 终态词族（codex R11 B2 #5）：只有要求主动作属于同族才放行该族的
+/// 终态谓词（`cancel the meeting` 的 cancelled、`取消会议` 的 已取消）。
+fn goal_terminal_family_for_action_verb(verb: &str) -> Option<&'static str> {
+    match verb {
+        "cancel" | "abort" | "stop" | "terminate" | "kill" => Some("cancel"),
+        "expire" => Some("expire"),
+        "interrupt" => Some("interrupt"),
+        "skip" => Some("skip"),
+        "postpone" => Some("postpone"),
+        "revoke" => Some("revoke"),
+        "取消" | "中止" | "终止" | "停止" | "叫停" => Some("cancel"),
+        "中断" => Some("interrupt"),
+        "跳过" => Some("skip"),
+        "推迟" | "延期" => Some("postpone"),
+        "撤销" | "撤回" => Some("revoke"),
+        _ => None,
+    }
+}
+
+/// 只取动作位置的独立英文词，路径、复合文件名和介词后的主题词不授权。
+fn goal_ascii_token_position(text_lower: &str, word: &str) -> Option<usize> {
+    let token_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\');
+    text_lower.match_indices(word).find_map(|(pos, _)| {
+        let before = &text_lower[..pos];
+        let after = &text_lower[pos + word.len()..];
+        if before.ends_with(token_char) || after.starts_with(token_char) {
+            return None;
+        }
+        let prefix = before.trim_end();
+        let prev = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        let separated = prefix.ends_with([',', '，', ';', '；', ':', '：'])
+            || matches!(prev, "and" | "then" | "also" | "or" | "please");
+        let first_action = !matches!(
+            prev,
+            "about" | "on" | "for" | "of" | "in" | "to" | "with" | "regarding" | "over"
+        ) && goal_action_verbs(prefix).is_empty();
+        (separated || first_action).then_some(pos)
+    })
+}
+
+/// 只接受句首（含礼貌前缀）或连接词后的中文动作，排除「统计取消订单数」等主题。
+fn goal_cjk_action_position(text_lower: &str, word: &str) -> Option<usize> {
+    text_lower.match_indices(word).find_map(|(pos, _)| {
+        let mut prefix = text_lower[..pos].trim_end();
+        while let Some(rest) = ["请", "帮我", "帮忙", "麻烦", "我要", "我想", "先"]
+            .iter()
+            .find_map(|p| prefix.strip_suffix(p))
+        {
+            prefix = rest.trim_end();
+        }
+        (prefix.is_empty()
+            || prefix.ends_with([
+                '再', '并', '及', '和', '与', '、', '，', ',', '；', ';', '：', ':',
+            ])
+            || prefix.ends_with("然后")
+            || prefix.ends_with("最后")
+            || prefix.ends_with("并且"))
+        .then_some(pos)
+    })
+}
+
+/// requirement 的**任一动作位置**是否属于某终态词族（codex R11 B2 #5 / R11 B3 #3）：
+/// 不再只看最早动作（`保存配置并停止服务` 的 `停止`、`save config then stop service`
+/// 的 `stop` 都算）；仍只认动作位置的族动词，不把主题/修饰/参数位置
+/// （`about cancelled orders`、`超时配置`、`timeout settings`）当授权依据。
+fn goal_requirement_terminal_families(requirement: &str) -> HashSet<&'static str> {
+    let lower = requirement.to_lowercase();
+    let mut families: HashSet<&'static str> = HashSet::new();
+    for verb in goal_action_verbs(&lower) {
+        if let Some(family) = goal_terminal_family_for_action_verb(verb) {
+            let positioned = if verb.is_ascii() {
+                goal_ascii_token_position(&lower, verb).is_some()
+            } else {
+                goal_cjk_action_position(&lower, verb).is_some()
+            };
+            if positioned {
+                families.insert(family);
+            }
+        }
+    }
+    families
+}
+
+/// 要求是否允许某终态词族的完成态作为成功证据（codex R11 B2 #5 / R11 B3 #3）。
+/// 此处不再自行合并 fragments：调用方（claim/grounded #6）已按具体片段传入。
+fn goal_terminal_family_allowed(requirement: &str, family: &'static str) -> bool {
+    goal_requirement_terminal_families(requirement).contains(family)
+}
+
+/// 兼容命名（codex R11 B2 命名保留）：返回 requirement 动作位置命中的任一终态族
+/// （多族时按固定顺序取首个）；宽松版见 [`goal_requirement_terminal_families`]。
+#[allow(dead_code)]
+fn goal_requirement_primary_terminal_family(requirement: &str) -> Option<&'static str> {
+    const ORDER: &[&str] = &[
+        "cancel",
+        "expire",
+        "timeout",
+        "interrupt",
+        "skip",
+        "postpone",
+        "revoke",
+    ];
+    let families = goal_requirement_terminal_families(requirement);
+    ORDER
+        .iter()
+        .find(|family| families.contains(*family))
+        .copied()
+}
+
+/// 条件语境检测（codex R9 #26）：`If I approve delete report.md` /
+/// `同意后删除 report.md` 这类条件句不是肯定可执行指令——动词与操作数都在，
+/// 但授权尚未成立。只认真正的条件/等待批准措辞，不把 will/should 这类软祈使
+/// 误判进来（那些仍是可执行指令）。
+fn goal_clause_conditional(clause: &str) -> bool {
+    let lower = clause.to_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if matches!(
+            word,
+            "if" | "unless" | "whether" | "once" | "whenever" | "assuming"
+        ) {
+            return true;
+        }
+    }
+    for phrase in [
+        "in case",
+        "in the event",
+        "after i approve",
+        "upon approval",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    // goal_clause_non_affirmative 已覆盖 如果/假如/假设/若是/若要/若需；这里补
+    // 其余条件/等待批准措辞（「批准后」「同意后」= 动作以批准为前提，未批准
+    // 不构成授权）。
+    const CJK_CONDITIONAL: &[&str] = &[
+        "要是",
+        "倘若",
+        "万一",
+        "如果",
+        "假如",
+        "假设",
+        "若是",
+        "若要",
+        "若需",
+        "若我",
+        "若你",
+        "经我同意",
+        "待我同意",
+        "待我批准",
+        "批准后",
+        "同意后",
+        "审批后",
+        "确认后",
+    ];
+    CJK_CONDITIONAL.iter().any(|marker| lower.contains(marker))
+}
+
+/// 解释/说明语境检测（codex R9 #26）：`Explain how to delete report.md` /
+/// `说明一下怎么删除 report.md` 是在请求解释，不是在指令删除——动词服务于
+/// 解释请求，不得为破坏性下一步授权。
+fn goal_clause_explanatory(clause: &str) -> bool {
+    let lower = clause.to_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if matches!(
+            word,
+            "explain"
+                | "explains"
+                | "explained"
+                | "explanation"
+                | "describe"
+                | "describes"
+                | "describing"
+                | "teach"
+                | "tutorial"
+                | "demonstrate"
+        ) {
+            return true;
+        }
+    }
+    for phrase in [
+        "tell me how",
+        "walk me through",
+        "show me how",
+        "how do i",
+        "how to",
+        "how can i",
+        "how should i",
+        "how would i",
+        "guide me",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    const CJK_EXPLANATORY: &[&str] = &[
+        "解释",
+        "说明如何",
+        "说明一下",
+        "如何",
+        "怎么",
+        "怎样",
+        "举例说明",
+        "演示",
+        "教我",
+    ];
+    CJK_EXPLANATORY.iter().any(|marker| lower.contains(marker))
+}
+
+/// 疑问句检测（codex R10 #35）：`Can I delete report.md?` 这类提问不是肯定可执行
+/// 指令——问号语境、中文疑问语气词与助动词+主语开头的问句一律不得为下一步授权。
+fn goal_clause_is_question(clause: &str) -> bool {
+    let lower = clause.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains('?') || lower.contains('？') {
+        return true;
+    }
+    const CJK_QUESTION: &[&str] = &[
+        "吗",
+        "是否",
+        "能不能",
+        "可不可以",
+        "可以吗",
+        "要不要",
+        "会不会",
+        "该不该",
+    ];
+    if CJK_QUESTION.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.len() >= 2 {
+        const AUX: &[&str] = &[
+            "can", "could", "do", "does", "did", "is", "are", "was", "were", "should", "would",
+            "will", "shall", "may", "might", "have", "has",
+        ];
+        const SUBJECT: &[&str] = &["i", "we", "you", "they", "he", "she", "it"];
+        if AUX.contains(&words[0]) && SUBJECT.contains(&words[1]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 条件句、解释句与疑问句都不构成肯定可执行授权（codex R9 #26 / R10 #35）。
+fn goal_clause_non_executable(clause: &str) -> bool {
+    goal_clause_conditional(clause)
+        || goal_clause_explanatory(clause)
+        || goal_clause_is_question(clause)
+}
+
+/// 授权源里的引号内容只有「引号内指令」时才置空（codex R9 #26 / R10 #44）：被引用
+/// 的指令（把“删除 report.md”翻译成英文）不是授权；被引用的纯文件名/字面操作数
+/// （删除“old report.md”、生成“生成 报告.md”这类）保留，避免误伤合法流程或抹掉
+/// 引号文件名。与 [`goal_quoted_span_is_instruction`] 同口径区分两类引号跨度。
+fn goal_blank_executable_quotes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    if quoted.is_empty() {
+        return text.to_string();
+    }
+    let blankable: Vec<(usize, usize)> = quoted
+        .into_iter()
+        .filter(|(start, end)| {
+            let inner: String = chars[*start..*end].iter().collect();
+            goal_quoted_span_is_instruction(&inner)
+        })
+        .collect();
+    if blankable.is_empty() {
+        return text.to_string();
+    }
+    chars
+        .iter()
+        .enumerate()
+        .map(|(idx, ch)| {
+            if blankable
+                .iter()
+                .any(|(start, end)| idx >= *start && idx < *end)
+            {
+                ' '
+            } else {
+                *ch
+            }
+        })
+        .collect()
+}
+
+/// 下一步必须对应审计列出的未完成事项之一：动作、操作数与收件人身份都要匹配，
+/// 不能只因为 remaining 与 next_step 共享同一个文件名就放行（例如
+/// remaining=归档 report.md、next_step=发送 report.md 不是同一件事；
+/// remaining=发送 report.md 给 Bob、next_step=发送 report.md 给 Alice 也不是
+/// 同一件事——收件人身份必须一致，codex R7 #24）。
 fn goal_next_step_matches_remaining(remaining: &[String], next_step: &str) -> bool {
     let next = next_step.trim();
     if next.is_empty() {
         return false;
     }
+    let next_lower = next.to_lowercase();
     let next_artifacts = goal_artifact_tokens(next);
+    let next_actions = goal_action_verbs(&next_lower);
+    let next_ops = goal_operation_categories(next);
+    let next_recipients = goal_destination_recipients(next, &next_artifacts);
     let next_anchors: Vec<String> = goal_evidence_anchors(next)
         .into_iter()
         .filter(|anchor| anchor.chars().count() >= 2 && !goal_is_generic_requirement_anchor(anchor))
+        .filter(|anchor| !goal_incidental_time_anchor(anchor))
         .collect();
     remaining.iter().any(|item| {
         let item = item.trim();
         if item.is_empty() {
             return false;
         }
-        if goal_text_covers_requirement(item, next) || goal_text_covers_requirement(next, item) {
-            return true;
-        }
-        if next_artifacts
-            .iter()
-            .any(|token| goal_contains_artifact(item, token))
-        {
-            return true;
-        }
-        if !next_anchors.is_empty() {
-            let item_anchors = goal_evidence_anchors(item);
-            if next_anchors
+        let item_lower = item.to_lowercase();
+        let item_artifacts = goal_artifact_tokens(item);
+        let item_actions = goal_action_verbs(&item_lower);
+        let item_ops = goal_operation_categories(item);
+        let item_recipients = goal_destination_recipients(item, &item_artifacts);
+        let operands_ok = if next_artifacts.is_empty() || item_artifacts.is_empty() {
+            true
+        } else {
+            next_artifacts
                 .iter()
-                .any(|anchor| item_anchors.contains(anchor))
+                .all(|token| goal_contains_artifact(item, token))
+        };
+        let next_has_action = !next_actions.is_empty() || !next_ops.is_empty();
+        let item_has_action = !item_actions.is_empty() || !item_ops.is_empty();
+        let actions_ok = if !next_has_action || !item_has_action {
+            true
+        } else {
+            next_actions
+                .iter()
+                .any(|action| item_actions.contains(action))
+                || next_ops.iter().any(|op| item_ops.contains(*op))
+        };
+        // 收件人身份（codex R8 #24/#25）：只比较显式目的地；任一侧点名收件人时
+        // 两侧必须一致（单侧省略不再视为泛化——省略收件人的步骤不算同一件事），
+        // `signed` 这类描述性锚点不再冒充收件人。
+        let recipients_ok = if next_recipients.is_empty() && item_recipients.is_empty() {
+            true
+        } else {
+            next_recipients
+                .iter()
+                .all(|recipient| item_recipients.contains(recipient))
+                && item_recipients
+                    .iter()
+                    .all(|recipient| next_recipients.contains(recipient))
+        };
+        let text_covers =
+            goal_text_covers_requirement(item, next) || goal_text_covers_requirement(next, item);
+        if text_covers && operands_ok && actions_ok && recipients_ok {
+            return true;
+        }
+        if operands_ok && actions_ok && recipients_ok {
+            if next_artifacts
+                .iter()
+                .any(|token| goal_contains_artifact(item, token))
             {
                 return true;
+            }
+            if !next_anchors.is_empty() {
+                let item_anchors: Vec<String> = goal_evidence_anchors(item)
+                    .into_iter()
+                    .filter(|anchor| !goal_incidental_time_anchor(anchor))
+                    .collect();
+                if next_anchors
+                    .iter()
+                    .any(|anchor| item_anchors.contains(anchor))
+                {
+                    return true;
+                }
             }
         }
         false
     })
 }
 
-fn goal_evidence_grounded(evidence: &str, candidate: &str, receipts: &str) -> bool {
-    let norm = goal_normalize_evidence(evidence);
+fn goal_evidence_grounded(
+    objective: &str,
+    evidence: &str,
+    candidate: &str,
+    receipts: &str,
+) -> bool {
+    // 阶段标签可沿用唯一题面，多片段只采用得分唯一最高的要求。
+    let concern = goal_requirement_fragment_for_text(objective, evidence).unwrap_or_default();
+    if goal_requirement_is_question_check(&concern) {
+        // 不滤掉「未完成」「已过期」等结论，但证据仍须原文可查，不能反转结论。
+        let norm = goal_normalize_evidence(evidence);
+        let Some(polarity) = goal_question_answer_polarity(&concern, evidence) else {
+            return false;
+        };
+        return norm.len() >= 4
+            && [candidate, receipts].iter().any(|source| {
+                goal_normalize_evidence(source).contains(&norm)
+                    && goal_question_answer_polarity(&concern, source) == Some(polarity)
+            });
+    }
+    // codex R11 B2 #1：evidence/candidate/receipts 任一整段含针对该要求的终态
+    // 失败谓词即整段拒绝（不能只过滤含终态词的分句而让前半句继续出证）。
+    if goal_text_terminal_failure_rejected(evidence, &concern)
+        || goal_text_terminal_failure_rejected(candidate, &concern)
+        || goal_text_terminal_failure_rejected(receipts, &concern)
+    {
+        return false;
+    }
+    // codex R8 #26：否定/假设子句不是肯定完成证据——证据自身须含肯定子句，
+    // 候选/回执里为其背书的也必须是肯定子句（`I did not send invoice to Bob`
+    // 不得为归一化后的 `send invoice to Bob` 背书）。codex R11 B1 #2：取消/超时等
+    // 失败终态同样按非肯定过滤（concern 提供具体目标片段的语境界定）。
+    let affirmative_evidence_clauses: Vec<String> = goal_clauses(evidence)
+        .into_iter()
+        .filter(|clause| !goal_clause_non_affirmative(clause, &concern))
+        .collect();
+    if affirmative_evidence_clauses.is_empty() {
+        return false;
+    }
+    let effective_evidence = affirmative_evidence_clauses.join("\n");
+    let norm = goal_normalize_evidence(&effective_evidence);
     if norm.is_empty() {
         return false;
     }
-    let candidate_norm = goal_normalize_evidence(candidate);
-    let receipts_norm = goal_normalize_evidence(receipts);
-    let artifacts = goal_artifact_tokens(evidence);
+    let candidate_affirmative: Vec<String> = goal_clauses(candidate)
+        .into_iter()
+        .filter(|clause| !goal_clause_non_affirmative(clause, &concern))
+        .collect();
+    let receipts_affirmative: Vec<String> = goal_clauses(receipts)
+        .into_iter()
+        .filter(|clause| !goal_clause_non_affirmative(clause, &concern))
+        .collect();
+    let candidate_affirmative_text = candidate_affirmative.join(" ");
+    let receipts_affirmative_text = receipts_affirmative.join(" ");
+    let candidate_norm = goal_normalize_evidence(&candidate_affirmative_text);
+    let receipts_norm = goal_normalize_evidence(&receipts_affirmative_text);
+    let artifacts = goal_artifact_tokens(&effective_evidence);
+    // 证据中的操作词也必须在交付正文或成功回执中有出处（不能仅凭文件名背书）。
+    let operations = goal_operation_categories(&effective_evidence);
+    // 点名产物时，收件人/对象身份也必须同处出证（codex R7 #25）。
+    let recipients = goal_effect_recipients(&effective_evidence, &artifacts);
     if !artifacts.is_empty() {
-        // 证据点名文件/路径时，必须每个路径都能在交付正文或工具回执里找到，
-        // 不接受只共享扩展名/无关锚点的空泛匹配。
-        return artifacts.iter().all(|token| {
-            goal_contains_artifact(candidate, token) || goal_contains_artifact(receipts, token)
+        if operations.is_empty() && recipients.is_empty() {
+            // 纯产物验收：任意单处出现即可（沿用旧语义；仍只认肯定子句）。
+            return artifacts.iter().all(|token| {
+                goal_contains_artifact(&candidate_affirmative_text, token)
+                    || goal_contains_artifact(&receipts_affirmative_text, token)
+            });
+        }
+        // codex R7 #25：操作与其操作数（文件/路径 + 收件人）必须在【同一条】
+        // 证据子句或同一份结构化回执里同时出现——候选 stating “report.md 已生成、
+        // notes.md 已校对” 不得把两处出处拼起来为捏造的「校对 report.md」背书。
+        let mut clauses = candidate_affirmative
+            .into_iter()
+            .chain(receipts_affirmative.into_iter());
+        let grounded_in_single_clause = clauses.any(|clause| {
+            let clause_ops = goal_operation_categories(&clause);
+            let operations_ok =
+                operations.is_empty() || operations.iter().all(|op| clause_ops.contains(*op));
+            let artifacts_ok = artifacts
+                .iter()
+                .all(|token| goal_contains_artifact(&clause, token));
+            let recipients_ok = recipients.is_empty() || {
+                // codex R10 #37：两侧比较完整的归一化目的地列表——`to Alice Smith`
+                // 的完整收件人是 `alice smith`，只写 `Alice` 的证据不得为它出证，
+                // 全名证据也不得因词锚捷径被拒。发送者位置的 from Alice 不是目的地。
+                let evidence_destinations =
+                    goal_destination_recipients(&effective_evidence, &artifacts);
+                let clause_destinations =
+                    goal_destination_recipients(&clause, &goal_artifact_tokens(&clause));
+                let expected: Vec<String> = if evidence_destinations.is_empty() {
+                    recipients.clone()
+                } else {
+                    evidence_destinations
+                };
+                let expected: std::collections::HashSet<String> = expected
+                    .iter()
+                    .map(|name| goal_normalize_destination(name))
+                    .collect();
+                let actual: std::collections::HashSet<String> = clause_destinations
+                    .iter()
+                    .map(|name| goal_normalize_destination(name))
+                    .collect();
+                !actual.is_empty() && actual == expected
+            };
+            operations_ok && artifacts_ok && recipients_ok
         });
+        return grounded_in_single_clause;
+    }
+    // 无文件时，归一化子串也不能把 Bob Smith 认作 Bob。
+    let destinations = goal_destination_recipients(&effective_evidence, &artifacts);
+    if !destinations.is_empty() {
+        return norm.len() >= 4
+            && candidate_affirmative
+                .iter()
+                .chain(&receipts_affirmative)
+                .any(|clause| {
+                    goal_normalize_evidence(clause).contains(&norm)
+                        && goal_text_names_destinations(clause, &destinations)
+                        && goal_operations_cover(&effective_evidence, clause)
+                });
+    }
+    if !operations.is_empty() {
+        let mut context_ops = goal_operation_categories(&candidate_affirmative_text);
+        context_ops.extend(goal_operation_categories(&receipts_affirmative_text));
+        if !operations.iter().all(|op| context_ops.contains(*op)) {
+            return false;
+        }
     }
     norm.len() >= 4 && (candidate_norm.contains(&norm) || receipts_norm.contains(&norm))
 }
 /// 从目标文本拆分原始要求条目（编号列表 / 分号 / 「先…再…最后」）。
 /// 不截断条目数：目标里的每一条原始要求都必须保留，否则完成度会被低估。
+/// 独立可执行连言拆分（codex R9 #29）：`review budget and review timeline` 是两条
+/// 独立要求——两侧各自带动作词/操作类别时按 " and " 拆开，完成覆盖分别要求各自
+/// 的操作数（单个已完成条目 + 单条证据不再能同时满足两条）。引号内容与产物
+/// token 内的 and 不拆（`"sales and costs.md"` 是一个文件名）；单侧无动作
+/// （`budget and timeline`）不拆（不是独立可执行的连言）。
+fn goal_split_actionable_ascii_conjuncts(piece: &str) -> Vec<String> {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 5 {
+        return vec![trimmed.to_string()];
+    }
+    let quoted = goal_quoted_spans(&chars);
+    let artifacts = goal_artifact_ranges(&chars);
+    let protected = |idx: usize| -> bool {
+        quoted
+            .iter()
+            .chain(artifacts.iter())
+            .any(|(start, end)| idx >= *start && idx < *end)
+    };
+    let is_and_at = |i: usize| -> bool {
+        chars[i] == ' '
+            && chars[i + 1].to_ascii_lowercase() == 'a'
+            && chars[i + 2].to_ascii_lowercase() == 'n'
+            && chars[i + 3].to_ascii_lowercase() == 'd'
+            && chars[i + 4] == ' '
+    };
+    let mut split_at: Option<usize> = None;
+    for i in 0..=(chars.len() - 5) {
+        if is_and_at(i)
+            && !protected(i)
+            && !protected(i + 4)
+            && !goal_recipient_list_continues(
+                &chars[..i].iter().collect::<String>(),
+                "and",
+                &chars[i + 5..].iter().collect::<String>(),
+            )
+        {
+            split_at = Some(i);
+            break;
+        }
+    }
+    let Some(pos) = split_at else {
+        return vec![trimmed.to_string()];
+    };
+    let left = chars[..pos].iter().collect::<String>().trim().to_string();
+    let right = chars[pos + 5..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string();
+    // 两侧都独立可执行（各自带动作词或操作类别）才拆。
+    let actionable = |text: &str| -> bool {
+        !goal_action_verbs(&text.to_lowercase()).is_empty()
+            || !goal_operation_categories(text).is_empty()
+    };
+    if left.is_empty() || right.is_empty() || !actionable(&left) || !actionable(&right) {
+        return vec![trimmed.to_string()];
+    }
+    let mut parts = goal_split_actionable_ascii_conjuncts(&left);
+    parts.extend(goal_split_actionable_ascii_conjuncts(&right));
+    parts
+}
+
 fn goal_requirement_fragments(objective: &str) -> Vec<String> {
     let trimmed = objective.trim();
     if trimmed.is_empty() {
@@ -1206,8 +4084,12 @@ fn goal_requirement_fragments(objective: &str) -> Vec<String> {
         for (index, line) in raw_lines.iter().enumerate() {
             let trimmed_line = line.trim();
             if let Some(item) = list_map.get(&index) {
-                if !fragments.iter().any(|existing| existing == item) {
-                    fragments.push(item.clone());
+                // codex R10 #39：编号列表项同样按独立可执行连言拆分——列表分支
+                // 此前直接整条入账，绕过了内层 `and` 拆分。
+                for part in goal_split_actionable_ascii_conjuncts(item) {
+                    if !fragments.iter().any(|existing| existing == &part) {
+                        fragments.push(part);
+                    }
                 }
                 continue;
             }
@@ -1260,14 +4142,67 @@ fn goal_requirement_fragments(objective: &str) -> Vec<String> {
         return fragments;
     }
     let _ = last_list_line;
-    let mut normalized = trimmed.to_string();
-    for marker in [
+    // 逐字符切分：引号内与路径/产物 token 内的 `和` / `+` 等字面字符不得当分隔符
+    // （report+final.md、报告和总结.md 必须保持完整文件名）。
+    let chars: Vec<char> = trimmed.chars().collect();
+    let protected = goal_protected_requirement_ranges(&chars);
+    const MARKERS: &[&str] = &[
         "以及", "然后", "接着", "最后", "和", "、", "+", "；", ";", "，", ",", "再", "\n",
-    ] {
-        normalized = normalized.replace(marker, "\u{1f}");
+    ];
+    let mut pieces: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let inside = protected.iter().any(|(start, end)| i >= *start && i < *end);
+        let marker_len = if inside {
+            None
+        } else {
+            MARKERS.iter().find_map(|marker| {
+                // 动作后直接跟「和纸」一类操作数时不能从「和」拆成两个要求。
+                if *marker == "和"
+                    && goal_action_verbs(&current)
+                        .iter()
+                        .any(|verb| current.ends_with(*verb))
+                    && goal_quoted_leading_action_verb(&chars[i + 1..].iter().collect::<String>())
+                        .is_none()
+                {
+                    return None;
+                }
+                let marker_chars: Vec<char> = marker.chars().collect();
+                let end = i.checked_add(marker_chars.len())?;
+                if end <= chars.len() && &chars[i..end] == &marker_chars[..] {
+                    if goal_recipient_list_continues(
+                        &current,
+                        marker,
+                        &chars[end..].iter().collect::<String>(),
+                    ) {
+                        return None;
+                    }
+                    Some(marker_chars.len())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(len) = marker_len {
+            pieces.push(std::mem::take(&mut current));
+            i += len;
+            continue;
+        }
+        current.push(chars[i]);
+        i += 1;
     }
-    let fragments: Vec<String> = normalized
-        .split('\u{1f}')
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    // codex R9 #29：独立可执行连言（两侧各带动词的 " and "）拆成独立要求，
+    // 覆盖计数分别要求各自的操作数。
+    let pieces: Vec<String> = pieces
+        .into_iter()
+        .flat_map(|piece| goal_split_actionable_ascii_conjuncts(&piece))
+        .collect();
+    let fragments: Vec<String> = pieces
+        .into_iter()
         .map(|part| {
             part.trim()
                 .trim_start_matches("先")
@@ -1442,19 +4377,88 @@ fn goal_is_generic_requirement_anchor(anchor: &str) -> bool {
     )
 }
 
+/// 文本是否点名要求的目的地收件人（codex R8 #25 / R10 #37）：两侧都按**完整**
+/// 归一化目的地列表比较（`Alice Smith` 与 `Alice` 不是同一收件人）；不再用不受限
+/// 的词锚捷径（`from Alice` 的发送者位置或部分词都不算点名目的地）。
+fn goal_text_names_destinations(text: &str, recipients: &[String]) -> bool {
+    if recipients.is_empty() {
+        return true;
+    }
+    let destinations = goal_destination_recipients(text, &goal_artifact_tokens(text));
+    let normalized_destinations: Vec<String> = destinations
+        .iter()
+        .map(|destination| goal_normalize_destination(destination))
+        .collect();
+    normalized_destinations.len() == recipients.len()
+        && recipients.iter().all(|recipient| {
+            normalized_destinations.contains(&goal_normalize_destination(recipient))
+        })
+}
+
 fn goal_text_covers_requirement(requirement: &str, completed: &str) -> bool {
     let req = goal_normalize_evidence(requirement);
-    let done = goal_normalize_evidence(completed);
-    if req.is_empty() || done.is_empty() {
+    if req.is_empty() {
+        return false;
+    }
+    if goal_requirement_is_question_check(requirement) {
+        return goal_question_answer_covers(requirement, completed);
+    }
+    // codex R11 B2 #1：终态失败谓词作用于整段文本——不能只过滤含终态词的分句而让
+    // 「成功前半句」继续通过（`Send report.md to Bob. Delivery cancelled.`）。
+    if goal_text_terminal_failure_rejected(completed, requirement) {
+        return false;
+    }
+    // codex R8 #26：否定/假设子句不构成完成证据（`I did not send invoice to Bob`
+    // 不得覆盖 `send invoice to Bob`）。
+    let affirmative_clauses: Vec<String> = goal_clauses(completed)
+        .into_iter()
+        .filter(|clause| !goal_clause_non_affirmative(clause, requirement))
+        .collect();
+    if affirmative_clauses.is_empty() {
         return false;
     }
     // 点名了产物（文件/路径）的要求必须用精确产物身份匹配：不能靠共享动词
-    // “生成”把 a.md 的证据算到 b.md 头上。
+    // “生成”把 a.md 的证据算到 b.md 头上；同一个文件的不同验收条件（generate
+    // report.md / proofread report.md）还必须匹配各自的操作类别。
     let req_artifacts = goal_artifact_tokens(requirement);
+    // codex R8 #25：要求点名了收件人/目的地时，证据必须点名同一目的地。
+    let req_destinations = goal_destination_recipients(requirement, &req_artifacts);
     if !req_artifacts.is_empty() {
-        return req_artifacts
+        // codex R7 #25：操作必须与其操作数落在 completed 的【同一条】子句里，
+        // 「已生成 report.md，并校对了 notes.md」不得为「校对 report.md」背书
+        // （不再把整段 completed 的操作类别与任意位置出现的产物拼在一起）。
+        return affirmative_clauses.into_iter().any(|clause| {
+            req_artifacts
+                .iter()
+                .all(|token| goal_contains_artifact(&clause, token))
+                && goal_operations_cover(requirement, &clause)
+                && goal_text_names_destinations(&clause, &req_destinations)
+        });
+    }
+    let affirmative = affirmative_clauses.join(" ");
+    let done = goal_normalize_evidence(&affirmative);
+    if done.is_empty() {
+        return false;
+    }
+    if !goal_operations_cover(requirement, &affirmative) {
+        return false;
+    }
+    if !goal_text_names_destinations(&affirmative, &req_destinations) {
+        return false;
+    }
+    let done_anchors = goal_evidence_anchors(&affirmative);
+    // codex R10 #39 / R11 B1 #1：实质性操作数锚点（去动作词）判定必须排在所有子串
+    // 捷径之前——`review budget` 与 `review timeline` 不得靠共享动作词 `review`
+    // 互相覆盖，也不能被 `req.contains(&done)` 的旧捷径（`"reviewbudget"` 含
+    // `"review"`）绕过；要求有多项操作数时全部都必须出现，避免单操作数证据覆盖
+    // 复合要求。
+    let substantive = goal_substantive_requirement_anchors(requirement);
+    if !substantive.is_empty() {
+        // 连字符、下划线和空白按相同分词口径比较。
+        let done_anchor_tokens = goal_anchor_token_set(&done_anchors);
+        return substantive
             .iter()
-            .all(|token| goal_contains_artifact(completed, token));
+            .all(|anchor| goal_substantive_anchor_covered(anchor, &done_anchor_tokens));
     }
     if done.contains(&req) {
         return true;
@@ -1463,7 +4467,6 @@ fn goal_text_covers_requirement(requirement: &str, completed: &str) -> bool {
         return true;
     }
     let req_anchors = goal_evidence_anchors(requirement);
-    let done_anchors = goal_evidence_anchors(completed);
     req_anchors.iter().any(|anchor| {
         done_anchors.contains(anchor)
             && anchor.chars().count() >= 2
@@ -1504,6 +4507,13 @@ fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
         "运行",
         "启动",
         "停止",
+        "中止",
+        "终止",
+        "叫停",
+        "中断",
+        "跳过",
+        "推迟",
+        "延期",
         "重启",
         "关闭",
         "打开",
@@ -1546,8 +4556,32 @@ fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
         "支付",
         "购买",
         "取消",
+        "撤销",
+        "撤回",
         "继续",
         "完成",
+        "校对",
+        "审阅",
+        "审校",
+        "归档",
+        "存档",
+        "备份",
+        "翻译",
+        "评估",
+        "验证",
+        "校验",
+        "核实",
+        "复核",
+        "审核",
+        "起草",
+        "产出",
+        "制作",
+        "汇总",
+        "统计",
+        "提取",
+        "排查",
+        "调试",
+        "审校",
     ];
     const EN_VERBS: &[&str] = &[
         "delete",
@@ -1588,6 +4622,15 @@ fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
         "register",
         "pay",
         "cancel",
+        "abort",
+        "terminate",
+        "kill",
+        "interrupt",
+        "expire",
+        "revoke",
+        "skip",
+        "postpone",
+        "clean",
         "clear",
         "format",
         "rollback",
@@ -1606,6 +4649,23 @@ fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
         "continue",
         "finish",
         "compile",
+        "generate",
+        "proofread",
+        "archive",
+        "draft",
+        "produce",
+        "verify",
+        "validate",
+        "translate",
+        "summarize",
+        "inspect",
+        "analyze",
+        "assess",
+        "prepare",
+        "deliver",
+        "grade",
+        "proof",
+        "polish",
     ];
     let tokens: HashSet<&str> = text_lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1625,16 +4685,262 @@ fn goal_action_verbs(text_lower: &str) -> Vec<&'static str> {
     out
 }
 
+/// 字符区间 → 字节区间（同一字符串内）：供按字节 offset 的 `find` 切分保护
+/// 引号内容与产物 token（codex R9 #33：引号工件 span 贯穿所有切分 pass）。
+fn goal_protected_byte_ranges(clause: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = clause.chars().collect();
+    goal_quoted_spans(&chars)
+        .into_iter()
+        .chain(goal_artifact_ranges(&chars))
+        .map(|(start, end)| {
+            let byte_start: usize = chars[..start].iter().map(|c| c.len_utf8()).sum();
+            let byte_end = byte_start
+                + chars[start..end]
+                    .iter()
+                    .map(|c| c.len_utf8())
+                    .sum::<usize>();
+            (byte_start, byte_end)
+        })
+        .collect()
+}
+
+/// 按空白包围的连词切分授权子句（`send report.md to Alice and send notes.md
+/// to Bob` 必须拆成两个动作-操作数组合）；保留原有标点分句。codex R9 #33：
+/// 引号内与产物 token 内的连词不拆——`"sales and costs.md"` 是一个文件名。
+fn goal_split_ascii_conjunction(clause: &str, conjunction: &str) -> Vec<String> {
+    let lower = clause.to_ascii_lowercase();
+    let needle = conjunction.to_ascii_lowercase();
+    let protected = goal_protected_byte_ranges(clause);
+    let in_protected = |byte_idx: usize| -> bool {
+        protected
+            .iter()
+            .any(|(start, end)| byte_idx >= *start && byte_idx < *end)
+    };
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut search = 0usize;
+    while let Some(offset) = lower[search..].find(needle.as_str()) {
+        let abs = search + offset;
+        if !in_protected(abs)
+            && !in_protected(abs + needle.len().saturating_sub(1))
+            && !goal_recipient_list_continues(
+                &lower[start..abs],
+                &needle,
+                &lower[abs + needle.len()..],
+            )
+        {
+            parts.push(clause[start..abs].trim().to_string());
+            start = abs + needle.len();
+        }
+        search = start.max(abs + needle.len());
+    }
+    parts.push(clause[start..].trim().to_string());
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+/// 英文句点分句（codex R7 #23 / R8 #23）：只有 `. ` + 空白 + ASCII 字母才是句子
+/// 边界（`send report.md to Alice. Send notes.md to Bob` 拆两句）；`report.md`
+/// 的句点后直接跟字母（无空白）不是句子边界，产物区间与引号区间内的句点同样不拆。
+/// CJK 句子已有 `。` 分句，这里只认 ASCII 字母避免「和」误断。
+fn goal_split_sentence_periods(clause: &str) -> Vec<String> {
+    if !clause.contains('.') {
+        return vec![clause.to_string()];
+    }
+    let chars: Vec<char> = clause.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    let artifacts = goal_artifact_ranges(&chars);
+    let protected = |idx: usize| -> bool {
+        quoted
+            .iter()
+            .chain(artifacts.iter())
+            .any(|(start, end)| idx >= *start && idx < *end)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '.' && !protected(i) {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            // 句点后必须真有空白（`j > i + 1`）：`report.md` 的点后直接是 `md`，
+            // 不是句子边界。
+            if j > i + 1 && j < chars.len() && chars[j].is_ascii_alphabetic() && !protected(j) {
+                parts.push(current.clone());
+                current.clear();
+                i = j;
+                continue;
+            }
+        }
+        current.push(ch);
+        i += 1;
+    }
+    parts.push(current);
+    parts
+        .into_iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// 无空白中文连词分句（codex R7 #23）：连词两侧【都含动作动词】才拆——
+/// `发送report.md给Alice和发送notes.md给Bob` 拆成两个动作-收件人组合；
+/// 文件名内的连词（`报告和总结.md`）、单个动作的多个收件人
+/// （`发送report.md给Alice和Bob`）两侧不同时带动词，保持完整。
+/// 无空白中文连词分句（codex R7 #23）：连词两侧【都含动作动词】才拆——
+/// `发送report.md给Alice和发送notes.md给Bob` 拆成两个动作-收件人组合；
+/// 文件名内的连词（`报告和总结.md`）、单个动作的多个收件人
+/// （`发送report.md给Alice和Bob`）两侧不同时带动词，保持完整。
+/// codex R9 #33：引号内容与产物 token 内的连词同样不拆。
+fn goal_split_cjk_conjunction_clauses(clause: &str, conjunction: &str) -> Vec<String> {
+    if !clause.contains(conjunction) {
+        return vec![clause.to_string()];
+    }
+    let protected = goal_protected_byte_ranges(clause);
+    let in_protected = |byte_idx: usize| -> bool {
+        protected
+            .iter()
+            .any(|(start, end)| byte_idx >= *start && byte_idx < *end)
+    };
+    let mut search = 0usize;
+    while let Some(rel) = clause[search..].find(conjunction) {
+        let abs = search + rel;
+        let conj_end = abs + conjunction.len();
+        search = conj_end;
+        if abs == 0 || conj_end >= clause.len() || in_protected(abs) {
+            continue;
+        }
+        let (left, right) = (&clause[..abs], &clause[conj_end..]);
+        // “最后核对并列出待办”共用右侧宾语。左侧已有独立宾语时仍分句核对。
+        let left = left.trim();
+        let first = ["最后", "然后", "接着", "先", "再", "请"]
+            .iter()
+            .find_map(|prefix| left.strip_prefix(prefix))
+            .unwrap_or(left)
+            .trim();
+        if matches!(conjunction, "并" | "并且" | "和" | "及" | "以及")
+            && goal_action_verbs(first).contains(&first)
+            && goal_quoted_leading_action_verb(right.trim_start()).is_some()
+        {
+            continue;
+        }
+        if !goal_recipient_list_continues(left, conjunction, right)
+            && !goal_action_verbs(&left.to_lowercase()).is_empty()
+            && !goal_action_verbs(&right.to_lowercase()).is_empty()
+        {
+            let mut parts = goal_split_cjk_conjunction_clauses(left, conjunction);
+            parts.extend(goal_split_cjk_conjunction_clauses(right, conjunction));
+            return parts;
+        }
+    }
+    vec![clause.to_string()]
+}
+
 fn goal_clauses(text: &str) -> Vec<String> {
-    text.split(|c: char| {
-        matches!(
-            c,
+    // 第一段标点切分按字符扫描，引号内的句读不拆（codex R9 #33：
+    // `"生成 a.md，然后生成 b.md"` 的引号工件 span 贯穿所有切分 pass）。
+    let chars: Vec<char> = text.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    let in_quoted = |idx: usize| {
+        quoted
+            .iter()
+            .any(|(start, end)| idx >= *start && idx < *end)
+    };
+    let mut clauses: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        if matches!(
+            ch,
             '。' | '！' | '!' | '？' | '?' | '；' | ';' | '，' | ',' | '\n' | '\r'
-        )
-    })
-    .map(|clause| clause.trim().to_string())
-    .filter(|clause| !clause.is_empty())
-    .collect()
+        ) && !in_quoted(idx)
+        {
+            // codex R10 #35：条件从句的辖域跨越逗号/换行/分号——`If I approve, delete
+            // report.md` 不得在逗号处拆成独立授权句；保留条件头与后续动作在同一
+            // 子句里，后续 conjunction 拆分对条件子句同样不拆（见下）。
+            let separator_joins_condition = matches!(ch, '；' | ';' | '，' | ',' | '\n' | '\r');
+            let comma_joins = matches!(ch, ',' | '，') && {
+                let tail = chars[idx + 1..].iter().collect::<String>();
+                let next = tail.trim_start().to_ascii_lowercase();
+                let coordinated_ban = goal_clause_prohibitive(&current)
+                    && [
+                        "and ", "or ", "then ", "also ", "并", "和", "或", "及", "以及", "再",
+                        "然后",
+                    ]
+                    .iter()
+                    .any(|join| next.starts_with(join));
+                coordinated_ban || goal_recipient_list_continues(&current, &ch.to_string(), &tail)
+            };
+            if (separator_joins_condition && goal_clause_conditional(&current)) || comma_joins {
+                current.push(ch);
+                continue;
+            }
+            // 问号属于句子的疑问语态：保留在子句尾部供疑问句检测（不能丢掉）。
+            if matches!(ch, '？' | '?') {
+                current.push(ch);
+            }
+            clauses.push(std::mem::take(&mut current));
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        clauses.push(current);
+    }
+    let mut clauses: Vec<String> = clauses
+        .into_iter()
+        .map(|clause| clause.trim().to_string())
+        .filter(|clause| !clause.is_empty())
+        .collect();
+    // 英文句点分句（codex R7 #23）：句号也是句子边界。条件子句不拆（codex R10
+    // #35：`If I approve, ... and ...` 的辖域贯穿整个条件句，拆开会产生独立授权句）。
+    let mut dotted = Vec::new();
+    for clause in &clauses {
+        if goal_clause_conditional(clause) || goal_clause_is_question(clause) {
+            dotted.push(clause.clone());
+        } else {
+            dotted.extend(goal_split_sentence_periods(clause));
+        }
+    }
+    clauses = dotted;
+    for conjunction in [
+        " and ", " then ", " also ", " but ", " 和 ", " 以及 ", " 并且 ", " 同时 ", " 然后 ",
+        " 接着 ",
+    ] {
+        let mut split = Vec::new();
+        for clause in clauses {
+            if goal_clause_conditional(&clause)
+                || goal_clause_is_question(&clause)
+                || (conjunction != " but " && goal_clause_prohibitive(&clause))
+            {
+                split.push(clause);
+            } else {
+                split.extend(goal_split_ascii_conjunction(&clause, conjunction));
+            }
+        }
+        clauses = split;
+    }
+    // 无空白中文连词分句（codex R7 #23）：仅当两侧都是动作子句才拆，避免把
+    // 文件名里的连词当分隔符。先长后短，避免「并且」被「并」截断。条件子句不拆
+    // （codex R10 #35）。
+    for conjunction in [
+        "以及", "并且", "同时", "然后", "接着", "和", "及", "并", "且",
+    ] {
+        let mut split = Vec::new();
+        for clause in clauses {
+            if goal_clause_conditional(&clause)
+                || goal_clause_is_question(&clause)
+                || goal_clause_prohibitive(&clause)
+            {
+                split.push(clause);
+            } else {
+                split.extend(goal_split_cjk_conjunction_clauses(&clause, conjunction));
+            }
+        }
+        clauses = split;
+    }
+    clauses
 }
 
 fn goal_clause_prohibitive(clause: &str) -> bool {
@@ -1734,33 +5040,60 @@ fn goal_next_step_authorized(objective: &str, user_authorized: &str, next_step: 
     }
     // 只信原始目标与用户显式授权（含本轮插队）；按子句区分肯定授权与禁止子句，
     // 禁止子句里的操作永远不能为下一步背书（“只生成 a.md，不要删除 a.md”）。
-    let source = format!("{objective}\n{user_authorized}");
+    // codex R9 #26：引号内的指令文本先置空（不是授权）；条件句（If I approve …）
+    // 与解释句（Explain how to …）不是肯定可执行指令，既不授权也不禁止——
+    // 动词+操作数齐备但不构成授权语境。
+    let source = goal_blank_executable_quotes(&format!("{objective}\n{user_authorized}"));
     let clauses = goal_clauses(&source);
     let positive: Vec<String> = clauses
         .iter()
-        .filter(|clause| !goal_clause_prohibitive(clause))
+        .filter(|clause| !goal_clause_prohibitive(clause) && !goal_clause_non_executable(clause))
         .cloned()
         .collect();
     let prohibitive: Vec<String> = clauses
         .iter()
-        .filter(|clause| goal_clause_prohibitive(clause))
+        .filter(|clause| goal_clause_prohibitive(clause) && !goal_clause_non_executable(clause))
         .cloned()
         .collect();
     if positive.is_empty() {
         return false;
     }
     let actions = goal_action_verbs(&next_lower);
+    let next_ops = goal_operation_categories(next_step);
     let artifacts: Vec<String> = goal_artifact_tokens(next_step);
+    // codex R10 #36：完整目的地操作数（`send report.md to Alice`）必须与原始授权
+    // 子句里的**目的地位置**一致——`send report.md from Alice to Bob` 的 Alice 是
+    // 发送者，不构成投递给 Alice 的授权。
+    let next_destinations = goal_destination_recipients(next_step, &artifacts);
     let required_anchors: Vec<String> = goal_evidence_anchors(next_step)
         .into_iter()
         .filter(|anchor| anchor.chars().count() >= 2 && !goal_is_generic_requirement_anchor(anchor))
         .collect();
     let clause_authorizes_all = |clause: &str| -> bool {
         let clause_lower = clause.to_lowercase();
-        if actions
-            .iter()
-            .any(|action| !goal_clause_mentions_action(&clause_lower, action))
-        {
+        let clause_ops = goal_operation_categories(clause);
+        if !next_destinations.is_empty() || next_ops.contains("send") {
+            let clause_destinations =
+                goal_destination_recipients(clause, &goal_artifact_tokens(clause));
+            if clause_destinations.len() != next_destinations.len()
+                || !next_destinations
+                    .iter()
+                    .all(|name| clause_destinations.contains(name))
+            {
+                return false;
+            }
+        }
+        // codex R8 #24：有明确动作词时必须逐字命中该动作（类别回退仅在识别不到
+        // 动作词时才用）——`clean customer data` 不能凭共享类别为 `delete
+        // customer data` 授权，危险动作需要针对具体动作与操作数的显式授权。
+        let actions_ok = if actions.is_empty() {
+            next_ops.is_empty() || next_ops.iter().all(|op| clause_ops.contains(*op))
+        } else {
+            actions
+                .iter()
+                .all(|action| goal_clause_mentions_action(&clause_lower, action))
+        };
+        if !actions_ok {
             return false;
         }
         if artifacts
@@ -1779,18 +5112,22 @@ fn goal_next_step_authorized(objective: &str, user_authorized: &str, next_step: 
     }
     if prohibitive.iter().any(|clause| {
         let clause_lower = clause.to_lowercase();
-        if !actions
+        let clause_ops = goal_operation_categories(clause);
+        // 禁止子句提到本动作（即使只说 it 这种模糊指代、没有字面产物）⇒
+        // 无法证明它不适用于本下一步，保守拒绝自动推进。
+        if actions
             .iter()
             .any(|action| goal_clause_mentions_action(&clause_lower, action))
+            || (!next_ops.is_empty() && clause_ops.iter().any(|op| next_ops.contains(*op)))
         {
-            return false;
-        }
-        if artifacts.is_empty() {
             return true;
         }
-        artifacts
-            .iter()
-            .any(|artifact| goal_contains_artifact(clause, artifact))
+        // 点名了本产物但子句没有任何可识别动作（如“not report.md”）同样模糊。
+        let clause_has_action = !goal_action_verbs(&clause_lower).is_empty();
+        !clause_has_action
+            && artifacts
+                .iter()
+                .any(|artifact| goal_contains_artifact(clause, artifact))
     }) {
         return false;
     }
@@ -1813,40 +5150,140 @@ fn goal_completed_covers_objective(objective: &str, completed: &[String]) -> boo
                 .any(|item| goal_text_covers_requirement(fragment, item))
         })
 }
-fn goal_text_has_unfinished_marker(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let markers = [
-        "待确认",
-        "等待确认",
-        "等待用户",
-        "待用户",
-        "尚未完成",
-        "还未完成",
-        "留待",
-        "稍后继续",
-        "待补充",
-        "等待中",
-        "进行中",
-        "todo",
-        "pending",
-    ];
-    for marker in markers {
+fn goal_text_has_unfinished_marker(text: &str, objective: &str) -> bool {
+    // 先剔除引用内容与文件名/路径 token：`todo.md`、`pending.csv`、`"待确认"`
+    // 是产物名或引用文本，不是未完成状态声明。
+    let cleaned = goal_strip_quoted_and_artifacts(text);
+    let lower = cleaned.to_lowercase();
+    // codex R8 #50：按子句判断否定——中文前缀沿用旧规则（无/没有/不存在/不是），
+    // 英文识别子句级否定词（`No pending items.` / `Nothing pending.`），并在转折
+    // 连词后重新起算（`No pending bugs but pending review` 仍是未完成）。
+    let prefix_is_negated = |abs: usize| -> bool {
+        let prefix = lower[..abs]
+            .rsplit([
+                '。', '.', '！', '!', '？', '?', '；', ';', '，', ',', ':', '：', '\n', '\r',
+            ])
+            .next()
+            .unwrap_or("");
+        let mut scoped = prefix;
+        let mut last_break = 0usize;
+        for sep in [
+            " but ",
+            " however ",
+            " yet ",
+            " though ",
+            " while ",
+            " whereas ",
+            " 但是",
+            " 但",
+            "然而",
+        ] {
+            if let Some(pos) = prefix.rfind(sep) {
+                let end = pos + sep.len();
+                if end > last_break {
+                    last_break = end;
+                }
+            }
+        }
+        if last_break > 0 {
+            scoped = &prefix[last_break..];
+        }
+        let tail: String = scoped
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if tail.ends_with('无')
+            || tail.ends_with("没有")
+            || tail.ends_with("不存在")
+            || tail.ends_with("不是")
+        {
+            return true;
+        }
+        // codex R9 #35：英文否定词只绑定到标记自身短语所在的独立连言——
+        // `No errors and approval pending.` 里 `no` 属于第一个连言，不得压制
+        // 第二个连言里的 `approval pending`（否则未决审批被误判成无）。
+        let mut conjunct_scoped = scoped;
+        let mut last_conjunct = 0usize;
+        for sep in [" and ", " or ", "以及", "并且", "同时", "、"] {
+            if let Some(pos) = conjunct_scoped.rfind(sep) {
+                let end = pos + sep.len();
+                if end > last_conjunct {
+                    last_conjunct = end;
+                }
+            }
+        }
+        if last_conjunct > 0 {
+            conjunct_scoped = &conjunct_scoped[last_conjunct..];
+        }
+        conjunct_scoped
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                matches!(
+                    word,
+                    "no" | "not"
+                        | "none"
+                        | "nothing"
+                        | "nobody"
+                        | "nowhere"
+                        | "never"
+                        | "without"
+                        | "zero"
+                        | "neither"
+                        | "nor"
+                ) || word.ends_with("n't")
+            })
+    };
+    for marker in GOAL_CJK_STATUS_MARKERS {
         let mut from = 0usize;
         while let Some(pos) = lower[from..].find(marker) {
             let abs = from + pos;
-            let prefix_start = lower[..abs]
-                .char_indices()
-                .rev()
-                .take(4)
-                .last()
-                .map(|(index, _)| index)
-                .unwrap_or(0);
-            let prefix = &lower[prefix_start..abs];
-            let negated = prefix.ends_with('无')
-                || prefix.ends_with("没有")
-                || prefix.ends_with("不存在")
-                || prefix.ends_with("不是");
-            if !negated {
+            // 「列出尚未完成的任务」的定语和「任务是否完成」的结论不是新待办。
+            // 只豁免本次命中的短语，其他待确认、进行中等标记仍独立检查。
+            let topic = matches!(*marker, "尚未完成" | "还未完成")
+                && ((lower[abs + marker.len()..].starts_with('的') && objective.contains(marker))
+                    || (goal_requirement_is_question_check(objective)
+                        && goal_question_answer_covers(objective, &lower[..abs + marker.len()])));
+            if !topic && !prefix_is_negated(abs) {
+                return true;
+            }
+            from = abs + marker.len();
+        }
+    }
+    let is_word_char = |ch: Option<char>| {
+        ch.is_some_and(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '+')
+        })
+    };
+    // 句末句号不是文件名字符（codex R7 #41）：`Approval pending.` 的句点不得把
+    // `pending` 边界判定成文件名内部；只有句号后紧跟文件名字符（pending.txt）
+    // 才算文件名的一部分。
+    let is_terminal_or_separator_after = |idx: usize| -> bool {
+        match lower[idx..].chars().next() {
+            None => true,
+            Some('.') => match lower[idx + 1..].chars().next() {
+                None => true,
+                Some(next) => {
+                    !(next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '/' | '\\' | '+'))
+                }
+            },
+            Some(c) => !is_word_char(Some(c)),
+        }
+    };
+    for marker in ["todo", "pending"] {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(marker) {
+            let abs = from + pos;
+            let before = lower[..abs].chars().next_back();
+            let after_index = abs + marker.len();
+            if !is_word_char(before)
+                && is_terminal_or_separator_after(after_index)
+                && !prefix_is_negated(abs)
+            {
                 return true;
             }
             from = abs + marker.len();
@@ -2169,88 +5606,90 @@ fn goal_progress_notice(decision: &GoalAuditDecision) -> String {
     format!("🎯 {done}{tail}")
 }
 
-/// 用户是否在目标里明确要求「每阶段等我确认」（例如“每阶段确认”“逐步确认”）。
-/// 处理否定（“不用每阶段确认”）与“每一步”等说法。
-fn goal_requires_stage_confirmation(objective: &str) -> bool {
-    let lower = objective.to_lowercase();
-    let negations = [
-        "don't wait for my confirmation",
-        "do not wait for my confirmation",
-        "don't wait for confirmation",
-        "do not wait for confirmation",
-        "no need to confirm",
-        "no need for confirmation",
-        "without my confirmation",
-        "without confirmation",
-        "without waiting for confirmation",
-        "don't ask for confirmation",
-        "do not ask for confirmation",
-        "don't pause for confirmation",
-        "do not pause for confirmation",
-        "不用每阶段确认",
-        "无需每阶段确认",
-        "不要每阶段确认",
-        "不必每阶段确认",
-        "不用逐步确认",
-        "不需要确认",
-        "不用确认",
-        "不用等我",
-        "无需等我",
-        "不用等确认",
-        "不要等我确认",
-        "无需确认",
-        "不必确认",
-        "不用每步确认",
-        "不用每一步确认",
-        "无需逐步确认",
-    ];
-    if negations.iter().any(|phrase| lower.contains(phrase)) {
-        return false;
+/// 把引号内的引用文本替换为空格（保持字符位置）：引用内容不是用户指令
+/// （`把“不用每阶段确认”翻译成英文` 不得撤销确认策略，codex R8 #29）。
+fn goal_blank_quoted(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let quoted = goal_quoted_spans(&chars);
+    if quoted.is_empty() {
+        return text.to_string();
     }
-    let stage = [
-        "每阶段",
-        "每个阶段",
-        "每一步",
-        "每步",
-        "每个步骤",
-        "逐步",
-        "分步",
-        "逐阶段",
-        "阶段确认",
-        "每完成一个阶段",
-        "每完成一步",
-        "每次阶段",
-        "each stage",
-        "every stage",
-        "each step",
-        "every step",
-        "each phase",
-        "every phase",
-        "stage by stage",
-        "step by step",
-        "after each stage",
-        "after every stage",
-    ]
-    .iter()
-    .any(|word| lower.contains(word));
-    let confirm = [
-        "确认",
-        "等我",
-        "我同意",
-        "允许后",
-        "批准",
-        "过目",
-        "confirmation",
-        "confirm",
-        "my approval",
-        "wait for me",
-        "wait for my",
-        "before proceeding",
-        "ask me before",
-    ]
-    .iter()
-    .any(|word| lower.contains(word));
-    stage && confirm
+    chars
+        .iter()
+        .enumerate()
+        .map(|(idx, ch)| {
+            if quoted
+                .iter()
+                .any(|(start, end)| idx >= *start && idx < *end)
+            {
+                ' '
+            } else {
+                *ch
+            }
+        })
+        .collect()
+}
+
+/// 用户是否在目标里明确要求「每阶段等我确认」（例如“每阶段确认”“逐步确认”）。
+/// 处理否定（“不用每阶段确认”）与“每一步”等说法；`Do not proceed without my
+/// confirmation after each stage` 是双重否定要求，不能按 `without my confirmation`
+/// 误判成撤销。引号内引用文本不参与判定（codex R8 #29）。
+/// codex R9 #34：按拆分后的确认指令判定——`No need to confirm the filename,
+/// but wait for my confirmation after each stage.` 的撤销短语只作用于自己的
+/// scope，第二从句的阶段确认要求不失效（任一非撤销从句要求阶段确认即为要求）。
+fn goal_requires_stage_confirmation(objective: &str) -> bool {
+    goal_confirmation_directives(objective)
+        .iter()
+        .any(|directive| {
+            if goal_confirmation_revoked(directive) {
+                return false;
+            }
+            let lower = directive.to_lowercase();
+            let stage = [
+                "每阶段",
+                "每个阶段",
+                "每一步",
+                "每步",
+                "每个步骤",
+                "逐步",
+                "分步",
+                "逐阶段",
+                "阶段确认",
+                "每完成一个阶段",
+                "每完成一步",
+                "每次阶段",
+                "each stage",
+                "every stage",
+                "each step",
+                "every step",
+                "each phase",
+                "every phase",
+                "stage by stage",
+                "step by step",
+                "after each stage",
+                "after every stage",
+            ]
+            .iter()
+            .any(|word| lower.contains(word));
+            let confirm = [
+                "确认",
+                "等我",
+                "我同意",
+                "允许后",
+                "批准",
+                "过目",
+                "confirmation",
+                "confirm",
+                "my approval",
+                "wait for me",
+                "wait for my",
+                "before proceeding",
+                "ask me before",
+            ]
+            .iter()
+            .any(|word| lower.contains(word));
+            stage && confirm
+        })
 }
 
 /// 用户本轮消息是否明确要求暂停/停止推进：按时间顺序解析指令，解释/问答行
@@ -2487,46 +5926,184 @@ fn is_unambiguous_resume_clause(trimmed_line: &str) -> bool {
     false
 }
 
-/// 用户是否显式撤销了“每阶段等我确认”的要求。
+const GOAL_CONFIRMATION_REVOCATION_PHRASES: &[&str] = &[
+    "don't wait for my confirmation",
+    "do not wait for my confirmation",
+    "don't wait for confirmation",
+    "do not wait for confirmation",
+    "no need to confirm",
+    "no need for confirmation",
+    "without my confirmation",
+    "without confirmation",
+    "without waiting for confirmation",
+    "don't ask for confirmation",
+    "do not ask for confirmation",
+    "don't pause for confirmation",
+    "do not pause for confirmation",
+    "不用每阶段确认",
+    "无需每阶段确认",
+    "不要每阶段确认",
+    "不必每阶段确认",
+    "不用逐步确认",
+    "不需要确认",
+    "不用确认",
+    "不用等我",
+    "无需等我",
+    "不用等确认",
+    "不要等我确认",
+    "不用等我确认",
+    "无需确认",
+    "不必确认",
+    "不用每步确认",
+    "不用每一步确认",
+    "无需逐步确认",
+];
+
+/// 撤销短语是否被同一子句内前缀的否定词双重否定（`Do not advance without my
+/// confirmation after each stage` 实际是要求确认，不是撤销；codex R7 #28）。
+/// 否定词按一般规则识别（不限于「proceed/continue」这类有限动词清单），
+/// 覆盖 `Do not advance without…` / `Never send anything without…` 等任意动词。
+/// 撤销短语自身的开头否定（不用/无需/不要）不计入：只检查短语之前的前缀，
+/// 且前缀按句读切到最后一段，逗号隔开的独立指令不受殃及。
+fn goal_confirmation_revocation_is_double_negative(lower: &str, index: usize) -> bool {
+    let prefix = &lower[..index];
+    let clause = prefix
+        .rsplit([
+            '。', '.', '！', '!', '？', '?', '；', ';', '，', ',', '\n', '\r',
+        ])
+        .next()
+        .unwrap_or(prefix);
+    const NEGATIONS: &[&str] = &[
+        "do not",
+        "don't",
+        "does not",
+        "doesn't",
+        "cannot",
+        "can't",
+        "must not",
+        "mustn't",
+        "should not",
+        "shouldn't",
+        "will not",
+        "won't",
+        "shall not",
+        "shan't",
+        "never",
+        "without",
+        "不要",
+        "不能",
+        "不得",
+        "不许",
+        "禁止",
+        "严禁",
+        "勿",
+    ];
+    NEGATIONS.iter().any(|pattern| clause.contains(pattern))
+}
+
+/// 用户是否显式撤销了“每阶段等我确认”的要求。引号内引用内容不参与判定
+/// （codex R8 #29）。
 fn goal_confirmation_revoked(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    [
-        "don't wait for my confirmation",
-        "do not wait for my confirmation",
-        "don't wait for confirmation",
-        "do not wait for confirmation",
-        "no need to confirm",
-        "no need for confirmation",
-        "without my confirmation",
-        "without confirmation",
-        "without waiting for confirmation",
-        "don't ask for confirmation",
-        "do not ask for confirmation",
-        "don't pause for confirmation",
-        "do not pause for confirmation",
-        "不用每阶段确认",
-        "无需每阶段确认",
-        "不要每阶段确认",
-        "不必每阶段确认",
-        "不用逐步确认",
-        "不需要确认",
-        "不用确认",
-        "不用等我",
-        "无需等我",
-        "不用等确认",
-        "不要等我确认",
-        "无需确认",
-        "不必确认",
-        "不用每步确认",
-        "不用每一步确认",
-        "无需逐步确认",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
+    let blanked = goal_blank_quoted(text);
+    let lower = blanked.to_lowercase();
+    GOAL_CONFIRMATION_REVOCATION_PHRASES.iter().any(|phrase| {
+        lower
+            .match_indices(*phrase)
+            .any(|(index, _)| !goal_confirmation_revocation_is_double_negative(&lower, index))
+    })
+}
+
+/// 按到达顺序拆分确认指令（换行与句末标点；保留逗号内的整句语义，
+/// 避免“查一下天气，不用确认”被拆成独立确认命令）。句末标点（含问号）
+/// 保留在指令内：问号是句子的语态，「不用每阶段确认？」是提问不是撤销，
+/// 拆分时把问号丢掉会让提问被当成撤销命令（codex R7 #28）。
+/// codex R8 #29：引号内引用文本先置空（不是指令）；ASCII 句点按真实句界
+/// （后随空白 + ASCII 字母）拆分——`No need to confirm the filename. Wait for my
+/// confirmation after each stage.` 拆成两条独立指令分别判定，否定句不再压制
+/// 后面的正向确认要求。
+fn goal_confirmation_directives(text: &str) -> Vec<String> {
+    let blanked = goal_blank_quoted(text);
+    let chars: Vec<char> = blanked.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(
+            ch,
+            '\n' | '\r' | '。' | '！' | '!' | '？' | '?' | '；' | ';'
+        ) {
+            current.push(ch);
+            parts.push(std::mem::take(&mut current));
+            i += 1;
+            continue;
+        }
+        if ch == '.' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j > i + 1 && j < chars.len() && chars[j].is_ascii_alphabetic() {
+                current.push(ch);
+                parts.push(std::mem::take(&mut current));
+                i = j;
+                continue;
+            }
+        }
+        current.push(ch);
+        i += 1;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    // codex R9 #34：对比从句拆成独立指令——`No need to confirm the filename,
+    // but wait for my confirmation after each stage.` 里撤销短语只作用于自己的
+    // scope，第二从句的阶段确认要求不得被同句的撤销压掉。
+    let contrastive = [
+        " but ",
+        " however ",
+        " yet ",
+        " although ",
+        " though ",
+        "但是",
+        "但",
+        "不过",
+        "然而",
+        "可是",
+    ];
+    let mut split_parts: Vec<String> = Vec::new();
+    for part in parts {
+        // 在小写副本上切分：确认判定的关键词匹配本身就大小写不敏感。
+        let mut rest = part.to_lowercase();
+        loop {
+            // 取最早出现的对比连词，逐段切分。
+            let Some((marker, pos)) = contrastive
+                .iter()
+                .filter_map(|marker| rest.find(marker).map(|pos| (*marker, pos)))
+                .min_by_key(|(_, pos)| *pos)
+            else {
+                break;
+            };
+            let head = rest[..pos].trim().to_string();
+            rest = rest[pos + marker.len()..].trim().to_string();
+            if !head.is_empty() {
+                split_parts.push(head);
+            }
+        }
+        if !rest.is_empty() {
+            split_parts.push(rest);
+        }
+    }
+    split_parts
+        .into_iter()
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn goal_confirmation_scope_text(text: &str) -> bool {
-    let lower = text.to_lowercase();
+    let blanked = goal_blank_quoted(text);
+    let lower = blanked.to_lowercase();
     [
         "每阶段",
         "每个阶段",
@@ -2567,7 +6144,8 @@ fn goal_confirmation_scope_text(text: &str) -> bool {
 /// 纯确认指令（如“不用确认了”）：去掉撤销短语与填充词后不剩其他请求内容；
 /// 带无关任务的消息（“查一下天气，不用确认”）不算适用，避免误改目标策略。
 fn goal_confirmation_pure_command(text: &str) -> bool {
-    let mut cleaned = text
+    let blanked = goal_blank_quoted(text);
+    let mut cleaned = blanked
         .to_lowercase()
         .trim_matches(|c: char| {
             c.is_whitespace()
@@ -2580,37 +6158,8 @@ fn goal_confirmation_pure_command(text: &str) -> bool {
     if !goal_confirmation_revoked(&cleaned) {
         return false;
     }
-    for phrase in [
-        "don't wait for my confirmation",
-        "do not wait for my confirmation",
-        "don't wait for confirmation",
-        "do not wait for confirmation",
-        "no need to confirm",
-        "no need for confirmation",
-        "without my confirmation",
-        "without confirmation",
-        "without waiting for confirmation",
-        "don't ask for confirmation",
-        "do not ask for confirmation",
-        "不用每阶段确认",
-        "无需每阶段确认",
-        "不要每阶段确认",
-        "不必每阶段确认",
-        "不用逐步确认",
-        "不需要确认",
-        "不用确认",
-        "不用等我确认",
-        "不要等我确认",
-        "不用等我",
-        "无需等我",
-        "不用等确认",
-        "无需确认",
-        "不必确认",
-        "不用每步确认",
-        "不用每一步确认",
-        "无需逐步确认",
-    ] {
-        cleaned = cleaned.replace(phrase, "");
+    for phrase in GOAL_CONFIRMATION_REVOCATION_PHRASES {
+        cleaned = cleaned.replace(*phrase, "");
     }
     for filler in [
         "了", "吧", "啊", "呀", "呢", "请", "那", "就", "都", "先", "以后", "之后", "后续", "默认",
@@ -2679,16 +6228,26 @@ fn goal_confirmation_is_question(text: &str) -> bool {
 }
 
 fn goal_confirmation_instruction_applicable(snapshot: &GoalSnapshot, text: &str) -> bool {
-    if !goal_confirmation_revoked(text) && !goal_requires_stage_confirmation(text) {
+    // codex R8 #29：引号内引用文本不算指令；撤销必须落在明确、无歧义的范围上
+    // （纯确认命令或点名阶段/当前目标范围），不能凭句子里顺带出现的撤销短语翻转。
+    let cleaned = goal_blank_quoted(text);
+    let revoked = goal_confirmation_revoked(&cleaned);
+    let requires = goal_requires_stage_confirmation(&cleaned);
+    if !revoked && !requires {
         return false;
     }
-    if goal_confirmation_is_question(text) {
+    if goal_confirmation_is_question(&cleaned) {
         return false;
     }
     // 只有明确指向阶段确认/当前目标的指令或纯确认命令才改持久化策略；
     // 不能因为与目标共享某个泛词（或“以后”这类时间词）就误改。
     let _ = snapshot;
-    goal_confirmation_scope_text(text) || goal_confirmation_pure_command(text)
+    let scoped = goal_confirmation_scope_text(&cleaned);
+    let pure = goal_confirmation_pure_command(&cleaned);
+    if revoked && !requires {
+        return pure || scoped;
+    }
+    scoped || pure
 }
 
 /// 文档扩展名集合（交付物索引收录范围，与桌面文档浏览器一致）。
@@ -2865,12 +6424,33 @@ fn path_has_redirect_between(root: &Path, target: &Path) -> bool {
     false
 }
 
+/// 敏感配置/凭据文件名：不得进入文档索引、自动发现或可编辑交付物范围。
+/// 委托给 rclaw-store 的共享策略（codex R7 #15）：内置浏览器自动发现、运行时文档
+/// 注册、同步扫描与文档动作共用同一份清单，避免两侧清单漂移（cookies.txt、
+/// service-account.json 等一侧漏拦）。入参可能是调用方已小写的文件名，共享策略
+/// 内部仍会 trim + ASCII 小写，兼容两种传入习惯。
+fn is_sensitive_document_name(name_lower: &str) -> bool {
+    rclaw_store::path_util::is_sensitive_document_name(name_lower)
+}
+
+/// 相对路径任一段落是否为敏感目录段（secrets/credentials/...）。
+/// 同样委托共享策略，避免 `.secrets` 等新增段只在单侧生效。
+fn is_sensitive_document_dir_segment_runtime(segment: &str) -> bool {
+    rclaw_store::path_util::is_sensitive_document_dir_segment(segment)
+}
+
 fn is_internal_document_rel(rel: &str) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
     if segments.is_empty()
         || segments.iter().any(|segment| {
             segment.is_empty() || *segment == "." || *segment == ".." || segment.starts_with('.')
         })
+    {
+        return true;
+    }
+    if segments
+        .iter()
+        .any(|segment| is_sensitive_document_dir_segment_runtime(segment))
     {
         return true;
     }
@@ -2900,6 +6480,9 @@ fn is_internal_document_rel(rel: &str) -> bool {
         return true;
     }
     let name_lower = segments.last().copied().unwrap_or("").to_lowercase();
+    if is_sensitive_document_name(&name_lower) {
+        return true;
+    }
     if matches!(
         name_lower.as_str(),
         "package.json"
@@ -3149,6 +6732,15 @@ async fn register_turn_document_deliverables(
         if *is_error || !matches!(call.name.as_str(), "write" | "edit" | "delete") {
             continue;
         }
+        // 本批各调用捕获的效果元数据 / 成功标记：write/edit/delete 三条分支共用。
+        let metadata_at = |idx: usize| -> Option<&serde_json::Map<String, Value>> {
+            tool_metadata
+                .get(idx)
+                .and_then(|value| value.as_ref())
+                .and_then(Value::as_object)
+        };
+        let successful_at =
+            |idx: usize| -> bool { blocks.get(idx).is_some_and(|(_, is_error)| !*is_error) };
         if call.name == "delete" {
             let Some(raw_path) =
                 serde_json::from_str::<Value>(&call.input)
@@ -3184,22 +6776,67 @@ async fn register_turn_document_deliverables(
             let joined = resolve_tool_candidate(meta_path, &turn_base, storage_mode);
             let lock = rclaw_tools::files::workspace_file_mutation_lock(meta_path);
             let _guard = lock.lock().await;
-            // 文件已被删除，按词法规范路径定位旧登记并移入墓碑（不重建 / 不复用旧 ID）。
-            for (root, root_key) in &roots {
-                let Some(rel) = lexical_rel_under(root, &joined) else {
+            // codex R7 #20：把终结同路径的删除折进身份转换链再墓碑化。同批内
+            // write A→B + delete B 时数据库仍登记着 A（登记延迟到整批结束），
+            // 直接拿删除前身份 B 匹配必然失配，旧记录 A 会一直挂着「活跃」。
+            // 沿本批更早的成功 write/edit 回溯被删对象（B）的写前身份（A），
+            // 墓碑化最初被索引验证过的那个身份。链头写前身份为空（本批新建
+            // 后被删）说明批前不存在登记，无可墓碑。
+            let mut tombstone_identity = before_identity.to_string();
+            let mut back = index;
+            while back > 0 {
+                back -= 1;
+                let prev_call = &calls[back];
+                if !matches!(prev_call.name.as_str(), "write" | "edit") || !successful_at(back) {
+                    continue;
+                }
+                let Some(prev) = metadata_at(back) else {
                     continue;
                 };
-                if !is_deliverable_rel_anywhere(&rel) {
+                let Some(prev_path) = prev.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                if resolve_tool_candidate(prev_path, &turn_base, storage_mode) != joined {
                     continue;
                 }
-                if let Ok(Some(existing)) = documents.find_by_path(root_key, &rel) {
-                    if existing.file_identity == before_identity {
-                        if let Err(error) = documents.tombstone_if_identity(&existing) {
-                            tracing::warn!("删除交付物墓碑化失败（{rel}）: {error}");
+                let Some(prev_identity) = prev
+                    .get("identity")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                else {
+                    break;
+                };
+                if prev_identity != tombstone_identity {
+                    break;
+                }
+                let prev_before = prev
+                    .get("before_identity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if prev_before.trim().is_empty() {
+                    tombstone_identity.clear();
+                    break;
+                }
+                tombstone_identity = prev_before.to_string();
+            }
+            if !tombstone_identity.is_empty() {
+                // 文件已被删除，按词法规范路径定位旧登记并移入墓碑（不重建 / 不复用旧 ID）。
+                for (root, root_key) in &roots {
+                    let Some(rel) = lexical_rel_under(root, &joined) else {
+                        continue;
+                    };
+                    if !is_deliverable_rel_anywhere(&rel) {
+                        continue;
+                    }
+                    if let Ok(Some(existing)) = documents.find_by_path(root_key, &rel) {
+                        if existing.file_identity == tombstone_identity {
+                            if let Err(error) = documents.tombstone_if_identity(&existing) {
+                                tracing::warn!("删除交付物墓碑化失败（{rel}）: {error}");
+                            }
                         }
                     }
+                    break;
                 }
-                break;
             }
             let _ = raw_path;
             continue;
@@ -3259,6 +6896,118 @@ async fn register_turn_document_deliverables(
             record_id,
             Some(assistant_id),
         );
+        // 同一批内连续对同一路径的已验证写入（A→B→C）：中间状态 B 在延迟登记时
+        // 早已不是磁盘当前对象，且数据库仍是 A。合并为单次身份转换（最早写前身份
+        // A → 最终对象 C），否则 C 回执期望 B 会触发“外部替换”而丢失收藏/来源。
+        // codex R7 #20：终结同路径的删除也折进链——删除对象身份即上一环写入产物，
+        // 继续向更早的成功写入回溯，保证 write A→B + delete B + write B→C 这类
+        // 「删后重建」最终对齐到最初被索引验证过的 A，而不是留下失配的旧记录。
+        let mut chain_before = before_identity.to_string();
+        let mut back = index;
+        while back > 0 {
+            back -= 1;
+            let prev_call = &calls[back];
+            if prev_call.name == "delete" {
+                let same_path = metadata_at(back)
+                    .and_then(|effect| effect.get("path"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| {
+                        resolve_tool_candidate(path, &turn_base, storage_mode) == joined
+                    });
+                if !same_path {
+                    continue;
+                }
+                let Some(deleted_identity) = metadata_at(back)
+                    .and_then(|effect| effect.get("before_identity"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                else {
+                    // 删除元数据缺失或空：链在这里断开，保守起见不再向前折。
+                    break;
+                };
+                chain_before = deleted_identity.to_string();
+                continue;
+            }
+            if !matches!(prev_call.name.as_str(), "write" | "edit") || !successful_at(back) {
+                continue;
+            }
+            let Some(prev) = metadata_at(back) else {
+                continue;
+            };
+            let Some(prev_path) = prev.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if resolve_tool_candidate(prev_path, &turn_base, storage_mode) != joined {
+                continue;
+            }
+            let Some(prev_identity) = prev
+                .get("identity")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            else {
+                break;
+            };
+            if prev_identity != chain_before {
+                break;
+            }
+            let prev_before = prev
+                .get("before_identity")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if prev_before.trim().is_empty() {
+                chain_before.clear();
+                break;
+            }
+            chain_before = prev_before.to_string();
+        }
+        let mut superseded = false;
+        let mut chain_tail = identity.to_string();
+        for next_index in (index + 1)..calls.len() {
+            let next_call = &calls[next_index];
+            if next_call.name == "delete" {
+                let same_path = metadata_at(next_index)
+                    .and_then(|effect| effect.get("path"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| {
+                        resolve_tool_candidate(path, &turn_base, storage_mode) == joined
+                    });
+                if same_path {
+                    break;
+                }
+                continue;
+            }
+            if !matches!(next_call.name.as_str(), "write" | "edit") || !successful_at(next_index) {
+                continue;
+            }
+            let Some(next) = metadata_at(next_index) else {
+                continue;
+            };
+            let Some(next_path) = next.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if resolve_tool_candidate(next_path, &turn_base, storage_mode) != joined {
+                continue;
+            }
+            let Some(next_identity) = next
+                .get("identity")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            else {
+                continue;
+            };
+            let next_before = next
+                .get("before_identity")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if next_before != chain_tail {
+                break;
+            }
+            superseded = true;
+            chain_tail = next_identity.to_string();
+        }
+        if superseded {
+            continue;
+        }
         // 延迟登记前重新拿同一把路径锁并核对当前磁盘对象仍是本次写入捕获的
         // 身份与版本；若期间又被其它回合/进程改写，直接跳过登记，绝不把旧回执
         // 覆盖到新文档记录上。
@@ -3271,10 +7020,15 @@ async fn register_turn_document_deliverables(
             let producer_key = format!("{}\u{0}{version}", root.join(&rel).to_string_lossy());
             let producers =
                 OUTPUT_PRODUCER_LOCK.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            producers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(producer_key, (channel.to_string(), chat_id.to_string()));
+            producers.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                producer_key,
+                DocumentProducer {
+                    channel: channel.to_owned(),
+                    chat_id: chat_id.to_owned(),
+                    record_id,
+                    identity: identity.to_owned(),
+                },
+            );
         }
         // 可信写入路径：仅在写前对象身份确为该可用记录时刷新既有记录；创建/
         // 重建成新对象时返回 false，改走带已验证身份的普通登记分配新 ID。
@@ -3284,7 +7038,7 @@ async fn register_turn_document_deliverables(
             size,
             version,
             modified_at,
-            before_identity,
+            &chain_before,
             identity,
             Some(&origin),
         ) {
@@ -3350,6 +7104,13 @@ fn normalize_document_candidate(raw: &str) -> Option<String> {
         s.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '。' | '，' | '；'));
     let s = s.strip_prefix("./").unwrap_or(s);
     if s.is_empty() || !is_document_deliverable_ext(&document_ext_lower(s)) {
+        return None;
+    }
+    // 敏感配置/凭据文件绝不作为可发现交付物（不自动授予阅读/编辑入口）。
+    // 统一走共享路径策略（文件名 + 敏感目录段），候选里可能出现反斜杠分隔的
+    // Windows 写法，先归一成 `/` 再交给共享判定（codex R7 #15）。
+    let normalized_for_policy = s.replace('\\', "/");
+    if rclaw_store::path_util::is_sensitive_document_rel(&normalized_for_policy) {
         return None;
     }
     Some(s.to_string())
@@ -3540,11 +7301,116 @@ fn tauri_rt_spawn_blocking(task: impl FnOnce() + Send + 'static) {
 static OUTPUT_CLAIM_LOCK: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
     std::sync::OnceLock::new();
 static OUTPUT_CLAIM_TURN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// 已确认生产者（文件工具 write/edit 写入的 路径\0版本 → (channel, chat)）：
-/// 并发回合的最终链接补录据此拒绝把别人产出的文件版本抢绑为自己的来源。
+/// 同一路径同一摘要仍可能换了文件。只认写入时记录的对象与会话行。
+struct DocumentProducer {
+    channel: String,
+    chat_id: String,
+    record_id: Option<i64>,
+    identity: String,
+}
+
 static OUTPUT_PRODUCER_LOCK: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, (String, String)>>,
+    std::sync::Mutex<HashMap<String, DocumentProducer>>,
 > = std::sync::OnceLock::new();
+
+fn document_producer_matches(
+    path: &Path,
+    version: &str,
+    identity: &str,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+) -> bool {
+    let key = format!("{}\u{0}{version}", path.to_string_lossy());
+    OUTPUT_PRODUCER_LOCK
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .is_some_and(|producer| {
+            record_id.is_some()
+                && producer.record_id == record_id
+                && producer.identity == identity
+                && producer.channel == channel
+                && producer.chat_id == chat_id
+        })
+}
+
+/// 从最终交付文本解析文档路径候选（codex R8 #13/#27 共用）：模型生成的路径在触碰
+/// 文件系统前先做词法收窄（拒绝网络/UNC 路径、父目录穿越与未落在授权根内的绝对
+/// 路径，Windows 上避免触发远端文件系统访问），根内且无重定向跳转，必须实际存在
+/// 并 canonicalize。返回（候选规范路径列表，提及路径字符串集合）。
+fn mentioned_document_candidates(
+    turn_base: &Path,
+    layout: &Layout,
+    roots: &[(PathBuf, String)],
+    text: &str,
+) -> (Vec<PathBuf>, HashSet<String>) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut mentioned_keys: HashSet<String> = HashSet::new();
+    for raw in extract_document_path_candidates(text) {
+        use std::path::Component;
+        if raw.starts_with("//") || raw.starts_with("\\\\") {
+            continue;
+        }
+        let model_path = PathBuf::from(&raw);
+        let mut options: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if model_path.is_absolute() {
+            if model_path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                continue;
+            }
+            for (root, _) in roots {
+                if runtime_strip_root_lexical(&model_path, root).is_some()
+                    && !path_has_redirect_between(root, &model_path)
+                {
+                    options.push((model_path.clone(), root.clone()));
+                    break;
+                }
+            }
+        } else {
+            if model_path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                continue;
+            }
+            let mut bases = vec![turn_base.to_path_buf()];
+            if layout.base != turn_base {
+                bases.push(layout.base.clone());
+            }
+            for base in bases {
+                let joined = base.join(&model_path);
+                for (root, _) in roots {
+                    if runtime_strip_root_lexical(&joined, root).is_some()
+                        && !path_has_redirect_between(root, &joined)
+                    {
+                        options.push((joined, root.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut chosen: Option<PathBuf> = None;
+        for (candidate, _root) in options {
+            if candidate.exists() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        if let Some(candidate) = chosen {
+            if let Ok(canon) = candidate.canonicalize() {
+                mentioned_keys.insert(canon.to_string_lossy().into_owned());
+                candidates.push(canon);
+            }
+        }
+    }
+    (candidates, mentioned_keys)
+}
 
 /// 本轮结束时的交付物补录（write/edit 之外的脚本/技能/工作流产物）：只认「本轮前后
 /// 输出目录差异 + 最终交付链接」且落在授权根内的普通文件；并发轮次先占者绑定会话，
@@ -3566,71 +7432,8 @@ fn register_turn_document_outputs(
         return;
     }
     let threshold = turn_started_ms;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut mentioned_keys: HashSet<String> = HashSet::new();
-    for raw in extract_document_path_candidates(text) {
-        use std::path::Component;
-        // 模型生成的路径在触碰文件系统前先做词法收窄：拒绝网络/UNC 路径、父目录
-        // 穿越与未落在授权根内的绝对路径（Windows 上避免触发远端文件系统访问）。
-        if raw.starts_with("//") || raw.starts_with("\\\\") {
-            continue;
-        }
-        let model_path = PathBuf::from(&raw);
-        let mut options: Vec<(PathBuf, PathBuf)> = Vec::new();
-        if model_path.is_absolute() {
-            if model_path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-            {
-                continue;
-            }
-            for (root, _) in &roots {
-                if runtime_strip_root_lexical(&model_path, root).is_some()
-                    && !path_has_redirect_between(root, &model_path)
-                {
-                    options.push((model_path.clone(), root.clone()));
-                    break;
-                }
-            }
-        } else {
-            if model_path.components().any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            }) {
-                continue;
-            }
-            let mut bases = vec![turn_base.clone()];
-            if layout.base != turn_base {
-                bases.push(layout.base.clone());
-            }
-            for base in bases {
-                let joined = base.join(&model_path);
-                for (root, _) in &roots {
-                    if runtime_strip_root_lexical(&joined, root).is_some()
-                        && !path_has_redirect_between(root, &joined)
-                    {
-                        options.push((joined, root.clone()));
-                        break;
-                    }
-                }
-            }
-        }
-        let mut chosen: Option<(PathBuf, PathBuf)> = None;
-        for (candidate, root) in options {
-            if candidate.exists() {
-                chosen = Some((candidate, root));
-                break;
-            }
-        }
-        if let Some((candidate, _root)) = chosen {
-            if let Ok(canon) = candidate.canonicalize() {
-                mentioned_keys.insert(canon.to_string_lossy().into_owned());
-                candidates.push(canon);
-            }
-        }
-    }
+    let (mut candidates, mentioned_keys) =
+        mentioned_document_candidates(&turn_base, layout, &roots, text);
     let dirs = collect_known_output_dirs(&turn_base, &layout.base);
     candidates.extend(collect_changed_output_files(
         &dirs,
@@ -3705,7 +7508,7 @@ fn register_turn_document_outputs(
             .flatten();
         let existing_has_current_origin = existing_before.as_ref().is_some_and(|doc| {
             doc.version == version
-                && (doc.file_identity.is_empty() || doc.file_identity == observed_identity)
+                && doc.file_identity == observed_identity
                 && session
                     .documents()
                     .list_origins(&doc.doc_id)
@@ -3716,32 +7519,14 @@ fn register_turn_document_outputs(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel.clone());
-        // 生产者归属：优先看可信写入登记；没有则查写入该版本的 write/edit
-        // checkpoint（文件工具产出）。若版本由别的会话产出，本回合即使最终文本
-        // 链接了它也不得抢绑来源（避免并发回合互相认领）。
-        let producer_key = format!("{}\u{0}{version}", canon.to_string_lossy());
-        let registered_producer = OUTPUT_PRODUCER_LOCK
-            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&producer_key)
-            .cloned();
-        let producer = match registered_producer {
-            Some(producer) => Some(producer),
-            None => session
-                .checkpoint_producer_for_version(&version, &root_key, &rel, record_id)
-                .ok()
-                .flatten(),
-        };
-        // 无生产回执/checkpoint 归属的并发脚本变更（producer=None）不归属任何
-        // 回合：只有明确由本会话 write/edit 产出（producer=当前 channel/chat）的
-        // 版本才允许最终文本链接补录来源，避免重叠回合抢占真实生产者的文件。
-        let producer_matches_this_turn =
-            producer
-                .as_ref()
-                .is_some_and(|(producer_channel, producer_chat)| {
-                    producer_channel == channel && producer_chat == chat_id
-                });
+        let producer_matches_this_turn = document_producer_matches(
+            &canon,
+            &version,
+            &observed_identity,
+            channel,
+            chat_id,
+            record_id,
+        );
         let origin = (owned_by_this_turn
             && mentioned_keys.contains(&key)
             && !existing_has_current_origin
@@ -3788,6 +7573,332 @@ fn register_turn_document_outputs(
                 claims.remove(&key);
             }
         }
+    }
+}
+
+/// 把最终 assistant 消息与其交付文档的关联补落到文档来源表（codex R8 #13）。
+///
+/// 已验证的生产者事实（codex R9 #19 / chat_retry_persist 契约）：最终回复落库
+/// 失败登记待重试载荷时，把当时验证过的「工作区相对路径 + 内容 sha256 + 会话行
+/// 身份」持久化进载荷——可选字段名必须是 `document_producer_facts`（JSON 数组，
+/// 元素 `{"rel_path": String, "sha256": String, "chat_id": i64}`；`chat_id` 取
+/// 会话行主键，即两侧共有的 i64 会话身份）。重试路径的来源绑定只接受与持久化
+/// 事实匹配（路径+digest+chat）的 assistant 投递，不再以「当前重算的项目 +
+/// 用户消息」为绑定依据——同名同内容的替换文件不得继承旧生产者的来源。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentProducerFact {
+    /// 工作区相对路径（相对于捕获时的授权根）。
+    pub rel_path: String,
+    /// 捕获时验证的文件内容摘要（版本 sha256）。
+    pub sha256: String,
+    /// 会话行主键（持久化与重试两侧共有的 i64 会话身份）。
+    pub chat_id: i64,
+    /// 捕获时的授权根 key/path（codex R10 #29：重试在 turn 作用域之外时按 fact
+    /// 自己的根解析并重验证该根，不再拿当前默认根碰运气）。旧载荷缺省空串。
+    #[serde(default)]
+    pub root: String,
+    /// 捕获时验证的文件对象身份（inode/文件 ID，codex R10 #28）：同内容替换文件
+    /// 不得继承旧生产者来源。旧载荷缺省空串。
+    #[serde(default)]
+    pub file_identity: String,
+    /// 生产者回合锚点（捕获时会话尾部 message id；0 = 旧载荷未知，codex R10 #28）。
+    #[serde(default)]
+    pub turn_anchor: i64,
+}
+
+/// 待重试登记时捕获最终回复文本对应的已验证生产者事实（codex R9 #19）：只收
+/// 「本轮生产者证据」仍在的候选（记录了写入时文件身份与会话行的可信登记，
+/// 与来源绑定同一证据门槛），文件事实以当前盘上对象复核。捕获失败返回空表
+/// （重试侧对空事实 fail-closed：不做任何绑定）。
+#[allow(clippy::too_many_arguments)]
+pub fn verified_document_producer_facts(
+    session: &rclaw_store::SessionStore,
+    layout: &rclaw_store::fs::Layout,
+    turn_base: Option<PathBuf>,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    text: &str,
+) -> Vec<DocumentProducerFact> {
+    let Some(record_id) = record_id else {
+        return Vec::new();
+    };
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let (storage_root, default_project) = runtime_workspace_roots(layout);
+    let turn_base = turn_base.map(|base| base.canonicalize().unwrap_or(base));
+    let project_root = turn_base
+        .clone()
+        .filter(|root| *root != storage_root)
+        .or(default_project);
+    let roots = runtime_roots_list(storage_root, project_root.clone());
+    let base_for_relative = turn_base
+        .or_else(|| project_root.clone())
+        .unwrap_or_else(|| layout.base.clone());
+    let (candidates, _mentioned_keys) =
+        mentioned_document_candidates(&base_for_relative, layout, &roots, text);
+    // 生产者回合锚点：捕获时会话尾部消息 id（普通最终绑定=已落库最终消息；
+    // 待重试登记=最终消息追加前的尾部，重试成功后由 checkpoint 回合边界核验）。
+    let turn_anchor = session
+        .session_tail_message_id(channel, chat_id)
+        .unwrap_or(0);
+    if turn_anchor <= 0 {
+        return Vec::new();
+    }
+    let mut facts: Vec<DocumentProducerFact> = Vec::new();
+    let mut seen = HashSet::new();
+    for canon in candidates {
+        let Some((root, root_key)) = roots
+            .iter()
+            .find_map(|(root, key)| canon.starts_with(root).then(|| (root.clone(), key.clone())))
+        else {
+            continue;
+        };
+        let Some(rel) = runtime_rel_under(&root, &canon) else {
+            continue;
+        };
+        // 隐私/内部路径门槛与来源绑定一致。
+        if !is_deliverable_rel_anywhere(&rel) {
+            continue;
+        }
+        let path_lock = rclaw_tools::files::workspace_file_mutation_lock(&canon.to_string_lossy());
+        let _path_guard = path_lock.blocking_lock();
+        let Some((version, _size, _modified_at, identity)) = verified_runtime_facts(&canon, &root)
+        else {
+            continue;
+        };
+        if identity.is_empty() {
+            continue;
+        }
+        // 仅有路径与摘要的检查点不能证明这仍是写入时的对象。
+        if !document_producer_matches(
+            &canon,
+            &version,
+            &identity,
+            channel,
+            chat_id,
+            Some(record_id),
+        ) {
+            continue;
+        }
+        if seen.insert((root_key.clone(), rel.clone())) {
+            facts.push(DocumentProducerFact {
+                rel_path: rel,
+                sha256: version,
+                chat_id: record_id,
+                root: root_key,
+                file_identity: identity,
+                turn_anchor,
+            });
+        }
+    }
+    facts
+}
+
+/// 最终回复落库成功后调用（桌面端未保存重试 `chat_retry_persist` 成功后也调用，
+/// 传 `turn_base = None`）。从 `text` 解析文档路径候选（复用交付补录的提取/根限制/
+/// 重定向守卫），只对可验证归属本会话/本轮的产物（同一生产者证据/checkpoint，或既有
+/// 索引记录本身就是本会话来源）确保存在
+/// `NewDocumentOrigin::conversation(channel, chat_id, record_id, Some(final_message_id))`
+/// 来源——后台 `register_turn_document_outputs` 尚未完成时也能独立登记；重复调用
+/// 幂等（来源按 message_id 去重，文件事实与身份校验通过才更新）。
+#[allow(clippy::too_many_arguments)]
+pub fn bind_final_message_document_origins(
+    session: &rclaw_store::SessionStore,
+    layout: &rclaw_store::fs::Layout,
+    turn_base: Option<PathBuf>,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    text: &str,
+    final_message_id: i64,
+) {
+    if text.trim().is_empty() || final_message_id <= 0 {
+        return;
+    }
+    // codex R10 #28：普通最终绑定与重试路径走同一「已验证生产者事实」闸门——
+    // 不能绕过事实过滤直接绑定当前盘上的同名/同内容替换文件。
+    let producer_facts = verified_document_producer_facts(
+        session,
+        layout,
+        turn_base.clone(),
+        channel,
+        chat_id,
+        record_id,
+        text,
+    );
+    if producer_facts.is_empty() {
+        return;
+    }
+    bind_final_message_document_origins_inner(
+        session,
+        layout,
+        turn_base,
+        channel,
+        chat_id,
+        record_id,
+        text,
+        final_message_id,
+        &producer_facts,
+    );
+}
+
+/// 带「持久化生产者事实」约束的来源绑定（codex R9 #19，chat_retry_persist 重试
+/// 路径用）：只接受与持久化事实匹配（路径 + digest + chat）的 assistant 投递，
+/// 不再以「当前重算的项目 + 用户消息 + 任意生产者证据」为绑定依据。事实为空
+/// （旧载荷 / 捕获失败）时 fail-closed：不做任何绑定。
+#[allow(clippy::too_many_arguments)]
+pub fn bind_final_message_document_origins_matching(
+    session: &rclaw_store::SessionStore,
+    layout: &rclaw_store::fs::Layout,
+    turn_base: Option<PathBuf>,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    text: &str,
+    final_message_id: i64,
+    producer_facts: &[DocumentProducerFact],
+) {
+    if producer_facts.is_empty() {
+        return;
+    }
+    bind_final_message_document_origins_inner(
+        session,
+        layout,
+        turn_base,
+        channel,
+        chat_id,
+        record_id,
+        text,
+        final_message_id,
+        producer_facts,
+    );
+}
+
+/// 来源绑定共享实现；`producer_facts` 每条事实必须匹配授权根（fact.root）、
+/// 相对路径、内容摘要、文件对象身份、会话行与生产者回合（checkpoint 回合边界）。
+#[allow(clippy::too_many_arguments)]
+fn bind_final_message_document_origins_inner(
+    session: &rclaw_store::SessionStore,
+    layout: &rclaw_store::fs::Layout,
+    turn_base: Option<PathBuf>,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    text: &str,
+    final_message_id: i64,
+    producer_facts: &[DocumentProducerFact],
+) {
+    if text.trim().is_empty() || final_message_id <= 0 || producer_facts.is_empty() {
+        return;
+    }
+    let (storage_root, _) = runtime_workspace_roots(layout);
+    // 补发没有回合工作区，必须重查会话当前绑定的项目。旧绝对路径本身不能授权。
+    let project_root = match turn_base {
+        Some(base) => base
+            .canonicalize()
+            .ok()
+            .filter(|root| *root != storage_root),
+        None => match session.projects().project_dir_source(channel, chat_id) {
+            Ok(rclaw_store::project::DirSource::Project(dir)) => {
+                validate_workspace_hint(&dir, layout)
+            }
+            _ => None,
+        },
+    };
+    let roots = runtime_roots_list(storage_root, project_root);
+    let documents = session.documents();
+    let origin = rclaw_store::document::NewDocumentOrigin::conversation(
+        channel,
+        chat_id,
+        record_id,
+        Some(final_message_id),
+    );
+    let mut candidates: Vec<(PathBuf, String, PathBuf, DocumentProducerFact)> = Vec::new();
+    for fact in producer_facts {
+        if Some(fact.chat_id) != record_id
+            || fact.file_identity.trim().is_empty()
+            || fact.turn_anchor <= 0
+            || fact.turn_anchor > final_message_id
+        {
+            continue;
+        }
+        let Some((root, key)) = roots.iter().find(|(_, key)| key == &fact.root) else {
+            continue;
+        };
+        let Ok(canon) = root.join(&fact.rel_path).canonicalize() else {
+            continue;
+        };
+        if runtime_rel_under(root, &canon).as_deref() != Some(fact.rel_path.as_str()) {
+            continue;
+        }
+        candidates.push((root.clone(), key.clone(), canon, fact.clone()));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for (root, root_key, canon, fact) in candidates {
+        let Some(rel) = runtime_rel_under(&root, &canon) else {
+            continue;
+        };
+        let key = format!(
+            "{}\u{0}{}\u{0}{}\u{0}{}",
+            root_key, rel, fact.sha256, final_message_id
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        // 隐私/内部路径门槛与交付补录一致（敏感配置/凭据/内部目录不进入来源表）。
+        if !is_deliverable_rel_anywhere(&rel) {
+            continue;
+        }
+        let path_lock = rclaw_tools::files::workspace_file_mutation_lock(&canon.to_string_lossy());
+        let _path_guard = path_lock.blocking_lock();
+        let Some((version, size, modified_at, observed_identity)) =
+            verified_runtime_facts(&canon, &root)
+        else {
+            continue;
+        };
+        // codex R10 #28：事实逐项核对——摘要、会话行、文件对象身份（防同内容替换）。
+        if version != fact.sha256 || Some(fact.chat_id) != record_id {
+            continue;
+        }
+        if observed_identity != fact.file_identity {
+            continue;
+        }
+        // 生产者回合核验：checkpoint 锚点必须落在同一 user→assistant 回合内。
+        let Some(rid) = record_id else {
+            continue;
+        };
+        let turn_verified = session
+            .checkpoint_verified_for_message(
+                rid,
+                final_message_id.min(fact.turn_anchor.saturating_add(1)),
+                &version,
+                &root_key,
+                &rel,
+            )
+            .unwrap_or(false);
+        if !turn_verified {
+            continue;
+        }
+        let name = canon
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.clone());
+        // 记录缺失 / missing / 身份已变化：由可信生产者证据 upsert（同一身份校验门
+        // 槛）；既有匹配记录则仅补来源并保持事实（幂等）。
+        let _ = documents.upsert_file_with_identity(
+            &root_key,
+            &rel,
+            &name,
+            &document_ext_lower(&rel),
+            size,
+            &version,
+            modified_at,
+            &observed_identity,
+            Some(&origin),
+            true,
+        );
     }
 }
 
@@ -3887,6 +7998,8 @@ fn pending_unsaved_key(
 
 /// 落库失败时把原消息保存到状态库私有待重试表（工作区工具/文件面板不可写）。
 /// 成功返回提交身份键；失败返回 None。日志只记身份与原因分类，不记正文。
+/// `document_producer_facts` = 最终 assistant 回复的已验证生产者事实（codex R9
+/// #19）：随载荷持久化，重试侧的来源绑定只认与事实匹配的投递。
 #[allow(clippy::too_many_arguments)]
 fn save_pending_unsaved(
     session: &SessionStore,
@@ -3904,8 +8017,12 @@ fn save_pending_unsaved(
     clear_epoch: i64,
     clear_generation: i64,
     stage_row_ids: &[i64],
+    document_producer_facts: Option<Vec<DocumentProducerFact>>,
 ) -> Option<String> {
     let key = pending_unsaved_key(role, channel, chat_id, client_ref);
+    let document_producer_facts = document_producer_facts
+        .filter(|facts| !facts.is_empty())
+        .and_then(|facts| serde_json::to_value(&facts).ok());
     let record = rclaw_store::session::PendingCommitRecord {
         commit_key: key.clone(),
         channel: channel.to_string(),
@@ -3923,6 +8040,7 @@ fn save_pending_unsaved(
         clear_epoch,
         clear_generation,
         stage_row_ids: stage_row_ids.to_vec(),
+        document_producer_facts,
     };
     match session.save_pending_commit(&record) {
         Ok(()) => Some(key),
@@ -4216,13 +8334,35 @@ fn reduce_ledger_receipt_input(mut archived: ArchivedEffect) -> ArchivedEffect {
             .map(truncate_ledger_action)
             .unwrap_or_default()
     };
+    let key_at = |value: &Value| -> Option<String> {
+        value
+            .get("key")
+            .and_then(Value::as_str)
+            .map(truncate_ledger_string)
+            .filter(|key| !key.is_empty())
+    };
+    let target_at = |value: &Value| -> Option<String> {
+        value
+            .get("target")
+            .and_then(Value::as_str)
+            .map(truncate_ledger_string)
+            .filter(|target| !target.is_empty())
+    };
     let reduced = match archived.receipt.tool.as_str() {
         "shell" => json!({ "command": string_at("command") }),
         "memory" => match parsed.get("operations").and_then(Value::as_array) {
             Some(operations) => {
                 let mut actions: Vec<Value> = Vec::new();
                 for operation in operations {
-                    let entry = json!({ "action": truncated_action_at(operation) });
+                    let mut entry = serde_json::Map::new();
+                    entry.insert(
+                        "action".to_string(),
+                        Value::String(truncated_action_at(operation)),
+                    );
+                    if let Some(key) = key_at(operation) {
+                        entry.insert("key".to_string(), Value::String(key));
+                    }
+                    let entry = Value::Object(entry);
                     if !actions.contains(&entry) {
                         actions.push(entry);
                     }
@@ -4230,9 +8370,27 @@ fn reduce_ledger_receipt_input(mut archived: ArchivedEffect) -> ArchivedEffect {
                         break;
                     }
                 }
-                json!({ "operations": actions })
+                let mut reduced = serde_json::Map::new();
+                reduced.insert("operations".to_string(), Value::Array(actions));
+                if let Some(target) = target_at(&parsed) {
+                    reduced.insert("target".to_string(), Value::String(target));
+                }
+                Value::Object(reduced)
             }
-            None => json!({ "action": truncated_action_at(&parsed) }),
+            None => {
+                let mut reduced = serde_json::Map::new();
+                reduced.insert(
+                    "action".to_string(),
+                    Value::String(truncated_action_at(&parsed)),
+                );
+                if let Some(key) = key_at(&parsed) {
+                    reduced.insert("key".to_string(), Value::String(key));
+                }
+                if let Some(target) = target_at(&parsed) {
+                    reduced.insert("target".to_string(), Value::String(target));
+                }
+                Value::Object(reduced)
+            }
         },
         "skill_manage" => match parsed.get("name").and_then(Value::as_str) {
             Some(name) => {
@@ -4246,13 +8404,39 @@ fn reduce_ledger_receipt_input(mut archived: ArchivedEffect) -> ArchivedEffect {
                 None => json!({ "action": truncated_action_at(&parsed) }),
             },
         },
-        _ => match parsed.get("path").and_then(Value::as_str) {
-            Some(path) => json!({ "path": truncate_ledger_string(path) }),
-            None => json!({}),
-        },
+        _ => {
+            // codex R8 #49：其余工具（SendMessage 等）保留全部结构化操作数字段
+            // （收件人 to/recipient、目标 path/url/target 等），不止 path——否则
+            // 跨 turn 重复检测会丢掉收件人身份。自由文本内容字段仍丢弃。
+            let mut kept = serde_json::Map::new();
+            for key in run::RECEIPT_OPERAND_FIELDS {
+                if let Some(value) = parsed.get(*key) {
+                    kept.insert((*key).to_string(), truncate_ledger_value(value));
+                }
+            }
+            if kept.is_empty() {
+                json!({})
+            } else {
+                Value::Object(kept)
+            }
+        }
     };
     archived.receipt.input = reduced.to_string();
     archived
+}
+
+/// 递归截断 JSON 值里的字符串（账本缩减用，保持合法 JSON）。
+fn truncate_ledger_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(truncate_ledger_string(text)),
+        Value::Array(items) => Value::Array(items.iter().map(truncate_ledger_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), truncate_ledger_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn truncate_ledger_string(value: &str) -> String {
@@ -4892,11 +9076,16 @@ pub struct TurnManager {
     /// 静默门：互斥生命周期操作与新 turn / review 启动（C7）。
     gate: Arc<QuiescenceGate>,
 
-    /// 跨 turn 的成功副作用回执账本（`(channel, chat_id) → 最近 N 条`）。回执表每
-    /// turn 清空，完成闸门核对「报告已写入」这类对先前 turn 动作的声明时无从对账
-    /// （真机误拒实测：纯报告型回复被判「write_or_update 无回执」后整条回复被丢）。
-    /// 本 turn 匹配失败时回退此账本。
-    effect_ledger: Mutex<HashMap<(String, String), VecDeque<ArchivedEffect>>>,
+    /// 跨 turn 的成功副作用回执账本（`(channel, chat_id, 目标代次) → 最近 N 条`）。
+    /// 回执表每 turn 清空，完成闸门核对「报告已写入」这类对先前 turn 动作的声明时无从
+    /// 对账（真机误拒实测：纯报告型回复被判「write_or_update 无回执」后整条回复被丢）。
+    /// 本 turn 匹配失败时回退此账本；目标代次（`Option<i64>`，无目标 = None）隔离
+    /// 不同目标（codex R8 #49）：旧目标的成功写入不得阻塞新目标要求的新写入。
+    effect_ledger: Mutex<HashMap<(String, String, Option<i64>), VecDeque<ArchivedEffect>>>,
+
+    /// 每阶段确认策略的内存有效值（按会话 + 目标快照）；持久化失败/不确定时据此
+    /// 阻止自动续跑而不是回退到原目标重新推断。
+    goal_confirmation_memory: Mutex<HashMap<(String, String), GoalConfirmationMemory>>,
 
     /// 多端同步的合入登记与等它结束的消息（见 [`sync::MergeState`]）。没有同步引擎时恒为空。
     merges: Mutex<sync::MergeState>,
@@ -4926,6 +9115,19 @@ const DROP_NOTICE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const DROP_NOTICE_MAP_CAP: usize = 256;
 /// 同时在途的丢弃回执任务上限（R8 P2-02）：outbound 持续受阻时不无限堆积任务。
 const DROP_NOTICE_INFLIGHT_CAP: usize = 32;
+
+/// 目标待办账本读取结果（codex R7 #30）：missing 与 unreadable 必须区分——
+/// unreadable（读取失败 / 存在不确定标记）不能当成「没有待办」，否则新一轮会
+/// 拿空账本推进、存储恢复后还会用空快照把已持久化的待办清掉。
+enum GoalPendingLedger {
+    /// 读取失败，或上一次写入失败留下不确定标记：状态未知，必须阻塞自动推进。
+    Unreadable,
+    /// 快照匹配的完整账本。
+    Data(
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+    ),
+}
 
 impl TurnManager {
     #[allow(clippy::too_many_arguments)]
@@ -5010,6 +9212,7 @@ impl TurnManager {
             reviews,
             gate,
             effect_ledger: Mutex::new(HashMap::new()),
+            goal_confirmation_memory: Mutex::new(HashMap::new()),
             merges: Mutex::new(sync::MergeState::default()),
             drop_notices: Mutex::new(HashMap::new()),
             drop_notice_inflight: Arc::new(AtomicUsize::new(0)),
@@ -5177,12 +9380,18 @@ impl TurnManager {
     // guard 只活在同步调用栈上、绝不进入任何 async future 的状态，于是 future 仍是 `Send`。
     // 这些临界段都是纯同步操作（无 await），用 `std::sync::Mutex` 即可。
 
-    /// 同步：取该会话的跨 turn 回执账本快照（turn 开始时注入新 [`Run`]）。
-    fn ledger_seed(&self, channel: &str, chat_id: &str) -> Vec<ArchivedEffect> {
+    /// 同步：取该会话在给定目标代次下的跨 turn 回执账本快照（turn 开始时注入新
+    /// [`Run`]）。只取同代次回执（codex R8 #49）：旧目标的成功写入不阻塞新目标。
+    fn ledger_seed(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        goal_generation: Option<i64>,
+    ) -> Vec<ArchivedEffect> {
         self.effect_ledger
             .lock()
             .expect("effect ledger 锁未被毒化")
-            .get(&(channel.to_string(), chat_id.to_string()))
+            .get(&(channel.to_string(), chat_id.to_string(), goal_generation))
             .map(|receipts| receipts.iter().cloned().collect())
             .unwrap_or_default()
     }
@@ -5190,16 +9399,21 @@ impl TurnManager {
     /// 同步：把本 turn 的成功副作用回执追加进会话账本（容量 [`EFFECT_LEDGER_CAP`]，
     /// 超出淘汰最旧）。成功 / 拒绝 / 取消收尾都调用——副作用已真实发生。
     ///
-    /// 入账时截断 input：账本只用于动作类别核对（shell 命令 / memory 操作 / 技能
-    /// 动作），文件内容等大字段没有对账价值，不截断则 write 型回执会把整个文件
-    /// 内容长期留在内存里。
-    fn ledger_extend(&self, channel: &str, chat_id: &str, receipts: Vec<ArchivedEffect>) {
+    /// 入账时截断 input：保留动作/操作数/收件人等结构化字段，丢弃文件内容等大字段
+    /// （codex R8 #49）；账本按目标代次隔离（`goal_generation`）。
+    fn ledger_extend(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        goal_generation: Option<i64>,
+        receipts: Vec<ArchivedEffect>,
+    ) {
         if receipts.is_empty() {
             return;
         }
         let mut ledger = self.effect_ledger.lock().expect("effect ledger 锁未被毒化");
         let entry = ledger
-            .entry((channel.to_string(), chat_id.to_string()))
+            .entry((channel.to_string(), chat_id.to_string(), goal_generation))
             .or_default();
         for receipt in receipts {
             entry.push_back(reduce_ledger_receipt_input(receipt));
@@ -5209,13 +9423,15 @@ impl TurnManager {
         }
     }
 
-    /// 同步：删除单个会话的账本（[`Self::forget_session`] 调用）。被删会话的历史
-    /// 回执不能再给新会话的动作声明作证；同时防止聊天 id 反复增删把账本撑大。
+    /// 同步：删除单个会话的全部代次账本（[`Self::forget_session`] 调用）。被删会话的
+    /// 历史回执不能再给新会话的动作声明作证；同时防止聊天 id 反复增删把账本撑大。
     fn ledger_forget(&self, channel: &str, chat_id: &str) {
         self.effect_ledger
             .lock()
             .expect("effect ledger 锁未被毒化")
-            .remove(&(channel.to_string(), chat_id.to_string()));
+            .retain(|(entry_channel, entry_chat, _), _| {
+                entry_channel.as_str() != channel || entry_chat.as_str() != chat_id
+            });
     }
 
     /// 同步：清空全部会话的账本（`/clear confirm` 删除事务提交后调用）。
@@ -6331,23 +10547,42 @@ impl TurnManager {
         channel: &str,
         chat_id: &str,
     ) -> Option<GoalSnapshot> {
+        // 旧口径包装：读取失败折叠为 None（需区分失败的新调用方走
+        // [`Self::goal_snapshot_at_checked`]，见 codex R9 #36）。
+        Self::goal_snapshot_at_checked(journal, channel, chat_id)
+            .ok()
+            .flatten()
+    }
+
+    /// 同 [`Self::goal_snapshot_at`]，但把读取失败显式区分出来（codex R9 #36）：
+    /// `Ok(Some/None)` = 读取成功（有/无目标）；`Err(())` = 读取失败——存在性
+    /// 未知，调用方不得折叠成「无目标」重绑/清账本。
+    fn goal_snapshot_at_checked(
+        journal: &rclaw_store::journal::JournalStore,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<GoalSnapshot>, ()> {
         let (goal, generation_value) = journal
             .kv_get_two(
                 &Self::goal_key(channel, chat_id),
                 &Self::goal_generation_key(channel, chat_id),
             )
-            .ok()?;
-        let goal = goal?;
-        let objective = goal.get("objective")?.as_str()?.to_string();
-        let created_at = goal.get("created_at").and_then(Value::as_i64)?;
-        let generation = generation_value
-            .and_then(|value| value.as_i64())
-            .unwrap_or(0);
-        Some(GoalSnapshot {
-            objective,
-            created_at,
-            generation,
-        })
+            .map_err(|_| ())?;
+        let Some(goal) = goal else {
+            return Ok(None);
+        };
+        Ok(Some(GoalSnapshot {
+            objective: goal
+                .get("objective")
+                .and_then(Value::as_str)
+                .ok_or(())?
+                .to_owned(),
+            created_at: goal.get("created_at").and_then(Value::as_i64).ok_or(())?,
+            generation: match generation_value {
+                Some(value) => value.as_i64().ok_or(())?,
+                None => 0,
+            },
+        }))
     }
 
     fn goal_generation_key(channel: &str, chat_id: &str) -> String {
@@ -6358,32 +10593,490 @@ impl TurnManager {
         rclaw_store::session::session_goal_confirm_key(channel, chat_id)
     }
 
-    /// 该目标代次的显式「每阶段确认」策略（None = 尚未为该代次初始化；旧数据视
-    /// 为 true 因为旧版只在要求确认时写入）。
-    fn goal_confirmation_policy(
+    /// 目标范围内的未完成后台执行身份（跨 turn 恢复用，绑定目标快照）。
+    /// 键规则单一事实源在 store（会话删除 / 全清的级联清理用同一规则）。
+    fn goal_pending_key(channel: &str, chat_id: &str) -> String {
+        rclaw_store::session::session_goal_pending_key(channel, chat_id)
+    }
+
+    /// 账本「持久化不确定」标记键（codex R7 #30）：上次写入失败时落此标记，
+    /// 读取端把账本视为状态未知而非空，阻塞自动推进。
+    fn goal_pending_uncertain_key(channel: &str, chat_id: &str) -> String {
+        rclaw_store::session::session_goal_pending_uncertain_key(channel, chat_id)
+    }
+
+    /// 账本 JSON 值是否属于该目标快照。
+    fn goal_pending_value_matches_snapshot(value: &Value, snapshot: &GoalSnapshot) -> bool {
+        value.get("objective").and_then(Value::as_str) == Some(snapshot.objective.as_str())
+            && value.get("created_at").and_then(Value::as_i64) == Some(snapshot.created_at)
+            && value.get("generation").and_then(Value::as_i64) == Some(snapshot.generation)
+    }
+
+    fn goal_pending_maps(
+        value: &Value,
+    ) -> Option<(
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+    )> {
+        Some((
+            serde_json::from_value(value.get("pending")?.clone()).ok()?,
+            serde_json::from_value(value.get("failures")?.clone()).ok()?,
+        ))
+    }
+
+    /// 账本与写失败标记取同一快照。缺账本或只有旧代账本时仍须恢复问答。
+    fn load_goal_pending_work(
+        journal: &rclaw_store::journal::JournalStore,
+        channel: &str,
+        chat_id: &str,
+        snapshot: &GoalSnapshot,
+        reconcile: bool,
+    ) -> GoalPendingLedger {
+        let Ok((ledger, marker)) = journal.kv_get_two(
+            &Self::goal_pending_key(channel, chat_id),
+            &Self::goal_pending_uncertain_key(channel, chat_id),
+        ) else {
+            return GoalPendingLedger::Unreadable;
+        };
+        let older = |value: &Value| {
+            value
+                .get("generation")
+                .and_then(Value::as_i64)
+                .is_some_and(|generation| generation < snapshot.generation)
+        };
+        let mut maps = match ledger {
+            Some(value) if Self::goal_pending_value_matches_snapshot(&value, snapshot) => {
+                Self::goal_pending_maps(&value)
+            }
+            Some(value) if !older(&value) => return GoalPendingLedger::Unreadable,
+            _ => Some(Default::default()),
+        };
+        if let Some(marker) = marker.filter(|value| !older(value)) {
+            if !reconcile
+                || !Self::goal_pending_value_matches_snapshot(&marker, snapshot)
+                || marker.get("uncertain").and_then(Value::as_bool) != Some(true)
+            {
+                return GoalPendingLedger::Unreadable;
+            }
+            // 写失败时 delta 保存的是整份尝试提交的状态，包括已删除的键。
+            // 缺少完整映射的旧标记不能据以清账。
+            maps = marker
+                .get("delta")
+                .and_then(Self::goal_pending_maps)
+                .filter(|(pending, failures)| {
+                    marker.get("has_work").and_then(Value::as_bool)
+                        == Some(!pending.is_empty() || !failures.is_empty())
+                });
+        }
+        let Some((mut pending, mut failures)) = maps else {
+            return GoalPendingLedger::Unreadable;
+        };
+        let Ok((superseded, unresolved)) =
+            crate::agent_tools::ask_user::question_ids_for_goal_checked(
+                journal,
+                channel,
+                chat_id,
+                &snapshot.objective,
+                snapshot.created_at,
+                snapshot.generation,
+            )
+        else {
+            return GoalPendingLedger::Unreadable;
+        };
+        for id in superseded {
+            let key = format!("question:{id}");
+            pending.remove(&key);
+            failures.remove(&key);
+        }
+        for id in unresolved {
+            pending
+                .entry(format!("question:{id}"))
+                .or_insert_with(|| format!("ask_user: awaiting_user ({id})"));
+        }
+        GoalPendingLedger::Data(pending, failures)
+    }
+
+    /// 在同一写事务里复核会话行、目标快照与既有账本后写入/删除待办账本
+    /// （codex R8 #31）：任何一项在核对与写入之间变化都放弃本次写入（`Ok(false)`），
+    /// 不覆盖/不清理新目标或重建会话的账本。`ledger = None` 表示删除账本。
+    #[allow(clippy::too_many_arguments)]
+    fn commit_goal_pending_work_tx(
+        journal: &rclaw_store::journal::JournalStore,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+        ledger: Option<&Value>,
+    ) -> rclaw_store::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let goal_key = Self::goal_key(channel, chat_id);
+        let gen_key = Self::goal_generation_key(channel, chat_id);
+        let pending_key = Self::goal_pending_key(channel, chat_id);
+        let uncertain_key = Self::goal_pending_uncertain_key(channel, chat_id);
+        let ledger_text = match ledger {
+            Some(value) => Some(serde_json::to_string(value).map_err(|error| {
+                rclaw_store::StoreError::Other(format!("待办账本序列化失败: {error}"))
+            })?),
+            None => None,
+        };
+        journal.db().transaction(|tx| {
+            let current_session: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                    rusqlite::params![channel, chat_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match record_id {
+                Some(expected) if current_session != Some(expected) => return Ok(false),
+                None if current_session.is_none() => return Ok(false),
+                _ => {}
+            }
+            let goal_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![goal_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let goal_matches = goal_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|goal| {
+                    goal.get("objective").and_then(Value::as_str)
+                        == Some(snapshot.objective.as_str())
+                        && goal.get("created_at").and_then(Value::as_i64)
+                            == Some(snapshot.created_at)
+                });
+            if !goal_matches {
+                return Ok(false);
+            }
+            let gen_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![gen_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let gen_matches = match gen_text {
+                Some(text) => serde_json::from_str::<i64>(&text).ok() == Some(snapshot.generation),
+                None => snapshot.generation == 0,
+            };
+            if !gen_matches {
+                return Ok(false);
+            }
+            // 既有账本：同快照或更早代次的陈旧账本允许覆盖/删除；若账本代次
+            // 不早于当前目标（同代次却属别的快照，或比当前更新），说明状态不一致，
+            // 拒绝替它做决定（codex R8 #31）。
+            let existing_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![pending_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing_text.as_deref() {
+                let allowed = serde_json::from_str::<Value>(existing)
+                    .ok()
+                    .is_some_and(|value| {
+                        (Self::goal_pending_value_matches_snapshot(&value, snapshot)
+                            && Self::goal_pending_maps(&value).is_some())
+                            || value.get("generation").and_then(Value::as_i64)
+                                .is_some_and(|generation| generation < snapshot.generation)
+                    });
+                if !allowed {
+                    return Ok(false);
+                }
+            }
+            match ledger_text {
+                Some(text) => {
+                    tx.execute(
+                        "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        rusqlite::params![
+                            pending_key,
+                            text,
+                            chrono::Utc::now().timestamp_millis()
+                        ],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM kv WHERE key = ?1",
+                        rusqlite::params![pending_key],
+                    )?;
+                }
+            }
+            // codex R10 #49：只清理属于本目标快照的不确定标记——别代标记不得被
+            // 本次成功写入（哪怕来自无关非空账本）顺手清掉。
+            let uncertain_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![uncertain_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let clear_uncertain = match uncertain_text.as_deref() {
+                Some(text) => serde_json::from_str::<Value>(text)
+                    .ok()
+                    .is_some_and(|marker| {
+                        Self::goal_pending_value_matches_snapshot(&marker, snapshot)
+                            && marker.get("uncertain").and_then(Value::as_bool) == Some(true)
+                    }),
+                None => false,
+            };
+            if clear_uncertain {
+                tx.execute(
+                    "DELETE FROM kv WHERE key = ?1",
+                    rusqlite::params![uncertain_key],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    fn persist_goal_pending_work(
         &self,
         snapshot: &GoalSnapshot,
         channel: &str,
         chat_id: &str,
-    ) -> Option<bool> {
-        let value = self
+        record_id: Option<i64>,
+        run: &mut Run,
+        goal_generation: Option<i64>,
+    ) {
+        let key = Self::goal_pending_key(channel, chat_id);
+        let uncertain_key = Self::goal_pending_uncertain_key(channel, chat_id);
+        let journal = self.session.journal();
+        if run.pending_ledger_unresolved() {
+            match Self::load_goal_pending_work(&journal, channel, chat_id, snapshot, true) {
+                GoalPendingLedger::Unreadable => {
+                    tracing::warn!("目标待办账本仍不可读，拒绝覆盖既有状态（{key}）");
+                    return;
+                }
+                GoalPendingLedger::Data(pending, failures) => {
+                    run.restore_pending_work(pending, failures);
+                    run.clear_pending_ledger_unresolved();
+                }
+            }
+        }
+        let (pending, failures) = run.pending_work_snapshot();
+        let ledger_has_work = !pending.is_empty() || !failures.is_empty();
+        let ledger_value = if !ledger_has_work {
+            None
+        } else {
+            Some(serde_json::json!({
+                "objective": &snapshot.objective,
+                "created_at": snapshot.created_at,
+                "generation": snapshot.generation,
+                "pending": &pending,
+                "failures": &failures,
+            }))
+        };
+        match Self::commit_goal_pending_work_tx(
+            &journal,
+            snapshot,
+            channel,
+            chat_id,
+            record_id,
+            ledger_value.as_ref(),
+        ) {
+            Ok(true) => {
+                run.clear_pending_ledger_uncertain();
+                run.clear_pending_ledger_unresolved();
+            }
+            Ok(false) => {
+                // 会话/目标/账本在核对与写入之间变化（替换/删除/并发新目标）：
+                // 不覆盖新状态，也不落不确定标记（旧执行不得触碰新目标/新会话）。
+                run.mark_pending_ledger_unresolved();
+                tracing::info!(
+                    goal_generation = ?goal_generation,
+                    "目标待办账本持久化跳过：会话/目标/账本已变化（{key}）"
+                );
+            }
+            Err(error) => {
+                // codex R7 #30：写入失败不得静默 fail-open——留下不确定标记
+                // （读取端视为状态未知）并阻塞本轮自动推进。
+                // codex R9 #37：标记携带 has_work——写失败时内存里是否有未落库
+                // 工作；重启后空内存 + has_work 标记不得被空提交解除阻塞。
+                tracing::warn!("目标待办持久化失败（{key}）: {error}");
+                run.mark_pending_ledger_uncertain();
+                let _ = journal.kv_set(
+                    &uncertain_key,
+                    &serde_json::json!({
+                        "uncertain": true,
+                        "reason": "write_failed",
+                        "has_work": ledger_has_work,
+                        "objective": &snapshot.objective,
+                        "created_at": snapshot.created_at,
+                        "generation": snapshot.generation,
+                        "delta": {
+                            "pending": &pending,
+                            "failures": &failures,
+                        },
+                    }),
+                );
+            }
+        }
+    }
+
+    fn clear_goal_pending_work(&self, channel: &str, chat_id: &str) {
+        let journal = self.session.journal();
+        let pending_key = Self::goal_pending_key(channel, chat_id);
+        let uncertain_key = Self::goal_pending_uncertain_key(channel, chat_id);
+        let goal_key = Self::goal_key(channel, chat_id);
+        let gen_key = Self::goal_generation_key(channel, chat_id);
+        // codex R8 #31：清理与当前目标代次对比在同一事务里完成——不误删新目标的
+        // 账本/不确定标记；目标已清除（或无当前目标）时一并清掉。
+        let _ = journal.db().transaction(|tx| {
+            use rusqlite::OptionalExtension;
+            let goal_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![goal_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let gen_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![gen_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let ledger_text: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key = ?1",
+                    rusqlite::params![pending_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if goal_text.is_none() {
+                // 目标已清除/达成/会话重建：账本与不确定标记同生命周期。
+                tx.execute(
+                    "DELETE FROM kv WHERE key = ?1",
+                    rusqlite::params![pending_key],
+                )?;
+                tx.execute(
+                    "DELETE FROM kv WHERE key = ?1",
+                    rusqlite::params![uncertain_key],
+                )?;
+                return Ok(());
+            }
+            if let Some(ledger_text) = ledger_text.as_deref() {
+                let goal_value = goal_text
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let ledger_value = serde_json::from_str::<Value>(ledger_text).ok();
+                let current_gen = gen_text
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<i64>(text).ok())
+                    .unwrap_or(0);
+                let belongs_to_current_goal = match (goal_value, ledger_value) {
+                    (Some(goal), Some(ledger)) => {
+                        goal.get("objective").and_then(Value::as_str)
+                            == ledger.get("objective").and_then(Value::as_str)
+                            && goal.get("created_at").and_then(Value::as_i64)
+                                == ledger.get("created_at").and_then(Value::as_i64)
+                            && ledger
+                                .get("generation")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(-1)
+                                == current_gen
+                    }
+                    _ => false,
+                };
+                if !belongs_to_current_goal {
+                    // 旧目标的陈旧账本：只清账本，不动可能属于新目标的读失败/写失败标记。
+                    tx.execute(
+                        "DELETE FROM kv WHERE key = ?1",
+                        rusqlite::params![pending_key],
+                    )?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// 内存里的有效确认策略（快照匹配才生效）：(required, 持久化不确定, 读取未解决)。
+    fn goal_confirmation_memory_get(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+    ) -> Option<(bool, bool, bool)> {
+        let map = self
+            .goal_confirmation_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&(channel.to_string(), chat_id.to_string()))
+            .filter(|state| &state.snapshot == snapshot)
+            .map(|state| {
+                (
+                    state.required,
+                    state.persistence_uncertain,
+                    state.read_unresolved,
+                )
+            })
+    }
+
+    fn set_goal_confirmation_memory(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        required: bool,
+        persistence_uncertain: bool,
+        read_unresolved: bool,
+    ) {
+        let mut map = self
+            .goal_confirmation_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            (channel.to_string(), chat_id.to_string()),
+            GoalConfirmationMemory {
+                snapshot: snapshot.clone(),
+                required,
+                persistence_uncertain,
+                read_unresolved,
+            },
+        );
+    }
+
+    /// 该目标代次的显式「每阶段确认」策略持久化读取：
+    /// `Ok(Some(bool))` = 已持久化；`Ok(None)` = 尚未为该代次初始化；
+    /// `Err(())` = 读取失败，策略状态不确定（不得回退到原目标假设）。
+    fn goal_confirmation_policy_persisted(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+    ) -> std::result::Result<Option<bool>, ()> {
+        let value = match self
             .session
             .journal()
-            .kv_get(&Self::goal_confirm_key(channel, chat_id))
-            .ok()
-            .flatten()?;
-        if value.get("objective").and_then(Value::as_str) != Some(snapshot.objective.as_str())
-            || value.get("created_at").and_then(Value::as_i64) != Some(snapshot.created_at)
-            || value.get("generation").and_then(Value::as_i64) != Some(snapshot.generation)
+            .kv_get_strict(&Self::goal_confirm_key(channel, chat_id))
         {
-            return None;
+            Ok(value) => value,
+            Err(_) => return Err(()),
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let objective = value.get("objective").and_then(Value::as_str).ok_or(())?;
+        let created_at = value.get("created_at").and_then(Value::as_i64).ok_or(())?;
+        let generation = value.get("generation").and_then(Value::as_i64).ok_or(())?;
+        if objective != snapshot.objective
+            || created_at != snapshot.created_at
+            || generation != snapshot.generation
+        {
+            return Ok(None);
         }
-        Some(
-            value
-                .get("required")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        )
+        value
+            .get("required")
+            .and_then(Value::as_bool)
+            .map(Some)
+            .ok_or(())
     }
 
     fn store_goal_confirmation(
@@ -6393,30 +11086,62 @@ impl TurnManager {
         chat_id: &str,
         required: bool,
     ) {
-        if self.goal_confirmation_policy(snapshot, channel, chat_id) == Some(required) {
-            return;
+        if let Some((existing, uncertain, _read_unresolved)) =
+            self.goal_confirmation_memory_get(snapshot, channel, chat_id)
+        {
+            if existing == required && !uncertain {
+                return;
+            }
+        } else if let Ok(Some(existing)) =
+            self.goal_confirmation_policy_persisted(snapshot, channel, chat_id)
+        {
+            if existing == required {
+                self.set_goal_confirmation_memory(
+                    snapshot, channel, chat_id, required, false, false,
+                );
+                return;
+            }
         }
         let value = serde_json::json!({
-            "objective": snapshot.objective,
+            "objective": &snapshot.objective,
             "created_at": snapshot.created_at,
             "generation": snapshot.generation,
             "required": required,
         });
-        let _ = self
+        match self
             .session
             .journal()
-            .kv_set(&Self::goal_confirm_key(channel, chat_id), &value);
+            .kv_set(&Self::goal_confirm_key(channel, chat_id), &value)
+        {
+            Ok(_) => {
+                self.set_goal_confirmation_memory(
+                    snapshot, channel, chat_id, required, false, false,
+                );
+            }
+            Err(error) => {
+                tracing::warn!("每阶段确认策略持久化失败（策略保留在内存并阻止自动续跑）: {error}");
+                self.set_goal_confirmation_memory(
+                    snapshot, channel, chat_id, required, true, false,
+                );
+            }
+        }
     }
 
     fn clear_goal_confirmation(&self, channel: &str, chat_id: &str) {
+        self.goal_confirmation_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(channel.to_string(), chat_id.to_string()));
         let _ = self
             .session
             .journal()
             .kv_delete(&Self::goal_confirm_key(channel, chat_id));
+        self.clear_goal_pending_work(channel, chat_id);
     }
 
     /// 每轮请求前同步「每阶段确认」显式策略：按目标代次初始化，只有适用的用户
-    /// 指令（目标相关/明确阶段范围/纯确认指令）才能翻转；无关消息或问答不能抹掉。
+    /// 指令（目标相关/明确阶段范围/纯确认指令）才能翻转；多条插队指令按到达
+    /// 顺序逐条应用，后到的撤销/恢复覆盖先到的决定。
     fn sync_goal_confirmation(
         &self,
         snapshot: &GoalSnapshot,
@@ -6424,22 +11149,162 @@ impl TurnManager {
         chat_id: &str,
         latest_user: &str,
     ) {
-        let existing = self.goal_confirmation_policy(snapshot, channel, chat_id);
-        let mut required =
-            existing.unwrap_or_else(|| goal_requires_stage_confirmation(&snapshot.objective));
-        if goal_confirmation_instruction_applicable(snapshot, latest_user) {
-            if goal_confirmation_revoked(latest_user) {
-                required = false;
-            } else if goal_requires_stage_confirmation(latest_user) {
-                required = true;
+        let memory = self.goal_confirmation_memory_get(snapshot, channel, chat_id);
+        let (mut required, mut persistence_uncertain, had_memory, mut read_unresolved) =
+            match memory {
+                Some((required, uncertain, read_unresolved)) => {
+                    (required, uncertain, true, read_unresolved)
+                }
+                None => match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
+                    Ok(Some(required)) => {
+                        self.set_goal_confirmation_memory(
+                            snapshot, channel, chat_id, required, false, false,
+                        );
+                        (required, false, false, false)
+                    }
+                    Ok(None) => (
+                        goal_requires_stage_confirmation(&snapshot.objective),
+                        false,
+                        false,
+                        false,
+                    ),
+                    Err(()) => {
+                        let fallback = goal_requires_stage_confirmation(&snapshot.objective);
+                        self.set_goal_confirmation_memory(
+                            snapshot, channel, chat_id, fallback, true, true,
+                        );
+                        (fallback, true, false, true)
+                    }
+                },
+            };
+        // 上次持久化读取失败（read_unresolved）：每轮重试一次，存储恢复后立即
+        // 采用真实持久化值（codex R7 #39：缓存标志不得让策略永远卡在 fallback）。
+        if read_unresolved {
+            match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
+                Ok(Some(persisted)) => {
+                    read_unresolved = false;
+                    persistence_uncertain = false;
+                    required = persisted;
+                    self.set_goal_confirmation_memory(
+                        snapshot, channel, chat_id, persisted, false, false,
+                    );
+                }
+                Ok(None) => {
+                    // 读取已恢复且确实没有该代次的持久化记录：按当前 fallback
+                    // 写回一次，让不确定标记立即收敛。
+                    read_unresolved = false;
+                    persistence_uncertain = true;
+                }
+                Err(()) => {}
             }
         }
-        if existing != Some(required) {
+        let mut changed = false;
+        for directive in goal_confirmation_directives(latest_user) {
+            if !goal_confirmation_instruction_applicable(snapshot, &directive) {
+                continue;
+            }
+            let revoked = goal_confirmation_revoked(&directive);
+            let requires = goal_requires_stage_confirmation(&directive);
+            if revoked && !requires {
+                // 显式策略指令本身就是决定：即使值与当前相同也记 changed，
+                // 以便覆盖未解决的持久化读取（codex R7 #39）。
+                required = false;
+                changed = true;
+            } else if requires && !revoked {
+                required = true;
+                changed = true;
+            }
+        }
+        // 持久化读取失败且没有新的适用指令：不要用保守 fallback 覆盖未知的
+        // 既有策略，保持不确定并让续跑闸门阻塞（直到读取恢复或有明确新指令）。
+        if read_unresolved && !changed {
+            return;
+        }
+        // 首次同步也要持久化初始策略；内存标记不确定（写入失败）时重试写入。
+        if !had_memory || changed || persistence_uncertain {
             self.store_goal_confirmation(snapshot, channel, chat_id, required);
         }
     }
 
+    /// 自动续跑前的确认策略闸门：内存策略优先；持久化状态不确定或读取失败时
+    /// 一律返回阻止原因（不能回退到原目标重新推断而放宽要求）。
+    fn goal_confirmation_continuation_block(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+    ) -> Option<&'static str> {
+        const CONFIRM_REQUIRED: &str = "目标要求每阶段等待确认，当前阶段完成后停下等待用户确认";
+        if let Some((required, uncertain, read_unresolved)) =
+            self.goal_confirmation_memory_get(snapshot, channel, chat_id)
+        {
+            if uncertain {
+                // 读取未解决时重试持久化读取：存储恢复后采用真实值并收敛
+                // （codex R7 #39：不得因一次瞬时读失败永久阻塞续跑）。
+                if read_unresolved {
+                    match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
+                        Ok(Some(persisted)) => {
+                            self.set_goal_confirmation_memory(
+                                snapshot, channel, chat_id, persisted, false, false,
+                            );
+                            return persisted.then_some(CONFIRM_REQUIRED);
+                        }
+                        Ok(None) => {
+                            self.set_goal_confirmation_memory(
+                                snapshot, channel, chat_id, required, false, false,
+                            );
+                            return required.then_some(CONFIRM_REQUIRED);
+                        }
+                        Err(()) => {
+                            return Some("无法确认每阶段确认策略（持久化读取失败），暂停自动推进")
+                        }
+                    }
+                }
+                return Some("每阶段确认策略的持久化状态不确定，暂停自动推进");
+            }
+            return required.then_some(CONFIRM_REQUIRED);
+        }
+        match self.goal_confirmation_policy_persisted(snapshot, channel, chat_id) {
+            Ok(Some(true)) => Some(CONFIRM_REQUIRED),
+            Ok(Some(false)) => None,
+            Ok(None) => {
+                if goal_requires_stage_confirmation(&snapshot.objective) {
+                    Some(CONFIRM_REQUIRED)
+                } else {
+                    None
+                }
+            }
+            Err(()) => Some("无法确认每阶段确认策略（持久化读取失败），暂停自动推进"),
+        }
+    }
+
+    /// 目标重验证三态（codex R10 #48）：`Valid` = 会话行与目标代次均核对一致；
+    /// `Changed` = 明确已替换/清除；`Unknown` = 读失败（状态未知，不得当作可推进）。
+    fn goal_snapshot_revalidation(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+    ) -> GoalSnapshotRevalidation {
+        if let Some(expected) = record_id {
+            match self.session.session_row_id(channel, chat_id) {
+                Ok(Some(current)) if current == expected => {}
+                Ok(_) => return GoalSnapshotRevalidation::Changed,
+                Err(_) => return GoalSnapshotRevalidation::Unknown,
+            }
+        }
+        let journal = self.session.journal();
+        match Self::goal_snapshot_at_checked(&journal, channel, chat_id) {
+            Ok(Some(current)) if &current == snapshot => GoalSnapshotRevalidation::Valid,
+            Ok(_) => GoalSnapshotRevalidation::Changed,
+            Err(()) => GoalSnapshotRevalidation::Unknown,
+        }
+    }
+
     /// 快照是否仍是当前活动目标（原值 + 本地代次 + 会话行身份）。
+    /// 持久化/写事务前的软核对：读取失败交给事务内复核（R9 #36），不把待办误判
+    /// 成「目标已替换」而丢掉；推进/完成决策改用 `goal_snapshot_verified_for_decision`。
     fn goal_snapshot_still_valid(
         &self,
         snapshot: &GoalSnapshot,
@@ -6447,31 +11312,34 @@ impl TurnManager {
         chat_id: &str,
         record_id: Option<i64>,
     ) -> bool {
-        if let Some(expected) = record_id {
-            let current = self.session.session_row_id(channel, chat_id).ok().flatten();
-            if current != Some(expected) {
-                return false;
+        !matches!(
+            self.goal_snapshot_revalidation(snapshot, channel, chat_id, record_id),
+            GoalSnapshotRevalidation::Changed
+        )
+    }
+
+    /// 推进/完成决策闸门（codex R10 #48）：只有完整重验证成功才允许继续/清除；
+    /// 读失败（Unknown）标记目标状态未解决并阻塞所有推进/完成决策，保留最后绑定
+    /// 等待读取恢复。
+    fn goal_snapshot_verified_for_decision(
+        &self,
+        snapshot: &GoalSnapshot,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+        run: &mut Run,
+    ) -> bool {
+        match self.goal_snapshot_revalidation(snapshot, channel, chat_id, record_id) {
+            GoalSnapshotRevalidation::Valid => {
+                run.clear_goal_state_unresolved();
+                true
+            }
+            GoalSnapshotRevalidation::Changed => false,
+            GoalSnapshotRevalidation::Unknown => {
+                run.mark_goal_state_unresolved();
+                false
             }
         }
-        let journal = self.session.journal();
-        let (goal, generation_value) = journal
-            .kv_get_two(
-                &Self::goal_key(channel, chat_id),
-                &Self::goal_generation_key(channel, chat_id),
-            )
-            .ok()
-            .unwrap_or((None, None));
-        let Some(goal) = goal else {
-            return false;
-        };
-        let objective_matches =
-            goal.get("objective").and_then(Value::as_str) == Some(snapshot.objective.as_str());
-        let created_matches =
-            goal.get("created_at").and_then(Value::as_i64) == Some(snapshot.created_at);
-        let generation = generation_value
-            .and_then(|value| value.as_i64())
-            .unwrap_or(0);
-        objective_matches && created_matches && generation == snapshot.generation
     }
 
     /// 长汇报按「头 + 尾」保留：尾部常是待办/阻塞信息，固定只取开头会漏掉；
@@ -8956,8 +13824,67 @@ impl TurnManager {
             }
             rclaw_tools::access::TurnWorkspace::Storage => system,
         };
+        // 目标快照在轮开始时捕获一次；请求期若刷新到新的目标快照（首轮读取失败后
+        // 恢复、或轮内插队/设定了目标）再与阶段进度一起重绑（codex R8 #32），后续
+        // 持久化绑定当前快照（codex R7 #31）。读取失败显式区分（codex R9 #36）：
+        // 存在性未知 ≠ 无目标，先阻塞自动推进直至成功重读。
+        let goal_pending_snapshot_read =
+            Self::goal_snapshot_at_checked(&self.session.journal(), &msg.channel, &msg.chat_id);
+        // codex R10 #47：首轮目标读取失败 ⇒ 初始绑定不确定；后续首次成功读取时
+        // 必须保留/对账这段窗口里观察到的生命周期事件，不能直接清空。
+        let mut initial_goal_binding_uncertain = goal_pending_snapshot_read.is_err();
+        // 跨 turn 回执账本按目标代次隔离（codex R8 #49）：只继承同目标代次的历史回执，
+        // 旧目标的成功写入不得阻塞新目标要求的新写入。
+        let mut ledger_goal_generation = goal_pending_snapshot_read
+            .as_ref()
+            .ok()
+            .and_then(|snapshot| snapshot.as_ref())
+            .map(|s| s.generation);
         let mut run = Run::new_with_base(&msg.content, self.opts.max_tool_iter, &self.layout.base);
-        run.seed_effect_receipts(self.ledger_seed(&msg.channel, &msg.chat_id));
+        let mut goal_pending_snapshot = match goal_pending_snapshot_read {
+            Ok(snapshot) => snapshot,
+            Err(()) => {
+                run.mark_goal_state_unresolved();
+                tracing::warn!(
+                    "目标状态读取失败（{}:{}），存在性未知：自动推进已阻塞直至读取恢复",
+                    msg.channel,
+                    msg.chat_id
+                );
+                None
+            }
+        };
+        run.seed_effect_receipts(self.ledger_seed(
+            &msg.channel,
+            &msg.chat_id,
+            ledger_goal_generation,
+        ));
+        // 恢复上一 turn 遗留的目标范围内未完成后台执行身份（后台任务跨 turn 仍在跑时，
+        // 新 turn 不能从空 pending 账本开始审计/自动推进）。快照在轮开始时捕获一次并
+        // 整轮保持：后续持久化必须绑定【同一份】目标快照（codex R7 #31），慢工具调用
+        // 期间目标被替换时，旧执行的账本不得挂到新目标上（也不得被清掉）。
+        if let Some(snapshot) = &goal_pending_snapshot {
+            match Self::load_goal_pending_work(
+                &self.session.journal(),
+                &msg.channel,
+                &msg.chat_id,
+                snapshot,
+                false,
+            ) {
+                GoalPendingLedger::Data(pending, failures) => {
+                    run.restore_pending_work(pending, failures);
+                }
+                // codex R7 #30：读取失败 / 上次写入失败留下不确定标记 → 状态未知，
+                // 阻塞自动推进直至读取恢复；不能用空账本顶替未知状态。
+                GoalPendingLedger::Unreadable => {
+                    run.mark_pending_ledger_unresolved();
+                    tracing::warn!(
+                        "目标待办账本持久化读取失败（{}:{}），自动推进已阻塞",
+                        msg.channel,
+                        msg.chat_id
+                    );
+                }
+            }
+        }
         let preflight_message = context::inference_tail_message(
             &self.layout,
             &turn_memory,
@@ -9353,6 +14280,7 @@ impl TurnManager {
                                 pending_clear_epoch,
                                 pending_clear_generation,
                                 &[],
+                                None,
                             )
                         };
                     tracing::warn!(
@@ -9793,8 +14721,88 @@ impl TurnManager {
                     // 已就绪并自行决定何时用 TaskList 查看，不再「干等 or 漏看」二选一。
                     // 会话目标提醒（ZCode /goal reminder 同源）+ 本轮请求的目标快照
                     // （原值 + 本地代次）：审计返回后与提交时都用这份快照比对现库。
-                    goal_snapshot_for_request =
-                        Self::goal_snapshot_at(&self.session.journal(), &msg.channel, &msg.chat_id);
+                    // codex R9 #36：请求期目标读取失败 ≠ 目标消失——保留最后已验证
+                    // 绑定（goal_snapshot_for_request 不被读失败改成 None），不重绑、
+                    // 不清账本；尚无任何绑定时标记存在性未知并阻塞自动推进。
+                    match Self::goal_snapshot_at_checked(
+                        &self.session.journal(),
+                        &msg.channel,
+                        &msg.chat_id,
+                    ) {
+                        Err(()) => {
+                            // codex R10 #48：已有请求快照时读失败同样标记未解决——
+                            // 保留最后绑定供恢复，但在重验证成功前阻塞所有推进/完成决策。
+                            run.mark_goal_state_unresolved();
+                        }
+                        Ok(latest_snapshot) => {
+                            run.clear_goal_state_unresolved();
+                            goal_snapshot_for_request = latest_snapshot;
+                            let first_binding_was_uncertain =
+                                initial_goal_binding_uncertain && goal_pending_snapshot.is_none();
+                            initial_goal_binding_uncertain = false;
+                            // codex R8 #32：请求期刷新到不同目标快照（首轮读取瞬时失败后恢复、
+                            // 或轮内插队/设定了新目标）时，待办跟踪与阶段进度一起重绑：
+                            // 丢弃旧目标的内存待办、加载新目标既有账本，后续启动的后台执行
+                            // 才能按当前快照持久化（否则首次观察到的目标下启动的工作永不落账）。
+                            if goal_pending_snapshot.as_ref() != goal_snapshot_for_request.as_ref()
+                            {
+                                let rebound_from_previous_goal = goal_pending_snapshot.is_some();
+                                goal_pending_snapshot = goal_snapshot_for_request.clone();
+                                ledger_goal_generation =
+                                    goal_pending_snapshot.as_ref().map(|s| s.generation);
+                                if first_binding_was_uncertain {
+                                    // codex R10 #47：初始读取失败期间的绑定不确定——保留
+                                    // 已观察的后台生命周期事件/内存待办，合并新代次账本时
+                                    // 按事件顺序重放对账（restore_pending_work 内完成），
+                                    // 只按已核验代次重播种子回执（不保留 None 下播的旧
+                                    // 代次回执；本 turn 已产生的实证回执保留）。
+                                    run.replace_seeded_effect_receipts(self.ledger_seed(
+                                        &msg.channel,
+                                        &msg.chat_id,
+                                        ledger_goal_generation,
+                                    ));
+                                } else {
+                                    run.reset_pending_work();
+                                    // codex R9 #47：换绑到新目标代次时分区/重置全部 goal
+                                    // 专属 effects（种子回执/本轮回执/产物效果/未解决副作用
+                                    // 错误）——旧 goal 的 effects 不得在新 generation 下导出
+                                    // 或行使否决；随后按新 generation 重新播种。
+                                    if rebound_from_previous_goal {
+                                        run.reset_goal_effects();
+                                        run.seed_effect_receipts(self.ledger_seed(
+                                            &msg.channel,
+                                            &msg.chat_id,
+                                            ledger_goal_generation,
+                                        ));
+                                    } else {
+                                        // 从权威「无目标」首次绑定：仍按已核验代次重播
+                                        // 种子回执，清除 None 代次播种的旧回执（R10 #47）。
+                                        run.replace_seeded_effect_receipts(self.ledger_seed(
+                                            &msg.channel,
+                                            &msg.chat_id,
+                                            ledger_goal_generation,
+                                        ));
+                                    }
+                                }
+                                if let Some(snapshot) = goal_pending_snapshot.as_ref() {
+                                    match Self::load_goal_pending_work(
+                                        &self.session.journal(),
+                                        &msg.channel,
+                                        &msg.chat_id,
+                                        snapshot,
+                                        false,
+                                    ) {
+                                        GoalPendingLedger::Data(pending, failures) => {
+                                            run.restore_pending_work(pending, failures);
+                                        }
+                                        GoalPendingLedger::Unreadable => {
+                                            run.mark_pending_ledger_unresolved();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
                         goal_progress.bind(snapshot, turn_record_id);
                         if !is_cron && msg.source() == MessageSource::User {
@@ -10233,11 +15241,12 @@ impl TurnManager {
                                 );
                                 break 'react;
                             }
-                            if self.goal_snapshot_still_valid(
+                            if self.goal_snapshot_verified_for_decision(
                                 &snapshot,
                                 &msg.channel,
                                 &msg.chat_id,
                                 turn_record_id,
+                                &mut run,
                             ) {
                                 let audit_started = Instant::now();
                                 let audit_candidate = strip_media_control_lines(&finalized_reply);
@@ -10345,6 +15354,7 @@ impl TurnManager {
                                     cancelled = true;
                                     break 'react;
                                 }
+                                let mut session_revalidation_unknown = false;
                                 let session_record_ok = match turn_record_id {
                                     Some(expected) => match self
                                         .session
@@ -10353,11 +15363,14 @@ impl TurnManager {
                                         Ok(Some(actual)) => actual == expected,
                                         Ok(None) => false,
                                         Err(error) => {
-                                            // 临时数据库错误不等于记录替换：不丢已通过的回复，
-                                            // 后续条件写入若真失配会自行拒绝。
+                                            // codex R10 #48：复核读取失败不再接受前态——
+                                            // 标记目标状态未解决并阻塞阶段决策（仍交付既有
+                                            // 回复，不丢弃），直到重验证恢复成功。
                                             tracing::warn!(
-                                                "目标审计后复核会话记录失败（按未替换处理）: {error}"
+                                                "目标审计后复核会话记录失败（阻塞阶段决策）: {error}"
                                             );
+                                            run.mark_goal_state_unresolved();
+                                            session_revalidation_unknown = true;
                                             true
                                         }
                                     },
@@ -10377,12 +15390,14 @@ impl TurnManager {
                                         slash.session_revision_of(&msg.channel, &msg.chat_id);
                                     route_revision_for_request != Some(current)
                                 });
-                                if route_changed
-                                    || !self.goal_snapshot_still_valid(
+                                if session_revalidation_unknown
+                                    || route_changed
+                                    || !self.goal_snapshot_verified_for_decision(
                                         &snapshot,
                                         &msg.channel,
                                         &msg.chat_id,
                                         turn_record_id,
+                                        &mut run,
                                     )
                                 {
                                     tracing::info!(
@@ -10493,13 +15508,9 @@ impl TurnManager {
                                             goal_progress.stage_bodies.join("\n"),
                                         );
                                         let grounded = decision.evidence.iter().all(|item| {
-                                            let artifacts = goal_artifact_tokens(item);
-                                            let artifacts_ok = artifacts.iter().all(|token| {
-                                                goal_artifact_exists(token, &self.layout)
-                                                    || run.successful_write_receipt_mentions(token)
-                                            });
-                                            artifacts_ok
+                                            goal_text_artifacts_verified(item, &self.layout, &run)
                                                 && goal_evidence_grounded(
+                                                    &snapshot.objective,
                                                     item,
                                                     &grounded_context,
                                                     &success_receipts,
@@ -10550,8 +15561,10 @@ impl TurnManager {
                                                     Some("证据未逐项绑定到目标的全部原始要求")
                                                 } else if goal_text_has_unfinished_marker(
                                                     &audit_candidate,
+                                                    &snapshot.objective,
                                                 ) || goal_text_has_unfinished_marker(
                                                     &decision.reason,
+                                                    &snapshot.objective,
                                                 ) {
                                                     Some("交付正文仍含未完成/待确认事项，不能判定全部达成")
                                                 } else {
@@ -10636,28 +15649,23 @@ impl TurnManager {
                                                 break 'react;
                                             }
                                             GoalDecisionKind::Continue => {
-                                                let stage_confirmation = self
-                                                    .goal_confirmation_policy(
+                                                let confirmation_block = self
+                                                    .goal_confirmation_continuation_block(
                                                         &snapshot,
                                                         &msg.channel,
                                                         &msg.chat_id,
-                                                    )
-                                                    .unwrap_or_else(|| {
-                                                        goal_requires_stage_confirmation(
-                                                            &snapshot.objective,
-                                                        )
-                                                    });
+                                                    );
                                                 let budget_ok = iter + 1 < self.opts.max_tool_iter;
-                                                let effect_receipt_ids =
-                                                    run.successful_effect_receipt_ids();
                                                 let has_new = goal_progress.has_new_progress(
                                                     &decision,
                                                     &self.layout,
-                                                    &effect_receipt_ids,
+                                                    &run,
                                                 );
                                                 let repeated = goal_progress.is_repeated(&decision);
-                                                let validation_failure = if stage_confirmation {
-                                                    Some("目标要求每阶段等待确认，当前阶段完成后停下等待用户确认")
+                                                let validation_failure = if let Some(reason) =
+                                                    confirmation_block
+                                                {
+                                                    Some(reason)
                                                 } else if let Some(reason) =
                                                     pending_receipts.as_deref()
                                                 {
@@ -10666,6 +15674,10 @@ impl TurnManager {
                                                     Some("达到本 turn 迭代预算，不能继续自动推进")
                                                 } else if repeated {
                                                     Some("下一步与证据和之前重复，停止自动推进")
+                                                } else if decision.next_step.as_deref().is_some_and(
+                                                    |next| run.next_step_already_completed(next),
+                                                ) {
+                                                    Some("审计提出的下一步已由本轮成功回执完成，拒绝重复执行同一副作用")
                                                 } else if !has_new {
                                                     Some("审计未给出新的已验证进展，暂停自动推进")
                                                 } else if !grounded {
@@ -10674,8 +15686,10 @@ impl TurnManager {
                                                     Some("审计输出缺少剩余事项（continue 必须给出 remaining），暂停自动推进")
                                                 } else if goal_text_has_unfinished_marker(
                                                     &audit_candidate,
+                                                    &snapshot.objective,
                                                 ) || goal_text_has_unfinished_marker(
                                                     &decision.reason,
+                                                    &snapshot.objective,
                                                 ) {
                                                     Some("交付正文或审计原因仍包含等待确认/未完成状态，不能自动推进下一阶段")
                                                 } else if !decision
@@ -10737,13 +15751,20 @@ impl TurnManager {
                                                     let stage_result = match turn_record_id {
                                                         Some(record_id) => self
                                                             .session
-                                                            .append_conditioned_with_meta_model(
+                                                            .append_conditioned_with_meta_model_and_stage_rows(
                                                                 &msg.channel,
                                                                 &msg.chat_id,
                                                                 record_id,
                                                                 &stage_msg,
-                                                                None,
+                                                                // codex R10 #55：暂存即带 goal_stage 出处
+                                                                // （message_meta source=internal /
+                                                                // turn_kind=tool / summary_provenance=
+                                                                // goal_stage，goal_stage_of 暂空），
+                                                                // 聚合落库时再绑定聚合行 id；避免同步到
+                                                                // 其它设备后被当成普通旧回复拒绝反向关联。
+                                                                Some("goal_stage"),
                                                                 model_meta.as_ref(),
+                                                                &[],
                                                             )
                                                             .map_err(|e| e.to_string()),
                                                         None => {
@@ -10812,7 +15833,7 @@ impl TurnManager {
                                                 goal_progress.record_observed_state(
                                                     &decision,
                                                     &self.layout,
-                                                    &effect_receipt_ids,
+                                                    &run,
                                                 );
                                                 tracing::info!(
                                                     audit_count = goal_progress.audit_count,
@@ -10843,21 +15864,25 @@ impl TurnManager {
                                                         Ok(Some(actual)) => actual == expected,
                                                         Ok(None) => false,
                                                         Err(error) => {
+                                                            // codex R10 #48：读失败不得接受
+                                                            // 前态继续推进；标记未解决并停止续跑。
                                                             tracing::warn!(
-                                                                "阶段推进发送后复核会话记录失败（按未替换处理）: {error}"
+                                                                "阶段推进发送后复核会话记录失败（停止推进）: {error}"
                                                             );
-                                                            true
+                                                            run.mark_goal_state_unresolved();
+                                                            false
                                                         }
                                                     },
                                                     None => false,
                                                 };
                                                 if route_after
                                                     || !record_after
-                                                    || !self.goal_snapshot_still_valid(
+                                                    || !self.goal_snapshot_verified_for_decision(
                                                         &snapshot,
                                                         &msg.channel,
                                                         &msg.chat_id,
                                                         turn_record_id,
+                                                        &mut run,
                                                     )
                                                 {
                                                     tracing::info!(
@@ -11216,9 +16241,59 @@ impl TurnManager {
                 // 工具执行（cancel-aware）：取消时 drop `execute_tools` future，
                 // 内部 `Shell` 子进程靠 `kill_on_drop(true)` 被 kill；此时 assistant(tool_calls)
                 // 尚未落盘，B1 在清理阶段把它与 aborted 占位结果一起补写进历史（ADR-0004）。
+                // codex R7 #32：批次元数据同步下沉到共享快照——future 被 drop 时，本批
+                // 已成功完成调用（含后台启动身份）的元数据已经落槽，取消/部分批次出口
+                // 照常登记，已启动的后台执行不因取消而从待办账本里消失。
+                let metadata_sink: ToolMetadataSink = std::sync::Arc::new(std::sync::Mutex::new(
+                    (0..outcome.tool_calls.len()).map(|_| None).collect(),
+                ));
+                run.clear_metadata_receipt_ids();
                 let mut tool_exec = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        {
+                            let snapshot = metadata_sink.lock().unwrap_or_else(|e| e.into_inner());
+                            run.record_tool_metadata(&snapshot);
+                        }
+                        // codex R10 #53：取消时 ask_user 的 future 被丢弃——工具自身的
+                        // Drop 守卫已把未获应答提问连同终态写入 durable 状态；这里按
+                        // 当前目标代次恢复其 question 生命周期元数据并入账，确保取消后
+                        // 的 pending 账本保留未解决问答（不因缺 metadata 而消失）。
+                        let cancel_question_scope = goal_pending_snapshot
+                            .as_ref()
+                            .or(goal_snapshot_for_request.as_ref())
+                            .cloned();
+                        if let Some(goal_snapshot) = cancel_question_scope {
+                            let unresolved =
+                                crate::agent_tools::ask_user::unresolved_question_ids_for_goal(
+                                    &self.session.journal(),
+                                    &msg.channel,
+                                    &msg.chat_id,
+                                    &goal_snapshot.objective,
+                                    goal_snapshot.created_at,
+                                    goal_snapshot.generation,
+                                );
+                            if !unresolved.is_empty() {
+                                let metadata: Vec<Option<Value>> = unresolved
+                                    .into_iter()
+                                    .map(|question_id| {
+                                        Some(serde_json::json!({
+                                            "pending_work": {
+                                                "namespace": "question",
+                                                "tool": "ask_user",
+                                                "existing_only": false,
+                                                "payload": {
+                                                    "question_id": question_id,
+                                                    "answered": false,
+                                                    "status": "cancelled",
+                                                },
+                                            }
+                                        }))
+                                    })
+                                    .collect();
+                                run.record_tool_metadata(&metadata);
+                            }
+                        }
                         interrupted_chain = Some((iter_no, assistant_msg));
                         cancelled = true;
                         break 'react;
@@ -11229,6 +16304,7 @@ impl TurnManager {
                         &mut state,
                         &catalog,
                         continuation_witness.as_ref(),
+                        Some(metadata_sink.clone()),
                     ) => e,
                 };
                 run.set_active_manifest_tools(state.dynamic.active_names());
@@ -11245,6 +16321,26 @@ impl TurnManager {
                 }
                 run.record_tool_results(&outcome, &tool_exec.tool_result);
                 run.record_tool_metadata(&tool_exec.tool_metadata);
+                // codex R7 #31：持久化只绑定轮开始时捕获的【原始】目标快照——
+                // 目标在慢工具调用期间被替换时，本执行的账本既不挂到新目标上、
+                // 也不清掉新目标自己的账本。
+                if let Some(snapshot) = goal_pending_snapshot.as_ref() {
+                    if self.goal_snapshot_still_valid(
+                        snapshot,
+                        &msg.channel,
+                        &msg.chat_id,
+                        turn_record_id,
+                    ) {
+                        self.persist_goal_pending_work(
+                            snapshot,
+                            &msg.channel,
+                            &msg.chat_id,
+                            turn_record_id,
+                            &mut run,
+                            ledger_goal_generation,
+                        );
+                    }
+                }
 
                 // Layer 5：本迭代捕获的文件 checkpoint 以 rewind 分组 id 落库——前台路径与
                 // 工具链同一事务（要么都在、要么都不在）；cron 轮次不持久化消息，checkpoint
@@ -11362,9 +16458,77 @@ impl TurnManager {
             }
         }
 
+        // codex R10 #53：取消路径收尾再补一次未决问答生命周期元数据——工具 future
+        // 在 select 分支后（随循环退出）才被 drop，ask_user 的 Drop 守卫此刻已将
+        // 取消收口的未获应答提问连同终态写入 durable 状态；按当前目标代次恢复入账，
+        // 确保取消后的 pending 账本保留未解决问答。
+        if cancelled {
+            let cancel_question_scope = goal_pending_snapshot
+                .as_ref()
+                .or(goal_snapshot_for_request.as_ref())
+                .cloned();
+            if let Some(goal_snapshot) = cancel_question_scope {
+                let unresolved = crate::agent_tools::ask_user::unresolved_question_ids_for_goal(
+                    &self.session.journal(),
+                    &msg.channel,
+                    &msg.chat_id,
+                    &goal_snapshot.objective,
+                    goal_snapshot.created_at,
+                    goal_snapshot.generation,
+                );
+                if !unresolved.is_empty() {
+                    let metadata: Vec<Option<Value>> = unresolved
+                        .into_iter()
+                        .map(|question_id| {
+                            Some(serde_json::json!({
+                                "pending_work": {
+                                    "namespace": "question",
+                                    "tool": "ask_user",
+                                    "existing_only": false,
+                                    "payload": {
+                                        "question_id": question_id,
+                                        "answered": false,
+                                        "status": "cancelled",
+                                    },
+                                }
+                            }))
+                        })
+                        .collect();
+                    run.record_tool_metadata(&metadata);
+                }
+            }
+        }
         // turn 收尾：本 turn 的成功副作用回执归档进会话账本。成功 / 拒绝 / 取消都
         // 归档——副作用已真实发生，下一 turn 的完成闸门核对历史动作声明要用。
-        self.ledger_extend(&msg.channel, &msg.chat_id, run.effect_receipt_ledger());
+        self.ledger_extend(
+            &msg.channel,
+            &msg.chat_id,
+            ledger_goal_generation,
+            run.effect_receipt_ledger(),
+        );
+        // 持久化目标范围内的未完成后台执行身份；即使本 turn 以暂停/阻塞收尾，
+        // 下一 turn（例如用户说“继续”）恢复后仍知道还有哪些执行未终结。
+        // codex R7 #31：绑定当前目标快照——快照仍有效（目标未被中途替换）才持久化，
+        // 绝不把旧执行的账本 adopt/erase 到替换后的新目标上（事务内再复核，R8 #31）。
+        if let Some(snapshot) = goal_pending_snapshot.as_ref() {
+            if self.goal_snapshot_still_valid(snapshot, &msg.channel, &msg.chat_id, turn_record_id)
+            {
+                self.persist_goal_pending_work(
+                    snapshot,
+                    &msg.channel,
+                    &msg.chat_id,
+                    turn_record_id,
+                    &mut run,
+                    ledger_goal_generation,
+                );
+            } else {
+                tracing::info!(
+                    "目标在轮内被替换（{}:{}），旧执行的待办账本不再持久化",
+                    msg.channel,
+                    msg.chat_id
+                );
+            }
+        }
 
         if !cancelled && !deferred_takeover && final_text.is_none() && llm_error.is_none() {
             llm_error = Some(format!(
@@ -11644,6 +16808,39 @@ impl TurnManager {
                         final_persisted_ok = true;
                         // 聚合交付与阶段行隐藏标记在同一事务提交完成。
                         goal_progress.stage_row_ids.clear();
+                        // codex R8 #13：最终回复落库成功后补落「最终消息→交付文档」来源
+                        // 关联（最终卡按最终消息 id 解析新代次；后台交付补录可能尚未
+                        // 完成或只登记了工具调用消息 id）。放阻塞线程并等其结束，确保
+                        // 最终消息出站前来源已落库；失败只告警不阻断交付。
+                        let turn_base_for_docs = match rclaw_tools::access::current_turn_workspace()
+                        {
+                            rclaw_tools::access::TurnWorkspace::Project(cwd) => Some(cwd),
+                            rclaw_tools::access::TurnWorkspace::Storage => {
+                                Some(self.layout.base.clone())
+                            }
+                            rclaw_tools::access::TurnWorkspace::Unavailable(_) => None,
+                        };
+                        let session_bg = self.session.clone();
+                        let layout_bg = self.layout.clone();
+                        let channel_bg = msg.channel.clone();
+                        let chat_bg = msg.chat_id.clone();
+                        let text_bg = text.clone();
+                        let bind_result = tokio::task::spawn_blocking(move || {
+                            bind_final_message_document_origins(
+                                &session_bg,
+                                &layout_bg,
+                                turn_base_for_docs,
+                                &channel_bg,
+                                &chat_bg,
+                                turn_record_id,
+                                &text_bg,
+                                id,
+                            );
+                        })
+                        .await;
+                        if let Err(error) = bind_result {
+                            tracing::warn!("最终回复文档来源补录任务未完成: {error}");
+                        }
                     }
                     Err(e) => {
                         let record_changed = e.to_string().contains("会话记录已变化")
@@ -11655,6 +16852,42 @@ impl TurnManager {
                         } else {
                             // 「未保存」提示：原样保存最终回复消息供幂等重试写入（不重放
                             // 模型/工具）；含模型/来源元数据，重试按原样恢复。
+                            // codex R9 #19：同时捕获本轮已验证的生产者事实随载荷持久化
+                            // （rel_path/sha256/chat_id）——重试侧的来源绑定只认与事实
+                            // 匹配的投递，不再以「重算的项目 + 任意生产者证据」背书。
+                            let producer_facts = {
+                                let turn_base_for_facts =
+                                    match rclaw_tools::access::current_turn_workspace() {
+                                        rclaw_tools::access::TurnWorkspace::Project(cwd) => {
+                                            Some(cwd)
+                                        }
+                                        rclaw_tools::access::TurnWorkspace::Storage => {
+                                            Some(self.layout.base.clone())
+                                        }
+                                        rclaw_tools::access::TurnWorkspace::Unavailable(_) => None,
+                                    };
+                                let session_bg = self.session.clone();
+                                let layout_bg = self.layout.clone();
+                                let channel_bg = msg.channel.clone();
+                                let chat_bg = msg.chat_id.clone();
+                                let text_bg = text.clone();
+                                let record_bg = turn_record_id;
+                                // 事实捕获含文件锁与 checkpoint 查询（同步 IO）：放阻塞
+                                // 线程，避免卡住跑 turn 的 async 线程（与上方来源绑定同型）。
+                                tokio::task::spawn_blocking(move || {
+                                    verified_document_producer_facts(
+                                        &session_bg,
+                                        &layout_bg,
+                                        turn_base_for_facts,
+                                        &channel_bg,
+                                        &chat_bg,
+                                        record_bg,
+                                        &text_bg,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default()
+                            };
                             let retry_key = save_pending_unsaved(
                                 &self.session,
                                 &msg.channel,
@@ -11671,6 +16904,7 @@ impl TurnManager {
                                 pending_clear_epoch,
                                 pending_clear_generation,
                                 &goal_progress.stage_row_ids,
+                                Some(producer_facts),
                             );
                             tracing::warn!(
                                 session_record = ?turn_record_id,
@@ -11707,6 +16941,8 @@ impl TurnManager {
                     && !disclosed_delivery
                     && !is_cron
                     && final_persisted_ok
+                    // 审计通过后收尾仍会提交账本，不能清掉刚写入的失败标记。
+                    && run.pending_goal_work().is_none()
                     && route_ok;
                 if allowed {
                     let key = Self::goal_key(&msg.channel, &msg.chat_id);
@@ -11932,7 +17168,7 @@ impl TurnManager {
         state: &mut TurnState,
         catalog: &SkillCatalog,
     ) -> ToolExecutionMessages {
-        self.execute_tools_with_witness(outcome, msg, state, catalog, None)
+        self.execute_tools_with_witness(outcome, msg, state, catalog, None, None)
             .await
     }
 
@@ -11943,6 +17179,7 @@ impl TurnManager {
         state: &mut TurnState,
         catalog: &SkillCatalog,
         continuation_witness: Option<&(GoalSnapshot, Option<u64>, Option<i64>)>,
+        metadata_sink: Option<ToolMetadataSink>,
     ) -> ToolExecutionMessages {
         let witness_guard: Option<WitnessGuard> =
             continuation_witness.map(|(snapshot, route, record)| {
@@ -11977,6 +17214,7 @@ impl TurnManager {
                     message: msg,
                     outbound: &self.outbound_tx,
                     send_working_status: self.opts.send_working_status,
+                    metadata_sink,
                 },
                 spill: crate::turn::artifact::ToolResultSpill::from_options(&self.opts),
                 witness_guard,
@@ -12011,6 +17249,7 @@ impl TurnManager {
                 message: msg,
                 outbound: &self.outbound_tx,
                 send_working_status: self.opts.send_working_status,
+                metadata_sink: None,
             },
             &self.channels,
             tool_calls,

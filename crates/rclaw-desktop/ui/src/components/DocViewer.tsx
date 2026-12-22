@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { api } from "../lib/api";
 import { AssistantMarkdown } from "./Markdown";
 import { SyncConfirm } from "./SyncBits";
@@ -61,10 +62,23 @@ export interface DocTarget {
   favoriteHint?: boolean;
   /** 收藏状态变化后回报宿主（同步文档浏览器与后台实例）。 */
   onFavoriteChanged?: (docId: string, favorite: boolean) => void;
+  /** 聊天卡文档代数提示（codex R7 #11）：由宿主按「会话 + 消息 + 路径/blob」
+   *  解析出的当前记录 doc_id。只用于读取/复核时绑定代数（后端核对未被墓碑化
+   *  的当前代）——文档仍是聊天卡语义（按路径读取/保存），不进入浏览器模式。 */
+  docIdHint?: string;
+  /** 来源消息行 id（聊天卡宿主解析文档代数用；非聊天卡目标不携带）。 */
+  msgId?: number;
   /** 注册「保存未保存修改」句柄（文档浏览器操作前先保存再操作用）。 */
   onRegisterSave?: (save: (() => Promise<boolean>) | null) => void;
-  /** 内容成功展示/重新激活（经复核通过）时回报宿主（统一记最近查看）。 */
-  onShown?: (info: { workspace: string | null; resolvedPath: string | null; openedAt?: number }) => void;
+  /** 内容成功展示/重新激活（经复核通过）时回报宿主（统一记最近查看）。
+   *  fileIdentity = 本次读取/渲染时文件对象身份（media_doc_read 的 identity；
+   *  docId/任务窗数源路径无此字段时为 null，不伪造）（codex R10 #59）。 */
+  onShown?: (info: {
+    workspace: string | null;
+    resolvedPath: string | null;
+    openedAt?: number;
+    fileIdentity?: string | null;
+  }) => void;
   /** 兼容旧回调。 */
   onLoaded?: () => void;
 }
@@ -82,6 +96,40 @@ const MAX_ROWS = 1000;
 const POS_THUMB_MIN = 32;
 
 const isMarkdown = (path: string) => /\.(?:md|markdown)$/i.test(path);
+
+/** Android 独立文档任务窗：内容成功加载、解码并渲染后通知原生桥（codex R8 #40）。
+ *  任务窗页面由 DocTaskRoot 渲染且不传 onShown；桥对象只在 DocTaskActivity 的
+ *  WebView 中经 addJavascriptInterface("RClawDocTask") 注入，桌面主窗没有该对象
+ *  （调用为 no-op）。原生端再按 meta 的文档/同步引用身份核对后才记查看。 */
+function notifyDocTaskRendered(renderedSha256?: string | null) {
+  const bridge = (
+    window as unknown as { RClawDocTask?: { reportRendered?: (sha: string) => void } }
+  ).RClawDocTask;
+  if (typeof bridge?.reportRendered === "function") {
+    try {
+      bridge.reportRendered(renderedSha256 ?? "");
+    } catch {
+      // 页面卸载/桥失效不影响阅读。
+    }
+  }
+}
+
+/** 字节 SHA-256 hex（codex R9 #49：任务窗查看确认的凭证取自**已加载字节**的
+ *  哈希，而不是读取响应里的元数据摘要——只有对真实渲染内容算出的摘要才算数）。
+ *  secure context 不可用 / 计算失败返回 null，调用方不回传查看确认（fail-closed）。 */
+async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
+  try {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return null;
+    const copy = new Uint8Array(bytes);
+    const digest = await subtle.digest("SHA-256", copy.buffer as ArrayBuffer);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
 
 /** base64 → 字节（文档内容经 media_doc_read 返回 base64，前端解码）。 */
 function base64ToBytes(base64: string): Uint8Array {
@@ -217,7 +265,12 @@ export default function DocViewer({
   onClose: () => void;
   onFavoriteChanged?: (docId: string, favorite: boolean) => void;
   onRegisterSave?: (save: (() => Promise<boolean>) | null) => void;
-  onShown?: (info: { workspace: string | null; resolvedPath: string | null; openedAt?: number }) => void;
+  onShown?: (info: {
+    workspace: string | null;
+    resolvedPath: string | null;
+    openedAt?: number;
+    fileIdentity?: string | null;
+  }) => void;
 }) {
   const md = isMarkdown(doc.path);
   const docIdMode = !!doc.docId;
@@ -240,6 +293,9 @@ export default function DocViewer({
   // 换绑+恢复可见的同一提交里恢复可见的 effect 读不到新 state，必须看这个 ref）。
   // 整卡加载开始时置 true，仅当前有效加载（alive）结束时清回 false。
   const loadingRef = useRef(true);
+  /** 加载代数（codex R10 #61）：await 摘要等异步步骤后必须重查，旧加载不得
+   *  覆盖新文档文本/基线或发出过期 onShown/查看确认。 */
+  const loadSeqRef = useRef(0);
   // 最近一次已经回报 onShown 的 openId（浏览器重复打开同一篇会颁发新 openId；
   // 组件未卸载时必须据 openId 变化补一次查看记录，见下方激活 effect）。
   const lastShownOpenIdRef = useRef<string>("");
@@ -260,6 +316,9 @@ export default function DocViewer({
   // 后端只做精确解析、不再重新搜索（防读后新增同名文件「读 A 写 B」）；复核
   // 也比对它——命中变化时保护脏稿并暂停保存。原 doc.path 仍用于展示与重新查找。
   const [docResolvedPath, setDocResolvedPath] = useState<string | null>(null);
+  /** 打开时文件对象身份（media_doc_read 返回；保存时回传做对象替换校验）。 */
+  const [docIdentity, setDocIdentity] = useState<string | null>(null);
+  const docIdentityRef = useRef<string | null>(null);
   /** md 字节不是严格 UTF-8（或读的是二进制伪装）：只读。 */
   const [mdDecodeFailed, setMdDecodeFailed] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -460,6 +519,10 @@ export default function DocViewer({
       setSaveErrorHint("缺少文档解析路径，请重新打开文档后再保存");
       return false;
     }
+    if (!docIdMode && !saveContent && !doc.blob && docIdentity === null) {
+      setSaveErrorHint("缺少读时文件身份，请重新打开文档后再保存");
+      return false;
+    }
     const seq = ++saveSeqRef.current;
     const submitted = draft;
     setSaving(true);
@@ -481,10 +544,20 @@ export default function DocViewer({
                 doc.chatId,
                 docWorkspace ?? undefined,
                 doc.storageOnly,
+                docIdentity ?? undefined,
               ));
-      const newSha = await save(submitted, baselineSha);
+      const result = await save(submitted, baselineSha);
+      // codex R7 #9：保存返回「新版本 + 新对象身份」（原子替换会换对象）——
+      // 两个基线字段必须成组更新，否则下一次保存用旧身份核对会把应用自己的
+      // 上一次保存误判成外部替换。
+      const newSha = typeof result === "string" ? result : result.version;
+      const newIdentity = typeof result === "string" ? null : result.identity || null;
       if (seq !== saveSeqRef.current) return false;
       setBaselineSha(newSha);
+      if (newIdentity) {
+        setDocIdentity(newIdentity);
+        docIdentityRef.current = newIdentity;
+      }
       // P2-01（codex R5）：同步复核哈希——否则保存后最小化恢复时复核读到
       // 新哈希 ≠ 旧 lastShaRef，误判「内容变了」触发整卡重载。
       lastShaRef.current = newSha;
@@ -625,8 +698,10 @@ export default function DocViewer({
     const loadStartedAt = Date.now();
     // 整卡重载开始：作废在途静默复核（其结论针对旧读取，不得写入新卡）。
     recheckSeqRef.current += 1;
+    const loadSeq = ++loadSeqRef.current;
     loadingRef.current = true;
     let alive = true;
+    const isCurrentLoad = () => alive && loadSeq === loadSeqRef.current;
     setLoading(true);
     setLoadError(null);
     setMdText(null);
@@ -644,7 +719,11 @@ export default function DocViewer({
     setConfirmDiscard(null);
     setBaselineSha(null);
     setDocWorkspace(null);
+    docWorkspaceRef.current = null;
+    docResolvedPathRef.current = null;
     setDocResolvedPath(null);
+    setDocIdentity(null);
+    docIdentityRef.current = null;
     setDocReadEditable(null);
     setMdDecodeFailed(false);
     saveSeqRef.current += 1;
@@ -661,6 +740,7 @@ export default function DocViewer({
             sha256: r.version,
             workspace: null,
             resolvedPath: null,
+            identity: null,
             editable: r.editable as boolean | null,
           };
         }
@@ -671,6 +751,7 @@ export default function DocViewer({
           sha256: baselineSha256,
           workspace: null,
           resolvedPath: null,
+          identity: null,
           editable: null,
         })
       : async () => {
@@ -683,6 +764,9 @@ export default function DocViewer({
             // 路径）透传给后端——只在该根精确读绑定路径，不重新搜索。
             doc.boundWorkspace ?? undefined,
             doc.boundResolvedPath ?? undefined,
+            // 聊天卡代数提示（codex R7 #11）：带 docId 时后端绑定该代核对
+            // （未墓碑化 + 记录身份一致），删除重建后的新卡不再撞历史墓碑。
+            doc.docIdHint,
           );
           return {
             bytes: base64ToBytes(r.base64),
@@ -690,12 +774,13 @@ export default function DocViewer({
             sha256: r.sha256,
             workspace: r.workspace ?? null,
             resolvedPath: r.resolvedPath ?? null,
+            identity: r.identity ?? null,
             editable: r.writable ?? null,
           };
         };
     load()
-      .then(async ({ bytes, verified, sha256, workspace, resolvedPath, editable }) => {
-        if (!alive) return;
+      .then(async ({ bytes, verified, sha256, workspace, resolvedPath, identity, editable }) => {
+        if (!isCurrentLoad()) return;
         lastShaRef.current = sha256 ?? null;
         setRecheckFailed(false);
         if (editable !== null) setDocReadEditable(editable);
@@ -703,15 +788,25 @@ export default function DocViewer({
         // 复核/系统打开绑定全部依赖它；缺失会导致项目会话保存被拒、恢复必重载。
         setDocWorkspace(workspace);
         docWorkspaceRef.current = workspace;
+        setDocIdentity(identity);
+        docIdentityRef.current = identity;
         // v2.8.83：实际命中的完整工作区相对路径（技能包短路径兜底），保存与
         // 系统打开都用它；任务窗（loadBytes）走 meta.path（已是解析后路径）。
         setDocResolvedPath(resolvedPath);
         docResolvedPathRef.current = resolvedPath;
         // 读的是核对过的字节才算通过（核不了时按路径读，不动标记）。
         if (verified && doc.blob) clearAttachmentChanged({ path: doc.path, blob: doc.blob });
+        // codex R9 #49：任务窗查看确认的凭证是对**已加载字节**算出的 SHA-256；
+        // 元数据摘要（sha256）只是保存基线，不得作为渲染凭证回传。摘要算不出
+        // （secure context 缺失等）时任务窗不回传确认（原生端也要求非空摘要）。
+        const renderedSha = await sha256Hex(bytes);
+        // codex R10 #61：await 摘要后必须重查加载代数——旧加载不得覆盖新文档
+        // 文本/基线，也不得发出过期 onShown/查看确认。
+        if (!isCurrentLoad()) return;
         if (editableDoc) {
           // 严格解码（codex P1-6）：BOM 保留（ignoreBOM）；无效 UTF-8 → 只读，
           // 正文仍按 lossy 展示（阅读不受影响）。
+          let decodeFailed = false;
           try {
             const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
             const decoded = strict.decode(bytes);
@@ -719,6 +814,7 @@ export default function DocViewer({
             if (decoded.includes("\u0000")) {
               setMdText(decoded);
               setMdDecodeFailed(true);
+              decodeFailed = true;
             } else {
               setMdText(decoded);
               setMdDecodeFailed(false);
@@ -726,15 +822,25 @@ export default function DocViewer({
           } catch {
             setMdText(new TextDecoder().decode(bytes));
             setMdDecodeFailed(true);
+            decodeFailed = true;
           }
           setBaselineSha(sha256 ?? null);
+          if (decodeFailed) return;
           doc.onLoaded?.();
           lastShownOpenIdRef.current = doc.openId ?? "";
-          onShown?.({ workspace, resolvedPath, openedAt: loadStartedAt });
+          onShown?.({
+            workspace,
+            resolvedPath,
+            openedAt: loadStartedAt,
+            fileIdentity: identity,
+          });
+          // decode 失败（含疑似二进制）= 内容没有成功渲染：不回传查看确认
+          // （codex R9 #49 / R10 #61——确认以成功 decode 为前提）。
+          if (renderedSha) notifyDocTaskRendered(renderedSha);
           return;
         }
         const XLSX = xlsxModuleRef.current ?? (await import("xlsx"));
-        if (!alive) return;
+        if (!isCurrentLoad()) return;
         xlsxModuleRef.current = XLSX;
         // sheetRows 把解析限制在每个工作表前 MAX_ROWS+1 行：先在解析层封顶，
         // 而不是把 ≤25MB 工作簿的整表物化成数组后再裁（低端 WebView 上大表
@@ -754,10 +860,16 @@ export default function DocViewer({
         }
         doc.onLoaded?.();
         lastShownOpenIdRef.current = doc.openId ?? "";
-        onShown?.({ workspace, resolvedPath, openedAt: loadStartedAt });
+        onShown?.({
+          workspace,
+          resolvedPath,
+          openedAt: loadStartedAt,
+          fileIdentity: identity,
+        });
+        if (renderedSha) notifyDocTaskRendered(renderedSha);
       })
       .catch((e) => {
-        if (!alive) return;
+        if (!isCurrentLoad()) return;
         // 内容对不上：消息里的卡也换成附件卡（带重新下载），别只留一句通用提示。
         if (doc.blob && isAttachmentChangedError(e)) {
           markAttachmentChanged({ path: doc.path, blob: doc.blob });
@@ -767,7 +879,7 @@ export default function DocViewer({
       })
       .finally(() => {
         // 仅当前有效加载清标记（被替换/卸载的旧加载不得清掉新加载的 loading）。
-        if (alive) {
+        if (isCurrentLoad()) {
           loadingRef.current = false;
           setLoading(false);
         }
@@ -778,6 +890,7 @@ export default function DocViewer({
   }, [
     doc.path,
     doc.docId,
+    doc.docIdHint,
     doc.blob,
     doc.chatId,
     doc.boundWorkspace,
@@ -792,7 +905,7 @@ export default function DocViewer({
   useEffect(() => {
     if (!doc.docId) return;
     const openId = doc.openId ?? "";
-    if (!openId || loading || loadError !== null) return;
+    if (!openId || loading || loadingRef.current || mdDecodeFailed || loadError !== null) return;
     if (lastShownOpenIdRef.current === openId) return;
     lastShownOpenIdRef.current = openId;
     activationReportedOpenIdRef.current = openId;
@@ -800,8 +913,9 @@ export default function DocViewer({
       workspace: docWorkspaceRef.current,
       resolvedPath: docResolvedPathRef.current,
       openedAt: doc.openedAt ?? Date.now(),
+      fileIdentity: docIdentityRef.current,
     });
-  }, [doc.docId, doc.openId, doc.openedAt, loading, loadError, onShown]);
+  }, [doc.docId, doc.openId, doc.openedAt, loading, mdDecodeFailed, loadError, onShown]);
 
   // P2-05（codex R3）：后台保留实例重新激活（最小化 → 可见）时**静默复核**双根
   // 命中——普通卡首次打开可能回退存储根，项目树随后出现同名报告，沿用旧实例会
@@ -842,17 +956,18 @@ export default function DocViewer({
           // 不得因二次搜索把实例静默绑到另一棵树/另一份文件上。
           doc.boundWorkspace ?? undefined,
           doc.boundResolvedPath ?? undefined,
+          // 复核与首读同代数绑定（codex R7 #11）。
+          doc.docIdHint,
         );
-        docWorkspaceRef.current = r.workspace ?? null;
-        docResolvedPathRef.current = r.resolvedPath ?? null;
         unchanged =
           (r.workspace ?? null) === (docWorkspace ?? null) &&
           (r.resolvedPath ?? null) === (docResolvedPath ?? null) &&
+          (!!doc.blob || (r.identity ?? null) === docIdentity) &&
           (!!doc.blob || r.sha256 === lastShaRef.current);
       }
       // 编辑/保存/确认中：只更新失败结论，绝不整卡重载（保护草稿）。
       if (busyRef.current) {
-        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return true;
+        if (seq !== recheckSeqRef.current || !recheckAliveRef.current) return false;
         if (unchanged) setRecheckFailed(false);
         else setRecheckFailed(true);
         return unchanged;
@@ -873,6 +988,7 @@ export default function DocViewer({
   }, [
     doc.path,
     doc.docId,
+    doc.docIdHint,
     doc.chatId,
     doc.blob,
     doc.storageOnly,
@@ -880,6 +996,7 @@ export default function DocViewer({
     doc.boundResolvedPath,
     docWorkspace,
     docResolvedPath,
+    docIdentity,
   ]);
 
   const prevMinimizedRef = useRef(minimized);
@@ -887,6 +1004,7 @@ export default function DocViewer({
     const was = prevMinimizedRef.current;
     prevMinimizedRef.current = minimized;
     if (minimized) {
+      recheckSeqRef.current += 1;
       activationReportedOpenIdRef.current = "";
       return;
     }
@@ -896,10 +1014,12 @@ export default function DocViewer({
     // docResolvedPath 仍是旧绑定的状态，复核会用旧状态比较新文件，误置
     // recheckFailed 或递增 retryNonce 再读一次）。手动重试与绑定未变的恢复复核
     // 不受影响。
-    if (loadingRef.current) return;
+    if (loadingRef.current || mdDecodeFailed || loadError !== null) return;
     const recheckStartedAt = Date.now();
-    void runSilentRecheck().then((ok) => {
-      if (!ok || !recheckAliveRef.current) return;
+    const recheck = runSilentRecheck();
+    const seq = recheckSeqRef.current;
+    void recheck.then((ok) => {
+      if (!ok || !recheckAliveRef.current || seq !== recheckSeqRef.current) return;
       if (
         doc.docId &&
         (doc.openId ?? "") !== "" &&
@@ -913,10 +1033,11 @@ export default function DocViewer({
         workspace: docWorkspaceRef.current,
         resolvedPath: docResolvedPathRef.current,
         openedAt: recheckStartedAt,
+        fileIdentity: docIdentityRef.current,
       });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [minimized, runSilentRecheck]);
+  }, [minimized, runSilentRecheck, mdDecodeFailed, loadError]);
 
   // 切换工作表：从已解析的工作簿直接取（模块已加载，无重复解析成本）。
   const switchSheet = (name: string) => {
@@ -1089,12 +1210,29 @@ export default function DocViewer({
         return;
       }
     }
+    if (!docIdMode && !doc.blob && !loadBytes && !docIdentity) {
+      // codex R10 #32：系统打开必须绑定到本次阅读器已核对的文件对象身份；
+      // 读时身份缺失（无法绑定打开代次）时拒绝，不按可变路径交给系统应用。
+      onError?.("文档身份未核对，请重新打开文档后再打开");
+      return;
+    }
     const open =
       docIdMode && doc.docId
         ? api.documentOpenExternal(doc.docId, lastShaRef.current ?? undefined)
         : doc.blob && doc.chatId
           ? api.syncOpenAttachment(doc.chatId, doc.blob, doc.path)
-          : api.openMedia(docResolvedPath ?? doc.path, doc.chatId, doc.storageOnly, docWorkspace ?? undefined);
+          : invoke<void>("open_media", {
+              path: docResolvedPath ?? doc.path,
+              chatId: doc.chatId ?? null,
+              storageOnly: doc.storageOnly ?? null,
+              workspace: docWorkspace ?? null,
+              // 聊天卡代数提示（codex R8 #47）：删除重建后的新卡把解析出的当前
+              // 文档代数传给系统打开，后端墓碑/对象身份核对不再误拒。
+              docId: doc.docIdHint ?? null,
+              // codex R10 #32：阅读器已核对的读时对象身份——后端按它拒绝
+              // 「读的是 A、打开时已被替换成 B」的派发，并把快照绑定到展示代次。
+              expectedIdentity: docIdentity ?? null,
+            });
     void open.catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
   };
 
@@ -1371,9 +1509,11 @@ export default function DocViewer({
             )}
             {!editingAllowed && (
               <p className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] text-gray-500">
-                {mdDecodeFailed || (docIdMode && !docEditableFlag)
+                {mdDecodeFailed
                   ? "文件不是有效的 UTF-8 文本，只读。"
-                  : doc.blob
+                  : docIdMode && !docEditableFlag
+                    ? "当前文档只读（来源未确认或属于敏感文件，或当前文件系统不支持安全原子保存）。"
+                    : doc.blob
                     ? "同步附件引用的文档在阅读器中只读（原地编辑会破坏消息内容校验）；长按可选择复制。"
                     : !docIdMode && docReadEditable === false
                       ? "当前文件系统不支持安全的原子交换保存，编辑只读。"

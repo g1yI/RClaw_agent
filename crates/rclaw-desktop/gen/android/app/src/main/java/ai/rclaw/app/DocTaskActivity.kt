@@ -70,6 +70,22 @@ class DocTaskActivity : ComponentActivity() {
     /** 文档身份（Rust 侧签发，Intent extras + meta 双来源）：保存时回传给原生端
      *  做同篇校验与发布定位，JS/页面层不得指定。 */
     @Volatile private var docKey = ""
+    /** 本任务卡当前实际采用的代次（meta gen；codex R7 #8）：保存时回传给原生端
+     *  与 latest meta 的 gen 严格核对——脏稿拒收新代时页面停在旧代，latest 已
+     *  指向同内容新代，不核对代次就会用新代的身份把旧代草稿保存进另一份。 */
+    @Volatile private var adoptedGen = ""
+    /** 上次保存响应返回的已安装文件对象身份（codex R8 #8）：快照发布失败时工作区
+     *  已换新对象而 meta 仍指向旧身份，保存响应的 identity 随 Activity 保留并随
+     *  saveDocContent 回传，保证回退记录写失败也不拒绝应用自己的上一次保存。 */
+    @Volatile private var adoptedIdentity = ""
+    /** 页面内容是否**成功加载/解码/渲染**（由 Viewer 渲染成功后经 Bridge.reportRendered
+     *  上报；codex R8 #40——onPageFinished 只代表 HTML 壳加载完成，载荷加载/解码失败
+     *  也会触发，不再作为查看确认门禁）。 */
+    @Volatile private var pageReady = false
+    /** 已确认渲染内容的摘要（codex R9 #49）：Viewer 只在成功渲染后回传对**已加载
+     *  字节**计算的 SHA-256；与采用 meta 的基线一致才接受，查看确认原样上报原生端
+     *  做载荷字节哈希复核。空串 = 尚无通过核对的渲染（不给查看记账）。 */
+    @Volatile private var renderedSha256 = ""
     /** JS 侧上报的返回键消费状态（编辑态/确认框打开 = true）：原生返回键先交给
      *  页面处理（退编辑/关确认），页面不消费才退后台。 */
     @Volatile private var pageBackConsumed = false
@@ -147,6 +163,10 @@ class DocTaskActivity : ComponentActivity() {
         val previousDisplay = display
         val previousContent = contentId
         val previousTheme = theme
+        // codex R10 #60：同一内容再激活会跳过重载，必须保留对**未变渲染字节**的
+        // 既有确认；applyIntent 会清 renderedSha256，先暂存并在确认内容一致时恢复。
+        val previousRendered = renderedSha256
+        val previousPageReady = pageReady
         setIntent(intent)
         applyIntent(intent)
         // 同一篇再点时 Rust 已按新代次发布新 meta（EXTRA_META 指向它）：
@@ -162,6 +182,12 @@ class DocTaskActivity : ComponentActivity() {
             theme != previousTheme
         ) {
             loadDocument()
+        } else if (previousPageReady && previousRendered.isNotEmpty() &&
+            previousRendered.equals(docSha256, ignoreCase = true)
+        ) {
+            // 渲染字节未变：沿用已核对过的渲染摘要并立即补报一次重激活查看。
+            renderedSha256 = previousRendered
+            reportViewedIfReady()
         }
     }
 
@@ -181,9 +207,13 @@ class DocTaskActivity : ComponentActivity() {
         // 每个 Intent 先按 extras 重置状态；meta 权威字段（contentId）由
         // adoptPersistedMeta 再填充——adopt 失败时不得沿用上一轮的值。
         contentId = ""
-        // 可编辑基线同样重置：adopt 失败（旧 meta 无 sha256/writable）时只读。
+        // 可编辑基线与采用代次同样重置：adopt 失败（旧 meta 无 sha256/writable）
+        // 时只读、保存拒绝。
         docSha256 = ""
         docWritable = false
+        adoptedGen = ""
+        adoptedIdentity = ""
+        renderedSha256 = ""
         docKey = intent.getStringExtra(EXTRA_DOC_KEY) ?: ""
         display = (intent.getStringExtra(EXTRA_DISPLAY) ?: "文档").ifBlank { "文档" }
         path = intent.getStringExtra(EXTRA_PATH) ?: "document.md"
@@ -249,6 +279,10 @@ class DocTaskActivity : ComponentActivity() {
         contentId = adopted.contentId.ifBlank { contentId }
         docSha256 = adopted.sha256
         docWritable = adopted.writable
+        // 记录本卡实际采用的代次（codex R7 #8）：保存回传给原生端做代次一致
+        // 性核对；查看确认也携带它。
+        adoptedGen = adopted.genText
+        adoptedIdentity = adopted.identity
         // 旧 meta 缺 docKey 时保持空串 = 只读（不回退 extras，codex R2 P0-3/P1-6）
         // docKey 保持 Intent extras 签发身份（不采纳 meta 值——保存时原生端凭
         // extras 身份与 meta.docKey 交叉核对，codex R3 P1-2/P1-6）。
@@ -287,6 +321,8 @@ class DocTaskActivity : ComponentActivity() {
     private data class MetaCandidate(
         val file: String,
         val gen: Triple<ULong, ULong, ULong>,
+        /** gen 原文（保存回传 / 查看确认携带，codex R7 #8/#46）。 */
+        val genText: String,
         val payload: String,
         val display: String,
         val path: String,
@@ -295,6 +331,7 @@ class DocTaskActivity : ComponentActivity() {
         val sha256: String,
         val writable: Boolean,
         val docKey: String,
+        val identity: String,
     )
 
     /** meta 是否被回滚打上 revoked 标记（指针/extras 候选同扫描一样排除）。 */
@@ -313,6 +350,7 @@ class DocTaskActivity : ComponentActivity() {
             MetaCandidate(
                 file = metaFilePath,
                 gen = parseGen(meta.optString("gen")),
+                genText = meta.optString("gen"),
                 payload = metaPayload,
                 display = meta.optString("display"),
                 path = meta.optString("path"),
@@ -321,6 +359,7 @@ class DocTaskActivity : ComponentActivity() {
                 sha256 = meta.optString("sha256"),
                 writable = meta.optBoolean("writable", false),
                 docKey = meta.optString("docKey"),
+                identity = meta.optString("identity"),
             )
         } catch (_: Exception) {
             null
@@ -330,7 +369,11 @@ class DocTaskActivity : ComponentActivity() {
     /** 顶栏 ✕ 关闭（isFinishing）时删除本篇自己的 meta 文件。meta 文件名含本篇
      *  代次（Rust 每次打开新文件），不会被任何其它打开重写，删除无并发对象；
      *  载荷回收统一由 Rust 在下次打开文档时按「现存 meta 引用」清孤儿——单写
-     *  者、DOC_TASK_OPEN_LOCK 锁内，Activity 不参与载荷删除（无跨进程竞态）。 */
+     *  者、DOC_TASK_OPEN_LOCK 锁内，Activity 不参与载荷删除（无跨进程竞态）。
+     *  codex R9 #3：外部编辑快照已登记进 Rust 侧可恢复快照存储
+     *  （.doc_open/<id>/.rclaw-open-meta.json），**不再有任何随 Activity 生命
+     *  周期的删除路径**——外部编辑器已保存的改动只能由「检查 → 导回/另存副本/
+     *  显式清理」流程移除，任务窗关闭不得递归删除。 */
     private fun cleanupPayload() {
         try {
             if (metaPath.isNotEmpty()) File(metaPath).delete()
@@ -405,6 +448,13 @@ class DocTaskActivity : ComponentActivity() {
                     val url = request.url
                     if (url.host != ASSET_HOST) return blockedResponse()
                     return assetLoader.shouldInterceptRequest(url) ?: notFoundResponse()
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    // 仅 HTML 壳加载完成不等于内容展示成功（codex R8 #40）：载荷
+                    // 拉取/解码失败也会触发 onPageFinished。查看确认改由 Viewer
+                    // 成功展示后经 Bridge.reportRendered 上报。
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -522,7 +572,46 @@ class DocTaskActivity : ComponentActivity() {
     }
 
     private fun loadDocument() {
+        // 重载即进入新的展示周期：门禁复位，等待 Viewer 内容成功渲染后经
+        // Bridge.reportRendered 上报（codex R8 #40；HTML 壳 onPageFinished 不算）。
+        pageReady = false
+        renderedSha256 = ""
         webView?.loadUrl(START_URL)
+    }
+
+    /** 页面内容成功展示 / 最近任务重激活后的查看确认（codex R7 #46 / R8 #40 /
+     *  R9 #49）：携带实际采用的代次与**已核对渲染摘要**回报原生端；原生端核对
+     *  meta、载荷字节哈希、来源消息与精确文档身份后才记，本侧不做任何本地计数。 */
+    private fun reportViewedIfReady() {
+        if (!pageReady || docKey.isEmpty() || adoptedGen.isEmpty() || renderedSha256.isEmpty()) {
+            return
+        }
+        try {
+            NativeBridge.reportDocTaskViewed(docKey, adoptedGen, renderedSha256)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 系统最近任务切回（无 onNewIntent）也计一次重激活查看：以页面内容已
+        // 成功渲染为门禁。
+        reportViewedIfReady()
+    }
+
+    /** 本次「系统打开」的可写编辑快照（codex R9 #3，原 R8 #6 的任务窗私有副本
+     *  已废弃——它会随任务关闭被递归删除，外部编辑器保存的改动随之丢失）：转调
+     *  Rust 把采用代次的载荷按摘要核对后复制进**可恢复快照存储**
+     *  （.doc_open/<id>/.rclaw-open-meta.json，与桌面浏览器系统打开同一存储）
+     *  并经既有 Java 桥以 ACTION_EDIT 交给外部编辑器。登记失败一律回退只读打开，
+     *  绝不落未登记的可写副本；快照只能由「检查 → 导回/另存副本/显式清理」移除。 */
+    private fun openExternalEditableRegistered(): Boolean {
+        return try {
+            docKey.isNotEmpty() && adoptedGen.isNotEmpty() &&
+                NativeBridge.openDocEditSnapshotExternal(docKey, adoptedGen)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun openUrl(raw: String) {
@@ -573,6 +662,23 @@ class DocTaskActivity : ComponentActivity() {
             pageDirty = dirty
         }
 
+        /** Viewer 内容成功加载/解码/渲染后上报（codex R8 #40 / R9 #49）：只有此刻
+         *  才允许记一次查看确认（取代 onPageFinished 的 HTML 壳就绪误计）。携带
+         *  对**已渲染字节**计算的 SHA-256——空摘要（decode 失败拿不出哈希）或与
+         *  当前采用 meta 基线不符（旧页面迟到回调/换代）一律拒绝，不给查看记账。 */
+        @JavascriptInterface
+        fun reportRendered(renderedSha: String?) {
+            val expected = docSha256
+            if (renderedSha.isNullOrEmpty() || expected.isEmpty() ||
+                !renderedSha.equals(expected, ignoreCase = true)
+            ) {
+                return
+            }
+            renderedSha256 = renderedSha
+            pageReady = true
+            reportViewedIfReady()
+        }
+
         /** md 编辑保存：转调 Rust（与桌面 media_doc_write 同一保存核心 + 发布新
          *  代次）。docKey 由页面回传（Activity 持有的 Rust 签发身份），原生端再
          *  凭 latest 指针 meta 复核可写性/基线/同篇，不是 JS 说了算（codex
@@ -598,20 +704,44 @@ class DocTaskActivity : ComponentActivity() {
                         display,
                         theme,
                         docKey,
+                        adoptedGen,
+                        adoptedIdentity,
                     )
                 } catch (t: Throwable) {
                     JSONObject().put("error", "保存失败: ${t.message}").toString()
                 }
                 try {
                     val obj = JSONObject(raw)
-                    // P1-2：只在快照发布成功时更新本任务卡状态；snapshotError
-                    // （工作区已写、快照刷新失败）时保留旧 payload/contentId/
-                    // meta/docSha256。
-                    if (obj.optBoolean("ok", false) && !obj.has("snapshotError")) {
+                    val ok = obj.optBoolean("ok", false)
+                    val snapshotError = obj.has("snapshotError")
+                    val newIdentity = obj.optString("identity")
+                    // codex R8 #8：保存响应的已安装身份在成功与快照失败两种情况下
+                    // 都保留到 Activity 状态并回传下一次保存（回退记录写失败时仍
+                    // 凭它继续保存）。
+                    if (ok && newIdentity.isNotEmpty()) adoptedIdentity = newIdentity
+                    // P1-2 / R8 #7/#8：快照发布成功才推进 payload/meta/adoptedGen；
+                    // snapshotError（工作区已写、快照刷新失败）时保留旧快照与旧代次，
+                    // 但基线哈希推进到新内容（下一次保存以它为 expected），且已
+                    // 安装身份随响应保留。
+                    if (ok && !snapshotError) {
                         payloadPath = obj.optString("payload")
                         contentId = obj.optString("contentId")
                         metaPath = obj.optString("meta")
                         docSha256 = obj.optString("sha256")
+                        adoptedGen = obj.optString("gen")
+                        // codex R10 #60：保存成功的新内容已由页面渲染（编辑态即
+                        // 该内容）；显式把渲染摘要推进到新基线，后续重激活查看
+                        // 确认不会因 rendered 仍是旧摘要而被原生端拒绝。
+                        if (docSha256.isNotEmpty()) renderedSha256 = docSha256
+                    } else if (ok && snapshotError) {
+                        val newSha = obj.optString("sha256")
+                        if (newSha.isNotEmpty()) {
+                            docSha256 = newSha
+                            // 工作区已写新内容（页面显示它），快照仍是旧载荷：推进
+                            // 渲染摘要为真实渲染的已保存内容；原生端按旧 meta 校验
+                            // 会 fail-closed，绝不误记。
+                            renderedSha256 = newSha
+                        }
                     }
                 } catch (_: Throwable) {
                 }
@@ -642,18 +772,41 @@ class DocTaskActivity : ComponentActivity() {
             if (!file.isFile) return false
             val ctx = applicationContext
             return try {
-                val uri = androidx.core.content.FileProvider.getUriForFile(
+                // 只读文档（同步附件引用等）：内容寻址载荷不可变，只授只读查看。
+                if (!docWritable) {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        ctx,
+                        ctx.packageName + ".fileprovider",
+                        file,
+                    )
+                    val mime = NativeBridge.sharedMime(ctx, file, uri)
+                    val view = Intent(Intent.ACTION_VIEW)
+                    view.setDataAndType(uri, mime)
+                    view.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK,
+                    )
+                    ctx.startActivity(view)
+                    return true
+                }
+                // 可写文档（codex R9 #3）：「系统打开」转调 Rust——按摘要核对载荷后
+                // 复制进可恢复快照存储（登记 .rclaw-open-meta.json）并经既有 Java 桥
+                // 以 ACTION_EDIT + 读写授权交给外部编辑器；写授权只覆盖这份登记过的
+                // 副本，绝不暴露共享载荷。登记/拉起失败回退只读查看不可变载荷。
+                if (openExternalEditableRegistered()) {
+                    return true
+                }
+                val viewUri = androidx.core.content.FileProvider.getUriForFile(
                     ctx,
                     ctx.packageName + ".fileprovider",
                     file,
                 )
-                val mime = NativeBridge.sharedMime(ctx, file, uri)
-                val intent = Intent(Intent.ACTION_VIEW)
-                intent.setDataAndType(uri, mime)
-                intent.addFlags(
+                val viewMime = NativeBridge.sharedMime(ctx, file, viewUri)
+                val view = Intent(Intent.ACTION_VIEW)
+                view.setDataAndType(viewUri, viewMime)
+                view.addFlags(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK,
                 )
-                ctx.startActivity(intent)
+                ctx.startActivity(view)
                 true
             } catch (_: Exception) {
                 false

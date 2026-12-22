@@ -329,6 +329,28 @@ impl JournalStore {
         })
     }
 
+    /// 严格读 kv（codex R10 #26）：与 [`Self::kv_get`] 的「解析失败按不存在」不同，
+    /// 值存在但不是合法 JSON 时返回错误。用于「损坏即保留原值、绝不能按空重建」的
+    /// 状态（如文档待核对队列）；调用方据 `Err` 走 fail-closed。
+    pub fn kv_get_strict(&self, key: &str) -> Result<Option<Value>> {
+        self.db.with(|conn| {
+            let text: Option<String> = conn
+                .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            match text {
+                None => Ok(None),
+                Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) => Err(crate::StoreError::Other(format!(
+                        "kv 值解析失败（严格模式）: key={key} err={error}"
+                    ))),
+                },
+            }
+        })
+    }
+
     pub fn kv_set(&self, key: &str, value: &Value) -> Result<()> {
         let text = serde_json::to_string(value)?;
         self.db.with(|conn| {
@@ -676,7 +698,12 @@ impl JournalStore {
                         row.get(0)
                     })
                     .optional()?;
-                Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+                text.map(|raw| {
+                    serde_json::from_str(&raw).map_err(|error| {
+                        crate::StoreError::Other(format!("kv 解析失败: key={key} err={error}"))
+                    })
+                })
+                .transpose()
             };
             Ok((read(key_a)?, read(key_b)?))
         })
@@ -773,10 +800,12 @@ impl JournalStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let current_gen = current_gen
-                .and_then(|text| serde_json::from_str::<i64>(&text).ok())
-                .unwrap_or(0);
-            if current_gen != expected_gen {
+            // 仅旧目标缺代次键时按零兼容，损坏的代次不能作为清除依据。
+            let current_gen = match current_gen {
+                Some(text) => serde_json::from_str::<i64>(&text).ok(),
+                None => Some(0),
+            };
+            if current_gen != Some(expected_gen) {
                 return Ok(false);
             }
             let deleted = tx.execute(

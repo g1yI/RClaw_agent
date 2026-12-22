@@ -1499,6 +1499,1953 @@ pub struct GroupStore {
     groups_dir: PathBuf,
 }
 
+/// 句柄相对的受保护递归删除：从 base 逐级打开真实目录（Unix openat/O_NOFOLLOW，
+/// Windows NtCreateFile FILE_OPEN_REPARSE_POINT），拒绝任何链接/重解析点；
+/// 在最后一级目录句柄上相对遍历并删除子项，不再按完整路径解析父目录。
+#[cfg(unix)]
+fn remove_tree_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    // codex R10 #5/#21：归档目录的破坏性清理必须带已核验身份，且只删除归档拥有的
+    // 条目（见 unix_remove_entry_via_cleanup_dir）。
+    let Some(expected) = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "归档目录清理缺少期望对象身份，已拒绝",
+        ));
+    };
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "归档目录路径为空",
+        ));
+    }
+    let (leaf, parent_parts) = parts.split_last().expect("parts 非空");
+    let leaf: &str = *leaf;
+    let cleanup = cleanup_dir_name_for_hidden(leaf);
+    unix_remove_entry_via_cleanup_dir(base, parent_parts, leaf, expected, true, cleanup.as_deref())
+}
+
+#[cfg(unix)]
+fn remove_file_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    // codex R10 #21：破坏性移除在已核验的独占清理目录内进行（不再 fstatat 后直接
+    // unlink 可变的暂存名）；缺少期望身份一律拒绝。
+    let Some(expected) = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "文件清理缺少期望对象身份，已拒绝",
+        ));
+    };
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "归档文件路径为空",
+        ));
+    }
+    let (leaf, parent_parts) = parts.split_last().expect("parts 非空");
+    let leaf: &str = *leaf;
+    let cleanup = cleanup_dir_name_for_hidden(leaf);
+    unix_remove_entry_via_cleanup_dir(
+        base,
+        parent_parts,
+        leaf,
+        expected,
+        false,
+        cleanup.as_deref(),
+    )
+}
+
+/// Unix 破坏性清理协议（codex R10 #5/#19/#21）：打开已核验父目录句柄（逐级 openat
+/// O_NOFOLLOW），核对源条目身份与类型；在父目录独占创建 0700 清理目录；用
+/// renameat_noreplace 把条目移入清理目录并复核移动后身份（不符则无覆盖移回并
+/// 报错，绝不删除替换对象）；在清理目录内删除（文件 unlinkat；归档目录只删除白名单
+/// 内的普通文件，出现非预期子项/目录/链接立即中止，不递归销毁）；最后移除清理目录。
+/// 崩溃幂等：源隐藏名缺失而清理目录内保留已核验条目时继续完成清理；两者皆无视为
+/// 已清理。`cleanup_name` 为 None 时用随机名（重建归档清理用）；暂存清理传入由
+/// 隐藏名推导的确定性清理目录名，崩溃后可继续。
+#[cfg(unix)]
+fn unix_remove_entry_via_cleanup_dir(
+    base: &Path,
+    dir_parts: &[&str],
+    entry_name: &str,
+    expected: &str,
+    expect_dir: bool,
+    cleanup_name: Option<&str>,
+) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    fn cstr(name: &str) -> std::io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))
+    }
+    fn stat_entry(parent_fd: libc::c_int, name: &CStr) -> std::io::Result<Option<libc::stat>> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok(Some(st))
+    }
+    fn identity_of(st: &libc::stat) -> String {
+        format!("{}:{}", st.st_dev, st.st_ino)
+    }
+    fn check_type(st: &libc::stat, expect_dir: bool) -> std::io::Result<()> {
+        let mode = st.st_mode & libc::S_IFMT;
+        if expect_dir && mode != libc::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "归档路径不是真实目录，已拒绝删除",
+            ));
+        }
+        if !expect_dir && mode != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "目标路径不是普通文件，已拒绝删除",
+            ));
+        }
+        Ok(())
+    }
+    fn list_dir_names(fd: libc::c_int) -> std::io::Result<Vec<Vec<u8>>> {
+        let dup = unsafe {
+            libc::openat(
+                fd,
+                b".\0".as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(error);
+        }
+        let result = (|| -> std::io::Result<Vec<Vec<u8>>> {
+            let mut names = Vec::new();
+            loop {
+                // readdir 同时用空指针表示结束和失败，枚举不完整时不能进入删除阶段。
+                #[cfg(target_os = "linux")]
+                let errno = unsafe { libc::__errno_location() };
+                #[cfg(target_os = "android")]
+                let errno = unsafe { libc::__errno() };
+                #[cfg(target_os = "macos")]
+                let errno = unsafe { libc::__error() };
+                #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+                let errno: *mut libc::c_int = std::ptr::null_mut();
+                if errno.is_null() {
+                    return Err(std::io::ErrorKind::Unsupported.into());
+                }
+                unsafe { *errno = 0 };
+                let entry = unsafe { libc::readdir(dirp) };
+                if entry.is_null() {
+                    let code = unsafe { *errno };
+                    return if code == 0 {
+                        Ok(names)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    };
+                }
+                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+                let bytes = name.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                names.push(bytes.to_vec());
+            }
+        })();
+        unsafe { libc::closedir(dirp) };
+        result
+    }
+    fn verify_private_dir(dir_fd: libc::c_int, parent_fd: libc::c_int) -> std::io::Result<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut pst: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(parent_fd, &mut pst) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let uid = unsafe { libc::geteuid() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != uid
+            || (st.st_mode & 0o077) != 0
+            || st.st_dev != pst.st_dev
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "无法确立清理目录的独占所有权，已拒绝删除",
+            ));
+        }
+        Ok(())
+    }
+    // 归档目录校验：只允许归档拥有的普通文件（meta.json / seg-N.json 及其
+    // atomic_write sidecar），子目录/链接/其它名字都拒绝（codex R10 #5）。返回
+    // `(条目名, dev:ino)` 供删除阶段复核对象仍是同一份。
+    fn validate_archive_dir(item_fd: libc::c_int) -> std::io::Result<Vec<(String, String)>> {
+        let names = list_dir_names(item_fd)?;
+        let mut validated = Vec::with_capacity(names.len());
+        for raw in &names {
+            let text = std::str::from_utf8(raw).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "归档目录包含非 UTF-8 条目名，已拒绝删除",
+                )
+            })?;
+            if !is_owned_archive_entry(text) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档目录包含非预期条目 {text:?}，已拒绝删除"),
+                ));
+            }
+            let name = cstr(text)?;
+            let Some(st) = stat_entry(item_fd, &name)? else {
+                continue;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档条目 {text:?} 不是普通文件，已拒绝删除"),
+                ));
+            }
+            validated.push((text.to_string(), identity_of(&st)));
+        }
+        Ok(validated)
+    }
+    fn delete_cleanup_item(
+        q_fd: libc::c_int,
+        item: &CStr,
+        expect_dir: bool,
+    ) -> std::io::Result<()> {
+        if !expect_dir {
+            if unsafe { libc::unlinkat(q_fd, item.as_ptr(), 0) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let child_raw = unsafe {
+            libc::openat(
+                q_fd,
+                item.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_raw < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let child = unsafe { std::fs::File::from_raw_fd(child_raw) };
+        let validated = validate_archive_dir(child.as_raw_fd())?;
+        for (text, recorded_identity) in validated {
+            let name = cstr(&text)?;
+            let Some(st) = stat_entry(child.as_raw_fd(), &name)? else {
+                continue;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档条目 {text:?} 不是普通文件，已拒绝删除"),
+                ));
+            }
+            if identity_of(&st) != recorded_identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档条目 {text:?} 在删除前被替换，已拒绝删除"),
+                ));
+            }
+            if unsafe { libc::unlinkat(child.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
+        }
+        drop(child);
+        if unsafe { libc::unlinkat(q_fd, item.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    if entry_name.is_empty()
+        || entry_name.contains('/')
+        || entry_name.contains('\0')
+        || entry_name == "."
+        || entry_name == ".."
+        || expected.is_empty()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "清理目标名或期望身份非法",
+        ));
+    }
+    let base_c = CString::new(base.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+    let base_raw = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut current = unsafe { std::fs::File::from_raw_fd(base_raw) };
+    for part in dir_parts {
+        let name = cstr(part)?;
+        let raw = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        current = unsafe { std::fs::File::from_raw_fd(raw) };
+    }
+    let parent_fd = current.as_raw_fd();
+    let entry_c = cstr(entry_name)?;
+    let item_c = cstr("item")?;
+    let qname = match cleanup_name {
+        Some(name) => name.to_string(),
+        None => format!(".rclaw-cleanup-{:016x}", rand::random::<u64>()),
+    };
+    if qname.is_empty()
+        || qname.contains('/')
+        || qname.contains('\0')
+        || qname == "."
+        || qname == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "清理目录名非法",
+        ));
+    }
+    let q_c = cstr(&qname)?;
+    // 打开既有清理目录（崩溃恢复场景）。
+    let mut q_file: Option<std::fs::File> = match unsafe {
+        libc::openat(
+            parent_fd,
+            q_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    } {
+        raw if raw >= 0 => {
+            let file = unsafe { std::fs::File::from_raw_fd(raw) };
+            verify_private_dir(file.as_raw_fd(), parent_fd)?;
+            Some(file)
+        }
+        _ => {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            None
+        }
+    };
+    let mut item_in_q = false;
+    if let Some(q) = q_file.as_ref() {
+        let names = list_dir_names(q.as_raw_fd())?;
+        for raw in names {
+            if raw == b"item" {
+                item_in_q = true;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("清理目录 {qname} 包含非预期条目，已拒绝继续"),
+                ));
+            }
+        }
+    }
+    let source = stat_entry(parent_fd, &entry_c)?;
+    if let Some(st) = &source {
+        check_type(st, expect_dir)?;
+        if identity_of(st) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "暂存对象身份与清单不一致（清单 {expected}，实际 {}），已拒绝删除",
+                    identity_of(st)
+                ),
+            ));
+        }
+    }
+    if source.is_none() {
+        // 源名缺失：若清理目录里保留着已移入的条目，则继续完成核验与清理；
+        // 否则视为已清理（崩溃发生在移入前/清理完成后）。
+        let Some(q) = q_file.as_ref() else {
+            return Ok(());
+        };
+        let q_fd = q.as_raw_fd();
+        if !item_in_q {
+            if unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        let Some(st) = stat_entry(q_fd, &item_c)? else {
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            return Ok(());
+        };
+        check_type(&st, expect_dir)?;
+        if identity_of(&st) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "清理目录中的对象身份与清单不一致（清单 {expected}，实际 {}），已拒绝删除",
+                    identity_of(&st)
+                ),
+            ));
+        }
+        if expect_dir {
+            let validation = {
+                let child_raw = unsafe {
+                    libc::openat(
+                        q_fd,
+                        item_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if child_raw < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    let child = unsafe { std::fs::File::from_raw_fd(child_raw) };
+                    validate_archive_dir(child.as_raw_fd())
+                }
+            };
+            validation?;
+        }
+        delete_cleanup_item(q_fd, &item_c, expect_dir)?;
+        drop(q_file.take());
+        if unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        return Ok(());
+    }
+    if item_in_q {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("清理目录 {qname} 与源暂存名同时存在对象，已拒绝继续"),
+        ));
+    }
+    if q_file.is_none() {
+        if unsafe { libc::mkdirat(parent_fd, q_c.as_ptr(), 0o700 as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let raw = unsafe {
+            libc::openat(
+                parent_fd,
+                q_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(error);
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(raw) };
+        if let Err(error) = verify_private_dir(file.as_raw_fd(), parent_fd) {
+            drop(file);
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(error);
+        }
+        q_file = Some(file);
+    }
+    let q_fd = q_file.as_ref().expect("已打开清理目录").as_raw_fd();
+    match renameat_across_noreplace(parent_fd, &entry_c, q_fd, &item_c, expect_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            drop(q_file.take());
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            return Ok(());
+        }
+        Err(error) => {
+            drop(q_file.take());
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(error);
+        }
+    }
+    // 复核移动后的目标身份：最后一次 fstatat 之后源被替换时，这里如实发现，
+    // 把移入的替换对象无覆盖移回原暂存名并失败退出（绝不删除它）。
+    let moved_ok = match stat_entry(q_fd, &item_c) {
+        Ok(Some(st)) => check_type(&st, expect_dir).is_ok() && identity_of(&st) == expected,
+        Ok(None) => false,
+        Err(_) => false,
+    };
+    if !moved_ok {
+        let restored =
+            renameat_across_noreplace(q_fd, &item_c, parent_fd, &entry_c, expect_dir).is_ok();
+        drop(q_file.take());
+        if restored {
+            let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            if restored {
+                format!("移动后对象身份/类型不符，已无覆盖还原到 {entry_name} 并取消清理")
+            } else {
+                format!("移动后对象身份/类型不符，对象保留在清理目录 {qname}/item")
+            },
+        ));
+    }
+    if expect_dir {
+        // 归档目录先在清理目录内校验全部子项；发现非预期子项时不删除任何文件，
+        // 把整个目录无覆盖移回暂存名后失败（保留数据与清单）。
+        let validation = {
+            let child_raw = unsafe {
+                libc::openat(
+                    q_fd,
+                    item_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_raw < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                let child = unsafe { std::fs::File::from_raw_fd(child_raw) };
+                validate_archive_dir(child.as_raw_fd())
+            }
+        };
+        if let Err(error) = validation {
+            let restored =
+                renameat_across_noreplace(q_fd, &item_c, parent_fd, &entry_c, expect_dir).is_ok();
+            drop(q_file.take());
+            if restored {
+                let _ = unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) };
+            }
+            return Err(error);
+        }
+    }
+    match delete_cleanup_item(q_fd, &item_c, expect_dir) {
+        Ok(()) => {
+            drop(q_file.take());
+            if unsafe { libc::unlinkat(parent_fd, q_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            // 删除失败：已核验对象保留在清理目录内（清单保留、下次恢复继续）；
+            // 不把可能已被部分删除的目录移回暂存名。
+            let q_kept = q_file.is_some();
+            drop(q_file.take());
+            if q_kept {
+                tracing::warn!("清理目录 {qname} 中对象删除未完成，保留待下次恢复: {error}");
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_remove_staged_entry(
+    base: &Path,
+    dir_parts: &[&str],
+    hidden: &str,
+    expected: &str,
+    expect_dir: bool,
+) -> std::io::Result<()> {
+    let Some(cleanup) = cleanup_dir_name_for_hidden(hidden) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "暂存隐藏名不符合生成格式，已拒绝清理",
+        ));
+    };
+    unix_remove_entry_via_cleanup_dir(
+        base,
+        dir_parts,
+        hidden,
+        expected,
+        expect_dir,
+        Some(cleanup.as_str()),
+    )
+}
+
+/// 句柄相对同目录重命名（codex R8 #3/#4，codex R9 #10 修正）：从 base 逐级
+/// openat(O_NOFOLLOW) 打开真实父目录，在固定父句柄上做**无覆盖**改名——目标
+/// 已存在返回 AlreadyExists（绝不覆盖）。不再依赖「先探测目标、再覆盖
+/// renameat」的两步序列：两步之间存在竞态，覆盖式 renameat 会把其它写者刚
+/// 放进目标名的对象整个换掉。成功时返回 Some(源对象身份)（dev:ino，供暂存
+/// 清单在不可逆清理前复核，codex R9 #10）；源不存在（含父目录链缺失）返回
+/// Ok(None)。
+#[cfg(unix)]
+fn rename_in_dir_handle_relative(
+    base: &Path,
+    dir_parts: &[&str],
+    src_name: &str,
+    dst_name: &str,
+    expect_dir: bool,
+) -> std::io::Result<Option<String>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    if src_name.is_empty()
+        || dst_name.is_empty()
+        || src_name.contains('/')
+        || dst_name.contains('/')
+        || src_name.contains('\0')
+        || dst_name.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "重命名文件名非法",
+        ));
+    }
+    let base_c = CString::new(base.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+    let base_raw = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut current = unsafe { std::fs::File::from_raw_fd(base_raw) };
+    for part in dir_parts {
+        let name = CString::new(part.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+        let raw = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        current = unsafe { std::fs::File::from_raw_fd(raw) };
+    }
+    let src_c = CString::new(src_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+    let dst_c = CString::new(dst_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+    let parent_fd = current.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            src_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    if expect_dir && mode != libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "群聊归档路径不是真实目录，已拒绝删除",
+        ));
+    }
+    if !expect_dir && mode == libc::S_IFDIR {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "群聊房间路径是目录，已拒绝删除",
+        ));
+    }
+    // 类型核对与上面的 fstatat 读同一 inode 数据；身份以【移动后】重 fstatat 的
+    // 结果为准返回（codex R10 #18），pre-move 身份不再外泄。
+    match renameat_noreplace(parent_fd, &src_c, &dst_c, expect_dir) {
+        Ok(()) => {
+            // codex R10 #18：移到目标名之后重新 fstatat 目标项，返回【移动后】的实际
+            // 身份——最后一次源 fstatat 之后的替换会被真切识别（moved != expected），
+            // staging 立即失败并回滚，而不是把替换对象当原对象提交并销毁其它槽。
+            // 改名后目标消失同样按失败处理（不再返回旧 identity 蒙混过关）。
+            let mut moved: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    parent_fd,
+                    dst_c.as_ptr(),
+                    &mut moved,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "改名后目标消失，按暂存失败处理",
+                    ));
+                }
+                return Err(error);
+            }
+            let moved_mode = moved.st_mode & libc::S_IFMT;
+            if expect_dir && moved_mode != libc::S_IFDIR {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "改名后的归档路径不是真实目录，按暂存失败处理",
+                ));
+            }
+            if !expect_dir && moved_mode != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "改名后的房间路径不是普通文件，按暂存失败处理",
+                ));
+            }
+            Ok(Some(format!("{}:{}", moved.st_dev, moved.st_ino)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 只用原子独占改名，避免检查后再删除或覆盖可变目录中的替换对象。
+#[cfg(unix)]
+fn renameat_noreplace(
+    parent: libc::c_int,
+    src: &std::ffi::CStr,
+    dst: &std::ffi::CStr,
+    expect_dir: bool,
+) -> std::io::Result<()> {
+    renameat_across_noreplace(parent, src, parent, dst, expect_dir)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn renameat_across_noreplace(
+    src_parent: libc::c_int,
+    src: &std::ffi::CStr,
+    dst_parent: libc::c_int,
+    dst: &std::ffi::CStr,
+    _expect_dir: bool,
+) -> std::io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            src_parent as libc::c_long,
+            src.as_ptr(),
+            dst_parent as libc::c_long,
+            dst.as_ptr(),
+            1 as libc::c_ulong, // RENAME_NOREPLACE
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(target_os = "macos")]
+fn renameat_across_noreplace(
+    src_parent: libc::c_int,
+    src: &std::ffi::CStr,
+    dst_parent: libc::c_int,
+    dst: &std::ffi::CStr,
+    _expect_dir: bool,
+) -> std::io::Result<()> {
+    extern "C" {
+        fn renameatx_np(
+            oldfd: libc::c_int,
+            old: *const libc::c_char,
+            newfd: libc::c_int,
+            new: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    // codex R10 #17：Darwin 的 RENAME_EXCL = 0x4（0x2 是 RENAME_SWAP——会把已存在
+    // 目标交换进来而不是拒绝）。用 0x4 实现「目标存在即 EEXIST」的独占改名。
+    const RENAME_EXCL: libc::c_uint = 0x4;
+    let rc = unsafe {
+        renameatx_np(
+            src_parent,
+            src.as_ptr(),
+            dst_parent,
+            dst.as_ptr(),
+            RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn renameat_across_noreplace(
+    src_parent: libc::c_int,
+    src: &std::ffi::CStr,
+    dst_parent: libc::c_int,
+    dst: &std::ffi::CStr,
+    expect_dir: bool,
+) -> std::io::Result<()> {
+    let _ = (src_parent, src, dst_parent, dst, expect_dir);
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// 读取一个完整路径指向对象的当前身份（codex R9 #10）。`Ok(None)` = 条目不存在；
+/// `Ok(Some(id))` = 现存（id 为空串表示符号链接/重解析点或身份不可得，调用方必须
+/// 按「无法核对」拒绝销毁）；`Err` = 查询失败。
+fn entry_object_identity(path: &Path) -> std::io::Result<Option<String>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(Some(String::new()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Some(format!("{}:{}", meta.dev(), meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        if meta.is_dir() {
+            Ok(Some(crate::document::directory_object_identity(path)))
+        } else {
+            Ok(Some(crate::document::file_object_identity(path)))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(Some(String::new()))
+    }
+}
+
+/// 从 base 逐段拼接目录链 + 叶子名的完整路径（身份查询用）。
+fn join_fs_parts(base: &Path, parts: &[&str], leaf: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for part in parts {
+        path.push(part);
+    }
+    path.push(leaf);
+    path
+}
+
+/// 句柄相对重新打开并核验一个条目的身份与类型（codex R10 #18）：逐级
+/// openat/句柄打开父目录（不跟随链接/重解析点），对最后一级取实际身份与 `expected`
+/// 比对。`Ok(false)` 表示条目不存在；类型不符/身份不一致返回 `Ok(false)` 或 `Err`。
+/// 供 staging 提交前的逐个目标复核使用，不按完整路径重新解析父目录。
+#[cfg(unix)]
+fn verify_entry_identity_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected: &str,
+    expect_dir: bool,
+) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    if parts.is_empty() || expected.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "核验路径或期望身份为空",
+        ));
+    }
+    let base_c = CString::new(base.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+    let base_raw = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if base_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut current = unsafe { std::fs::File::from_raw_fd(base_raw) };
+    for (index, part) in parts.iter().enumerate() {
+        let name = CString::new(part.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+        let last = index + 1 == parts.len();
+        if last {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    current.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            let mode = st.st_mode & libc::S_IFMT;
+            if (expect_dir && mode != libc::S_IFDIR) || (!expect_dir && mode != libc::S_IFREG) {
+                return Ok(false);
+            }
+            return Ok(format!("{}:{}", st.st_dev, st.st_ino) == expected);
+        }
+        let raw = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        current = unsafe { std::fs::File::from_raw_fd(raw) };
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn verify_entry_identity_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected: &str,
+    expect_dir: bool,
+) -> std::io::Result<bool> {
+    use nt::*;
+    if parts.is_empty() || expected.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "核验路径或期望身份为空",
+        ));
+    }
+    let root_wide = wide_nt_path(base)?;
+    let root = open_dir(0, &root_wide, false)?;
+    if let Err(error) = verify_no_reparse(root) {
+        unsafe { CloseHandle(root) };
+        return Err(error);
+    }
+    let mut current = root;
+    for (index, part) in parts.iter().enumerate() {
+        let name: Vec<u16> = part.encode_utf16().collect();
+        let last = index + 1 == parts.len();
+        if last {
+            let handle = match open_relative_any(current, &name, FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    unsafe { CloseHandle(current) };
+                    return Ok(false);
+                }
+                Err(error) => {
+                    unsafe { CloseHandle(current) };
+                    return Err(error);
+                }
+            };
+            let result = (|| -> std::io::Result<bool> {
+                verify_no_reparse(handle)?;
+                if handle_is_directory(handle)? != expect_dir {
+                    return Ok(false);
+                }
+                let actual = handle_object_identity(handle);
+                Ok(!actual.is_empty() && actual == expected)
+            })();
+            unsafe {
+                CloseHandle(handle);
+                CloseHandle(current);
+            }
+            return result;
+        }
+        let next = match open_dir(current, &name, false) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                unsafe { CloseHandle(current) };
+                return Ok(false);
+            }
+            Err(error) => {
+                unsafe { CloseHandle(current) };
+                return Err(error);
+            }
+        };
+        if let Err(error) = verify_no_reparse(next) {
+            unsafe {
+                CloseHandle(next);
+                CloseHandle(current);
+            }
+            return Err(error);
+        }
+        unsafe { CloseHandle(current) };
+        current = next;
+    }
+    unsafe { CloseHandle(current) };
+    Ok(false)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn verify_entry_identity_handle_relative(
+    _base: &Path,
+    _parts: &[&str],
+    _expected: &str,
+    _expect_dir: bool,
+) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持句柄相对身份核验",
+    ))
+}
+
+/// Windows 归档删除的 NT 原语（codex R7 #3/#5）：目录树删除与旁支文件删除共用同一组句柄原语（不跟随重解析点打开、句柄置删除位、原生布局枚举）。
+#[cfg(windows)]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    non_upper_case_globals,
+    dead_code
+)]
+pub(crate) mod nt {
+    use std::ffi::c_void;
+    use std::path::Path;
+    pub(crate) const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    pub(crate) const FILE_ADD_FILE: u32 = 0x0000_0002;
+    pub(crate) const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
+    pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    pub(crate) const DELETE_ACCESS: u32 = 0x0001_0000;
+    pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub(crate) const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+    pub(crate) const FILE_OPEN: u32 = 1;
+    pub(crate) const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    pub(crate) const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    pub(crate) const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    pub(crate) const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub(crate) const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    pub(crate) const FileAttributeTagInfo: i32 = 9;
+    pub(crate) const FileDispositionInfo: i32 = 4;
+    const FileRenameInformation: u32 = 10;
+    pub(crate) const FileDirectoryInformation: u32 = 1;
+    pub(crate) const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+    pub(crate) const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
+
+    #[repr(C)]
+    pub(crate) struct UNICODE_STRING {
+        length: u16,
+        maximum_length: u16,
+        _pad: u32,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    pub(crate) struct IO_STATUS_BLOCK {
+        status: i32,
+        _pad: u32,
+        information: u64,
+    }
+    #[repr(C)]
+    pub(crate) struct OBJECT_ATTRIBUTES {
+        length: u32,
+        _pad: u32,
+        root_directory: isize,
+        object_name: *mut UNICODE_STRING,
+        attributes: u32,
+        _pad2: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(crate) struct FILE_ATTRIBUTE_TAG_INFORMATION {
+        file_attributes: u32,
+        reparse_tag: u32,
+    }
+    #[repr(C)]
+    pub(crate) struct FILE_DISPOSITION_INFORMATION {
+        delete_file: u8,
+    }
+    /// NT 相对改名以已核验的父目录为根，文件名长度按 UTF-16 字节数计算。
+    #[repr(C)]
+    struct FILE_RENAME_INFORMATION {
+        replace_if_exists: u8,
+        root_directory: isize,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        pub(crate) fn NtCreateFile(
+            file_handle: *mut isize,
+            desired_access: u32,
+            object_attributes: *const OBJECT_ATTRIBUTES,
+            io_status_block: *mut IO_STATUS_BLOCK,
+            allocation_size: *const u64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *const c_void,
+            ea_length: u32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            file_handle: isize,
+            io_status_block: *mut IO_STATUS_BLOCK,
+            file_information: *const c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+        pub(crate) fn NtQueryDirectoryFile(
+            file_handle: isize,
+            event: isize,
+            apc_routine: *const c_void,
+            apc_context: *const c_void,
+            io_status_block: *mut IO_STATUS_BLOCK,
+            file_information: *mut c_void,
+            length: u32,
+            file_information_class: u32,
+            return_single_entry: u8,
+            file_name: *mut UNICODE_STRING,
+            restart_scan: u8,
+        ) -> i32;
+    }
+    extern "system" {
+        pub(crate) fn CloseHandle(handle: isize) -> i32;
+        pub(crate) fn GetFileInformationByHandleEx(
+            handle: isize,
+            info_class: i32,
+            info: *mut c_void,
+            length: u32,
+        ) -> i32;
+        pub(crate) fn SetFileInformationByHandle(
+            handle: isize,
+            info_class: i32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+        pub(crate) fn GetFileInformationByHandle(
+            handle: isize,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    /// BY_HANDLE_FILE_INFORMATION（codex R9 #10：句柄身份查询用）。
+    #[repr(C)]
+    pub(crate) struct ByHandleFileInformation {
+        pub(crate) attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        pub(crate) volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    /// 已打开句柄的对象身份（volume_serial:file_index，codex R9 #10）。取不到
+    /// 返回空串——调用方必须按「无法核对」处理，不得当作匹配。
+    pub(crate) fn handle_object_identity(handle: isize) -> String {
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            return String::new();
+        }
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        format!("{}:{}", info.volume_serial_number, index)
+    }
+    /// NT 命名空间路径（`\??\` 前缀，单反斜杠）：NtCreateFile 的 ObjectAttributes
+    /// 用「计数字符串」（UNICODE_STRING.Length 不含终止 NUL），且 `\??\` 才是
+    /// 内核对象管理器认可的 DOS 设备前缀——`\\??\` 会被当成两个重复分隔符解析
+    /// 失败（codex R7 #3）。返回值不含终止 NUL；构造 UNICODE_STRING 时 Length
+    /// = UTF-16 字节数，调用方需要 NUL 终止时自行补一个。
+    pub(crate) fn wide_nt_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = absolute.to_string_lossy();
+        let nt = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\??\UNC\{}", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            format!(r"\??\{}", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\") {
+            // 普通 UNC（\\server\share）同样必须走计数的 \??\UNC\server\share 表示
+            // （codex R8 #39）：落到盘符分支会得到无效的 \??\\server\share。
+            format!(r"\??\UNC\{}", rest)
+        } else {
+            format!(r"\??\{}", text)
+        };
+        Ok(nt.encode_utf16().collect())
+    }
+    /// NTSTATUS → Win32 风格 io::Error：NtCreateFile 返回的是 NTSTATUS（0xCxxxxxxx），
+    /// 直接塞给 from_raw_os_error 会被误读成 Win32 码，调用方的
+    /// `error.kind() == NotFound` 判断失真（codex R7 #3）。这里把删除流程关心的
+    /// 常见状态映射成正确 ErrorKind，其余统一为 Other。
+    pub(crate) fn nt_status_to_io_error(status: i32) -> std::io::Error {
+        let raw = status as u32;
+        let kind = match raw {
+            0xC000_0034 /* STATUS_OBJECT_NAME_NOT_FOUND */
+            | 0xC000_003A /* STATUS_OBJECT_PATH_NOT_FOUND */
+            | 0xC000_000F /* STATUS_NO_SUCH_FILE */ => std::io::ErrorKind::NotFound,
+            0xC000_0035 => std::io::ErrorKind::AlreadyExists, // STATUS_OBJECT_NAME_COLLISION
+            0xC000_0022 /* STATUS_ACCESS_DENIED */
+            | 0xC000_0043 /* STATUS_SHARING_VIOLATION */
+            | 0xC000_0056 /* STATUS_DELETE_PENDING */ => std::io::ErrorKind::PermissionDenied,
+            0xC000_0023 => std::io::ErrorKind::InvalidInput, // STATUS_BUFFER_TOO_SMALL
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, format!("NT 文件操作失败（NTSTATUS {raw:#010x}）"))
+    }
+    pub(crate) fn open_dir(root: isize, name: &[u16], delete: bool) -> std::io::Result<isize> {
+        open_with(
+            root,
+            name,
+            FILE_LIST_DIRECTORY
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | if delete { DELETE_ACCESS } else { 0 },
+            FILE_DIRECTORY_FILE,
+        )
+    }
+    /// 目录打开（可附加重命名目标需要的 FILE_ADD_FILE/FILE_ADD_SUBDIRECTORY 权限）。
+    pub(crate) fn open_dir_for_rename(root: isize, name: &[u16]) -> std::io::Result<isize> {
+        open_with(
+            root,
+            name,
+            FILE_LIST_DIRECTORY
+                | FILE_ADD_FILE
+                | FILE_ADD_SUBDIRECTORY
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE,
+        )
+    }
+    /// 不限制文件/目录类型的相对打开（句柄相对重命名与存在性探测用）。
+    pub(crate) fn open_relative_any(
+        root: isize,
+        name: &[u16],
+        access: u32,
+    ) -> std::io::Result<isize> {
+        open_with(root, name, access, 0)
+    }
+    fn open_with(
+        root: isize,
+        name: &[u16],
+        access: u32,
+        type_options: u32,
+    ) -> std::io::Result<isize> {
+        let mut name_buf = name.to_vec();
+        let mut us = UNICODE_STRING {
+            length: (name_buf.len() * 2) as u16,
+            maximum_length: (name_buf.len() * 2) as u16,
+            _pad: 0,
+            buffer: name_buf.as_mut_ptr(),
+        };
+        let attrs = OBJECT_ATTRIBUTES {
+            length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            _pad: 0,
+            root_directory: root,
+            object_name: &mut us,
+            attributes: OBJ_CASE_INSENSITIVE,
+            _pad2: 0,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            status: 0,
+            _pad: 0,
+            information: 0,
+        };
+        let mut handle = 0isize;
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attrs,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_READ_WRITE_DELETE,
+                FILE_OPEN,
+                type_options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(nt_status_to_io_error(status));
+        }
+        Ok(handle)
+    }
+    /// 句柄是否目录（按属性核验，不跟随重解析点）。
+    pub(crate) fn handle_is_directory(handle: isize) -> std::io::Result<bool> {
+        let mut info = FILE_ATTRIBUTE_TAG_INFORMATION::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+    }
+    pub(crate) fn verify_no_reparse(handle: isize) -> std::io::Result<()> {
+        let mut info = FILE_ATTRIBUTE_TAG_INFORMATION::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "归档目录包含重解析点，已拒绝删除",
+            ));
+        }
+        Ok(())
+    }
+    /// Win32 的 FileRenameInfo 在部分系统上拒绝非空的 RootDirectory（错误 87）。
+    /// 直接按 NT 相对名改名，内核在同一次操作中拒绝覆盖，包括探测后才出现的目标。
+    pub(super) fn rename_noreplace(
+        source: isize,
+        parent: isize,
+        name: &[u16],
+    ) -> std::io::Result<()> {
+        let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, file_name);
+        let bytes = std::mem::size_of_val(name);
+        let total = (offset + bytes).max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
+        let mut buffer = vec![0u64; total.div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut iosb = IO_STATUS_BLOCK {
+            status: 0,
+            _pad: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            (*info).replace_if_exists = 0;
+            (*info).root_directory = parent;
+            (*info).file_name_length = bytes as u32;
+            let dst = info.cast::<u8>().add(offset).cast::<u16>();
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+            NtSetInformationFile(
+                source,
+                &mut iosb,
+                info.cast(),
+                total as u32,
+                FileRenameInformation,
+            )
+        };
+        if status != 0 {
+            return Err(nt_status_to_io_error(status));
+        }
+        Ok(())
+    }
+    pub(crate) fn mark_delete(handle: isize) -> std::io::Result<()> {
+        let info = FILE_DISPOSITION_INFORMATION { delete_file: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    pub(crate) fn open_child_file(root: isize, name: &[u16]) -> std::io::Result<isize> {
+        let mut name_buf = name.to_vec();
+        let mut us = UNICODE_STRING {
+            length: (name_buf.len() * 2) as u16,
+            maximum_length: (name_buf.len() * 2) as u16,
+            _pad: 0,
+            buffer: name_buf.as_mut_ptr(),
+        };
+        let attrs = OBJECT_ATTRIBUTES {
+            length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            _pad: 0,
+            root_directory: root,
+            object_name: &mut us,
+            attributes: OBJ_CASE_INSENSITIVE,
+            _pad2: 0,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            status: 0,
+            _pad: 0,
+            information: 0,
+        };
+        let mut handle = 0isize;
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                DELETE_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attrs,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_READ_WRITE_DELETE,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(nt_status_to_io_error(status));
+        }
+        Ok(handle)
+    }
+    /// FILE_DIRECTORY_INFORMATION 的原生布局（codex R8 #2）：Windows 原生结构
+    /// 含 ChangeTime（偏移 32）与 AllocationSize（偏移 48），因此 FileNameLength
+    /// 在偏移 60、FileName 从偏移 64 开始（旧实现漏了两字段，把长度读在 44/48
+    /// 处，普通目录项的长度恒为 0 导致归档删除中止）。这里按 repr(C) 结构体 +
+    /// `offset_of!` 编译期断言锁死偏移，并以 `iosb.Information` 做边界校验。
+    #[repr(C)]
+    pub(crate) struct FILE_DIRECTORY_INFORMATION {
+        next_entry_offset: u32,
+        file_index: u32,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_attributes: u32,
+        file_name_length: u32,
+    }
+    pub(crate) const FILE_DIRECTORY_INFORMATION_NAME_LENGTH_OFFSET: usize =
+        std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, file_name_length);
+    pub(crate) const FILE_DIRECTORY_INFORMATION_NAME_OFFSET: usize =
+        std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, file_name_length)
+            + std::mem::size_of::<u32>();
+    const _: () = assert!(FILE_DIRECTORY_INFORMATION_NAME_LENGTH_OFFSET == 60);
+    const _: () = assert!(FILE_DIRECTORY_INFORMATION_NAME_OFFSET == 64);
+    const _: () = assert!(std::mem::size_of::<FILE_DIRECTORY_INFORMATION>() == 64);
+
+    pub(crate) fn next_entry(handle: isize, restart: bool) -> std::io::Result<Option<Vec<u16>>> {
+        let mut buffer = vec![0u64; 8192];
+        let mut iosb = IO_STATUS_BLOCK {
+            status: 0,
+            _pad: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                handle,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut iosb,
+                buffer.as_mut_ptr() as *mut c_void,
+                (buffer.len() * 8) as u32,
+                FileDirectoryInformation,
+                1,
+                std::ptr::null_mut(),
+                if restart { 1 } else { 0 },
+            )
+        };
+        if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
+            return Ok(None);
+        }
+        if status < 0 {
+            return Err(nt_status_to_io_error(status));
+        }
+        let returned = iosb.information as usize;
+        if returned > buffer.len() * 8 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "目录枚举返回长度异常，已拒绝删除",
+            ));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, returned) };
+        if returned < FILE_DIRECTORY_INFORMATION_NAME_OFFSET {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "目录枚举条目不完整，已拒绝删除",
+            ));
+        }
+        // 只解析本条（return_single_entry=1，一次一条）；长度从原生偏移读取。
+        let head = unsafe { &*(buffer.as_ptr() as *const FILE_DIRECTORY_INFORMATION) };
+        let name_len = head.file_name_length as usize;
+        let name_start = FILE_DIRECTORY_INFORMATION_NAME_OFFSET;
+        if name_len == 0 || name_len % 2 != 0 || name_start + name_len > returned {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "目录枚举条目文件名长度异常，已拒绝删除",
+            ));
+        }
+        let mut name = Vec::with_capacity(name_len / 2);
+        for chunk in bytes[name_start..name_start + name_len].chunks_exact(2) {
+            name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(Some(name))
+    }
+}
+
+#[cfg(windows)]
+fn remove_owned_archive_children(dir_handle: isize) -> std::io::Result<()> {
+    use nt::*;
+    verify_no_reparse(dir_handle)?;
+    // 第一遍：只核验全部子项（名字属于归档拥有的普通文件），不删除任何东西；
+    // 发现非预期子项/子目录/重解析点时整个目录保持原样（codex R10 #5）。
+    let mut owned: Vec<(Vec<u16>, String)> = Vec::new();
+    let mut restart = true;
+    loop {
+        let Some(name) = next_entry(dir_handle, restart)? else {
+            break;
+        };
+        restart = false;
+        if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
+            continue;
+        }
+        let text = String::from_utf16(&name).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "归档目录条目名非法，已拒绝删除",
+            )
+        })?;
+        if !is_owned_archive_entry(&text) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("归档目录包含非预期条目 {text:?}，已拒绝删除"),
+            ));
+        }
+        let file = match open_child_file(dir_handle, &name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档条目 {text:?} 不是普通文件或无法打开，已拒绝删除"),
+                ));
+            }
+        };
+        let identity = (|| -> std::io::Result<String> {
+            verify_no_reparse(file)?;
+            let identity = handle_object_identity(file);
+            if identity.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("归档条目 {text:?} 身份不可核对，已拒绝删除"),
+                ));
+            }
+            Ok(identity)
+        })();
+        unsafe { CloseHandle(file) };
+        owned.push((name, identity?));
+    }
+    // 第二遍：只对已核验且身份未变的条目置删除位。
+    for (name, recorded_identity) in owned {
+        let file = match open_child_file(dir_handle, &name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let result = (|| -> std::io::Result<()> {
+            verify_no_reparse(file)?;
+            let actual = handle_object_identity(file);
+            if actual.is_empty() || actual != recorded_identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "归档条目在删除前被替换，已拒绝删除",
+                ));
+            }
+            mark_delete(file)
+        })();
+        unsafe { CloseHandle(file) };
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_tree_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    use nt::*;
+    // codex R10 #5/#21：无期望身份的递归删除一律拒绝；目录内只允许删除归档拥有的
+    // 普通文件（非预期子项/子目录/重解析点 → 拒绝，保留数据）。
+    let expected = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "归档目录清理缺少期望对象身份，已拒绝",
+            )
+        })?;
+    let root_wide = wide_nt_path(base)?;
+    let root = open_dir(0, &root_wide, false)?;
+    if let Err(error) = verify_no_reparse(root) {
+        unsafe { CloseHandle(root) };
+        return Err(error);
+    }
+    let mut current = root;
+    for (index, part) in parts.iter().enumerate() {
+        let name: Vec<u16> = part.encode_utf16().collect();
+        let last = index + 1 == parts.len();
+        let next = match open_dir(current, &name, last) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                unsafe { CloseHandle(current) };
+                return Ok(());
+            }
+            Err(error) => {
+                unsafe { CloseHandle(current) };
+                return Err(error);
+            }
+        };
+        if last {
+            let result = (|| -> std::io::Result<()> {
+                verify_no_reparse(next)?;
+                // codex R9 #10：以已打开句柄的身份核对清单记录，后续清理全部作用在
+                // 这个句柄上，不按路径重开被替换的目录。
+                let actual = handle_object_identity(next);
+                if actual.is_empty() || actual != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "暂存对象身份与清单不一致（清单 {expected}，实际 {actual}），已拒绝删除"
+                        ),
+                    ));
+                }
+                remove_owned_archive_children(next)?;
+                mark_delete(next)
+            })();
+            unsafe {
+                CloseHandle(next);
+                CloseHandle(current);
+            }
+            return result;
+        }
+        // 中间目录同样必须核对重解析属性（codex R7 #5）：FILE_OPEN_REPARSE_POINT
+        // 打开时不会跟随链接，但打开成功不等于目标不是链接/junction 本身——
+        // 不核对的话，后续删除会继续在重定向后的对象上展开。
+        let verified = verify_no_reparse(next);
+        if let Err(error) = verified {
+            unsafe {
+                CloseHandle(next);
+                CloseHandle(current);
+            }
+            return Err(error);
+        }
+        unsafe { CloseHandle(current) };
+        current = next;
+    }
+    unsafe { CloseHandle(current) };
+    Ok(())
+}
+
+/// 句柄相对删除单个文件（codex R7 #5）：从 base 逐级打开真实目录（不跟随
+/// 重解析点）固定父目录，再在父句柄上相对打开最后一级文件并按句柄置删除位。
+/// 删除 `bots/groups/.archive/<id>.json` 这类「目录树之外的旁支文件」时不再
+/// 按完整路径解析——父目录被换成链接也无法把删除引到别处。
+#[cfg(windows)]
+fn remove_file_handle_relative(
+    base: &Path,
+    parts: &[&str],
+    expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    use nt::*;
+    // codex R10 #21：缺少期望身份的破坏性删除一律拒绝。
+    let expected = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "文件清理缺少期望对象身份，已拒绝",
+            )
+        })?;
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "归档文件路径为空",
+        ));
+    }
+    let root_wide = wide_nt_path(base)?;
+    let root = open_dir(0, &root_wide, false)?;
+    // 初始根句柄同样必须核对（codex R8 #3）：根被换成重解析点时不按它解析子项。
+    if let Err(error) = verify_no_reparse(root) {
+        unsafe { CloseHandle(root) };
+        return Err(error);
+    }
+    let mut current = root;
+    for (index, part) in parts.iter().enumerate() {
+        let name: Vec<u16> = part.encode_utf16().collect();
+        let last = index + 1 == parts.len();
+        if last {
+            let file = match open_child_file(current, &name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    unsafe { CloseHandle(current) };
+                    return Ok(());
+                }
+                Err(error) => {
+                    unsafe { CloseHandle(current) };
+                    return Err(error);
+                }
+            };
+            let result = (|| -> std::io::Result<()> {
+                verify_no_reparse(file)?;
+                // codex R9 #10：按句柄身份核对清单后才置删除位（同一句柄，无路径重开竞态）。
+                let actual = handle_object_identity(file);
+                if actual.is_empty() || actual != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "暂存对象身份与清单不一致（清单 {expected}，实际 {actual}），已拒绝删除"
+                        ),
+                    ));
+                }
+                mark_delete(file)
+            })();
+            unsafe { CloseHandle(file) };
+            unsafe { CloseHandle(current) };
+            return result;
+        }
+        let next = match open_dir(current, &name, false) {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                unsafe { CloseHandle(current) };
+                return Ok(());
+            }
+            Err(error) => {
+                unsafe { CloseHandle(current) };
+                return Err(error);
+            }
+        };
+        let verified = verify_no_reparse(next);
+        if let Err(error) = verified {
+            unsafe {
+                CloseHandle(next);
+                CloseHandle(current);
+            }
+            return Err(error);
+        }
+        unsafe { CloseHandle(current) };
+        current = next;
+    }
+    unsafe { CloseHandle(current) };
+    Ok(())
+}
+
+/// 句柄相对同目录重命名（codex R8 #3/#4，codex R9 #10 修正）：从 base 逐级打开
+/// 真实目录（不跟随重解析点）固定父目录句柄，再在固定父句柄上做无覆盖重命名。
+/// 源不存在（含父目录链缺失）返回 Ok(None)；目标已存在返回 AlreadyExists（绝不
+/// 覆盖）。成功时返回 Some(源对象身份)（volume:file_index，取自被改名的同一个
+/// 句柄，供暂存清单在不可逆清理前复核）。组删除用它把归档目录/旧归档/活房间
+/// JSON 可逆地暂存到同目录隐藏名。
+#[cfg(windows)]
+fn rename_in_dir_handle_relative(
+    base: &Path,
+    dir_parts: &[&str],
+    src_name: &str,
+    dst_name: &str,
+    expect_dir: bool,
+) -> std::io::Result<Option<String>> {
+    use nt::*;
+    if src_name.is_empty()
+        || dst_name.is_empty()
+        || src_name.contains(['/', '\\'])
+        || dst_name.contains(['/', '\\'])
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "重命名文件名非法",
+        ));
+    }
+    let root_wide = wide_nt_path(base)?;
+    let root = open_dir(0, &root_wide, false)?;
+    if let Err(error) = verify_no_reparse(root) {
+        unsafe { CloseHandle(root) };
+        return Err(error);
+    }
+    let mut current = root;
+    for (index, part) in dir_parts.iter().enumerate() {
+        let name: Vec<u16> = part.encode_utf16().collect();
+        let is_last_dir = index + 1 == dir_parts.len();
+        let opened = if is_last_dir {
+            open_dir_for_rename(current, &name)
+        } else {
+            open_dir(current, &name, false)
+        };
+        let next = match opened {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                unsafe { CloseHandle(current) };
+                return Ok(None);
+            }
+            Err(error) => {
+                unsafe { CloseHandle(current) };
+                return Err(error);
+            }
+        };
+        if let Err(error) = verify_no_reparse(next) {
+            unsafe {
+                CloseHandle(next);
+                CloseHandle(current);
+            }
+            return Err(error);
+        }
+        unsafe { CloseHandle(current) };
+        current = next;
+    }
+    let src_u16: Vec<u16> = src_name.encode_utf16().collect();
+    let dst_u16: Vec<u16> = dst_name.encode_utf16().collect();
+    // 目标存在探测（不覆盖）：能打开即已存在。
+    match open_relative_any(current, &dst_u16, FILE_READ_ATTRIBUTES | SYNCHRONIZE) {
+        Ok(existing) => {
+            unsafe {
+                CloseHandle(existing);
+                CloseHandle(current);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "重命名目标已存在",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            unsafe { CloseHandle(current) };
+            return Err(error);
+        }
+    }
+    let source = match open_relative_any(
+        current,
+        &src_u16,
+        DELETE_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    ) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            unsafe { CloseHandle(current) };
+            return Ok(None);
+        }
+        Err(error) => {
+            unsafe { CloseHandle(current) };
+            return Err(error);
+        }
+    };
+    let result = (|| -> std::io::Result<String> {
+        verify_no_reparse(source)?;
+        let is_dir = handle_is_directory(source)?;
+        if is_dir != expect_dir {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                if expect_dir {
+                    "群聊归档路径不是真实目录，已拒绝删除"
+                } else {
+                    "群聊房间路径是目录，已拒绝删除"
+                },
+            ));
+        }
+        // 身份取自被改名的同一个句柄（codex R9 #10）：句柄在改名期间锁定该对象，
+        // 身份与改名绑定同一个对象。取不到身份时照常改名，但调用方（暂存清单）
+        // 必须把空身份按「无法核对」拒绝销毁处理。
+        let identity = handle_object_identity(source);
+        rename_noreplace(source, current, &dst_u16)?;
+        Ok(identity)
+    })();
+    unsafe {
+        CloseHandle(source);
+        CloseHandle(current);
+    }
+    result.map(Some)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_file_handle_relative(
+    _base: &Path,
+    _parts: &[&str],
+    _expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持句柄相对归档删除",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_tree_handle_relative(
+    _base: &Path,
+    _parts: &[&str],
+    _expected_identity: Option<&str>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持句柄相对归档删除",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn rename_in_dir_handle_relative(
+    _base: &Path,
+    _dir_parts: &[&str],
+    _src_name: &str,
+    _dst_name: &str,
+    _expect_dir: bool,
+) -> std::io::Result<Option<String>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持句柄相对重命名",
+    ))
+}
+
 const ARCHIVE_SEGMENT_LINES: u64 = 500;
 
 /// 群聊归档元信息（按房间实例隔离）：<groups>/.archive/<id>/meta.json。
@@ -1546,6 +3493,255 @@ fn new_room_instance_id() -> String {
 /// 版本比较 + 原子替换在锁内一体完成。群命令只在本机 GUI 进程执行，跨进程写入
 /// 不属于该存储的合同（工作区直接改文件会因版本不匹配被拒绝）。
 static GROUP_CRITICAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 群聊删除事务清单（codex R9 #9/#10）。删除不再只靠「依次改名到隐藏名」：
+/// 动手之前先把删除意图（含每个对象在暂存时核验的身份）持久化到
+/// `<groups>/.rclaw-delete-txn-<id>.txn`，之后每推进一步都同步更新清单。
+/// 任何房间读、写、删除入口都会先按清单恢复中断的事务：
+/// - `staging`：逻辑删除**未提交** —— 把已暂存对象无覆盖改回公共名（可逆恢复），
+///   全部还原成功才删除清单；房间与历史恢复原样可见。
+/// - `committed`：三个对象都已暂存（= 逻辑删除已提交）—— 逐个核对暂存对象的
+///   当前身份与清单记录一致后才做不可逆清理；全部清理成功才删除清单，失败保留
+///   隐藏对象与清单待下次重试（绝不把被换掉的无关对象递归删除）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GroupDeleteTxn {
+    id: String,
+    /// "staging"（未提交，恢复 = 还原）或 "committed"（已提交，恢复 = 清理）。
+    state: String,
+    #[serde(default)]
+    archive: GroupDeleteTxnSlot,
+    #[serde(default)]
+    legacy: GroupDeleteTxnSlot,
+    #[serde(default)]
+    room: GroupDeleteTxnSlot,
+}
+
+/// 删除事务里单个对象（归档目录 / 旧实例归档 / 活房间 JSON）的暂存进度与身份。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GroupDeleteTxnSlot {
+    /// 已选定、清单已记录但尚未完成改名的隐藏名（崩溃后据此区分「改名前/后」）。
+    #[serde(default)]
+    pending: Option<String>,
+    /// 改名已完成的隐藏名。
+    #[serde(default)]
+    staged: Option<String>,
+    /// 暂存时核验的对象身份（dev:ino / volume:index）；不可逆清理前必须匹配。
+    #[serde(default)]
+    identity: Option<String>,
+}
+
+/// 删除事务里的三个被删对象。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteSlot {
+    /// `groups/.archive/<id>`（历史分段目录）。
+    Archive,
+    /// `groups/.archive/<id>.json`（旧实例归档文件）。
+    Legacy,
+    /// `groups/<id>.json`（活房间 JSON）。
+    Room,
+}
+
+impl DeleteSlot {
+    fn dir_parts(self) -> &'static [&'static str] {
+        match self {
+            DeleteSlot::Archive | DeleteSlot::Legacy => &["bots", "groups", ".archive"],
+            DeleteSlot::Room => &["bots", "groups"],
+        }
+    }
+
+    fn public_name(self, id: &str) -> String {
+        match self {
+            DeleteSlot::Archive => id.to_string(),
+            DeleteSlot::Legacy | DeleteSlot::Room => format!("{id}.json"),
+        }
+    }
+
+    fn expect_dir(self) -> bool {
+        matches!(self, DeleteSlot::Archive)
+    }
+
+    fn hidden_suffix(self) -> &'static str {
+        match self {
+            DeleteSlot::Archive => "archive",
+            DeleteSlot::Legacy => "legacy",
+            DeleteSlot::Room => "room",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DeleteSlot::Archive => "归档目录",
+            DeleteSlot::Legacy => "旧实例归档",
+            DeleteSlot::Room => "房间 JSON",
+        }
+    }
+
+    fn slot<'a>(self, txn: &'a GroupDeleteTxn) -> &'a GroupDeleteTxnSlot {
+        match self {
+            DeleteSlot::Archive => &txn.archive,
+            DeleteSlot::Legacy => &txn.legacy,
+            DeleteSlot::Room => &txn.room,
+        }
+    }
+
+    fn slot_mut<'a>(self, txn: &'a mut GroupDeleteTxn) -> &'a mut GroupDeleteTxnSlot {
+        match self {
+            DeleteSlot::Archive => &mut txn.archive,
+            DeleteSlot::Legacy => &mut txn.legacy,
+            DeleteSlot::Room => &mut txn.room,
+        }
+    }
+}
+
+/// 归档目录内允许的条目名（与 `ensure_archived` / `atomic_write` 的落盘命名一致）：
+/// `meta.json`、`seg-<N>.json` 以及 `atomic_write` 的 sidecar（`.<name>.bak` /
+/// `.<name>.<16hex>.tmp`）。其它任何名字（尤其子目录/链接）都不是归档拥有的内容，
+/// 清理时必须拒绝而不是递归清掉（codex R10 #5/#21）。
+fn is_owned_archive_entry(name: &str) -> bool {
+    fn is_segment(name: &str) -> bool {
+        name.strip_prefix("seg-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|num| {
+                !num.is_empty() && num.len() <= 20 && num.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    }
+    if name == "meta.json" || is_segment(name) {
+        return true;
+    }
+    let Some(body) = name.strip_prefix('.') else {
+        return false;
+    };
+    if let Some(inner) = body.strip_suffix(".bak") {
+        return inner == "meta.json" || is_segment(inner);
+    }
+    if let Some(inner) = body.strip_suffix(".tmp") {
+        if let Some((inner_name, nonce)) = inner.rsplit_once('.') {
+            let hex = nonce.len() == 16
+                && nonce
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            return hex && (inner_name == "meta.json" || is_segment(inner_name));
+        }
+    }
+    false
+}
+
+/// 校验删除事务清单里的暂存名是否是系统为该 group id / 槽位生成的精确单段隐藏名
+/// （codex R10 #4）：`.rclaw-deleting-{id}.{16hex}.{suffix}`，绝不允许路径分隔符、
+/// 父级引用或绝对路径混进文件系统操作。
+fn is_generated_delete_hidden_name(id: &str, slot: DeleteSlot, name: &str) -> bool {
+    if !is_valid_group_id(id)
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    let prefix = format!(".rclaw-deleting-{id}.");
+    let suffix = format!(".{}", slot.hidden_suffix());
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some(nonce) = rest.strip_suffix(&suffix) else {
+        return false;
+    };
+    nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// 由已验证的暂存隐藏名推导「清理独占目录」名（Unix 破坏性清理用，codex R10 #21）：
+/// 保留同样的 id/nonce/suffix，只是前缀换成 `.rclaw-cleanup-`（仍是单段、非 `.json`）。
+fn cleanup_dir_name_for_hidden(hidden: &str) -> Option<String> {
+    let rest = hidden.strip_prefix(".rclaw-deleting-")?;
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains('\0')
+        || rest == "."
+        || rest == ".."
+    {
+        return None;
+    }
+    Some(format!(".rclaw-cleanup-{rest}"))
+}
+
+/// 删除事务清单的完整校验（codex R10 #4）：任何文件系统操作之前先核对 group id、
+/// state 与每个槽位的组合/生成的单段暂存名/身份形态。损坏或被替换的清单（例如
+/// staged 指定绝对路径/父目录相对路径、state 未知、pending 与 staged 并存、committed
+/// 仍带 pending）一律拒绝处理（恢复失败 → 该房间 fail-closed 封锁待人工处理）。
+fn validate_delete_txn(id: &str, txn: &GroupDeleteTxn) -> Result<()> {
+    if !is_valid_group_id(id) || txn.id != id {
+        return Err(StoreError::Other(format!(
+            "群聊 {id} 的删除事务清单 id 非法（清单记录 {}），已拒绝处理",
+            txn.id
+        )));
+    }
+    let state = txn.state.as_str();
+    if state != "staging" && state != "committed" {
+        return Err(StoreError::Other(format!(
+            "群聊 {id} 的删除事务清单状态未知（{state:?}），已拒绝处理"
+        )));
+    }
+    for slot in [DeleteSlot::Archive, DeleteSlot::Legacy, DeleteSlot::Room] {
+        let entry = slot.slot(txn);
+        if entry.pending.is_some() && entry.staged.is_some() {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的{}删除事务记录冲突（pending 与 staged 同时存在），已拒绝处理",
+                slot.label()
+            )));
+        }
+        if state == "committed" && entry.pending.is_some() {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的{}已提交删除事务仍带未完成暂存记录，已拒绝处理",
+                slot.label()
+            )));
+        }
+        let has_name = entry.pending.is_some() || entry.staged.is_some();
+        for name in [entry.pending.as_deref(), entry.staged.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !is_generated_delete_hidden_name(id, slot, name) {
+                return Err(StoreError::Other(format!(
+                    "群聊 {id} 的{}删除事务暂存名非法（{name:?}），已拒绝处理",
+                    slot.label()
+                )));
+            }
+        }
+        if let Some(identity) = entry.identity.as_deref() {
+            let trimmed = identity.trim();
+            if trimmed.is_empty()
+                || trimmed != identity
+                || identity.len() > 128
+                || identity.contains('/')
+                || identity.contains('\\')
+                || identity.contains('\0')
+                || identity.chars().any(char::is_control)
+            {
+                return Err(StoreError::Other(format!(
+                    "群聊 {id} 的{}删除事务对象身份非法，已拒绝处理",
+                    slot.label()
+                )));
+            }
+        }
+        if has_name
+            && entry
+                .identity
+                .as_deref()
+                .is_none_or(|identity| identity.trim().is_empty())
+        {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的{}删除事务缺少对象身份，已拒绝处理",
+                slot.label()
+            )));
+        }
+    }
+    Ok(())
+}
 
 impl GroupStore {
     /// `base` 为 agent 存储根。
@@ -1648,40 +3844,72 @@ impl GroupStore {
         Ok(self.groups_dir.join(".archive").join(id))
     }
 
-    /// 受保护地递归删除某个归档子目录：逐段核无重定向、固定父目录与目标目录
-    /// 身份后再删除，绝不顺着链接/junction 删到别处。
-    fn remove_archive_dir_checked(&self, id: &str, dir: &Path) -> Result<()> {
-        let _ = self.validate_or_create_chain(&["bots", "groups", ".archive"], false)?;
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if Self::is_redirect_meta(&meta) || !meta.is_dir() {
+    /// 受保护地清理某个归档子目录（重建路径，codex R10 #5）：先重新核对归档代次
+    /// （`expected_meta_instance`：旧实例 id；`None` = 期望无 meta 仅有残留分段）与
+    /// 当前新实例不同，再绑定目录身份交由受保护清理——只删除归档拥有的普通文件，
+    /// 出现非预期子项/子目录/链接即拒绝（不再无身份递归删除）。
+    fn remove_archive_dir_checked(
+        &self,
+        id: &str,
+        dir: &Path,
+        expected_meta_instance: Option<&str>,
+        new_instance_id: &str,
+    ) -> Result<()> {
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        let expected_parent = self.groups_dir.join(".archive");
+        if dir.parent() != Some(expected_parent.as_path())
+            || dir.file_name().and_then(|value| value.to_str()) != Some(id)
+        {
+            return Err(StoreError::Other("群聊归档目录路径异常，已拒绝删除".into()));
+        }
+        let identity = match entry_object_identity(dir).map_err(StoreError::Io)? {
+            None => return Ok(()),
+            Some(identity) if identity.trim().is_empty() => {
+                return Err(StoreError::Other(
+                    "群聊归档目录身份不可核对（可能是符号链接/重解析点），已拒绝删除".into(),
+                ));
+            }
+            Some(identity) => identity,
+        };
+        // 核对归档代次：清理对象必须仍是先前分析的那一代（且绝不是正在创建的新实例）。
+        let meta = self.read_archive_meta(id)?;
+        match (expected_meta_instance, meta.as_ref()) {
+            (Some(expected), Some(current)) => {
+                if current.instance_id != expected {
                     return Err(StoreError::Other(
-                        "群聊归档目录是符号链接/重解析点，已拒绝删除".into(),
+                        "群聊归档元数据代次在重建清理前发生变化，已拒绝删除".into(),
+                    ));
+                }
+                if !new_instance_id.trim().is_empty() && current.instance_id == new_instance_id {
+                    return Err(StoreError::Other(
+                        "群聊归档属于正在创建的新实例，已拒绝删除".into(),
                     ));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(StoreError::Io(error)),
+            (None, None) => {}
+            _ => {
+                return Err(StoreError::Other(
+                    "群聊归档元数据代次在重建清理前发生变化，已拒绝删除".into(),
+                ));
+            }
         }
-        let archive_root = self.groups_dir.join(".archive");
-        let root_identity = crate::document::directory_object_identity(&archive_root);
-        if root_identity.is_empty() {
-            return Err(StoreError::Other("无法核对群聊归档根身份".into()));
-        }
-        let dir_identity = crate::document::directory_object_identity(dir);
-        if dir_identity.is_empty() {
-            return Err(StoreError::Other("无法核对群聊归档目录身份".into()));
-        }
-        if crate::document::directory_object_identity(&archive_root) != root_identity
-            || crate::document::directory_object_identity(dir) != dir_identity
-            || dir.parent() != Some(archive_root.as_path())
-            || dir.file_name().and_then(|value| value.to_str()) != Some(id)
-        {
+        let identity_after = match entry_object_identity(dir).map_err(StoreError::Io)? {
+            None => return Ok(()),
+            Some(identity_after) => identity_after,
+        };
+        if identity_after.is_empty() || identity_after != identity {
             return Err(StoreError::Other(
-                "群聊归档目录在删除前身份发生变化，已取消".into(),
+                "群聊归档目录在重建清理前身份发生变化，已拒绝删除".into(),
             ));
         }
-        std::fs::remove_dir_all(dir).map_err(StoreError::Io)
+        remove_tree_handle_relative(
+            &self.base,
+            &["bots", "groups", ".archive", id],
+            Some(identity.as_str()),
+        )
+        .map_err(StoreError::Io)
     }
 
     fn read_archive_meta(&self, id: &str) -> Result<Option<GroupArchiveMeta>> {
@@ -1856,7 +4084,12 @@ impl GroupStore {
                 // 归属冲突/损坏：只有“已确认房间不存在”的创建路径才允许清空；
                 // 普通更新必须隔离旧目录保留可恢复数据。
                 if verified_recreation {
-                    self.remove_archive_dir_checked(id, &dir)?;
+                    self.remove_archive_dir_checked(
+                        id,
+                        &dir,
+                        Some(existing.instance_id.as_str()),
+                        instance_id,
+                    )?;
                 } else {
                     self.quarantine_archive_dir(id, &dir)?;
                 }
@@ -1870,7 +4103,7 @@ impl GroupStore {
             }
             None if !existing_segments.is_empty() && verified_recreation => {
                 // 确认房间不存在的新建路径：无归属分段不能带入新房间。
-                self.remove_archive_dir_checked(id, &dir)?;
+                self.remove_archive_dir_checked(id, &dir, None, instance_id)?;
                 segments_present.clear();
                 GroupArchiveMeta {
                     instance_id: instance_id.to_string(),
@@ -1978,6 +4211,7 @@ impl GroupStore {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        Self::check_not_delete_blocked(self, id)?;
         let segments = self.archive_segment_numbers(id)?;
         let meta = self.read_archive_meta_checked(id, &segments)?;
         match meta {
@@ -2000,6 +4234,7 @@ impl GroupStore {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        Self::check_not_delete_blocked(self, &room.id)?;
         let segments = self.archive_segment_numbers(&room.id)?;
         let room_hot_first = room.lines.first().map(|line| line.seq);
         // 空热窗口时已提交边界是 next_seq（而不是 u64::MAX）：失败保存写入的
@@ -2021,37 +4256,29 @@ impl GroupStore {
             Some(_) => GroupArchiveMeta::default(),
             None => GroupArchiveMeta::default(),
         };
+        // 保留边界必须来自实际存在且可见的归档分段：meta.min_seq 可能仍指向
+        // 已缺失的首段，不能据此声称还有更早历史。
         let archived_min = if meta.instance_id.is_empty() || meta.instance_id != room.instance_id {
             0
-        } else if uncommitted {
+        } else {
             let mut min = 0u64;
             for num in segments.iter().copied() {
-                if let Some(lines) = self.read_archive_segment(&room.id, num)? {
-                    if let Some(found) = lines
-                        .iter()
-                        .filter(|line| line.seq < committed_boundary)
-                        .map(|line| line.seq)
-                        .min()
-                    {
-                        if min == 0 || found < min {
-                            min = found;
-                        }
+                let Some(lines) = self.read_archive_segment(&room.id, num)? else {
+                    continue;
+                };
+                let found = lines
+                    .iter()
+                    .filter(|line| !uncommitted || line.seq < committed_boundary)
+                    .map(|line| line.seq)
+                    .min();
+                if let Some(found) = found {
+                    if min == 0 || found < min {
+                        min = found;
                     }
+                    break;
                 }
             }
             min
-        } else if meta.min_seq > 0 {
-            meta.min_seq
-        } else if !segments.is_empty() {
-            let mut min = 0u64;
-            for num in segments.into_iter().take(1) {
-                if let Some(lines) = self.read_archive_segment(&room.id, num)? {
-                    min = lines.iter().map(|line| line.seq).min().unwrap_or(0);
-                }
-            }
-            min
-        } else {
-            0
         };
         let room_oldest = room_hot_first;
         let has_older = archived_min > 0 && room_oldest.map_or(true, |first| archived_min < first);
@@ -2077,6 +4304,7 @@ impl GroupStore {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        Self::check_not_delete_blocked(self, id)?;
         let path = self.room_path(id)?;
         let raw = std::fs::read(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => StoreError::Other(format!("群聊不存在: {id}")),
@@ -2112,30 +4340,25 @@ impl GroupStore {
         } else {
             all_segments
         };
-        let retained_archived = if uncommitted {
+        let retained_archived = {
             let mut min = 0u64;
             for num in segment_nums.iter().copied() {
-                if let Some(lines) = self.read_archive_segment(id, num)? {
-                    if let Some(found) = lines
-                        .iter()
-                        .filter(|line| line.seq < committed_boundary)
-                        .map(|line| line.seq)
-                        .min()
-                    {
-                        if min == 0 || found < min {
-                            min = found;
-                        }
+                let Some(lines) = self.read_archive_segment(id, num)? else {
+                    continue;
+                };
+                let found = lines
+                    .iter()
+                    .filter(|line| !uncommitted || line.seq < committed_boundary)
+                    .map(|line| line.seq)
+                    .min();
+                if let Some(found) = found {
+                    if min == 0 || found < min {
+                        min = found;
                     }
+                    break;
                 }
             }
             (min > 0).then_some(min)
-        } else if meta.min_seq > 0 {
-            Some(meta.min_seq)
-        } else if let Some(first) = segment_nums.first() {
-            self.read_archive_segment(id, *first)?
-                .and_then(|lines| lines.iter().map(|line| line.seq).min())
-        } else {
-            None
         };
         let archived_visible_cap = if uncommitted {
             committed_boundary
@@ -2194,10 +4417,36 @@ impl GroupStore {
     /// 列出全部房间（轻量摘要：不含日志与活动流全文）。
     pub fn list(&self) -> Vec<GroupRoom> {
         let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.groups_dir) else {
-            return out;
+        let _guard = match GROUP_CRITICAL.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::warn!("群聊存储锁已毒化，列表按 fail-closed 返回空");
+                return out;
+            }
         };
-        for entry in entries.flatten() {
+        // 先恢复中断的删除事务（codex R9 #9）：恢复失败时 fail-closed 返回空列表
+        // （codex R10 #20：不能把恢复失败当成空封锁集继续展示可能仍被暂存的房间）。
+        let blocked = match self.recover_delete_transactions_locked() {
+            Ok(blocked) => blocked,
+            Err(error) => {
+                tracing::warn!("群聊删除事务恢复失败，列表按 fail-closed 返回空: {error}");
+                return out;
+            }
+        };
+        let entries = match std::fs::read_dir(&self.groups_dir) {
+            Ok(entries) => entries,
+            Err(_) => return out,
+        };
+        for entry in entries {
+            // codex R10 #20：目录枚举错误不丢弃（flatten）；任一条目读取失败按
+            // fail-closed 中止本次列表，避免漏看暂存/封锁房间。
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!("群聊目录枚举失败，列表按 fail-closed 返回空: {error}");
+                    return Vec::new();
+                }
+            };
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -2207,6 +4456,14 @@ impl GroupStore {
                 .and_then(|b| serde_json::from_slice::<GroupRoom>(&b).map_err(StoreError::Json))
             {
                 Ok(mut room) => {
+                    // 直接核对本房间的删除事务清单（不只依赖目录枚举出来的 blocked 集）。
+                    if let Err(error) = self.ensure_not_delete_blocked(&room.id, &blocked) {
+                        tracing::warn!(
+                            "群聊 {} 存在未恢复的删除事务，已从列表隐藏: {error}",
+                            room.id
+                        );
+                        continue;
+                    }
                     room.lines.clear();
                     room.activities.clear();
                     out.push(room);
@@ -2218,8 +4475,15 @@ impl GroupStore {
         out
     }
 
-    /// 读取完整房间。
+    /// 读取完整房间。读取前先恢复中断的删除事务（codex R9 #9）：恢复失败时
+    /// fail-closed 封锁该房间（其归档可能仍处于隐藏暂存名，展示会造成
+    /// 「房间可见、历史不可达」的假象）。
     pub fn get(&self, id: &str) -> Result<GroupRoom> {
+        let _guard = GROUP_CRITICAL
+            .lock()
+            .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        let blocked = self.recover_delete_transactions_locked()?;
+        self.ensure_not_delete_blocked(id, &blocked)?;
         let path = self.room_path(id)?;
         let raw = std::fs::read(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => StoreError::Other(format!("群聊不存在: {id}")),
@@ -2247,6 +4511,15 @@ impl GroupStore {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
+        // 写入前先恢复中断的删除事务（codex R9 #9）：否则「归档已暂存、房间仍在」
+        // 的中断状态会以原名新建归档，旧历史被永久搁置在隐藏名上。
+        let blocked = self.recover_delete_transactions_locked()?;
+        if let Err(error) = self.ensure_not_delete_blocked(&room.id, &blocked) {
+            return Err(StoreError::Other(format!(
+                "群聊 {} 存在未完成的删除事务且恢复失败，已暂时封锁写入，请检查磁盘后重试（{error}）",
+                room.id
+            )));
+        }
         let path = self.room_path(&room.id)?;
         ensure_dir(&self.groups_dir)?;
         let current = match std::fs::read(&path) {
@@ -2354,13 +4627,9 @@ impl GroupStore {
         if allow_create {
             room.pending_evicted.clear();
             // 仅在没有写入新实例归档时清理旧实例归档；新建时带 pending 已由
-            // ensure_archived 重建为新实例归档，不能在这里删除。
-            if let Ok(legacy) = self
-                .archive_dir(&stored.id)
-                .map(|dir| dir.with_extension("json"))
-            {
-                let _ = std::fs::remove_file(legacy);
-            }
+            // ensure_archived 重建为新实例归档，不能在这里删除。句柄相对删除
+            // （codex R7 #5），失败不阻断保存（下次保存重试）。
+            let _ = self.remove_legacy_archive_file(&stored.id);
         } else {
             room.pending_evicted.clear();
         }
@@ -2368,23 +4637,882 @@ impl GroupStore {
     }
 
     /// 删除房间（与保存共用临界区；删除后旧快照的保存会因版本不匹配被拒绝）。
-    /// 对应归档一并删除。
+    /// 对应归档一并删除。codex R8 #3/#4 修正两处：
+    /// - 活房间 JSON 与旧实例归档一样走「逐级核验真实目录句柄 + 固定父句柄相对
+    ///   操作」，不再 `std::fs::remove_file(&path)`（`bots/groups` 被换成链接/
+    ///   junction 时不把删除引到别处，根/中间目录句柄均核对重解析属性）；
+    /// - 删除可逆：先在同目录隐藏名**暂存**归档目录、旧归档与活房间 JSON（全部
+    ///   句柄相对无覆盖 rename），任一步失败立即还原已暂存对象并报错——归档与
+    ///   历史在逻辑删除提交前绝不被销毁；全部暂存完成才算提交。
+    /// codex R9 #9/#10 修正：删除意图先持久化为事务清单（见
+    /// [`GroupDeleteTxn`]），每推进一步都同步更新；任何房间读、写、删除入口先
+    /// 按清单恢复中断的事务（staging=还原公共名，committed=核验身份后清理），
+    /// 「归档已改名、活房间未改名」之间崩溃不再留下可见房间 + 不可达历史，写入
+    /// 也不会以原名新建归档；不可逆清理前逐个核对暂存对象身份（staging 时记录
+    /// dev:ino / volume:index），清单与现物不一致时保留对象不销毁。
     pub fn delete(&self, id: &str) -> Result<bool> {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
-        let path = self.room_path(id)?;
-        let archive_dir = self.archive_dir(id)?;
-        let existed = path.exists();
-        if existed {
-            std::fs::remove_file(&path).map_err(StoreError::Io)?;
+        // 先恢复全部未完成事务（含本 id 可能存在的上一轮删除清单）。
+        let blocked = self.recover_delete_transactions_locked()?;
+        if let Err(error) = self.ensure_not_delete_blocked(id, &blocked) {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 存在未完成的删除事务且恢复失败，已暂时封锁该房间，请检查磁盘后重试（{error}）"
+            )));
         }
-        self.remove_archive_dir_checked(id, &archive_dir)?;
-        let legacy = archive_dir.with_extension("json");
-        if std::fs::symlink_metadata(&legacy).is_ok() {
-            let _ = std::fs::remove_file(legacy);
+        let _ = self.room_path(id)?;
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        if self.read_delete_txn(id)?.is_some() {
+            // 恢复后清单仍在（不可达）——防御性拒绝，避免叠加事务。
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单仍在，拒绝开启新一轮删除"
+            )));
+        }
+        let mut txn = GroupDeleteTxn {
+            id: id.to_string(),
+            state: "staging".to_string(),
+            archive: GroupDeleteTxnSlot::default(),
+            legacy: GroupDeleteTxnSlot::default(),
+            room: GroupDeleteTxnSlot::default(),
+        };
+        // 先落盘删除意图（staging 清单），再做任何改名（#9：崩溃可恢复）。
+        self.write_delete_txn(&txn)?;
+        if let Err(error) = self.stage_all_delete_slots_locked(&mut txn) {
+            // 暂存中断：立即尝试还原已暂存对象（无覆盖改回公共名）。
+            let failures = self.restore_delete_staging_locked(&mut txn)?;
+            if failures.is_empty() {
+                self.remove_delete_txn(id)?;
+                return Err(StoreError::Other(format!(
+                    "群聊 {id} 删除失败（对象已保持原样）: {error}"
+                )));
+            }
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 删除失败（{error}）；部分已暂存对象未能立即还原，清单已保留，\
+                 下次访问将自动还原: {}",
+                failures.join("；")
+            )));
+        }
+        // 提交点：state=committed 已落盘（三个公共名同时消失）。
+        let existed = txn.room.staged.is_some();
+        let all_cleared = self.cleanup_delete_staging_locked(&mut txn)?;
+        if all_cleared {
+            self.remove_delete_txn(id)?;
+        } else {
+            tracing::warn!(
+                "群聊 {id} 已逻辑删除，但部分暂存对象未能清理（身份核对未过或删除失败），\
+                 对象与清单已保留，下次访问自动重试"
+            );
         }
         Ok(existed)
+    }
+
+    /// 删除事务清单路径：`<groups>/.rclaw-delete-txn-<id>.txn`（非 `.json` 后缀，
+    /// [`GroupStore::list`] 与房间读取不会把它误当房间）。
+    fn delete_txn_path(&self, id: &str) -> PathBuf {
+        self.groups_dir.join(format!(".rclaw-delete-txn-{id}.txn"))
+    }
+
+    fn write_delete_txn(&self, txn: &GroupDeleteTxn) -> Result<()> {
+        validate_delete_txn(&txn.id, txn)?;
+        let body = serde_json::to_vec_pretty(txn).map_err(StoreError::Json)?;
+        atomic_write(&self.delete_txn_path(&txn.id), &body)
+    }
+
+    fn remove_delete_txn(&self, id: &str) -> Result<()> {
+        match std::fs::remove_file(self.delete_txn_path(id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    fn read_delete_txn(&self, id: &str) -> Result<Option<GroupDeleteTxn>> {
+        let path = self.delete_txn_path(id);
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let txn: GroupDeleteTxn = serde_json::from_slice(&raw).map_err(|error| {
+            StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单损坏（{error}），请人工处理 {}",
+                path.display()
+            ))
+        })?;
+        if txn.id != id {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单 id 不匹配（清单记录 {}），请人工处理 {}",
+                txn.id,
+                path.display()
+            )));
+        }
+        validate_delete_txn(id, &txn)?;
+        Ok(Some(txn))
+    }
+
+    /// 生成新的隐藏暂存名（nonce 碰撞概率可忽略；AlreadyExists 由改名调用方换名重试）。
+    fn fresh_delete_hidden_name(id: &str, slot: DeleteSlot) -> String {
+        format!(
+            ".rclaw-deleting-{id}.{:016x}.{}",
+            rand::random::<u64>(),
+            slot.hidden_suffix()
+        )
+    }
+
+    /// 幂等推进单个对象的暂存：身份捕获 → 落盘 pending → 无覆盖改名 → 落盘
+    /// staged。每一步都先把下一步要用的信息写进清单（崩溃后恢复可精确区分
+    /// 「改名前/改名后」）。对象本就不存在时直接完成（槽保持空）。
+    fn stage_delete_slot_locked(&self, txn: &mut GroupDeleteTxn, slot: DeleteSlot) -> Result<()> {
+        if slot.slot(txn).staged.is_some() {
+            return Ok(());
+        }
+        if slot.slot(txn).pending.is_some() {
+            // 只会出现在恢复中断后未走恢复路径的调用序列里；拒绝叠加。
+            return Err(StoreError::Other(format!(
+                "群聊 {} 的{}存在未完成的暂存记录，先恢复后再试",
+                txn.id,
+                slot.label()
+            )));
+        }
+        let public = slot.public_name(&txn.id);
+        let public_path = join_fs_parts(&self.base, slot.dir_parts(), &public);
+        let identity = match entry_object_identity(&public_path).map_err(StoreError::Io)? {
+            None => return Ok(()),
+            Some(identity) if identity.is_empty() => {
+                return Err(StoreError::Other(format!(
+                    "无法核对群聊 {} 的{}身份（可能是符号链接/重解析点），已取消删除",
+                    txn.id,
+                    slot.label()
+                )));
+            }
+            Some(identity) => identity,
+        };
+        let mut hidden = Self::fresh_delete_hidden_name(&txn.id, slot);
+        {
+            let entry = slot.slot_mut(txn);
+            entry.pending = Some(hidden.clone());
+            entry.identity = Some(identity);
+        }
+        // 先记录「即将改名」再改名（#9：崩溃后恢复据此还原或补齐）。
+        self.write_delete_txn(txn)?;
+        for _ in 0..16 {
+            match rename_in_dir_handle_relative(
+                &self.base,
+                slot.dir_parts(),
+                &public,
+                &hidden,
+                slot.expect_dir(),
+            ) {
+                Ok(Some(moved)) => {
+                    let expected = slot.slot(txn).identity.clone().unwrap_or_default();
+                    // codex R9 #10：暂存过程中对象被换掉时不得接管它（更不能把清单
+                    // 记录的身份改成替换对象的身份——否则后续清理会递归删掉无关
+                    // 目录）。尽量无覆盖改回公共名恢复原状后失败退出；改不回则保留
+                    // 清单（原身份不变）供恢复路径 fail-closed 封锁并人工处理。
+                    if !moved.is_empty() && !expected.is_empty() && moved != expected {
+                        let restored = rename_in_dir_handle_relative(
+                            &self.base,
+                            slot.dir_parts(),
+                            &hidden,
+                            &public,
+                            slot.expect_dir(),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some();
+                        if restored {
+                            let entry = slot.slot_mut(txn);
+                            entry.pending = None;
+                            entry.staged = None;
+                            entry.identity = None;
+                        } else {
+                            let entry = slot.slot_mut(txn);
+                            entry.pending = None;
+                            entry.staged = Some(hidden.clone());
+                        }
+                        let _ = self.write_delete_txn(txn);
+                        return Err(StoreError::Other(format!(
+                            "群聊 {} 的{}在暂存期间被替换（清单 {expected}，实际 {moved}），已取消删除",
+                            txn.id,
+                            slot.label()
+                        )));
+                    }
+                    {
+                        let entry = slot.slot_mut(txn);
+                        entry.pending = None;
+                        entry.staged = Some(hidden.clone());
+                        // 身份始终保留暂存前核验的值（Windows 句柄身份与之一致时
+                        // 才写回），绝不改成替换对象的身份。
+                        if !moved.is_empty() {
+                            entry.identity = Some(moved);
+                        }
+                    }
+                    self.write_delete_txn(txn)?;
+                    return Ok(());
+                }
+                Ok(None) => {
+                    // codex R10 #18：记录期望身份后源对象消失 = 暂存失败（不是静默
+                    // 「槽为空」）。清掉本槽记录并回传错误，由 delete() 回滚其它槽。
+                    let entry = slot.slot_mut(txn);
+                    entry.pending = None;
+                    entry.staged = None;
+                    entry.identity = None;
+                    self.write_delete_txn(txn)?;
+                    return Err(StoreError::Other(format!(
+                        "群聊 {} 的{}在记录暂存意图后消失，已按暂存失败处理",
+                        txn.id,
+                        slot.label()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 隐藏名碰撞（几乎不可能）：换名重试；清单同步更新 pending。
+                    hidden = Self::fresh_delete_hidden_name(&txn.id, slot);
+                    slot.slot_mut(txn).pending = Some(hidden.clone());
+                    self.write_delete_txn(txn)?;
+                }
+                Err(error) => return Err(StoreError::Io(error)),
+            }
+        }
+        Err(StoreError::Other(
+            "无法为群聊删除生成唯一暂存名，已取消（对象保持原样）".into(),
+        ))
+    }
+
+    fn stage_all_delete_slots_locked(&self, txn: &mut GroupDeleteTxn) -> Result<()> {
+        self.stage_delete_slot_locked(txn, DeleteSlot::Archive)?;
+        self.stage_delete_slot_locked(txn, DeleteSlot::Legacy)?;
+        self.stage_delete_slot_locked(txn, DeleteSlot::Room)?;
+        // codex R10 #18：提交点之前重新打开并核验每个已暂存目标仍是清单记录的精确
+        // 对象——最后一次源 fstatat 之后的替换/消失不得逃过 staging 检查进入
+        // committed 并销毁其它槽。任一目标消失/身份不符按暂存失败处理（delete()
+        // 会回滚已暂存对象，清单保留 fail-closed）。
+        for slot in [DeleteSlot::Archive, DeleteSlot::Legacy, DeleteSlot::Room] {
+            let Some(hidden) = slot.slot(txn).staged.clone() else {
+                continue;
+            };
+            let expected = slot.slot(txn).identity.clone().unwrap_or_default();
+            if expected.trim().is_empty() {
+                return Err(StoreError::Other(format!(
+                    "群聊 {} 的{}缺少暂存对象身份，已按暂存失败处理",
+                    txn.id,
+                    slot.label()
+                )));
+            }
+            let mut parts = slot.dir_parts().to_vec();
+            parts.push(&hidden);
+            match verify_entry_identity_handle_relative(
+                &self.base,
+                &parts,
+                &expected,
+                slot.expect_dir(),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(StoreError::Other(format!(
+                        "群聊 {} 的{}暂存目标在提交前消失或身份不符，已按暂存失败处理",
+                        txn.id,
+                        slot.label()
+                    )));
+                }
+                Err(error) => return Err(StoreError::Io(error)),
+            }
+        }
+        txn.state = "committed".to_string();
+        self.write_delete_txn(txn)
+    }
+
+    /// 还原（staging 恢复 / 暂存失败回滚）：把已暂存（或已选名未改名）的对象恢复
+    /// 到公共名。全部成功返回空失败表并把槽清空（清单同步落盘）；任一失败保留
+    /// 清单待下次恢复重试。codex R9 #10：还原同样走无覆盖改名；暂存源缺失按失败
+    /// 上报；公共名已被占用时若与暂存对象是同一对象（linkat 退路的崩溃残留），
+    /// 只移除我们自己的隐藏链接。
+    fn restore_delete_staging_locked(&self, txn: &mut GroupDeleteTxn) -> Result<Vec<String>> {
+        validate_delete_txn(&txn.id, txn)?;
+        let mut failures: Vec<String> = Vec::new();
+        for slot in [DeleteSlot::Room, DeleteSlot::Legacy, DeleteSlot::Archive] {
+            let (hidden, expected) = {
+                let entry = slot.slot(txn);
+                (
+                    (entry.staged.clone(), entry.pending.clone()),
+                    entry.identity.clone(),
+                )
+            };
+            let hidden = match hidden {
+                (Some(staged), _) => Some(staged),
+                (None, Some(pending)) => {
+                    // 改名尚未确认完成：公共名仍在且身份就是清单对象 → 改名没发生，
+                    // 清掉记录即可；公共名不在 → 改名已发生，按已暂存还原。公共名被
+                    // 别的对象占据时不能盲信「改名没发生」而丢掉隐藏的暂存对象：
+                    // 只有隐藏名确为清单对象才继续还原（随后无覆盖改名会报冲突并保留
+                    // 清单），否则按恢复失败封锁待人工处理（codex R9 #10）。
+                    let public_path =
+                        join_fs_parts(&self.base, slot.dir_parts(), &slot.public_name(&txn.id));
+                    let hidden_path = join_fs_parts(&self.base, slot.dir_parts(), &pending);
+                    match entry_object_identity(&public_path) {
+                        Ok(Some(public_identity)) => {
+                            let public_matches_expected =
+                                expected.as_deref().is_some_and(|expected| {
+                                    !expected.is_empty() && public_identity == expected
+                                });
+                            if public_matches_expected {
+                                // linkat 退路（其它 Unix/Android 文件槽）在「链接已建、
+                                // 源目录项未删」之间崩溃时，公共名与隐藏名是同一对象的
+                                // 两个名字——清槽前只移除我们自己的隐藏链接，避免恢复
+                                // 后在 groups 目录里留下孤儿隐藏名（codex R9 #10）。
+                                // codex R10 #21：清理失败/隐藏名被替换时绝不忽略失败后
+                                // 清槽——保留清单条目待重试/人工处理。
+                                let mut cleanup_ok = true;
+                                match entry_object_identity(&hidden_path) {
+                                    Ok(None) => {
+                                        // 上次重复链接清理若已把隐藏链接移入确定性清理目录后
+                                        // 崩溃，这里继续完成清理（codex R10 #19/#21）。
+                                        #[cfg(unix)]
+                                        if !slot.expect_dir()
+                                            && !expected.as_deref().unwrap_or_default().is_empty()
+                                        {
+                                            if let Err(error) = unix_remove_staged_entry(
+                                                &self.base,
+                                                slot.dir_parts(),
+                                                &pending,
+                                                expected.as_deref().unwrap_or_default(),
+                                                false,
+                                            ) {
+                                                failures.push(format!(
+                                                    "{}恢复失败：无法完成重复隐藏链接 {pending} 的清理: {error}",
+                                                    slot.label()
+                                                ));
+                                                cleanup_ok = false;
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(hidden_identity))
+                                        if !hidden_identity.is_empty()
+                                            && hidden_identity == public_identity =>
+                                    {
+                                        if slot.expect_dir() {
+                                            failures.push(format!(
+                                                "{}恢复失败：公共名与隐藏目录 {pending} 同时指向清单对象，保留清单待人工处理",
+                                                slot.label()
+                                            ));
+                                            cleanup_ok = false;
+                                        } else {
+                                            let mut parts = slot.dir_parts().to_vec();
+                                            parts.push(&pending);
+                                            if let Err(error) = remove_file_handle_relative(
+                                                &self.base,
+                                                &parts,
+                                                Some(hidden_identity.as_str()),
+                                            ) {
+                                                failures.push(format!(
+                                                    "{}恢复失败：无法移除重复隐藏链接 {pending}: {error}",
+                                                    slot.label()
+                                                ));
+                                                cleanup_ok = false;
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(_)) => {
+                                        failures.push(format!(
+                                            "{}恢复失败：公共名已是清单对象但隐藏名 {pending} 指向其它对象，保留清单待人工处理",
+                                            slot.label()
+                                        ));
+                                        cleanup_ok = false;
+                                    }
+                                    Err(error) => {
+                                        failures.push(format!(
+                                            "{}恢复失败（无法核对隐藏名 {pending}）: {error}",
+                                            slot.label()
+                                        ));
+                                        cleanup_ok = false;
+                                    }
+                                }
+                                if cleanup_ok {
+                                    let entry = slot.slot_mut(txn);
+                                    entry.pending = None;
+                                    entry.identity = None;
+                                    self.write_delete_txn(txn)?;
+                                }
+                                None
+                            } else {
+                                match entry_object_identity(&hidden_path) {
+                                    Ok(Some(hidden_identity))
+                                        if !hidden_identity.is_empty()
+                                            && expected.as_deref()
+                                                == Some(hidden_identity.as_str()) =>
+                                    {
+                                        Some(pending)
+                                    }
+                                    Ok(_) => {
+                                        failures.push(format!(
+                                            "{}恢复失败：公共名被其它对象占用且暂存对象 {pending} \
+                                             身份无法确认，保留清单待人工处理",
+                                            slot.label()
+                                        ));
+                                        None
+                                    }
+                                    Err(error) => {
+                                        failures.push(format!(
+                                            "{}恢复失败（无法核对暂存 {pending}）: {error}",
+                                            slot.label()
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => Some(pending),
+                        Err(error) => {
+                            failures.push(format!(
+                                "{}恢复失败（无法核对公共名，保留在 {pending}）: {error}",
+                                slot.label()
+                            ));
+                            None
+                        }
+                    }
+                }
+                (None, None) => None,
+            };
+            let Some(hidden) = hidden else { continue };
+            let public = slot.public_name(&txn.id);
+            let public_path = join_fs_parts(&self.base, slot.dir_parts(), &public);
+            // codex R9 #10：还原前同样核对暂存对象身份——隐藏名被替换时绝不把
+            // 无关对象改回公共名。清单缺失身份按无法核验处理（fail closed）。
+            let hidden_path = join_fs_parts(&self.base, slot.dir_parts(), &hidden);
+            let expected = match expected {
+                Some(identity) if !identity.is_empty() => identity,
+                _ => {
+                    failures.push(format!(
+                        "{}还原失败：清单缺少暂存对象身份（保留在 {hidden}）",
+                        slot.label()
+                    ));
+                    continue;
+                }
+            };
+            match entry_object_identity(&hidden_path) {
+                Ok(Some(current)) if !current.is_empty() && current == expected => {}
+                Ok(Some(current)) => {
+                    failures.push(format!(
+                        "{}还原失败：暂存对象身份与清单不一致（清单 {expected}，现 {current}），\
+                         保留在 {hidden}",
+                        slot.label()
+                    ));
+                    continue;
+                }
+                Ok(None) => {
+                    // codex R10 #19：隐藏名缺失可能是「还原改名已成功、清单尚未更新」
+                    // 的崩溃残留——公共名恰是清单记录的精确对象时接受为已完成还原并
+                    // 清槽，不再永久阻塞房间。
+                    match entry_object_identity(&public_path) {
+                        Ok(Some(public_identity))
+                            if !public_identity.is_empty() && public_identity == expected =>
+                        {
+                            // 若崩溃发生在确定性清理目录内（重复链接清理），继续完成
+                            // 清理目录里已核验对象的删除；失败则保留清单 fail-closed。
+                            #[cfg(unix)]
+                            if let Err(error) = unix_remove_staged_entry(
+                                &self.base,
+                                slot.dir_parts(),
+                                &hidden,
+                                &expected,
+                                slot.expect_dir(),
+                            ) {
+                                failures.push(format!(
+                                    "{}还原失败：接受已完成还原时无法清理残留清理目录（{hidden}）: {error}",
+                                    slot.label()
+                                ));
+                                continue;
+                            }
+                            let entry = slot.slot_mut(txn);
+                            entry.pending = None;
+                            entry.staged = None;
+                            entry.identity = None;
+                            self.write_delete_txn(txn)?;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    failures.push(format!(
+                        "{}还原失败：暂存对象 {hidden} 已消失，无法还原",
+                        slot.label()
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(format!(
+                        "{}还原失败（无法核对暂存对象身份，保留在 {hidden}）: {error}",
+                        slot.label()
+                    ));
+                    continue;
+                }
+            }
+            match rename_in_dir_handle_relative(
+                &self.base,
+                slot.dir_parts(),
+                &hidden,
+                &public,
+                slot.expect_dir(),
+            ) {
+                Ok(Some(moved_identity)) if moved_identity == expected => {
+                    // 还原成功：清槽并落盘。
+                    let entry = slot.slot_mut(txn);
+                    entry.pending = None;
+                    entry.staged = None;
+                    entry.identity = None;
+                    self.write_delete_txn(txn)?;
+                }
+                Ok(Some(moved_identity)) => {
+                    failures.push(format!(
+                        "{}还原失败：改名期间对象身份变化（清单 {expected}，实际 {moved_identity}），\
+                         保留在 {hidden}",
+                        slot.label()
+                    ));
+                }
+                Ok(None) => {
+                    // codex R10 #19：改名已成功后、清单更新前崩溃 → 隐藏名缺失但公共
+                    // 名已是清单记录的精确对象：协调两个名字并接受已完成还原。
+                    match entry_object_identity(&public_path) {
+                        Ok(Some(public_identity))
+                            if !public_identity.is_empty() && public_identity == expected =>
+                        {
+                            #[cfg(unix)]
+                            if let Err(error) = unix_remove_staged_entry(
+                                &self.base,
+                                slot.dir_parts(),
+                                &hidden,
+                                &expected,
+                                slot.expect_dir(),
+                            ) {
+                                failures.push(format!(
+                                    "{}还原失败：接受已完成还原时无法清理残留清理目录（{hidden}）: {error}",
+                                    slot.label()
+                                ));
+                                continue;
+                            }
+                            let entry = slot.slot_mut(txn);
+                            entry.pending = None;
+                            entry.staged = None;
+                            entry.identity = None;
+                            self.write_delete_txn(txn)?;
+                        }
+                        _ => failures.push(format!(
+                            "{}还原失败：暂存对象 {hidden} 已消失，无法还原",
+                            slot.label()
+                        )),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 公共名被占用：可能是 linkat 退路「链接已建、源未删」的崩溃
+                    // 残留——公共名与隐藏名是同一对象时只需移除隐藏链接。
+                    if !slot.expect_dir()
+                        && self.restore_slot_duplicate_link(txn, slot, &hidden, &public_path)
+                    {
+                        continue;
+                    }
+                    failures.push(format!(
+                        "{}还原失败：公共名已被其它对象占用（保留暂存 {hidden}）",
+                        slot.label()
+                    ));
+                }
+                Err(error) => {
+                    failures.push(format!(
+                        "{}还原失败（保留暂存 {hidden}）: {error}",
+                        slot.label()
+                    ));
+                }
+            }
+        }
+        Ok(failures)
+    }
+
+    /// 还原时发现公共名已被占用：核对「公共名对象 == 隐藏名对象 == 清单身份」，
+    /// 三者一致（linkat 退路崩溃残留：链接已建、源目录项未删）时只移除我们自己的
+    /// 隐藏链接并清槽；返回是否处理成功。
+    fn restore_slot_duplicate_link(
+        &self,
+        txn: &mut GroupDeleteTxn,
+        slot: DeleteSlot,
+        hidden: &str,
+        public_path: &Path,
+    ) -> bool {
+        let expected = slot.slot(txn).identity.clone();
+        let hidden_path = join_fs_parts(&self.base, slot.dir_parts(), hidden);
+        let (Ok(Some(public_identity)), Ok(Some(hidden_identity))) = (
+            entry_object_identity(public_path),
+            entry_object_identity(&hidden_path),
+        ) else {
+            return false;
+        };
+        if public_identity.is_empty()
+            || hidden_identity.is_empty()
+            || hidden_identity != public_identity
+            || expected.as_deref() != Some(hidden_identity.as_str())
+        {
+            return false;
+        }
+        let mut parts = slot.dir_parts().to_vec();
+        parts.push(hidden);
+        if remove_file_handle_relative(&self.base, &parts, Some(hidden_identity.as_str())).is_err()
+        {
+            return false;
+        }
+        let entry = slot.slot_mut(txn);
+        entry.pending = None;
+        entry.staged = None;
+        entry.identity = None;
+        self.write_delete_txn(txn).is_ok()
+    }
+
+    /// 不可逆清理（committed 恢复 / 提交后清理）：逐槽核对暂存对象当前身份与清单
+    /// 记录一致后才销毁（codex R9 #10）；对象已消失视为已清理；身份不一致或不可
+    /// 核对一律保留（fail closed）。返回是否全部清理完成。
+    fn cleanup_delete_staging_locked(&self, txn: &mut GroupDeleteTxn) -> Result<bool> {
+        validate_delete_txn(&txn.id, txn)?;
+        let mut all_cleared = true;
+        for slot in [DeleteSlot::Archive, DeleteSlot::Legacy, DeleteSlot::Room] {
+            let Some(hidden) = slot.slot(txn).staged.clone() else {
+                continue;
+            };
+            let expected = slot.slot(txn).identity.clone().unwrap_or_default();
+            if expected.trim().is_empty() {
+                tracing::warn!(
+                    "群聊 {} 的暂存{}缺少清单身份，拒绝销毁（保留在 {hidden}）",
+                    txn.id,
+                    slot.label()
+                );
+                all_cleared = false;
+                continue;
+            }
+            #[cfg(unix)]
+            let removal = unix_remove_staged_entry(
+                &self.base,
+                slot.dir_parts(),
+                &hidden,
+                &expected,
+                slot.expect_dir(),
+            );
+            #[cfg(not(unix))]
+            let removal = {
+                let hidden_path = join_fs_parts(&self.base, slot.dir_parts(), &hidden);
+                match entry_object_identity(&hidden_path) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(current)) if !current.is_empty() && current == expected => {
+                        let mut parts = slot.dir_parts().to_vec();
+                        parts.push(&hidden);
+                        if slot.expect_dir() {
+                            remove_tree_handle_relative(
+                                &self.base,
+                                &parts,
+                                Some(expected.as_str()),
+                            )
+                        } else {
+                            remove_file_handle_relative(
+                                &self.base,
+                                &parts,
+                                Some(expected.as_str()),
+                            )
+                        }
+                    }
+                    Ok(Some(current)) => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "暂存对象身份与清单不一致（清单 {expected}，实际 {current}），已拒绝删除"
+                        ),
+                    )),
+                    Err(error) => Err(error),
+                }
+            };
+            match removal {
+                Ok(()) => {
+                    let entry = slot.slot_mut(txn);
+                    entry.staged = None;
+                    entry.identity = None;
+                    self.write_delete_txn(txn)?;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "群聊 {} 已逻辑删除，但清理暂存{}失败（保留清单与对象）: {error}",
+                        txn.id,
+                        slot.label()
+                    );
+                    all_cleared = false;
+                }
+            }
+        }
+        Ok(all_cleared)
+    }
+
+    /// 恢复所有未完成删除事务（须持 [`GROUP_CRITICAL`]）：staging → 还原公共名；
+    /// committed → 核验身份后清理。返回恢复失败、需要 fail-closed 封锁的房间 id。
+    fn recover_delete_transactions_locked(&self) -> Result<std::collections::HashSet<String>> {
+        let mut blocked = std::collections::HashSet::new();
+        let entries = match std::fs::read_dir(&self.groups_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(blocked),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for entry in entries {
+            // codex R10 #20：枚举错误必须传播，不能 flatten 丢掉某个事务清单后把
+            // 仍处于暂存态的房间当正常房间放行。
+            let entry = entry.map_err(StoreError::Io)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name
+                .strip_prefix(".rclaw-delete-txn-")
+                .and_then(|rest| rest.strip_suffix(".txn"))
+            {
+                // codex R10 #4：清单文件名里的 id 也必须是合法群聊 id，非法名字不参与
+                // 任何文件系统操作。
+                if is_valid_group_id(id) {
+                    ids.push(id.to_string());
+                } else {
+                    tracing::warn!("忽略非法群聊删除事务清单文件名: {name}");
+                }
+            }
+        }
+        for id in ids {
+            match self.step_delete_txn_locked(&id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    blocked.insert(id);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "群聊 {id} 的删除事务恢复失败（保留清单，暂封锁该房间）: {error}"
+                    );
+                    blocked.insert(id);
+                }
+            }
+        }
+        Ok(blocked)
+    }
+
+    /// 恢复单个 id 的删除事务（幂等，可反复调用）。Ok(true) = 清单已终结；
+    /// Ok(false) = 恢复未完成（清单保留，房间封锁待重试）。
+    fn step_delete_txn_locked(&self, id: &str) -> Result<bool> {
+        // codex R10 #4：任何文件系统操作之前先校验 id；非法 id 不拼路径。
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        let raw = match std::fs::read(self.delete_txn_path(id)) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let mut txn: GroupDeleteTxn = serde_json::from_slice(&raw).map_err(|error| {
+            StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单损坏（{error}），请人工处理 {}",
+                self.delete_txn_path(id).display()
+            ))
+        })?;
+        if txn.id != id {
+            return Err(StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单 id 不匹配（清单记录 {}）",
+                txn.id
+            )));
+        }
+        // 清单内容校验（state / 槽组合 / 精确生成的单段暂存名 / 身份形态）先于
+        // restore/cleanup 中任何文件系统操作（codex R10 #4）。
+        validate_delete_txn(id, &txn)?;
+        match txn.state.as_str() {
+            "staging" => {
+                let failures = self.restore_delete_staging_locked(&mut txn)?;
+                if failures.is_empty() {
+                    self.remove_delete_txn(id)?;
+                    Ok(true)
+                } else {
+                    tracing::warn!(
+                        "群聊 {id} 的删除事务还原未完成，清单保留待重试: {}",
+                        failures.join("；")
+                    );
+                    Ok(false)
+                }
+            }
+            "committed" => {
+                let all_cleared = self.cleanup_delete_staging_locked(&mut txn)?;
+                if all_cleared {
+                    self.remove_delete_txn(id)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            other => Err(StoreError::Other(format!(
+                "群聊 {id} 的删除事务清单状态未知（{other:?}），请人工处理"
+            ))),
+        }
+    }
+
+    /// 已持锁调用方使用的封锁检查：恢复事务并拒绝访问恢复失败的房间。
+    fn check_not_delete_blocked(store: &GroupStore, id: &str) -> Result<()> {
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        let blocked = store.recover_delete_transactions_locked()?;
+        store.ensure_not_delete_blocked(id, &blocked)
+    }
+
+    /// 允许访问/写/删某房间前再直接核对该 id 的删除事务清单（codex R10 #20）：
+    /// 即使目录枚举漏掉/并发出现该清单，manifest 仍在就尝试推进恢复，失败或仍
+    /// 存在则按封锁处理。
+    fn ensure_not_delete_blocked(
+        &self,
+        id: &str,
+        blocked: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let blocked_error = || {
+            StoreError::Other(format!(
+                "群聊 {id} 存在未完成的删除事务且恢复失败，已暂时封锁访问，请检查磁盘后重试"
+            ))
+        };
+        if blocked.contains(id) {
+            return Err(blocked_error());
+        }
+        if !is_valid_group_id(id) {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(self.delete_txn_path(id)) {
+            Ok(_) => match self.step_delete_txn_locked(id) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(blocked_error()),
+                Err(error) => {
+                    tracing::warn!(
+                        "群聊 {id} 的删除事务清单直接核对失败（保留清单，暂封锁该房间）: {error}"
+                    );
+                    Err(blocked_error())
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    /// 句柄相对删除旧实例归档文件 `<archive>/<id>.json`（codex R7 #5）：不按
+    /// 完整路径解析（`groups` / `.archive` 被换成链接时不得把删除引到别处）。
+    /// 文件不存在按成功处理；删除失败仅在 `delete`（必须清干净）里返回错误。
+    fn remove_legacy_archive_file(&self, id: &str) -> Result<()> {
+        if !is_valid_group_id(id) {
+            return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
+        }
+        let leaf = format!("{id}.json");
+        let path = join_fs_parts(&self.base, &["bots", "groups", ".archive"], &leaf);
+        let identity = match entry_object_identity(&path).map_err(StoreError::Io)? {
+            None => return Ok(()),
+            Some(identity) if identity.trim().is_empty() => {
+                return Err(StoreError::Other(
+                    "旧实例归档文件身份不可核对（可能是符号链接/重解析点），已拒绝删除".into(),
+                ));
+            }
+            Some(identity) => identity,
+        };
+        remove_file_handle_relative(
+            &self.base,
+            &["bots", "groups", ".archive", &leaf],
+            Some(identity.as_str()),
+        )
+        .map_err(StoreError::Io)
     }
 }
 
@@ -3368,5 +6496,74 @@ denied_tools = []
 
         assert!(store.delete("abcd1234").unwrap());
         assert!(!store.delete("abcd1234").unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn group_rename_rejects_late_name_collisions() {
+        for is_dir in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let create = |path: &Path| {
+                if is_dir {
+                    std::fs::create_dir(path).unwrap();
+                } else {
+                    std::fs::write(path, b"data").unwrap();
+                }
+                let id = entry_object_identity(path).unwrap().unwrap();
+                assert!(!id.is_empty());
+                id
+            };
+            let src = dir.path().join("staged");
+            let dst = dir.path().join("public");
+            let src_id = create(&src);
+            let parent =
+                nt::open_dir_for_rename(0, &nt::wide_nt_path(dir.path()).unwrap()).unwrap();
+            let source = nt::open_relative_any(
+                parent,
+                &"staged".encode_utf16().collect::<Vec<_>>(),
+                nt::DELETE_ACCESS | nt::FILE_READ_ATTRIBUTES | nt::SYNCHRONIZE,
+            )
+            .unwrap();
+
+            // 模拟还原前被抢占公共名，直接验证内核操作，不让上层存在性探测代为拦截。
+            let dst_id = create(&dst);
+            let name: Vec<u16> = "public".encode_utf16().collect();
+            let result = nt::rename_noreplace(source, parent, &name);
+            unsafe {
+                nt::CloseHandle(source);
+                nt::CloseHandle(parent);
+            }
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(entry_object_identity(&src).unwrap(), Some(src_id));
+            assert_eq!(entry_object_identity(&dst).unwrap(), Some(dst_id));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn group_delete_cleans_archive_legacy_and_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GroupStore::new(dir.path());
+        let id = "abcd1234";
+        let mut room = GroupRoom::new(id, "组", vec!["a".into(), "b".into()], 7).unwrap();
+        store.create(&mut room).unwrap();
+        let archive = store.ensure_archive_dir(id).unwrap();
+        std::fs::write(archive.join("seg-1.json"), b"[]").unwrap();
+        let legacy = archive.with_extension("json");
+        std::fs::write(&legacy, b"[]").unwrap();
+
+        assert!(store.delete(id).unwrap());
+        assert!(!store.room_path(id).unwrap().exists());
+        assert!(!archive.exists() && !legacy.exists());
+        assert!(!store.delete_txn_path(id).exists());
+        for parent in [&store.groups_dir, archive.parent().unwrap()] {
+            for entry in std::fs::read_dir(parent).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().starts_with(".rclaw-deleting-"));
+            }
+        }
     }
 }

@@ -7,6 +7,10 @@ pub(crate) enum ToolExecutionPolicy<'a> {
         message: &'a BusMessage,
         outbound: &'a mpsc::Sender<BusMessage>,
         send_working_status: bool,
+        /// 批次元数据下沉槽（codex R7 #32）：批次 future 被取消 drop 时，已成功
+        /// 完成调用（含后台启动身份）的元数据已写进这份共享快照，调用方从取消/
+        /// 部分批次出口也能登记。None = 不下沉。
+        metadata_sink: Option<ToolMetadataSink>,
     },
     Subagent {
         source_channel: &'a str,
@@ -64,6 +68,11 @@ impl ToolExecutionPolicy<'_> {
 /// 续轮见证的即时复核闭包：每次工具 dispatch 前调用，false = 目标/路由/会话已变化。
 pub(crate) type WitnessGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// 批次元数据下沉槽（codex R7 #32）：与 `tool_metadata` 槽位一一对应。批次 future
+/// 被取消 drop 时，已成功完成调用的元数据（含后台启动身份）已经写进这份共享快照，
+/// 调用方从取消/部分批次出口也能登记，不至于把已启动的后台执行从账本里丢掉。
+pub(crate) type ToolMetadataSink = std::sync::Arc<std::sync::Mutex<Vec<Option<serde_json::Value>>>>;
+
 pub(crate) struct ToolExecutionContext<'a> {
     pub(crate) registry: &'a ToolRegistry,
     pub(crate) layout: &'a Layout,
@@ -76,6 +85,20 @@ pub(crate) struct ToolExecutionContext<'a> {
     pub(crate) spill: super::artifact::ToolResultSpill,
     /// 续轮工具批次专用：每一条继续执行的工具调用前复核见证。
     pub(crate) witness_guard: Option<WitnessGuard>,
+}
+
+/// 把某槽位已定型的元数据同步进共享下沉槽（存在时）。
+fn record_metadata_to_sink(
+    sink: Option<&ToolMetadataSink>,
+    index: usize,
+    metadata: &Option<serde_json::Value>,
+) {
+    if let Some(sink) = sink {
+        let mut snapshot = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+        if index < snapshot.len() {
+            snapshot[index] = metadata.clone();
+        }
+    }
 }
 
 /// 执行一整批工具调用，并生成下一次模型请求所需的规范消息。
@@ -93,6 +116,11 @@ pub(crate) async fn execute_tool_batch(
         spill,
         witness_guard,
     } = context;
+    // 批次元数据下沉槽随前台策略携带（codex R7 #32）；子代理路径不下沉。
+    let metadata_sink = match &policy {
+        ToolExecutionPolicy::Foreground { metadata_sink, .. } => metadata_sink.clone(),
+        ToolExecutionPolicy::Subagent { .. } => None,
+    };
     let mut slots: Vec<Option<ContentBlock>> =
         (0..outcome.tool_calls.len()).map(|_| None).collect();
     let mut metadata_slots: Vec<Option<serde_json::Value>> =
@@ -200,6 +228,7 @@ pub(crate) async fn execute_tool_batch(
             }
             media_blocks.extend(result.attachments);
             metadata_slots[index] = result.metadata.take();
+            record_metadata_to_sink(metadata_sink.as_ref(), index, &metadata_slots[index]);
             result.content = redact_sensitive_text(&result.content);
             super::artifact::spill_if_over_budget(
                 &spill,
@@ -236,6 +265,7 @@ pub(crate) async fn execute_tool_batch(
             &mut package_skill_contexts,
             &mut validated_media_markers,
             witness_guard,
+            metadata_sink.as_ref(),
         )
         .await;
     }
@@ -362,6 +392,7 @@ async fn execute_tool_batch_serial(
     package_skill_contexts: &mut Vec<String>,
     validated_media_markers: &mut Vec<String>,
     witness_guard: Option<WitnessGuard>,
+    metadata_sink: Option<&ToolMetadataSink>,
 ) {
     let mut index = 0;
     while index < outcome.tool_calls.len() {
@@ -402,6 +433,7 @@ async fn execute_tool_batch_serial(
             let source_channel = policy.source_channel().to_string();
             let source_chat = policy.source_chat().to_string();
             let loaded_package_skills = &state.loaded_package_skills;
+            let metadata_sink_for_futures = metadata_sink.cloned();
             let futures =
                 outcome.tool_calls[start..index]
                     .iter()
@@ -410,6 +442,10 @@ async fn execute_tool_batch_serial(
                         let source_channel = source_channel.clone();
                         let source_chat = source_chat.clone();
                         let guard = witness_guard.clone();
+                        // codex R8 #33：每个并发调用的元数据在自身完成时立刻写进共享
+                        // 下沉槽——批次在 join_all 之前被取消 drop 时，已完成的调用
+                        // （如后台 Agent 启动身份）不会因同批另一个调用仍在运行而丢失。
+                        let sink = metadata_sink_for_futures.clone();
                         async move {
                             let slot_index = start + offset;
                             if guard.as_ref().is_some_and(|check| !check()) {
@@ -423,6 +459,7 @@ async fn execute_tool_batch_serial(
                                     Vec::new(),
                                     false,
                                     CallTiming::default(),
+                                    None,
                                 );
                             }
                             let mut input: Value = match serde_json::from_str(&tc.input) {
@@ -435,6 +472,7 @@ async fn execute_tool_batch_serial(
                                         Vec::new(),
                                         false,
                                         CallTiming::default(),
+                                        None,
                                     );
                                 }
                             };
@@ -461,6 +499,10 @@ async fn execute_tool_batch_serial(
                             };
                             let attempted =
                                 agent_result_reports_media_publish_attempt(&result.content);
+                            // 结构化元数据必须在渲染/脱敏/spill 之前取出并随结果一起回传，
+                            // 否则后台启动响应一旦 spill，pending 账本就拿不到 agent id。
+                            let metadata = result.metadata.take();
+                            record_metadata_to_sink(sink.as_ref(), slot_index, &metadata);
                             result.content = redact_sensitive_text(&result.content);
                             super::artifact::spill_if_over_budget(
                                 spill,
@@ -482,10 +524,11 @@ async fn execute_tool_batch_serial(
                                 markers,
                                 attempted,
                                 timing,
+                                metadata,
                             )
                         }
                     });
-            for (slot_index, block, attachments, markers, attempted, timing) in
+            for (slot_index, block, attachments, markers, attempted, timing, metadata) in
                 join_all(futures).await
             {
                 slots[slot_index] = Some(block);
@@ -493,6 +536,8 @@ async fn execute_tool_batch_serial(
                 media_blocks.extend(attachments);
                 validated_media_markers.extend(markers);
                 state.media_publish_attempted |= attempted;
+                metadata_slots[slot_index] = metadata;
+                record_metadata_to_sink(metadata_sink, slot_index, &metadata_slots[slot_index]);
             }
             continue;
         }
@@ -600,8 +645,20 @@ async fn execute_tool_batch_serial(
         let workflow_write = workflow_write_effect(&tc.name, &input);
         // Layer 5 选点回滚：前台 write/edit/delete 在执行前捕获 before 内容
         // （input 随后会被执行链 move，先解析出需要的字段）。
+        // 解析基准必须与文件工具的路径解析一致（codex R11 B1 #4）：Project 态相对
+        // 路径按项目 cwd 解析（checkpoint 路径才能与最终消息来源绑定的
+        // root_key+rel 对上），Storage 态按存储根，Unavailable 态文件工具会拒绝，
+        // 直接放弃捕获。
         let rewind_capture = if policy.is_foreground() {
-            rewind::capture_before(&tc.name, &input, &layout.base)
+            match rclaw_tools::access::current_turn_workspace() {
+                rclaw_tools::access::TurnWorkspace::Project(cwd) => {
+                    rewind::capture_before_in_project(&tc.name, &input, &cwd, &layout.base)
+                }
+                rclaw_tools::access::TurnWorkspace::Storage => {
+                    rewind::capture_before(&tc.name, &input, &layout.base)
+                }
+                rclaw_tools::access::TurnWorkspace::Unavailable(_) => None,
+            }
         } else {
             None
         };
@@ -655,7 +712,32 @@ async fn execute_tool_batch_serial(
         if let Some(effect) = &workflow_write {
             effect.finish(&result);
         }
+        // shell 后台生命周期优先由结构化 metadata 承载（在脱敏/spill 之前捕获），
+        // 避免长输出被 spill 后头部 status/job_id 文本丢失导致 pending 账本失真。
+        if result.metadata.is_none() && matches!(tc.name.as_str(), "shell" | "shell_poll") {
+            result.metadata =
+                super::run::shell_lifecycle_metadata(&tc.name, &tc.input, &result.content);
+        }
+        // 工作流生命周期同理（codex R7 #35）：大快照 spill 前先结构化
+        // {status, run_id, superseded_run_id} / runs 数组，失败与完成才能对账。
+        if result.metadata.is_none() {
+            if let Some(metadata) =
+                super::run::workflow_lifecycle_metadata(&tc.name, &result.content)
+            {
+                result.metadata = Some(metadata);
+            }
+        }
+        // codex R10 #53：提问生命周期元数据在结果被取消丢弃前结构化入槽（与 shell/
+        // workflow 同点），批量结果未落账也能让账本保留未决问答状态。
+        if result.metadata.is_none() && tc.name == "ask_user" {
+            if let Some(metadata) =
+                super::run::question_lifecycle_metadata(&tc.name, &result.content)
+            {
+                result.metadata = Some(metadata);
+            }
+        }
         metadata_slots[index] = result.metadata.take();
+        record_metadata_to_sink(metadata_sink, index, &metadata_slots[index]);
         timings[index] = timing.finish();
         tracing::debug!(tool = %tc.name, is_error = result.is_error, "工具返回");
         // Layer 5：执行成功且文件确有变化 → 入账待落盘（turn 循环持久化后 flush）。
@@ -921,6 +1003,7 @@ pub(crate) async fn announce_skill_invocations(
             message,
             outbound,
             send_working_status,
+            ..
         } = policy
         else {
             continue;

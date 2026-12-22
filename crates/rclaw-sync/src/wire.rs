@@ -399,13 +399,70 @@ pub fn row_to_wire(
         }
     }
     let mut goal_stage_gids = Vec::new();
-    for stage_id in raw::goal_stage_rows_for_aggregate(conn, row.session_id, row.id)? {
-        if let Some(stage_gid) = map::gid_of(conn, row.session_id, stage_id)? {
-            if !goal_stage_gids.contains(&stage_gid) {
-                goal_stage_gids.push(stage_gid);
+    if row.role == "assistant" {
+        for stage_id in raw::goal_stage_rows_for_aggregate(conn, row.session_id, row.id)? {
+            if let Some(stage_gid) = map::gid_of(conn, row.session_id, stage_id)? {
+                if !goal_stage_gids.contains(&stage_gid) {
+                    goal_stage_gids.push(stage_gid);
+                }
             }
         }
     }
+    // codex R10 #55：初始暂存阶段行的 provenance 也要随行带到线上——宿主在最终聚合
+    // 前已把该行导出时，线上必须能证明它「本来就是 goal_stage 出处、只是尚未关联」，
+    // 接收端才会在聚合行到达后接受其反向关联（不再把已隐藏阶段重复显示）。线上用
+    // 自指 gid 作为暂存候选标记（见 land_msg 的识别分支）；只有满足线上校验（无
+    // wire meta 且可回放）的阶段行才带标记，避免让整条同步 op 校验失败。
+    let staged_marker_ok =
+        row.role == "assistant" && wire_meta.is_none() && portable::assistant_row_replayable(&data);
+    let goal_stage_of = if row.role != "assistant" {
+        None
+    } else {
+        let reference = raw::message_goal_stage_of(conn, row.session_id, row.id)?;
+        let pending = match reference.as_deref().map(str::trim) {
+            Some(value) if value.is_empty() => true,
+            Some(_) => false,
+            None => raw::message_goal_stage_pending(conn, row.session_id, row.id)?,
+        };
+        if pending {
+            staged_marker_ok.then(|| mapped.gid.clone())
+        } else {
+            match reference {
+                Some(value) => {
+                    if let Some(gid) = raw::unresolved_goal_stage_gid(&value) {
+                        // codex R8 #52：未解析前向引用（聚合行尚未到达）以 GID
+                        // 原样转发——此前解析十进制失败返回 None，设备转发阶段
+                        // 行时丢掉唯一关联，下游永远无法在聚合行到达后归一。
+                        ids::is_gid(gid).then(|| gid.to_string())
+                    } else {
+                        match value.parse::<i64>() {
+                            Ok(aggregate_id) => {
+                                let valid = aggregate_id > row.id
+                                    && raw::raw_message(conn, aggregate_id)?.is_some_and(
+                                        |aggregate| {
+                                            aggregate.role == "assistant"
+                                                && aggregate.meta.is_none()
+                                                && portable::assistant_row_replayable(
+                                                    &aggregate.data,
+                                                )
+                                        },
+                                    );
+                                if valid {
+                                    map::gid_of(conn, row.session_id, aggregate_id)
+                                        .ok()
+                                        .flatten()
+                                } else {
+                                    None
+                                }
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                }
+                None => None,
+            }
+        }
+    };
     Ok(RowWire {
         message_id: row.id,
         channel: session.channel.clone(),
@@ -419,15 +476,7 @@ pub fn row_to_wire(
             meta: wire_meta,
             tools: raw::tool_call_metas(conn, row.session_id, row.id)?,
             model: raw::model_meta(conn, row.session_id, row.id)?,
-            goal_stage_of: match raw::message_goal_stage_of(conn, row.session_id, row.id)? {
-                Some(value) => match value.parse::<i64>() {
-                    Ok(aggregate_id) => map::gid_of(conn, row.session_id, aggregate_id)
-                        .ok()
-                        .flatten(),
-                    Err(_) => Some(value),
-                },
-                None => None,
-            },
+            goal_stage_of,
             goal_stage_gids,
             refs: stored
                 .as_ref()
@@ -954,24 +1003,95 @@ pub fn land_msg(
         raw::insert_model_meta_for_message(conn, landing.session_id, message_id, model)?;
     }
     if let Some(goal_stage_of) = msg.goal_stage_of.as_deref() {
-        let aggregate_ref = match map::message_of(conn, landing.session_id, goal_stage_of) {
-            Ok(Some(aggregate_id)) => aggregate_id.to_string(),
-            _ => goal_stage_of.to_string(),
-        };
-        raw::mark_message_goal_stage(conn, landing.session_id, message_id, &aggregate_ref)?;
-    }
-    if !msg.goal_stage_gids.is_empty() {
-        for stage_gid in &msg.goal_stage_gids {
-            if stage_gid == &msg.gid {
-                continue;
+        if msg.role == "assistant" {
+            if goal_stage_of == msg.gid.as_str() {
+                // codex R10 #55：初始暂存候选标记（见 row_to_wire）——只落 goal_stage
+                // 出处、暂不绑定聚合行；后续聚合行的反向清单到达时经
+                // goal_stage_association_compatible 升级为正式关联。
+                raw::mark_message_goal_stage_pending(conn, landing.session_id, message_id)?;
+            } else {
+                match map::message_of(conn, landing.session_id, goal_stage_of) {
+                    Ok(Some(aggregate_id)) => {
+                        // codex R7 #37/#43：聚合行【存在且可回放】才登记抑制关系——
+                        // 带 tool_result 载体的聚合行回放时自身会被排除，把阶段行
+                        // 挂到它上面会让阶段内容整体消失。聚合行先于阶段行落地
+                        // （id 更小）也保留关联（该阶段不会触发抑制，行保持可见）。
+                        let aggregate_ok =
+                            raw::raw_message(conn, aggregate_id)?.is_some_and(|aggregate| {
+                                aggregate.role == "assistant"
+                                    && aggregate.meta.is_none()
+                                    && portable::assistant_row_replayable(&aggregate.data)
+                            });
+                        if aggregate_ok {
+                            raw::mark_message_goal_stage(
+                                conn,
+                                landing.session_id,
+                                message_id,
+                                &aggregate_id.to_string(),
+                            )?;
+                        }
+                    }
+                    // codex R7 #43：聚合行还没到——保留【未解析前向引用】（goal_stage_of
+                    // 存原始 gid），聚合行落地时由 resolve_goal_stage_reference 归一。
+                    // 不保留的话，后到的聚合行除非自带反向清单，否则这条关联永远丢失。
+                    Ok(None) | Err(_) => {
+                        raw::mark_message_goal_stage(
+                            conn,
+                            landing.session_id,
+                            message_id,
+                            goal_stage_of,
+                        )?;
+                    }
+                }
             }
-            if let Some(stage_id) = map::message_of(conn, landing.session_id, stage_gid)? {
-                raw::mark_message_goal_stage(
-                    conn,
-                    landing.session_id,
-                    stage_id,
-                    &message_id.to_string(),
-                )?;
+        }
+    }
+    if msg.role == "assistant" && !msg.goal_stage_gids.is_empty() {
+        // codex R7 #37 / R8 #38：聚合行自身必须可回放（assistant、无 meta、不含
+        // tool_result 载体块、有可展示正文）才允许抑制它点名的阶段行——不可回放
+        // 的聚合行会在回放/导出里被排除，抑制关系一旦登记，阶段内容就整体消失。
+        let aggregate_replayable = meta.is_none() && portable::assistant_row_replayable(&data);
+        if aggregate_replayable {
+            for stage_gid in &msg.goal_stage_gids {
+                if stage_gid == &msg.gid {
+                    continue;
+                }
+                if let Ok(Some(stage_id)) = map::message_of(conn, landing.session_id, stage_gid) {
+                    let stage_ok = stage_id < message_id
+                        && raw::raw_message(conn, stage_id)?.is_some_and(|stage| {
+                            stage.role == "assistant"
+                                && stage.meta.is_none()
+                                && portable::assistant_row_replayable(&stage.data)
+                        });
+                    // codex R9 #45：反向清单只能关联到已经由自身前向引用确立为
+                    // goal_stage、且指向本聚合行的阶段行；普通旧回复/已有其它来源
+                    // 元数据的行/指向别的聚合行的关联一律拒绝，绝不覆盖已确立的
+                    // message_meta。
+                    let compatible = stage_ok
+                        && raw::goal_stage_association_compatible(
+                            conn,
+                            landing.session_id,
+                            stage_id,
+                            message_id,
+                            &msg.gid,
+                        )?;
+                    if compatible {
+                        raw::mark_message_goal_stage(
+                            conn,
+                            landing.session_id,
+                            stage_id,
+                            &message_id.to_string(),
+                        )?;
+                    } else if stage_ok {
+                        tracing::warn!(
+                            session_id = landing.session_id,
+                            stage_id,
+                            stage_gid = %stage_gid,
+                            aggregate_gid = %msg.gid,
+                            "拒绝不兼容的阶段抑制关联（不覆盖既有消息元数据）"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1029,7 +1149,13 @@ pub fn land_msg(
         msg.meta.as_ref().map(|meta| meta.to_string()).as_deref(),
     )?;
     map::set_tip(conn, landing.session_id, Some(&msg.gid))?;
-    raw::resolve_goal_stage_reference(conn, landing.session_id, &msg.gid, message_id)?;
+    // codex R7 #43/#37 / R8 #38：前向引用归一仅在【到达行确为可回放的 assistant
+    // 行且无 meta】时激活——否则任意角色/不可回放行的 gid 都会把未解析引用挂到
+    // 自己身上并激活抑制（抑制判据还要求聚合行顺序在阶段行之后，见 store 的
+    // 共享判定）。
+    if msg.role == "assistant" && meta.is_none() && portable::assistant_row_replayable(&data) {
+        raw::resolve_goal_stage_reference(conn, landing.session_id, &msg.gid, message_id)?;
+    }
     Ok(message_id)
 }
 

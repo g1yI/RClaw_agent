@@ -2772,11 +2772,48 @@ impl Tool for PlanRunTool {
              不重置预算，需带更大的 max_verdict_rounds 或更换 verified_by 才会重跑）；\
              单点补救则用 Agent/Task 重发单步。skipped 步骤的依赖未成功。"
         ));
-        if stalled.is_empty() && journal_failure.is_none() {
+        let mut open_questions: Vec<String> = unanswered
+            .iter()
+            .chain(answered_late.iter())
+            .map(|open| open.question_id.clone())
+            .collect();
+        for (_, question_id) in &awaiting_input {
+            if !open_questions.contains(question_id) {
+                open_questions.push(question_id.clone());
+            }
+        }
+        // codex R7 #29：计划状态必须由【全部步骤结果】推导——失败步骤与其因依赖
+        // 被跳过的后继，在无升级提问时也不得伪装成 completed / ToolResult::ok；
+        // 未解决的失败一直保留到恢复（resume）成功为止。
+        let unresolved_steps = failed > 0 || skipped > 0;
+        let result_ok = stalled.is_empty() && journal_failure.is_none() && !unresolved_steps;
+        let (status, question_ids): (&str, Vec<String>) = if !open_questions.is_empty() {
+            ("awaiting_escalation", open_questions)
+        } else if result_ok {
+            ("completed", Vec::new())
+        } else {
+            ("failed", Vec::new())
+        };
+        let mut result = if result_ok {
             ToolResult::ok(report)
         } else {
             ToolResult::err(report)
-        }
+        };
+        // 结构化计划状态：等待升级应答的计划必须进入 pending 账本，阻止目标在
+        // 未应答/未 resume 时自动继续；resume 完成（或无未决问题）时发终态对账。
+        result.metadata = Some(json!({
+            "pending_work": {
+                "namespace": "plan",
+                "tool": "PlanRun",
+                "existing_only": false,
+                "payload": {
+                    "status": status,
+                    "plan_id": plan_id,
+                    "question_ids": question_ids,
+                },
+            }
+        }));
+        result
     }
 }
 
@@ -2853,6 +2890,20 @@ fn plan_step_spec(
         max_tool_iter: PLAN_STEP_MAX_TOOL_ITER,
         max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
     }
+}
+
+// 计划生成报告时仍可能有失败或跳过的步骤，工具结果与待办账本必须同时反映这一点。
+#[cfg(test)]
+#[track_caller]
+pub(super) fn assert_plan_result(result: &ToolResult, status: &str, question_ids: &[&str]) {
+    assert_eq!(result.is_error, status != "completed", "{}", result.content);
+    let metadata = result.metadata.as_ref().expect("计划缺少状态元数据");
+    let pending = &metadata["pending_work"];
+    assert_eq!(pending["namespace"], "plan");
+    assert_eq!(pending["tool"], "PlanRun");
+    let payload = &pending["payload"];
+    assert_eq!(payload["status"], status);
+    assert_eq!(payload["question_ids"], json!(question_ids));
 }
 
 #[cfg(test)]
@@ -4475,7 +4526,7 @@ mod tests {
         let first = tool
             .execute(json!({"steps": steps, "resume_plan_id": "plan-esc-e2e"}))
             .await;
-        assert!(!first.is_error, "{}", first.content);
+        assert_plan_result(&first, "awaiting_escalation", &["plan-esc-e2e:ask:q-1"]);
         assert!(first.content.contains("ask [skipped]"), "{}", first.content);
         assert!(first.content.contains("use [skipped]"), "{}", first.content);
         assert!(
@@ -4525,7 +4576,7 @@ mod tests {
         let second = tool
             .execute(json!({"steps": steps, "resume_plan_id": "plan-esc-e2e"}))
             .await;
-        assert!(!second.is_error, "{}", second.content);
+        assert_plan_result(&second, "completed", &[]);
         assert!(
             second.content.contains("ask [succeeded]"),
             "{}",
@@ -4661,7 +4712,7 @@ mod tests {
         let first = tool
             .execute(json!({"steps": steps, "resume_plan_id": "plan-vesc-e2e"}))
             .await;
-        assert!(!first.is_error, "{}", first.content);
+        assert_plan_result(&first, "awaiting_escalation", &["plan-vesc-e2e:prove:q-1"]);
         assert!(
             first.content.contains("prove [skipped]"),
             "{}",
@@ -4722,7 +4773,7 @@ mod tests {
         let parked = tool
             .execute(json!({"steps": steps, "resume_plan_id": "plan-vesc-e2e"}))
             .await;
-        assert!(!parked.is_error, "{}", parked.content);
+        assert_plan_result(&parked, "awaiting_escalation", &["plan-vesc-e2e:prove:q-1"]);
         assert_eq!(
             provider.calls.load(Ordering::SeqCst),
             2,
@@ -4767,7 +4818,7 @@ mod tests {
         let second = tool
             .execute(json!({"steps": steps, "resume_plan_id": "plan-vesc-e2e"}))
             .await;
-        assert!(!second.is_error, "{}", second.content);
+        assert_plan_result(&second, "completed", &[]);
         assert!(
             second.content.contains("impl [succeeded]"),
             "{}",

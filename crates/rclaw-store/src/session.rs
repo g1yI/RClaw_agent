@@ -39,6 +39,9 @@ pub struct SessionStore {
     layout: Layout,
 }
 
+/// 兼容别名：R9 #53 跨工作者契约里写作 `&Store`，实际即 [`SessionStore`]。
+pub type Store = SessionStore;
+
 /// [`SessionStore::preview_compaction_view`] 的结果：同一 boundary 视图的两种读法。
 #[derive(Debug, Clone)]
 pub struct CompactionPreview {
@@ -131,6 +134,20 @@ pub fn session_goal_generation_key(channel: &str, chat_id: &str) -> String {
 /// 会话目标的「每阶段等待确认」持久要求（绑定目标快照，随目标/会话生命周期清理）。
 pub fn session_goal_confirm_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal-confirm/{channel}/{chat_id}")
+}
+
+/// 会话目标的未完成后台执行身份账本（含完整目标快照与执行身份，codex R7 #36）。
+/// 与目标键同一生命周期：随会话删除 / 全清一并清理，chat_id 复用时不得让旧执行
+/// 身份挂到新会话上。runtime 的 pending 账本读写用同一规则。
+pub fn session_goal_pending_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-pending/{channel}/{chat_id}")
+}
+
+/// 会话目标待办账本的「持久化不确定」标记（codex R7 #30）：上一次账本写入失败
+/// 时落此标记，读取端据此把账本视为【状态未知】而不是【空】，阻塞自动推进；
+/// 下一次成功写入时清除。与账本键同一生命周期（随会话删除 / 全清清理）。
+pub fn session_goal_pending_uncertain_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-pending-uncertain/{channel}/{chat_id}")
 }
 
 /// 会话独立模型选择的 kv 键（`{"model": "...", "effort": "..."}`）。
@@ -355,6 +372,11 @@ pub struct PendingCommitRecord {
     /// 最终聚合回复成功落库时需要隐藏的阶段进展行 id（与聚合行同事务提交，
     /// 使崩溃/重试后阶段正文不会与聚合回复重复出现）。
     pub stage_row_ids: Vec<i64>,
+    /// 已核验的生产者事实（codex R9 #19，跨文件契约字段）：重试落库时只把这些
+    /// 持久化事实交给 `bind_final_message_document_origins_matching`，同内容替换
+    /// 不再继承旧生产者的文档来源。JSON 形态（Vec<DocumentProducerFact> 的
+    /// serde 值），旧载荷为 None。
+    pub document_producer_facts: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -362,6 +384,9 @@ struct PendingCommitPayload {
     message: Message,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stage_row_ids: Vec<i64>,
+    /// codex R9 #19：已核验生产者事实（旧载荷缺省 None，fail closed 不绑定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document_producer_facts: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -435,6 +460,11 @@ pub struct ChatSnapshot {
     pub has_older: bool,
     /// 读取时会话行主键（`session.id`）：前端旧页请求用它校验会话代次。
     pub record_id: Option<i64>,
+    /// 初始快照时刻【完整】被聚合回复吸收隐藏的阶段行 id（与快照同一读快照计算，
+    /// codex R10 #64）：前端据此初始化抑制集合——聚合行在首个增量之前消失时，
+    /// 后续增量不再给出「曾被隐藏」的差集，没有这份初始集合，被释放的阶段行
+    /// 就永远不会被重新取回。
+    pub suppressed_stage_ids: Vec<i64>,
 }
 
 /// 向前翻页结果：更早的一页消息（升序）+ 本页下界 + 是否还有更早 + 会话代次。
@@ -494,6 +524,71 @@ pub struct AttachmentCopyRef {
     pub file_name: String,
     pub sha256: String,
     pub size: u64,
+}
+
+/// 按消息行 id 取回「已释放抑制」的目标阶段行（codex R9 #53）：首屏/旧页/增量在
+/// SQL 层就把当时仍被抑制的阶段行过滤掉了，前端也拿不到这些行；聚合行失效导致
+/// 抑制集合收缩时，仅靠游标增量无法追回这些已越过的行。这里按 id 精确回查——
+/// 只返回属于 `session_row_id`、当前确实可回放（即不再被有效抑制）、且仍带有
+/// goal_stage 出处的 assistant 行，与 [`ChatDelta::messages`] 的 `Message` 行
+/// 结构完全同构（可 serde 序列化）。会话已删除/重建时旧行随级联消失，自然返回空。
+pub fn fetch_stage_rows_by_ids(
+    store: &SessionStore,
+    session_row_id: i64,
+    stage_row_ids: &[i64],
+) -> Result<Vec<Message>> {
+    if session_row_id <= 0 || stage_row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<i64> = stage_row_ids.iter().copied().filter(|id| *id > 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    store.db.with(|conn| {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, data FROM message WHERE session_id = ?1 AND id = ?2 \
+             AND {REPLAYABLE_FILTER_SQL} \
+             AND EXISTS (SELECT 1 FROM message_meta mm WHERE mm.message_id = message.id \
+               AND mm.session_id = message.session_id AND mm.source = 'internal' \
+               AND mm.summary_provenance = 'goal_stage')"
+        ))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let row = stmt
+                .query_row(params![session_row_id, id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some((message_id, data)) = row {
+                if let Some(message) = parse_message(message_id, &data) {
+                    out.push(message);
+                }
+            }
+        }
+        out.sort_by_key(|message| message.id);
+        Ok(out)
+    })
+}
+
+/// 当前会话行主键（共享库连接的 journal 门面用，codex R9 #43）：会话删除后返回
+/// `Ok(None)`，读库失败返回 `Err`（调用方必须区分「已删除」与「暂时读不到」，不能
+/// 把读失败当成删除后清空内存状态）。
+pub fn journal_session_row_id(
+    journal: &JournalStore,
+    channel: &str,
+    chat_id: &str,
+) -> Result<Option<i64>> {
+    journal.db().with(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                params![channel, chat_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    })
 }
 
 impl SessionStore {
@@ -604,6 +699,7 @@ impl SessionStore {
         let payload = serde_json::to_string(&PendingCommitPayload {
             message: record.message.clone(),
             stage_row_ids: record.stage_row_ids.clone(),
+            document_producer_facts: record.document_producer_facts.clone(),
         })?;
         let digest = crate::document::sha256_hex(payload.as_bytes());
         let model_json = match &record.model_meta {
@@ -721,11 +817,19 @@ impl SessionStore {
             if crate::document::sha256_hex(payload.as_bytes()) != payload_sha256 {
                 return Err(StoreError::Other("待重试载荷摘要不匹配".into()));
             }
-            let (message, stage_row_ids): (Message, Vec<i64>) =
-                match serde_json::from_str::<PendingCommitPayload>(&payload) {
-                    Ok(parsed) => (parsed.message, parsed.stage_row_ids),
-                    Err(_) => (serde_json::from_str::<Message>(&payload)?, Vec::new()),
-                };
+            let (message, stage_row_ids, document_producer_facts): (
+                Message,
+                Vec<i64>,
+                Option<serde_json::Value>,
+            ) = match serde_json::from_str::<PendingCommitPayload>(&payload) {
+                Ok(parsed) => (
+                    parsed.message,
+                    parsed.stage_row_ids,
+                    parsed.document_producer_facts,
+                ),
+                // 旧纯 Message 载荷：无生产者事实 → None（消费侧 fail closed 不绑定）。
+                Err(_) => (serde_json::from_str::<Message>(&payload)?, Vec::new(), None),
+            };
             if role_name(&message.role) != role {
                 return Err(StoreError::Other("待重试载荷角色不匹配".into()));
             }
@@ -750,6 +854,7 @@ impl SessionStore {
                 clear_epoch,
                 clear_generation,
                 stage_row_ids,
+                document_producer_facts,
             }))
         })
     }
@@ -948,6 +1053,49 @@ impl SessionStore {
                  ORDER BY fc.id DESC LIMIT 64",
             )?;
             let rows = stmt.query_map(params![session_row_id, version], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                let path = row?;
+                if Self::checkpoint_path_key(&path) == expected {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// 验证某条消息（`message_id`，通常是最终 assistant 回复）能否由同一【产出轮次】
+    /// 的已核对写入记录背书（codex R8 #14）：除既有规则（会话行、非回滚、版本一致、
+    /// 规范路径匹配）外，checkpoint 的 `anchor_message_id`（工具链结果行 id）必须非空、
+    /// 早于 `message_id`，且晚于 `message_id` 之前最近一条【真实用户消息】行
+    /// （`role='user'`、`meta IS NULL`、非 tool_result 载体，复用回放过滤语义）——
+    /// 即锚点落在同一 user→assistant 轮内，历史消息不会把任意旧 checkpoint 认作自己的
+    /// 生成证据。
+    pub fn checkpoint_verified_for_message(
+        &self,
+        session_row_id: i64,
+        message_id: i64,
+        version: &str,
+        root_key: &str,
+        rel_path: &str,
+    ) -> Result<bool> {
+        let expected =
+            Self::checkpoint_path_key(&Self::checkpoint_expected_key(root_key, rel_path));
+        let sql = format!(
+            "SELECT fc.path FROM file_checkpoint fc \
+             WHERE fc.session_id = ?1 AND fc.is_rewind = 0 AND fc.after_hash = ?2 \
+               AND fc.anchor_message_id IS NOT NULL AND fc.anchor_message_id < ?3 \
+               AND fc.anchor_message_id > COALESCE(( \
+                   SELECT MAX(message.id) FROM message \
+                   WHERE message.session_id = ?1 AND message.id < ?3 \
+                     AND role = 'user' AND {REPLAYABLE_FILTER_SQL} \
+               ), 0) \
+             ORDER BY fc.id DESC LIMIT 64"
+        );
+        self.db.with(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![session_row_id, version, message_id], |row| {
                 row.get::<_, String>(0)
             })?;
             for row in rows {
@@ -1879,6 +2027,8 @@ impl SessionStore {
 
     /// 完整 transcript（全量 GUI 导出用）：与 [`Self::load_transcript`] 相同，但排除
     /// 目标阶段中间副本（`goal_stage` 已并入最终交付，导出不应重复出现）。
+    /// codex R7 #38：与回放共用同一【有效】抑制判据——聚合行不存在/不可回放的
+    /// 遗留阶段行不被排除，保持可见（绝不静默消失）。
     pub fn load_transcript_export(&self, channel: &str, chat_id: &str) -> Result<Vec<Message>> {
         self.db.with(|conn| {
             let Some(sid) = session_id(conn, channel, chat_id)? else {
@@ -1886,10 +2036,11 @@ impl SessionStore {
             };
             query_messages(
                 conn,
-                "SELECT id, data FROM message WHERE session_id = ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM message_meta mm WHERE mm.message_id = message.id \
-                   AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage') \
-                 ORDER BY id",
+                &format!(
+                    "SELECT id, data FROM message WHERE session_id = ?1 \
+                 AND NOT {GOAL_STAGE_SUPPRESSED_SQL} \
+                 ORDER BY id"
+                ),
                 params![sid],
             )
         })
@@ -1944,11 +2095,14 @@ impl SessionStore {
                     oldest_id: 0,
                     has_older: false,
                     record_id: None,
+                    suppressed_stage_ids: Vec::new(),
                 });
             };
             let (messages, oldest_id, has_older) =
                 chat_page_before_on(conn, sid, i64::MAX, max_msgs, max_bytes)?;
             let cursor = max_message_id(conn, sid)?;
+            // codex R10 #64：完整隐藏集合与快照同一读快照计算，随快照原子返回。
+            let suppressed_stage_ids = suppressed_stage_ids_on(conn, sid)?;
             Ok(ChatSnapshot {
                 truncated: has_older,
                 messages,
@@ -1956,6 +2110,7 @@ impl SessionStore {
                 oldest_id,
                 has_older,
                 record_id: Some(sid),
+                suppressed_stage_ids,
             })
         })
     }
@@ -2097,16 +2252,10 @@ impl SessionStore {
                 _ if full => last_raw_id,
                 _ => max_message_id(conn, sid)?,
             };
-            let mut suppressed_ids = Vec::new();
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT message_id FROM message_meta WHERE session_id = ?1                      AND source = 'internal' AND summary_provenance = 'goal_stage'                      ORDER BY message_id",
-                )?;
-                let rows = stmt.query_map(params![sid], |row| row.get::<_, i64>(0))?;
-                for row in rows {
-                    suppressed_ids.push(row?);
-                }
-            }
+            // codex R7 #38：增量抑制与回放共用同一【有效】抑制判据——聚合行
+            // 存在、顺序在前且自身可回放时该阶段行才算被抑制；遗留的未解析
+            // 引用不进 suppressed_ids（行在实时历史里保持可见）。
+            let suppressed_ids = suppressed_stage_ids_on(conn, sid)?;
             Ok(Some(ChatDelta {
                 messages,
                 cursor,
@@ -2211,11 +2360,20 @@ impl SessionStore {
         })
     }
 
-    /// 会话列表用的派生标题：首条非摘要、非工具结果的用户文本，截 60 字。
-    /// 与列表快照同一语义（快照内走连接级 [`first_user_title_from_conn`]）。
-    pub fn session_first_user_title(&self, channel: &str, chat_id: &str) -> String {
+    /// 会话列表用的派生标题（读失败返回 `Err`，codex R10 #62）：瞬态读库错误必须
+    /// 能被调用方识别（如文档列表快照据此拒绝缓存 `未命名会话`，而不是把错误
+    /// 当成「无标题」写进缓存）。
+    pub fn session_first_user_title_checked(&self, channel: &str, chat_id: &str) -> Result<String> {
         self.db
             .with(|conn| first_user_title_from_conn(conn, channel, chat_id))
+    }
+
+    /// 会话列表用的派生标题：首条非摘要、非工具结果的用户文本，截 60 字。
+    /// 与列表快照同一语义（快照内走连接级 [`first_user_title_from_conn`]）。
+    /// 读失败沿用旧行为返回空串（需要感知错误的调用方走
+    /// [`Self::session_first_user_title_checked`]）。
+    pub fn session_first_user_title(&self, channel: &str, chat_id: &str) -> String {
+        self.session_first_user_title_checked(channel, chat_id)
             .unwrap_or_default()
     }
 
@@ -2730,9 +2888,12 @@ impl SessionStore {
             // journal 与其 kv 不属会话，保留。
             tx.execute(
                 "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-goal-gen/%' \
-                 OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-fork/%' \
+                 OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-goal-pending/%' \
+                 OR key LIKE 'session-goal-pending-uncertain/%' \
+                 OR key LIKE 'session-fork/%' \
                  OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' \
-                 OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%'",
+                 OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%' \
+                 OR key LIKE 'ask-user-unanswered/%'",
                 [],
             )?;
             // 全清会话同时解除所有文档来源关联（文档索引与星标保留，来源变为未知）。
@@ -3849,10 +4010,62 @@ fn parse_message(id: i64, data: &str) -> Option<Message> {
     }
 }
 
+/// 目标阶段行的【有效】抑制判据（SQL 片段，codex R7 #37/#38 / R8 #37/#38 / R9 #44）：
+/// 回放、导出与增量抑制共用同一判定。阶段行只有在聚合行【存在、顺序在其后、自身
+/// 可回放（assistant 行、meta IS NULL、不含 tool_result 载体块、且有可展示正文）】
+/// 且关联是精确规范本地 id（`goal_stage_of = CAST(agg.id AS TEXT)`，未解析 GID 带
+/// `gid:` 前缀永不 CAST 命中）时才被抑制——遗留的未解析引用、聚合行被替换/损坏
+/// 或空 content 聚合行时，阶段行保持可见，绝不静默消失。可展示正文统一按桌面历史
+/// 渲染器的可见口径：非空 text / reasoning 或含 tool_use；仅 media_url 的聚合行
+/// 不渲染任何条目，不得作为可见聚合行抑制阶段正文。空白按 ASCII 空白集
+/// （space / \t / \n / \x0b / \x0c / \r）判定，与 Rust 侧 `str::trim` 的渲染器
+/// 可展示判定对齐（codex R10 #56：SQLite 单参 `trim` 只裁空格，含制表/换行的
+/// 聚合行会被误判为空、把仍可见的阶段行静默隐藏）。与 [`REPLAYABLE_FILTER_SQL`]
+/// 内联的同一判定保持一致（SQL 片段不支持嵌套常量插值，两处以注释互指，改动必须
+/// 成对）。
+const GOAL_STAGE_SUPPRESSED_SQL: &str = "EXISTS (SELECT 1 FROM message_meta mm \
+     JOIN message agg ON agg.id = CAST(mm.goal_stage_of AS INTEGER) \
+     WHERE mm.message_id = message.id AND mm.session_id = message.session_id \
+       AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage' \
+       AND message.meta IS NULL AND message.role = 'assistant' \
+       AND mm.goal_stage_of = CAST(agg.id AS TEXT) \
+       AND agg.session_id = message.session_id AND agg.role = 'assistant' \
+       AND agg.meta IS NULL AND agg.id > message.id \
+       AND CASE WHEN json_valid(agg.data) \
+                THEN NOT EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS ab \
+                                 WHERE CASE WHEN ab.type = 'object' \
+                                            THEN json_extract(ab.value, '$.type') END = 'tool_result') \
+                 AND EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS db \
+                             WHERE db.type = 'object' AND CASE json_extract(db.value, '$.type') \
+                               WHEN 'text' THEN length(trim(CAST(json_extract(db.value, '$.text') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 \
+                               WHEN 'reasoning' THEN length(trim(CAST(json_extract(db.value, '$.reasoning_content') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 \
+                               WHEN 'tool_use' THEN 1 \
+                               ELSE 0 END = 1) \
+                ELSE 0 END)";
+
+/// 某会话当前被聚合回复吸收隐藏的【完整】阶段行 id 集合（升序）。快照与行级增量
+/// 共用同一查询（codex R10 #64）：必须与调用方处于同一读快照/连接，保证
+/// 「消息窗口 + 游标 + 完整隐藏集合」原子一致。
+fn suppressed_stage_ids_on(conn: &Connection, session_id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message.id FROM message WHERE message.session_id = ?1 \
+         AND {GOAL_STAGE_SUPPRESSED_SQL} ORDER BY message.id"
+    ))?;
+    let rows = stmt.query_map(params![session_id], |row| row.get::<_, i64>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// 「可回放行」筛选（SQL 片段）：排除 compaction boundary（`meta IS NOT NULL`）、
 /// `role=tool` 与 tool_result 载体。回放 / 面板历史 / 快照 / 增量共用同一口径，
-/// 消费游标才成立——被它筛掉的行视为已消费，不进任何批次。
-const REPLAYABLE_FILTER_SQL: &str = "meta IS NULL    AND role IN ('user', 'assistant')    AND NOT EXISTS (SELECT 1 FROM message_meta mm WHERE mm.message_id = message.id AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage')    AND CASE WHEN json_valid(message.data)             THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b                              WHERE CASE WHEN b.type = 'object'                                         THEN json_extract(b.value, '$.type') END = 'tool_result')             ELSE 0 END";
+/// 消费游标才成立——被它筛掉的行视为已消费，不进任何批次。goal_stage 抑制段与
+/// [`GOAL_STAGE_SUPPRESSED_SQL`] 是同一判定（聚合行还必须自身可回放、无 meta 且有
+/// 可展示正文——非空 text / reasoning / tool_use，仅 media_url 不算；规范 id 精确
+/// 相等，codex R7 #37 / R8 #37/#38 / R9 #44）；两处文本必须成对修改。
+const REPLAYABLE_FILTER_SQL: &str = "meta IS NULL    AND role IN ('user', 'assistant')    AND NOT EXISTS (SELECT 1 FROM message_meta mm JOIN message agg ON agg.id = CAST(mm.goal_stage_of AS INTEGER) WHERE mm.message_id = message.id AND mm.session_id = message.session_id AND mm.source = 'internal' AND mm.summary_provenance = 'goal_stage' AND message.meta IS NULL AND message.role = 'assistant' AND mm.goal_stage_of = CAST(agg.id AS TEXT) AND agg.session_id = message.session_id AND agg.role = 'assistant' AND agg.meta IS NULL AND agg.id > message.id AND CASE WHEN json_valid(agg.data) THEN NOT EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS ab WHERE CASE WHEN ab.type = 'object' THEN json_extract(ab.value, '$.type') END = 'tool_result') AND EXISTS (SELECT 1 FROM json_each(agg.data, '$.content') AS db WHERE db.type = 'object' AND CASE json_extract(db.value, '$.type') WHEN 'text' THEN length(trim(CAST(json_extract(db.value, '$.text') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 WHEN 'reasoning' THEN length(trim(CAST(json_extract(db.value, '$.reasoning_content') AS TEXT), ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0 WHEN 'tool_use' THEN 1 ELSE 0 END = 1) ELSE 0 END)    AND CASE WHEN json_valid(message.data)             THEN NOT EXISTS (SELECT 1 FROM json_each(message.data, '$.content') AS b                              WHERE CASE WHEN b.type = 'object'                                         THEN json_extract(b.value, '$.type') END = 'tool_result')             ELSE 0 END";
 
 /// 尾部窗口查询（连接上执行，不含字节裁剪）：最近 `max_msgs` 条可回放行，id 升序。
 fn transcript_tail_on(conn: &Connection, session_id: i64, max_msgs: usize) -> Result<Vec<Message>> {

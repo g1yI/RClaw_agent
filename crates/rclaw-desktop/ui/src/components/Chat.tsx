@@ -2600,21 +2600,33 @@ export default function Chat({
       onError?.("项目归属正在确认，请稍后重试");
       return;
     }
-    const open = ref
-      ? api.syncOpenAttachment(sessionKey, ref.blob, path)
-      : api.openMedia(path, sessionKey, storageOrigin).then(() => false);
-    void open
-      .then((verified) => {
-        // 打开的是核对过的副本：这条「读出来对不上」的标记可以撤掉。
-        if (verified && ref) clearAttachmentChanged({ path, blob: ref.blob });
-      })
-      .catch((e) => {
-        if (ref && isAttachmentChangedError(e)) {
-          markAttachmentChanged({ path, blob: ref.blob });
-          refreshSyncAttachments();
-        }
-        onError?.(`打开媒体失败: ${String(e)}`);
-      });
+    if (ref) {
+      void api
+        .syncOpenAttachment(sessionKey, ref.blob, path)
+        .then((verified) => {
+          // 打开的是核对过的副本：这条「读出来对不上」的标记可以撤掉。
+          if (verified) clearAttachmentChanged({ path, blob: ref.blob });
+        })
+        .catch((e) => {
+          if (isAttachmentChangedError(e)) {
+            markAttachmentChanged({ path, blob: ref.blob });
+            refreshSyncAttachments();
+          }
+          onError?.(`打开媒体失败: ${String(e)}`);
+        });
+      return;
+    }
+    // codex R9 #52：菜单入口与查看器入口解析同一 generation 提示（与
+    // openDocReaderImpl 同款解析）：删除重建后的新卡把解析出的当前文档记录 id
+    // 传给 open_media，后端按该代核对墓碑/对象身份不再误拒；解析失败（不存在/
+    // 歧义）与纯媒体（无文档记录）按旧路径语义打开。
+    void api
+      .mediaDocResolveCard(path, sessionKey, null, msgId ?? null, storageOrigin)
+      .catch(() => null)
+      .then((resolved) =>
+        api.openMedia(path, sessionKey, storageOrigin, undefined, resolved ?? undefined),
+      )
+      .catch((e) => onError?.(`打开媒体失败: ${String(e)}`));
   };
   const menuViewImage = (path: string, msgId?: number) => {
     const ref = messageFileRefs(syncedAttachments, msgId).find((item) => item.path === path);
@@ -2899,7 +2911,11 @@ export default function Chat({
                   onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
                   onOpenDoc={
                     onOpenDoc
-                      ? (payload) => onOpenDoc({ ...payload, chatId: sessionKey })
+                      ? (payload) =>
+                          // 携带来源消息 id（codex R7 #11）：宿主按「会话 + 消息 +
+                          // 路径/blob」解析当前文档代数，重建后的新卡不再撞历史
+                          // 墓碑。
+                          onOpenDoc({ ...payload, chatId: sessionKey, msgId: e.msgId })
                       : undefined
                   }
                   workspacePendingFor={workspacePendingFor}
@@ -2999,7 +3015,9 @@ export default function Chat({
                 onOpenVideo={({ url, path, blob }) => openGallery(path, { path, blob, url }, blob)}
                 onOpenDoc={
                   onOpenDoc
-                    ? (payload) => onOpenDoc({ ...payload, chatId: sessionKey })
+                    ? (payload) =>
+                        // 携带来源消息 id（codex R7 #11，同上）。
+                        onOpenDoc({ ...payload, chatId: sessionKey, msgId: e.msgId })
                     : undefined
                 }
                 workspacePendingFor={workspacePendingFor}

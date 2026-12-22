@@ -121,6 +121,153 @@ pub fn resolve_within_base(base: &Path, target: &Path) -> bool {
     resolved.starts_with(&cbase)
 }
 
+/// 敏感配置/凭据文件与目录的统一判据：内置浏览器自动发现、运行时文档注册、
+/// 同步扫描与文档动作共用同一份清单（codex R7 #15：两侧清单漂移会让敏感文件
+/// 从一侧漏进浏览器）。文件名一律 trim + ASCII 小写后比较。
+const SENSITIVE_DOCUMENT_NAMES: &[&str] = &[
+    "credentials.json",
+    "credentials.yaml",
+    "credentials.yml",
+    "credential.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secret.json",
+    "config.json",
+    "config.yaml",
+    "config.yml",
+    "config.toml",
+    "settings.json",
+    "settings.local.json",
+    "settings.toml",
+    "tokens.json",
+    "token.json",
+    "auth.json",
+    "oauth.json",
+    "keys.json",
+    "key.json",
+    "service-account.json",
+    "serviceaccount.json",
+    "client_secret.json",
+    "client-secrets.json",
+    "google-services.json",
+    "apikeys.json",
+    "api_keys.txt",
+    "api-keys.txt",
+    "cookies.json",
+    "cookies.txt",
+    "session.json",
+    "sessions.json",
+    "wallet.json",
+    "keystore.json",
+    "netrc",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "authorized_keys",
+    "known_hosts",
+    ".env",
+    "passwd",
+    "shadow",
+];
+
+const SENSITIVE_DOCUMENT_PREFIXES: &[&str] = &[
+    "credentials.",
+    "secrets.",
+    "secret.",
+    "token.",
+    "tokens.",
+    "api_key",
+    "api-key",
+    "apikey",
+    "private_key",
+    "private-key",
+    "service-account",
+    "serviceaccount",
+    "client_secret",
+    "client-secret",
+    ".env.",
+];
+
+const SENSITIVE_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "pem", "key", "p12", "pfx", "jks", "keystore", "env", "der", "ppk",
+];
+
+const SENSITIVE_DOCUMENT_DIRS: &[&str] = &[
+    "secrets",
+    "credentials",
+    "private-keys",
+    "private_keys",
+    ".secrets",
+];
+
+/// 单个文件名（可带相对路径的最后一段）是否为敏感配置/凭据文件。
+pub fn is_sensitive_document_name(name: &str) -> bool {
+    let name_lower = name.trim().to_ascii_lowercase();
+    if SENSITIVE_DOCUMENT_NAMES.contains(&name_lower.as_str()) {
+        return true;
+    }
+    if SENSITIVE_DOCUMENT_PREFIXES
+        .iter()
+        .any(|prefix| name_lower.starts_with(prefix))
+    {
+        return true;
+    }
+    let ext = name_lower
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+    SENSITIVE_DOCUMENT_EXTENSIONS.contains(&ext)
+}
+
+/// 相对路径任一段落在敏感目录名内。
+pub fn is_sensitive_document_dir_segment(segment: &str) -> bool {
+    SENSITIVE_DOCUMENT_DIRS.contains(&segment.trim().to_ascii_lowercase().as_str())
+}
+
+/// 相对路径是否敏感（敏感目录内或敏感文件名）。
+///
+/// 同时按 `/` 与 `\` 切分路径段（codex R8 #19）：Windows 风格相对路径或原始
+/// 同步附件路径里的 `output\secrets\tokens.txt` 不能绕过敏感目录检查。
+pub fn is_sensitive_document_rel(rel: &str) -> bool {
+    let segments: Vec<&str> = rel
+        .split(|c| c == '/' || c == '\\')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(name) = segments.last().copied() else {
+        return false;
+    };
+    segments
+        .iter()
+        .any(|s| is_sensitive_document_dir_segment(s))
+        || is_sensitive_document_name(name)
+}
+
+/// 任意来源路径/标识路径的敏感判据（codex R9 #25）：统一归一 `/` 与 `\` 两种
+/// 分隔符、去掉 Windows verbatim 前缀与首尾分隔符后再按段检查，确保实际解析后
+/// 的源路径、同步 item.path / item.rel_path / item.local_path 与全部展示标识
+/// 路径共用同一政策，不会因绝对路径前缀或分隔符风格绕过。
+pub fn is_sensitive_document_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unverbed = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let normalized = unverbed.replace('\\', "/");
+    let trimmed_path = normalized.trim_matches('/');
+    if trimmed_path.is_empty() {
+        return false;
+    }
+    is_sensitive_document_rel(trimmed_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +358,25 @@ mod tests {
             !validate_agent_path(&base, via_link.to_str().unwrap()),
             "经逃逸符号链接的路径必须被拒绝"
         );
+    }
+    #[test]
+    fn sensitive_document_policy_matches_sensitive_names_and_dirs() {
+        assert!(is_sensitive_document_name("credentials.json"));
+        assert!(is_sensitive_document_name("service-account.json"));
+        assert!(is_sensitive_document_name("API_KEYS.TXT"));
+        assert!(is_sensitive_document_name("cookies.txt"));
+        assert!(is_sensitive_document_name(".env"));
+        assert!(is_sensitive_document_name("server.pem"));
+        assert!(is_sensitive_document_name("id_rsa"));
+        assert!(!is_sensitive_document_name("report.md"));
+        assert!(is_sensitive_document_rel("output/secrets/tokens.txt"));
+        // 反斜杠分隔的敏感目录段同样命中（codex R8 #19/#53）。
+        assert!(is_sensitive_document_rel("output\\secrets\\tokens.txt"));
+        assert!(is_sensitive_document_rel("secrets\\notes.md"));
+        assert!(is_sensitive_document_rel("reports/credentials.json"));
+        // 普通文件名与普通目录不敏感（修正原测试中自相矛盾的断言）。
+        assert!(!is_sensitive_document_rel("report.md"));
+        assert!(!is_sensitive_document_rel("reports/report.md"));
+        assert!(!is_sensitive_document_rel("reports\\report.md"));
     }
 }

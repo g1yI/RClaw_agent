@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -150,6 +151,19 @@ function deriveLocalTitle(content: string): string {
  *  不填 ts（界面不渲染时间标签）。 */
 function historyEntryTs(secs: number): number | undefined {
   return secs > 0 ? secs * 1000 : undefined;
+}
+
+/** 历史 DTO → Entry（保留被抑制隐藏条目时与快照/旧页/增量同一映射，codex R8 #51）。 */
+function historyMsgToEntry(m: HistoryMsg): Entry {
+  return {
+    id: next_entry_id++,
+    role: m.role,
+    content: m.content,
+    msgId: m.id,
+    ts: historyEntryTs(m.ts),
+    ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+    ...(m.model_info ? { modelInfo: m.model_info } : {}),
+  };
 }
 
 /** 思考文本归一化：剥直播快照前缀 + trim。持久化 reasoning 与直播思考块的对位比较
@@ -430,14 +444,19 @@ export default function App() {
      *  脏稿保护判据（codex R1 P1-10）。 */
     hasUnsaved: boolean;
   }>>([]);
-  /** 阅读器实例身份：路径 + 会话 + 附件对象 + 存储来源（同一文档不同来源算不同
-   *  实例）。JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。
+  /** 阅读器实例身份：路径 + 会话 + 附件对象 + 存储来源 + 文档代数/来源消息
+   *  （同一文档不同来源、同路径不同代次、同路径不同消息引用都算不同实例）。
+   *  JSON 数组序列化避免分隔符歧义，与 Android doc_key 的身份口径一致。
    *  P1-05（codex R2）：storageOnly 入身份——双根下同会话「项目文档」与「同路径
-   *  存储回执」必须各自实例，否则 upsert 复用旧实例会展示/保存另一棵树的文件。 */
+   *  存储回执」必须各自实例，否则 upsert 复用旧实例会展示/保存另一棵树的文件。
+   *  codex R8 #16：docIdHint/msgId 入身份——聊天卡解析出的文档代次 A/B 与重复
+   *  引用（同路径不同消息）不得复用同一最小化实例，脏稿实例保持独立。 */
   const readerId = useCallback(
     (target: DocTarget) =>
       JSON.stringify([
         target.docId ?? "",
+        target.docIdHint ?? "",
+        target.msgId ?? 0,
         target.path,
         target.chatId ?? "",
         target.blob ?? "",
@@ -590,7 +609,12 @@ export default function App() {
   const handleDocShown = useCallback(
     (
       target: DocTarget,
-      info: { workspace: string | null; resolvedPath: string | null; openedAt?: number },
+      info: {
+        workspace: string | null;
+        resolvedPath: string | null;
+        openedAt?: number;
+        fileIdentity?: string | null;
+      },
     ) => {
       // 每次有意的展示/重新激活都使用新的激活 id 与激活时刻（最小化恢复不得复用
       // 已经消费过的 open_id；时间戳取打开动作开始而非哈希/读取完成时刻）。
@@ -619,7 +643,27 @@ export default function App() {
             info.workspace ?? target.boundWorkspace ?? null,
             info.resolvedPath ?? target.boundResolvedPath ?? null,
             target.path,
+            target.chatId ?? null,
+            target.blob ?? null,
             openedAt,
+            {
+              // codex R9 #50：回调携带打开时已捕获的文档身份——document_id
+              // （浏览器 docId / 聊天卡解析出的代数提示）与 docKey（sync_ref 的
+              // blob 对象键）。后端任一标识与当前记录不匹配即拒绝记账：A 被替换
+              // 重扫后，B 不得继承 A 的查看事件。messageId 原样带上（后端做来源
+              // 消息区分）。
+              messageId: target.msgId ?? null,
+              documentId: target.docId ?? target.docIdHint ?? null,
+              docKey: target.blob ?? null,
+              // codex R10 #59：携带阅读器读取/渲染时得到的文件对象身份（普通工作区
+              // 文件有值；blob/docId/任务窗路径无则为 null，不伪造），后端用它把
+              // 查看记账绑定到实际展示的那一代对象，迟到回调不能记到替换文件上。
+              fileIdentity: info.fileIdentity ?? null,
+              // documentId 实际取值是索引记录 id（string）。api.ts 当前把该字段
+              // 标成 number（与后端 document_viewed_path 的 Option<String> 不符，
+              // number 会让后端过滤静默失效）——跨文件修正由主控落实；这里用
+              // 双重断言保证两种类型标注下都能编译，运行时传的都是字符串。
+            } as unknown as Parameters<typeof api.documentViewedPath>[6],
           )
           .catch(() => {});
       }
@@ -652,6 +696,8 @@ export default function App() {
         // 换新后 DocViewer 的读依赖变化会触发重读；目标完全一致时保留原引用。
         const sameTarget =
           (entry.target.docId ?? "") === (target.docId ?? "") &&
+          (entry.target.docIdHint ?? "") === (target.docIdHint ?? "") &&
+          (entry.target.msgId ?? 0) === (target.msgId ?? 0) &&
           entry.target.path === target.path &&
           entry.target.display === target.display &&
           (entry.target.chatId ?? null) === (target.chatId ?? null) &&
@@ -680,17 +726,37 @@ export default function App() {
    *  回退应用内阅读器。桌面走应用内阅读器：同一篇再点切回（置顶并取消收起），
    *  新篇追加到最上（旧可见篇由渲染层 forceMinimize 快照后收起）。 */
   /** openDocReader 的实际实现（P2-05 守卫拆分出的内层）：原同步逻辑原样搬入，
-   *  trigger 由外层守卫（可能异步）传入。 */
+   *  trigger 由外层守卫（可能异步）传入。打开前先按「会话 + 消息 + 路径/blob」
+   *  解析聊天卡的当前文档代数（codex R7 #11）：解析命中就把 doc_id 作为
+   *  docIdHint / doc_task_open 的 docId 传入——删除重建后的新卡绑定新代打开，
+   *  不再撞历史路径墓碑；解析失败（不存在/歧义）按原路径语义继续。 */
   const openDocReaderImpl = useCallback(
-    (target: DocTarget, trigger: HTMLElement | null) => {
+    async (target: DocTarget, trigger: HTMLElement | null) => {
+      let effective = target;
+      if (!effective.docId) {
+        try {
+          const resolved = await api.mediaDocResolveCard(
+            effective.path,
+            effective.chatId ?? null,
+            effective.blob ?? null,
+            effective.msgId ?? null,
+            effective.storageOnly,
+          );
+          if (resolved) {
+            effective = { ...effective, docIdHint: resolved };
+          }
+        } catch {
+          // 解析失败不拦打开：按原路径语义继续（墓碑核对兜底）。
+        }
+      }
       // 文档浏览器打开的文档带 docId（精确根+版本绑定），走应用内阅读器
       // （document_read/document_save），不走按路径解析的独立任务窗。
-      if (isAndroidDevice() && !target.docId) {
+      if (isAndroidDevice() && !effective.docId) {
         if (docTaskOpeningRef.current) return;
         // 脏稿优先恢复（codex R3 P1-3）：本篇已有应用内实例且有未保存修改
         // （或确认框开着）时，不再另起任务窗——直接切回实例保留草稿，否则
         // 草稿会一直藏在最小化实例里取不回。
-        const id = readerId(target);
+        const id = readerId(effective);
         const dirtyInstance = docReaders.find(
           (r) => readerId(r.target) === id && r.hasUnsaved,
         );
@@ -711,16 +777,21 @@ export default function App() {
         }
         // 包进 Promise.resolve().then 统一成异步链：即使 invoke 同步抛错也会走
         // catch 回退，且链尾一定复位在途标记（不会永久锁死后续打开）。
-        const taskOpenedAt = Date.now();
         void Promise.resolve()
           .then(() =>
             api.docTaskOpen(
-              target.path,
-              target.display,
-              target.chatId,
-              target.blob ?? null,
+              effective.path,
+              effective.display,
+              effective.chatId,
+              effective.blob ?? null,
               storedTheme,
-              target.storageOnly,
+              effective.storageOnly,
+              // 代数提示传给 doc_task_open 的 doc_id：带代数时后端按该代核对
+              // （codex R7 #11/#12），历史墓碑不再拦住重建后的新卡。
+              effective.docIdHint,
+              // codex R10 #58：点击的消息行 id 原样传给 doc_task_open，后端据此
+              // 校验并写入查看记账 meta，不再由后端从会话第一条 origin 反推。
+              effective.msgId ?? target.msgId ?? null,
             ),
           )
           .then((r) => {
@@ -728,23 +799,12 @@ export default function App() {
               if (r.verified && target.blob) {
                 clearAttachmentChanged({ path: target.path, blob: target.blob });
               }
-              // 独立任务窗成功展示也是一次查看（与内置阅读器/系统打开同口径）。
-              void api
-                .documentViewedPath(
-                  (r as { workspace?: string | null }).workspace ??
-                    target.boundWorkspace ??
-                    null,
-                  (r as { resolvedPath?: string | null }).resolvedPath ??
-                    target.boundResolvedPath ??
-                    null,
-                  target.path,
-                  taskOpenedAt,
-                )
-                .catch(() => {});
+              // 任务窗查看记录由后端在宿主接受启动/重激活后写入（不再在
+              // 启动回执当下按路径抢先记一次，避免载荷加载失败/同名误记）。
               // 独立任务窗已接管本篇展示：无脏稿的实例直接移除；有脏稿（编辑
               // 未保存）的实例转最小化保留草稿——任务窗显示的载荷可能是旧版，
               // 直接丢弃会丢稿（codex R1 P1-10）。
-              const id = readerId(target);
+              const id = readerId(effective);
               setDocReaders((prev) =>
                 prev.map((r) =>
                   readerId(r.target) === id ? { ...r, minimized: true } : r,
@@ -754,8 +814,8 @@ export default function App() {
             }
             const message = r.message ?? "打开文档失败";
             // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
-            if (target.blob && isAttachmentChangedError(message)) {
-              markAttachmentChanged({ path: target.path, blob: target.blob });
+            if (effective.blob && isAttachmentChangedError(message)) {
+              markAttachmentChanged({ path: effective.path, blob: effective.blob });
               refreshSyncAttachments();
               setErrorToast(`打开文档失败: ${message}`);
               return;
@@ -772,7 +832,7 @@ export default function App() {
             // 透传给首读 / 重试 / 复核（codex R2 P1-02 / P1-03）。
             docTriggerRef.current = trigger;
             upsertDocReader({
-              ...target,
+              ...effective,
               boundWorkspace: r.workspace ?? null,
               boundResolvedPath: r.resolvedPath ?? null,
             });
@@ -780,14 +840,14 @@ export default function App() {
           .catch((e) => {
             // invoke 自身失败（桥异常，拿不到结构化结果）：保留旧回退语义。
             // 内容对不上：与阅读器同口径——消息卡换成附件卡（带重新下载）。
-            if (target.blob && isAttachmentChangedError(e)) {
-              markAttachmentChanged({ path: target.path, blob: target.blob });
+            if (effective.blob && isAttachmentChangedError(e)) {
+              markAttachmentChanged({ path: effective.path, blob: effective.blob });
               refreshSyncAttachments();
               setErrorToast(`打开文档失败: ${String(e)}`);
               return;
             }
             docTriggerRef.current = trigger;
-            upsertDocReader(target);
+            upsertDocReader(effective);
           })
           .then(
             () => {
@@ -800,7 +860,7 @@ export default function App() {
         return;
       }
       docTriggerRef.current = trigger;
-      upsertDocReader(target);
+      upsertDocReader(effective);
     },
     [readerId, upsertDocReader, docReaders],
   );
@@ -890,12 +950,12 @@ export default function App() {
                 setErrorToast("项目归属正在确认，请稍后重试打开该文档");
                 return;
               }
-              openDocReaderImpl(target, trigger);
+              void openDocReaderImpl(target, trigger);
             });
           return;
         }
       }
-      openDocReaderImpl(target, trigger);
+      void openDocReaderImpl(target, trigger);
     },
     [openDocReaderImpl, workspaceHintFor, dirCommitFailedFor],
   );
@@ -1911,6 +1971,63 @@ ${event.payload.command}
   const [activeRecordNonce, setActiveRecordNonce] = useState(0);
   /** 每个会话的记录代次（同步 ref）：异步回执用它判断是否换代，不依赖 React 提交。 */
   const chatEpochLiveRef = useRef<Map<string, number>>(new Map());
+  /** 已被聚合回复吸收的隐藏阶段行 id，按会话记录代次隔离；所有入口（快照、
+   *  旧页、增量、重试回执）进入视图前都按它过滤，迟到旧页不得重新引入。
+   *  codex R7 #38：后端每份增量回带的 suppressed_ids 是该会话**当前**完整
+   *  隐藏集合（wholesale 查询 message_meta），不是增量差集——这里按整集替换
+   *  对齐（历史遗留的无效引用被清掉），不再只增不减地累积。 */
+  const suppressedStageIdsRef = useRef<
+    Map<string, { epoch: number; ids: Set<number> }>
+  >(new Map());
+  const rememberSuppressedStages = useCallback(
+    (chatId: string, ids: number[], epochOverride?: number) => {
+      const epoch = epochOverride ?? chatEpoch.current.get(chatId) ?? 0;
+      // 整集替换：以最近一次后端回包为准（空数组 = 当前没有隐藏行，同样
+      // 覆盖），保证失效的抑制 id 被移除而不是永久滞留。
+      const set = new Set<number>(ids);
+      suppressedStageIdsRef.current.set(chatId, { epoch, ids: set });
+    },
+    [],
+  );
+  const suppressedStageIds = useCallback(
+    (chatId: string, epochOverride?: number): Set<number> | null => {
+      const entry = suppressedStageIdsRef.current.get(chatId);
+      const epoch = epochOverride ?? chatEpoch.current.get(chatId) ?? 0;
+      return entry && entry.epoch === epoch ? entry.ids : null;
+    },
+    [],
+  );
+  /** 因抑制隐藏而从视图移除的阶段条目（codex R8 #51）：抑制集合收缩（后端判定
+   *  聚合失效）时把仍可恢复的旧条目按行序插回转录；按会话记录代次隔离。 */
+  const suppressedHiddenEntriesRef = useRef<
+    Map<string, { epoch: number; byMsg: Map<number, Entry[]> }>
+  >(new Map());
+  const stashHiddenEntries = useCallback(
+    (chatId: string, epoch: number, entries: Entry[]) => {
+      const hiddenEntries = entries.filter((entry) => entry.msgId !== undefined);
+      if (hiddenEntries.length === 0) return;
+      const existing = suppressedHiddenEntriesRef.current.get(chatId);
+      const bucket =
+        existing && existing.epoch === epoch
+          ? existing
+          : { epoch, byMsg: new Map<number, Entry[]>() };
+      for (const entry of hiddenEntries) {
+        const msgId = entry.msgId as number;
+        const list = bucket.byMsg.get(msgId) ?? [];
+        if (!list.some((item) => item.role === entry.role && item.content === entry.content)) {
+          list.push(entry);
+        }
+        bucket.byMsg.set(msgId, list);
+      }
+      suppressedHiddenEntriesRef.current.set(chatId, bucket);
+    },
+    [],
+  );
+  /** 已释放但尚未成功回查的阶段行 id（codex R10 #65）：按会话记录代次隔离；
+   *  取回失败时保留，后续增量继续重试，成功后移除（不再重发释放名单）。 */
+  const pendingReleasedStageIdsRef = useRef<
+    Map<string, { epoch: number; ids: Set<number> }>
+  >(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
   const draftByChat = useRef<Map<string, string>>(new Map());
   const seenChatIds = useRef<Set<string>>(new Set());
@@ -2135,6 +2252,9 @@ ${event.payload.command}
     // 旧代的 ask 卡片/墓碑一并作废（codex r2 P3-04）：同键重建后旧提问不复活。
     // R4-P2-03：换代墙钟随调用传入（runtime 与 UI 同进程同钟）——注册于其前
     // 的旧问题（延迟事件/延迟快照）不得进入新代会话。
+    suppressedStageIdsRef.current.delete(chatId);
+    suppressedHiddenEntriesRef.current.delete(chatId);
+    pendingReleasedStageIdsRef.current.delete(chatId);
     const generationBumpedAt = Date.now();
     setAskState((prev) => dropChatAsks(prev, chatId, generationBumpedAt));
     // 新记录必须重新装载：旧的转录、恢复标记、游标和在途快照全部作废。
@@ -2600,7 +2720,20 @@ ${event.payload.command}
   //    跨轮同文不能错盖）；匹配不上就追加，宁偶有重复不错盖。
   // 2) 没有直播孪生的条目按 (行 id, 同行角色序) 插入——乱序到达的中插行不会落到
   //    最终回复之后，同行内保持 thinking → assistant → status。
-  const applyCommitted = useCallback((chatId: string, items: HistoryMsg[]) => {
+  const applyCommitted = useCallback((chatId: string, rawItems: HistoryMsg[]) => {
+    const hidden = suppressedStageIds(chatId);
+    if (hidden) {
+      const hiddenItems = rawItems.filter((item) => hidden.has(item.id));
+      if (hiddenItems.length > 0) {
+        // 被隐藏的阶段行保留为可恢复条目（codex R8 #51）：抑制集合收缩时插回。
+        stashHiddenEntries(
+          chatId,
+          chatEpoch.current.get(chatId) ?? 0,
+          hiddenItems.map(historyMsgToEntry),
+        );
+      }
+    }
+    const items = hidden ? rawItems.filter((item) => !hidden.has(item.id)) : rawItems;
     if (items.length === 0) return;
     // 条目在同行内的展示序：同一持久化行可产出 thinking/text/status 三种条目
     // （共享行 id），插入定位时按此序排同行先后——与直播顺序（思考 → 随附说明 →
@@ -2862,7 +2995,7 @@ ${event.payload.command}
       }
       return new Map(prev).set(chatId, next);
     });
-  }, []);
+  }, [suppressedStageIds, stashHiddenEntries]);
 
   // turn 收口（最终回复 / 取消确认 / 发送失败）：该会话仍标「进行中」的工具调用改为
   // 「已中断」——取消 / 持久化失败的批次没有结束事件，不能让齿轮一直转。
@@ -3118,18 +3251,134 @@ ${event.payload.command}
               historyRecordIdByChat.current.set(chatId, delta.record_id);
             }
             cursorByChat.current.set(chatId, Math.max(after, delta.cursor));
-            if (delta.suppressed_ids && delta.suppressed_ids.length > 0) {
+            if (delta.suppressed_ids) {
+              // suppressed_ids 是当前完整隐藏集合（codex R7 #38）：整集替换并
+              // 撤回不再被抑制的行（无效引用历史遗留时恢复展示）。
+              const previous = suppressedStageIdsRef.current.get(chatId);
+              const previousHidden =
+                previous && previous.epoch === epoch ? previous.ids : null;
               const hidden = new Set(delta.suppressed_ids);
+              // 扩展：当前可见条目里将被新集合隐藏的先保留进 stash，之后收缩
+              // 时可恢复（codex R8 #51）。
+              const willHide = (entriesByChatRef.current.get(chatId) ?? []).filter(
+                (entry) => entry.msgId !== undefined && hidden.has(entry.msgId),
+              );
+              if (willHide.length > 0) stashHiddenEntries(chatId, epoch, willHide);
+              rememberSuppressedStages(chatId, delta.suppressed_ids, epoch);
+              // 收缩：已过滤掉的旧阶段条目不再被抑制时从保留区取出，按行序插回。
+              const restored: Entry[] = [];
+              const restoredIds = previousHidden
+                ? [...previousHidden].filter((id) => !hidden.has(id))
+                : [];
+              const stash = suppressedHiddenEntriesRef.current.get(chatId);
+              const missingReleased: number[] = [];
+              if (stash && stash.epoch === epoch && restoredIds.length > 0) {
+                for (const id of restoredIds) {
+                  const list = stash.byMsg.get(id);
+                  if (list && list.length > 0) {
+                    restored.push(...list);
+                    stash.byMsg.delete(id);
+                  } else {
+                    missingReleased.push(id);
+                  }
+                }
+              } else {
+                missingReleased.push(...restoredIds);
+              }
+              // codex R10 #65：待回查的释放 id 持久保留到成功取回（失败保留，
+              // 后续增量继续重试；成功批次移除，不再重发释放名单）。
+              const pendingExisting = pendingReleasedStageIdsRef.current.get(chatId);
+              const pendingBucket =
+                pendingExisting && pendingExisting.epoch === epoch
+                  ? pendingExisting
+                  : { epoch, ids: new Set<number>() };
+              for (const id of missingReleased) {
+                if (!hidden.has(id)) pendingBucket.ids.add(id);
+              }
+              for (const id of [...pendingBucket.ids]) {
+                if (hidden.has(id)) pendingBucket.ids.delete(id);
+              }
+              if (pendingBucket.ids.size > 0) {
+                pendingReleasedStageIdsRef.current.set(chatId, pendingBucket);
+                const recordId = historyRecordIdByChat.current.get(chatId) ?? null;
+                if (recordId != null) {
+                  const pendingIds = [...pendingBucket.ids].sort((a, b) => a - b);
+                  // 每批 ≤512（后端上限 1024）：合法大批释放分批取回，避免一次
+                  // 超限被拒。
+                  for (let i = 0; i < pendingIds.length; i += 512) {
+                    const batch = pendingIds.slice(i, i + 512);
+                    try {
+                      const released = await invoke<HistoryMsg[]>("goal_stage_released_rows", {
+                        sessionRowId: recordId,
+                        stageRowIds: batch,
+                      });
+                      if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+                      // codex R10 #66：同一 message id 可派生 thinking/assistant/
+                      // tool-status 多条块；按 msgId+role 去重并保留全部块。
+                      for (const row of released) {
+                        if (hidden.has(row.id)) continue;
+                        const exists = restored.some(
+                          (entry) => entry.msgId === row.id && entry.role === row.role,
+                        );
+                        if (!exists) restored.push(historyMsgToEntry(row));
+                      }
+                      for (const id of batch) pendingBucket.ids.delete(id);
+                    } catch {
+                      if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
+                      // 回查失败（会话已重建 / agent 未启动等）：保留 pending id
+                      // 待后续增量重试；不阻塞本轮增量装配。
+                      break;
+                    }
+                  }
+                }
+                if (pendingBucket.ids.size === 0) {
+                  pendingReleasedStageIdsRef.current.delete(chatId);
+                } else {
+                  pendingReleasedStageIdsRef.current.set(chatId, pendingBucket);
+                }
+              } else if (pendingExisting) {
+                pendingReleasedStageIdsRef.current.delete(chatId);
+              }
+              const releasedRoleRank = (role: Entry["role"]) =>
+                role === "thinking" ? 0 : role === "assistant" ? 1 : role === "status" ? 2 : 0;
+              restored.sort(
+                (a, b) =>
+                  (a.msgId ?? 0) - (b.msgId ?? 0) ||
+                  releasedRoleRank(a.role) - releasedRoleRank(b.role),
+              );
+              if ((chatEpoch.current.get(chatId) ?? 0) !== epoch) return;
               setEntriesByChat((prev) => {
                 const current = prev.get(chatId);
                 if (!current) return prev;
                 const filtered = current.filter(
                   (e) => e.msgId === undefined || !hidden.has(e.msgId),
                 );
-                if (filtered.length === current.length) return prev;
-                const nextMap = new Map(prev);
-                nextMap.set(chatId, filtered);
-                return nextMap;
+                if (restored.length === 0) {
+                  if (filtered.length === current.length) return prev;
+                  return new Map(prev).set(chatId, filtered);
+                }
+                const roleRank = (role: Entry["role"]) =>
+                  role === "thinking" ? 0 : role === "assistant" ? 1 : role === "status" ? 2 : 0;
+                const next = filtered.slice();
+                const seen = new Set(
+                  next
+                    .filter((e) => e.msgId !== undefined)
+                    .map((e) => `${e.msgId}:${e.role}`),
+                );
+                for (const entry of restored) {
+                  if (entry.msgId === undefined) continue;
+                  const key = `${entry.msgId}:${entry.role}`;
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  const pos = next.findIndex(
+                    (e) =>
+                      e.msgId !== undefined &&
+                      (e.msgId > (entry.msgId ?? 0) ||
+                        (e.msgId === entry.msgId && roleRank(e.role) > roleRank(entry.role))),
+                  );
+                  next.splice(pos < 0 ? next.length : pos, 0, entry);
+                }
+                return new Map(prev).set(chatId, next);
               });
             }
             if (delta.entries.length > 0) applyCommitted(chatId, delta.entries);
@@ -3146,7 +3395,13 @@ ${event.payload.command}
       });
       return run;
     },
-    [applyCommitted, resetRecordScopedChat, scheduleLocalHistoryRecovery],
+    [
+      applyCommitted,
+      rememberSuppressedStages,
+      resetRecordScopedChat,
+      scheduleLocalHistoryRecovery,
+      stashHiddenEntries,
+    ],
   );
 
   // 由 get_status 结果推导界面状态（挂载查询与「启动中」轮询共用同一份逻辑）。
@@ -3688,8 +3943,24 @@ ${event.payload.command}
         snapshotLoading.current.delete(chatId);
         restoredChats.current.add(chatId);
         resolveReady();
+        // codex R10 #64：首屏快照与抑制集合原子返回——先用快照的 suppressed_ids
+        // 初始化当前隐藏集合；这样聚合行在首个 delta 前消失时，收缩释放的旧行
+        // 也能被识别并回查（此前 previousHidden 为空，释放 id 永不被取回）。
+        const snapshotSuppressed =
+          (history as unknown as { suppressed_ids?: number[] }).suppressed_ids ?? [];
+        rememberSuppressedStages(chatId, snapshotSuppressed, epochAtOpen);
+        const hiddenAtOpen = suppressedStageIds(chatId, epochAtOpen);
+        if (hiddenAtOpen) {
+          const hiddenMsgs = history.entries.filter((m) => hiddenAtOpen.has(m.id));
+          if (hiddenMsgs.length > 0) {
+            stashHiddenEntries(chatId, epochAtOpen, hiddenMsgs.map(historyMsgToEntry));
+          }
+        }
         setEntriesByChat((prev) => {
-          const committed: Entry[] = history.entries.map((m) => ({
+          const hidden = hiddenAtOpen;
+          const committed: Entry[] = history.entries
+            .filter((m) => !hidden || !hidden.has(m.id))
+            .map((m) => ({
             id: next_entry_id++,
             role: m.role,
             content: m.content,
@@ -3747,7 +4018,7 @@ ${event.payload.command}
         resolveReady();
       }
     },
-    [],
+    [rememberSuppressedStages, stashHiddenEntries],
   );
 
   openChatRef.current = openChat;
@@ -5665,15 +5936,24 @@ ${event.payload.command}
         }
         const roleRank = (role: Entry["role"]) =>
           role === "thinking" ? 0 : role === "assistant" ? 1 : role === "status" ? 2 : 0;
-        const mapped: Entry[] = page.entries.map((m) => ({
-          id: next_entry_id++,
-          role: m.role,
-          content: m.content,
-          msgId: m.id,
-          ts: historyEntryTs(m.ts),
-          ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
-          ...(m.model_info ? { modelInfo: m.model_info } : {}),
-        }));
+        const hidden = suppressedStageIds(chatId, epoch);
+        if (hidden) {
+          const hiddenMsgs = page.entries.filter((m) => hidden.has(m.id));
+          if (hiddenMsgs.length > 0) {
+            stashHiddenEntries(chatId, epoch, hiddenMsgs.map(historyMsgToEntry));
+          }
+        }
+        const mapped: Entry[] = page.entries
+          .filter((m) => !hidden || !hidden.has(m.id))
+          .map((m) => ({
+            id: next_entry_id++,
+            role: m.role,
+            content: m.content,
+            msgId: m.id,
+            ts: historyEntryTs(m.ts),
+            ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
+            ...(m.model_info ? { modelInfo: m.model_info } : {}),
+          }));
         setEntriesByChat((prev) => {
           const existing = prev.get(chatId) ?? [];
           const seen = new Set(
@@ -5720,7 +6000,7 @@ ${event.payload.command}
         }
       }
     },
-    [setErrorToast],
+    [setErrorToast, suppressedStageIds, stashHiddenEntries],
   );
 
   // 重试写入一条「未保存」消息：只补写消息行（后端按提交身份幂等、不重放模型/工具）；
@@ -5774,11 +6054,14 @@ ${event.payload.command}
         // 重试可能首次创建会话行（占位会话首条消息落库失败后恢复）：刷新侧栏
         // 列表把本地占位替换为带 record_id/派生标题的正式会话。
         void refreshChats().catch(() => {});
+        // 重试成功后再拉一次增量：服务端可能已把该阶段行吸收进聚合回复
+        // （suppressed_ids），只补本地行会留下重复阶段/缺失隐藏状态。
+        void resyncChat(chatId).catch(() => {});
       } catch (e) {
         setErrorToast(`重试保存失败: ${String(e)}`);
       }
     },
-    [setErrorToast, refreshChats],
+    [setErrorToast, refreshChats, resyncChat],
   );
 
   // 一键清空 / 归档全部会话（侧栏批量入口，入口先弹确认框）。后端按当场读的库内

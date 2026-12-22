@@ -4048,6 +4048,10 @@ pub struct ChatHistorySnapshot {
     pub has_older: bool,
     /// 会话行主键（`session.id`）：旧页请求用它校验会话代次。
     pub record_id: Option<i64>,
+    /// 首屏快照时刻已有阶段进展行被聚合回复吸收隐藏的完整 id 集（codex R10 #64）：
+    /// 与快照原子返回，前端据此初始化抑制集合，聚合行在首个 delta 前消失时也能
+    /// 识别「释放」并回查被隐藏的行。
+    pub suppressed_ids: Vec<i64>,
 }
 
 /// 向前翻页结果：更早的一页条目 + 本页下界 + 是否还有更早 + 会话代次。
@@ -4192,6 +4196,27 @@ fn history_entries(
     history_entries_from(msgs, metas, models, None)
 }
 
+/// 与 store 抑制 SQL（codex R10 #56：两参 `trim(..., char(32,9,10,13,11,12))`）
+/// 完全等价的 ASCII 空白裁剪：只裁 space、\t、\n、\r、\x0b、\x0c，不裁 Unicode
+/// 空白（NBSP / 全角空格等），保证 SQL 过滤与渲染器可展示判定逐字符一致。
+fn trim_display_ascii_ws(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}'))
+}
+
+/// 桌面历史渲染器的 assistant 可展示判定（codex R9 #44，与 store 抑制 SQL /
+/// portable 校验同一口径）：非空 text 或非空 reasoning 或存在 tool_use 才算
+/// 可展示；仅 media_url 不产生任何历史条目（前端不渲染该块的聚合消息）。
+fn assistant_history_displayable(msg: &rclaw_core::Message) -> bool {
+    msg.content.iter().any(|block| match block {
+        rclaw_core::ContentBlock::Text { text } => !trim_display_ascii_ws(text).is_empty(),
+        rclaw_core::ContentBlock::Reasoning {
+            reasoning_content, ..
+        } => !trim_display_ascii_ws(reasoning_content).is_empty(),
+        rclaw_core::ContentBlock::ToolUse { .. } => true,
+        _ => false,
+    })
+}
+
 /// [`history_entries`] 带「批次首条之前的 owner user 行」：快照尾窗 / 行级增量可能
 /// 从一轮中间开始（user 行不在本批 msgs 里），派生条目仍需带上本轮 owner user
 /// 行 id，前端窗口匹配才不依赖批次边界（2026-12-16 dsh r7 P1）。
@@ -4264,6 +4289,11 @@ fn history_entries_from(
                 });
             }
             rclaw_core::Role::Assistant => {
+                // codex R9 #44：纯 media_url 聚合在桌面历史渲染器里不产出任何条目，
+                // 与 store 抑制 SQL / portable 校验保持同一可展示口径。
+                if !assistant_history_displayable(msg) {
+                    continue;
+                }
                 // 思考块恢复：assistant 行内的 Reasoning 块（工具迭代行与 had_tool_iter
                 // 的最终回复行都落库了）映射为 thinking 条目，不做这一步重启后思考块
                 // 全丢。不受 with_status 门控：增量路径（chat_history_since）同样要
@@ -4276,7 +4306,7 @@ fn history_entries_from(
                         rclaw_core::ContentBlock::Reasoning {
                             reasoning_content, ..
                         } => {
-                            let t = reasoning_content.trim();
+                            let t = trim_display_ascii_ws(reasoning_content);
                             (!t.is_empty()).then(|| t.to_string())
                         }
                         _ => None,
@@ -4303,7 +4333,7 @@ fn history_entries_from(
                     .filter_map(|b| b.as_text())
                     .collect::<Vec<_>>()
                     .join("");
-                if !text.trim().is_empty() {
+                if !trim_display_ascii_ws(&text).is_empty() {
                     let model_info = models.get(&msg.id).map(|meta| ModelInfoDto {
                         provider: meta.provider.clone(),
                         model: meta.model.clone(),
@@ -4763,6 +4793,7 @@ pub async fn chat_history(
         oldest_id,
         has_older,
         record_id: snap.record_id,
+        suppressed_ids: snap.suppressed_stage_ids,
     })
 }
 
@@ -4974,6 +5005,76 @@ pub async fn chat_history_since(
     })
 }
 
+/// 取回「已释放抑制」的目标阶段行（codex R9 #53）：首屏快照与行级增量在 SQL 层
+/// 就把当时仍被抑制的阶段行过滤掉了（`GOAL_STAGE_SUPPRESSED_SQL`），前端既没装
+/// 过这些行、增量游标也已越过其行 id——聚合行失效导致抑制集合收缩时，仅靠游标
+/// 增量无法追回。这里按行 id 精确回查（[`rclaw_store::session::
+/// fetch_stage_rows_by_ids`]：只返回属于该会话行、当前确实可回放、仍带
+/// goal_stage 出处的行），并按快照/增量同一套投影转换成历史条目，前端直接插回。
+#[tauri::command]
+pub async fn goal_stage_released_rows(
+    state: State<'_, AppState>,
+    session_row_id: i64,
+    stage_row_ids: Vec<i64>,
+) -> Result<Vec<HistoryMsgDto>, String> {
+    if session_row_id <= 0 {
+        return Err(format!("非法会话行 id: {session_row_id}"));
+    }
+    if stage_row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 收缩恢复一次至多回填一批被释放的阶段行；codex R10 #65：放宽到 portable
+    // 合法上限 1024（前端按 ≤512 一批分批请求，避免合法大批释放被拒）。
+    if stage_row_ids.len() > 1024 {
+        return Err(format!("阶段行数量超限: {}", stage_row_ids.len()));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("取回已释放阶段行", move || {
+        let rows =
+            rclaw_store::session::fetch_stage_rows_by_ids(&session, session_row_id, &stage_row_ids)
+                .map_err(|e| e.to_string())?;
+        // 稀疏回查只取阶段行，同一批可能跨过多条未投影的用户消息。
+        let chat_id = session
+            .list_sessions(Some(CHANNEL_DESKTOP))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|summary| summary.row_id == session_row_id)
+            .map(|summary| summary.chat_id)
+            .ok_or_else(|| "会话记录已变化".to_string())?;
+        let mut entries = Vec::new();
+        for row in &rows {
+            let prior = session
+                .last_user_row_before(CHANNEL_DESKTOP, &chat_id, row.id)
+                .map_err(|error| error.to_string())?;
+            let models = session
+                .load_model_metas(CHANNEL_DESKTOP, &chat_id, row.id, row.id)
+                .map_err(|error| error.to_string())?;
+            let metas = if row.has_tool_calls() {
+                session
+                    .load_tool_call_metas(CHANNEL_DESKTOP, &chat_id, row.id, row.id)
+                    .map_err(|error| error.to_string())?
+            } else {
+                ToolCallMetas::new()
+            };
+            entries.extend(history_entries_from(
+                std::slice::from_ref(row),
+                &metas,
+                &models,
+                prior,
+            ));
+        }
+        if session
+            .session_row_id(CHANNEL_DESKTOP, &chat_id)
+            .map_err(|error| error.to_string())?
+            != Some(session_row_id)
+        {
+            return Err("会话记录已变化".to_string());
+        }
+        Ok(entries)
+    })
+    .await
+}
+
 /// 「未保存」消息重试写入结果。
 #[derive(Debug, Serialize)]
 pub struct RetryPersistDto {
@@ -5001,6 +5102,7 @@ pub async fn chat_retry_persist(
         return Err("非法重试标识".to_string());
     }
     let session = state.session().ok_or("agent 尚未启动")?;
+    let layout = session.layout().clone();
     let key = commit_key.clone();
     let chat = chat_id.clone();
     let result = run_blocking("重试保存未保存消息", move || {
@@ -5034,6 +5136,40 @@ pub async fn chat_retry_persist(
                 &pending.stage_row_ids,
             )
             .map_err(|e| format!("重试保存失败: {e}"))?;
+        // codex R8 #13 / R9 #19：成功落库后补记「最终消息 → 文档」来源绑定，但
+        // 重试路径只认**注册时随载荷持久化的已验证生产者事实**（可选字段
+        // `document_producer_facts`：rel_path + sha256 + 会话行身份），且只绑定
+        // assistant 投递——不再现场重算当前项目归属（聊天移到别的项目后按新
+        // 项目重算会把 A 树文件绑进来），也不对 user 消息触发绑定；事实缺失/
+        // 为空（旧载荷、捕获失败、user 行）一律 fail-closed 不绑定，同名同内容
+        // 的替换文件不得凭旧生产者来源继承 provenance。
+        if pending.role == "assistant" {
+            let facts: Vec<rclaw_runtime::turn::DocumentProducerFact> = pending
+                .document_producer_facts
+                .as_ref()
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            if !facts.is_empty() {
+                let text: String = pending
+                    .message
+                    .content
+                    .iter()
+                    .filter_map(|block| block.as_text())
+                    .collect::<Vec<_>>()
+                    .join("");
+                rclaw_runtime::turn::bind_final_message_document_origins_matching(
+                    &session,
+                    &layout,
+                    None,
+                    CHANNEL_DESKTOP,
+                    &chat,
+                    pending.record_id,
+                    &text,
+                    message_id,
+                    &facts,
+                );
+            }
+        }
         Ok(RetryPersistDto { message_id })
     })
     .await?;
@@ -5717,6 +5853,7 @@ pub async fn agent_execution_history(
         oldest_id,
         has_older,
         record_id: snap.record_id,
+        suppressed_ids: snap.suppressed_stage_ids,
     })
 }
 
@@ -11350,6 +11487,11 @@ pub struct MediaPayload {
     /// 保持只读，避免进入编辑后保存必失败）。其它载荷不携带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable: Option<bool>,
+    /// 仅 `media_doc_read` 的普通工作区文档返回：打开时读到的文件对象身份。
+    /// 保存（`media_doc_write` / Android 任务窗 meta）必须原样回传，保存时
+    /// 要求当前对象身份与打开时一致（防字节相同的替换对象被旧编辑器覆盖）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// 本次读取命中的工作区根（项目工作目录或存储根，绝对路径）。只有
     /// `media_doc_read` 返回：保存（`media_doc_write`）回传它把写回钉死在
     /// 同一棵树——双根下两树同名同内容的文件，哈希校验无法区分，只有根身份
@@ -11612,6 +11754,7 @@ fn image_preview_bytes(
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         });
     }
@@ -11636,6 +11779,7 @@ fn image_preview_bytes(
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         });
     }
@@ -11650,6 +11794,7 @@ fn image_preview_bytes(
                 writable: None,
                 sha256: None,
                 workspace: None,
+                identity: None,
                 resolved_path: None,
             })
         }
@@ -11663,6 +11808,7 @@ fn image_preview_bytes(
         writable: None,
         sha256: None,
         workspace: None,
+        identity: None,
         resolved_path: None,
     })
 }
@@ -11700,6 +11846,7 @@ fn image_preview_payload(
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         });
     }
@@ -11734,6 +11881,7 @@ fn image_preview_payload(
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         });
     }
@@ -11855,6 +12003,7 @@ fn image_preview_encode(
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         });
     };
@@ -11875,6 +12024,7 @@ fn image_preview_encode(
         writable: None,
         sha256: None,
         workspace: None,
+        identity: None,
         resolved_path: None,
     })
 }
@@ -11907,6 +12057,7 @@ pub async fn media_base64(
                     writable: None,
                     sha256: None,
                     workspace: None,
+                    identity: None,
                     resolved_path: None,
                 });
             }
@@ -11997,6 +12148,7 @@ fn media_base64_blocking(home: &std::path::Path, path: &str) -> Result<MediaPayl
         writable: None,
         sha256: None,
         workspace: None,
+        identity: None,
         resolved_path: None,
     })
 }
@@ -12455,12 +12607,18 @@ fn locate_in_roots(
     for (index, root) in roots.iter().enumerate() {
         match resolve_one(root, rel) {
             Ok(full) => {
+                // codex R9 #21：查找/代数核对用的相对路径必须由已验证的 canonical
+                // 文件与根反推（拒绝沿用调用方的 `output/./x` 等非规范拼写），
+                // Windows 统一反斜杠为正斜杠；无法归一 fail-closed。
+                let canonical_rel = host_doc_rel_under(root, &full).ok_or_else(|| {
+                    DocResolveError::Denied("文档路径无法归一，请重新打开文档".into())
+                })?;
                 return Ok(LocatedDoc {
                     root: root.clone(),
                     root_index: index,
-                    rel: rel.to_string(),
+                    rel: canonical_rel,
                     full,
-                })
+                });
             }
             // P1-01（codex R2）：只有「该树没有此文件」才试下一根；守卫拒绝 /
             // 越界 / 权限 / 根失效立即返回，不静默换树。
@@ -12547,12 +12705,17 @@ fn locate_in_roots(
             // （resolve_workspace_doc_path / resolve_media_file 都带
             // check_skill_pkg_containment），这里不再重复。
             match resolve_one(root, &candidate_rel) {
-                Ok(full) => hits.push(LocatedDoc {
-                    root: root.clone(),
-                    root_index: index,
-                    rel: candidate_rel,
-                    full,
-                }),
+                Ok(full) => {
+                    let canonical_rel = host_doc_rel_under(root, &full).ok_or_else(|| {
+                        DocResolveError::Denied("文档路径无法归一，请重新打开文档".into())
+                    })?;
+                    hits.push(LocatedDoc {
+                        root: root.clone(),
+                        root_index: index,
+                        rel: canonical_rel,
+                        full,
+                    });
+                }
                 Err(DocResolveError::Missing(_)) => continue,
                 Err(DocResolveError::Denied(e)) => return Err(DocResolveError::Denied(e)),
             }
@@ -12586,12 +12749,33 @@ fn locate_in_roots(
     }
 }
 
+/// 共享敏感文档策略（codex R9 #25）：敏感配置/凭据文件名与目录按 `/`、`\` 两种
+/// 分隔符归一校验；聊天卡 / Android 任务窗的读取、编辑、系统打开都必须拒绝。
+fn ensure_doc_not_sensitive(path: &str) -> Result<(), String> {
+    if rclaw_store::path_util::is_sensitive_document_rel(path) {
+        return Err("敏感配置/凭据文档不在聊天/任务窗读写范围内".into());
+    }
+    Ok(())
+}
+
+/// 完整 canonical 路径（含祖先目录）的敏感策略（codex R10 #34）：与文档浏览器
+/// 的 `record_is_sensitive` 同一口径——授权工作区根位于 `secrets` 等敏感目录下时，
+/// 聊天/安卓任务窗读写也不能只看相对路径而放过其中的普通文件名。
+fn ensure_doc_path_not_sensitive(path: &std::path::Path) -> Result<(), String> {
+    if rclaw_store::path_util::is_sensitive_document_path(&path.to_string_lossy()) {
+        return Err("敏感配置/凭据文档不在聊天/任务窗读写范围内".into());
+    }
+    Ok(())
+}
+
 /// 读内置阅读器文档原始字节：同步附件登记（`chat_id`+`blob`）先按对象核对再读
 /// （与 media_base64 同一纪律）；普通路径按候选根守卫读文件（带技能包短路径
 /// 兜底，仅聊天文档来源允许）。返回字节 + verified + 命中的根 + 实际相对路径。
 struct DocReadPayload {
     bytes: Vec<u8>,
     verified: bool,
+    /// 本地文件对象身份（dev:ino / Windows file id）；blob 对象分支为空串。
+    identity: String,
     /// 命中的工作区根；blob 对象分支为空 PathBuf（根身份 None）。
     root_used: std::path::PathBuf,
     /// 实际命中的完整工作区相对路径（blob 分支 = 传入 path 原样）。
@@ -12608,6 +12792,9 @@ async fn read_doc_bytes(
 ) -> Result<DocReadPayload, String> {
     // 提前判一次扩展名：同步分支与本地分支都要拒绝不支持的类型。
     doc_mime(path)?;
+    // codex R9 #25：所有标识路径先过共享敏感策略（含请求拼写与实际归一后的路径）。
+    ensure_doc_not_sensitive(path)?;
+    ensure_doc_path_not_sensitive(std::path::Path::new(path))?;
     // 同步附件：读到内存里、核对过的那份字节直接用（同一次读里算的摘要）。
     if let (Some(chat_id), Some(blob), Some(engine)) = (chat_id, blob, sync) {
         let source = path.to_string();
@@ -12624,6 +12811,7 @@ async fn read_doc_bytes(
                 return Ok(DocReadPayload {
                     bytes,
                     verified: true,
+                    identity: String::new(),
                     root_used: std::path::PathBuf::new(),
                     resolved_rel: path.to_string(),
                 });
@@ -12657,10 +12845,15 @@ async fn read_doc_bytes(
             &resolve_workspace_doc_path,
         )
         .map_err(|e| e.to_string())?;
-        let bytes = read_regular_file_capped(&located.full)?;
+        // 实际解析后的 canonical 相对路径（含技能包兜底展开）同样受敏感策略约束。
+        ensure_doc_not_sensitive(&located.rel)?;
+        // codex R10 #34：完整 canonical 路径（含祖先目录）同样受敏感策略约束。
+        ensure_doc_path_not_sensitive(&located.full)?;
+        let (bytes, identity) = read_regular_file_capped_with_identity(&located.full)?;
         Ok(DocReadPayload {
             bytes,
             verified: false,
+            identity,
             root_used: located.root,
             resolved_rel: located.rel,
         })
@@ -12672,6 +12865,99 @@ async fn read_doc_bytes(
 /// 读工作区文档原文（内置 md / xlsx 阅读器取数）：字节 base64 返回，文本由前端
 /// 解码。同步附件登记（`chat_id`+`blob`）先按对象核对再读，与 media_base64 同一
 /// 纪律；普通路径按 media_base64_blocking 同样的守卫读工作区文件。
+/// 核对聊天/任务文档链接与文档代数：带 `doc_id` 的新链接必须指向当前可用记录、
+/// 记录的文件身份必须与本次打开核对的**对象身份**一致（codex R7 #12：重扫前
+/// 同路径被换成新对象时，旧代 ID 不得授权新对象），且该代数未被墓碑化；旧版仅
+/// 路径链接在路径存在历史墓碑时视为歧义拒绝；任何查询错误都 fail-closed。
+/// `expected_identity` 为空（无法取得对象身份）一律拒绝——绝不把「核不了」
+/// 当成「一致」。
+fn check_chat_doc_link_generation(
+    session: &rclaw_store::SessionStore,
+    root_key: &str,
+    rel_path: &str,
+    doc_id: Option<&str>,
+    expected_identity: &str,
+) -> Result<(), String> {
+    let docs = session.documents();
+    let expected_identity = expected_identity.trim();
+    if expected_identity.is_empty() {
+        return Err("无法核对文档对象身份，请重新打开文档".to_string());
+    }
+    match doc_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(doc_id) => {
+            let record = docs
+                .get(doc_id)
+                .map_err(|e| format!("核对文档代数失败: {e}"))?
+                .ok_or_else(|| "文档代数已失效，请从文档浏览器打开新文档".to_string())?;
+            if record.kind != "file"
+                || record.status != "available"
+                || record.root_key != root_key
+                || record.rel_path != rel_path
+            {
+                return Err("文档代数与路径不一致，请从文档浏览器重新打开".to_string());
+            }
+            // codex R8 #15：空 file_identity 是不可核对的绑定，不能当作一致放行。
+            let recorded_identity = record.file_identity.trim();
+            if recorded_identity.is_empty() {
+                return Err(
+                    "文档索引缺少对象身份，无法确认文档代数；请重新扫描或从文档浏览器打开新文档"
+                        .to_string(),
+                );
+            }
+            if recorded_identity != expected_identity {
+                return Err(
+                    "文档代数指向的是替换前的旧对象，请重新扫描或从文档浏览器打开新文档"
+                        .to_string(),
+                );
+            }
+            match docs.tombstone_for_doc_id(doc_id) {
+                Ok(Some(_)) => Err(
+                    "文档已删除（旧链接不再指向同路径后来重建的文件）；请从文档浏览器打开新文档"
+                        .to_string(),
+                ),
+                Ok(None) => Ok(()),
+                Err(error) => Err(format!("核对文档删除状态失败: {error}")),
+            }
+        }
+        None => {
+            // 无代数提示：路径有历史墓碑 → 歧义拒绝（旧路径链接不得指向重建文件）。
+            match docs.tombstone_any_for_path(root_key, rel_path) {
+                Ok(true) => {
+                    return Err(
+                        "文档已删除或旧链接无法确认文档代数；请从文档浏览器打开新文档".to_string(),
+                    )
+                }
+                Ok(false) => {}
+                Err(error) => return Err(format!("核对文档删除状态失败: {error}")),
+            }
+            // codex R8 #15：无 ID 分支同样必须核对活动索引记录的对象身份——索引
+            // 文件在首次重扫前被换成新对象时，旧路径链接不得读/打开新对象；空
+            // 身份同样不可核对，按 fail-closed 拒绝。
+            if let Some(record) = docs
+                .find_by_path(root_key, rel_path)
+                .map_err(|e| format!("核对文档索引身份失败: {e}"))?
+            {
+                if record.kind == "file" {
+                    let recorded_identity = record.file_identity.trim();
+                    if recorded_identity.is_empty() {
+                        return Err(
+                            "文档索引缺少对象身份，无法确认当前文件；请重新扫描或从文档浏览器打开新文档"
+                                .to_string(),
+                        );
+                    }
+                    if recorded_identity != expected_identity {
+                        return Err(
+                            "文件已在重新扫描前被替换，旧链接不再指向当前对象；请重新扫描或从文档浏览器打开新文档"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn media_doc_read(
     state: State<'_, AppState>,
@@ -12681,6 +12967,7 @@ pub async fn media_doc_read(
     storage_only: Option<bool>,
     workspace: Option<String>,
     resolved_path: Option<String>,
+    doc_id: Option<String>,
 ) -> Result<MediaPayload, String> {
     // P1-02（codex R1）：同步附件卡的对象分流先行于项目归属查询——blob 卡的
     // 字节按对象核对取得，不落工作区树，项目目录失效不得挡住核对成功的读取。
@@ -12741,31 +13028,38 @@ pub async fn media_doc_read(
         }
     })?;
     let mime = doc_mime(&read_path)?;
-    // 旧聊天链接只带路径：该路径曾删除过（有墓碑）就拒绝，绝不把原对话的旧链接
-    // 静默指到同路径后来重建的另一份文件（新文件从文档浏览器按 docId 打开）。
-    if blob.is_none() && !read.root_used.as_os_str().is_empty() {
-        if let Some(session) = state.session() {
-            let root_key = read.root_used.to_string_lossy();
-            if session
-                .documents()
-                .tombstone_any_for_path(&root_key, &read.resolved_rel)
-                .unwrap_or(false)
-            {
-                return Err(
-                    "文档已删除（旧链接不再指向同路径后来重建的文件）；请从文档浏览器打开新文档"
-                        .into(),
-                );
-            }
-        }
+    // 聊天文档链接：带文档代数（docId）时绑定该代；旧版路径链接有墓碑时视为
+    // 歧义并拒绝；墓碑/身份查询失败也一律拒绝（不能把错误当作无墓碑）。会话
+    // 状态不可用不跳过校验（codex R7 #12）——fail-closed。
+    // 所有工作区落点读取（含同步附件核对失败回退工作区字节，codex R8 #15）都
+    // 必须核对活动索引身份/代数；同步附件成功按对象核对读取时 root_used 为空。
+    // codex R9 #24：聊天卡可写性必须有已验证来源/编辑信任（未知来源只读）。
+    let mut edit_trusted = false;
+    if !read.root_used.as_os_str().is_empty() {
+        let session = state.session().ok_or("agent 尚未启动，无法核对文档代数")?;
+        let root_key = read.root_used.to_string_lossy();
+        check_chat_doc_link_generation(
+            &session,
+            &root_key,
+            &read.resolved_rel,
+            doc_id.as_deref(),
+            &read.identity,
+        )?;
+        edit_trusted =
+            doc_record_edit_trusted(&session, &root_key, &read.resolved_rel, &read.identity)?;
     }
     let workspace = if read.root_used.as_os_str().is_empty() {
         None
     } else {
         Some(read.root_used.to_string_lossy().into_owned())
     };
+    let resolved_full = read.root_used.join(&read.resolved_rel);
     let writable = blob.is_none()
         && !read.root_used.as_os_str().is_empty()
-        && documents::platform_atomic_save_supported(&read.root_used);
+        && edit_trusted
+        && documents::platform_atomic_save_supported(
+            resolved_full.parent().unwrap_or(read.root_used.as_path()),
+        );
     Ok(MediaPayload {
         mime: mime.into(),
         base64: encode_base64(&read.bytes),
@@ -12778,6 +13072,11 @@ pub async fn media_doc_read(
         // 实际命中的完整工作区相对路径（技能包短路径兜底命中时是
         // `skills/<技能>/<path>`）：保存 / 系统打开回传它，后端只做精确解析，
         // 不再重新搜索（codex 方案评审 P1）。
+        identity: if blob.is_none() && !read.identity.is_empty() {
+            Some(read.identity.clone())
+        } else {
+            None
+        },
         resolved_path: workspace.map(|_| read.resolved_rel),
     })
 }
@@ -12829,10 +13128,6 @@ fn read_regular_file_capped_with_identity(
         ));
     }
     Ok((out, identity))
-}
-
-fn read_regular_file_capped(full: &std::path::Path) -> Result<Vec<u8>, String> {
-    read_regular_file_capped_with_identity(full).map(|(bytes, _)| bytes)
 }
 
 /// 字节 SHA-256 的完整小写 hex（内置文档阅读器读/写两侧的并发写校验共用）。
@@ -12913,6 +13208,7 @@ fn resolve_workspace_doc_path(
         return Err(DocResolveError::Denied("非法文档路径".into()));
     }
     doc_mime(path).map_err(DocResolveError::Denied)?;
+    ensure_doc_not_sensitive(path).map_err(DocResolveError::Denied)?;
     let root = base;
     // P1-04（codex R3）：**先复核根**——根消失（项目目录被删/网络盘断开）时
     // 文件路径的 canonicalize 也会 NotFound，若先查文件会把「根失效」误分类成
@@ -12948,6 +13244,7 @@ fn resolve_workspace_doc_save_path(
     path: &str,
 ) -> Result<std::path::PathBuf, String> {
     validate_workspace_rel_path(path).map_err(|e| format!("非法文档路径: {e}"))?;
+    ensure_doc_not_sensitive(path)?;
     if !is_markdown_doc(path) {
         return Err("只支持保存 Markdown 文档（xlsx 请用系统应用编辑）".into());
     }
@@ -12990,6 +13287,11 @@ fn resolve_workspace_doc_save_path(
     let rel_from_root = full
         .strip_prefix(&root_canon)
         .map_err(|_| "文档路径越出工作区".to_string())?;
+    if let Some(canonical_rel) = host_doc_rel_under(&root_canon, &full) {
+        ensure_doc_not_sensitive(&canonical_rel)?;
+    } else {
+        return Err("文档路径无法归一，已拒绝".into());
+    }
     if rel_from_root
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -13035,7 +13337,7 @@ fn save_workspace_doc_locked(
     content: &[u8],
     expected_sha256: &str,
     expected_previous_identity: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     // NUL 与读侧「疑似二进制只读」同一策略（codex R1 P2-5）：md 正文不该有 NUL。
     if content.contains(&0u8) {
         return Err("内容包含 NUL 字符（疑似二进制），无法保存".into());
@@ -13065,14 +13367,14 @@ fn save_workspace_doc_locked(
     }
     // 与 document_save 同口径的原子 CAS 替换（同目录独占临时文件 + 交换/备份
     // 替换 + 双侧身份/摘要复核）：不覆盖外部写者的并发更新，冲突时双方版本都保留。
-    let (new_version, _) = documents::atomic_replace_verified(
+    let (new_version, new_identity) = documents::atomic_replace_verified(
         root,
         rel_path,
         previous.unwrap_or(""),
         &expected,
         content,
     )?;
-    Ok(new_version)
+    Ok((new_version, new_identity))
 }
 
 fn host_doc_rel_under(root: &std::path::Path, full: &std::path::Path) -> Option<String> {
@@ -13111,22 +13413,6 @@ fn host_doc_rel_under(root: &std::path::Path, full: &std::path::Path) -> Option<
             Some(parts.join("/"))
         }
     }
-}
-
-fn trusted_doc_previous_identity(
-    session: &rclaw_store::SessionStore,
-    base: &std::path::Path,
-    full: &std::path::Path,
-) -> Option<String> {
-    let rel = host_doc_rel_under(base, full)?;
-    let root_key = base.to_string_lossy().into_owned();
-    session
-        .documents()
-        .find_by_path(&root_key, &rel)
-        .ok()
-        .flatten()
-        .filter(|record| record.status == "available" && !record.file_identity.is_empty())
-        .map(|record| record.file_identity)
 }
 
 /// 从同一已打开句柄计算保存后版本/大小/修改时间/对象身份（锁内防路径替换）。
@@ -13178,6 +13464,7 @@ pub(crate) fn refresh_trusted_document_index(
     full: &std::path::Path,
     saved_version: &str,
     previous_identity: Option<&str>,
+    installed_identity: &str,
 ) -> Result<(), String> {
     let Some(previous) = previous_identity.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
@@ -13190,9 +13477,12 @@ pub(crate) fn refresh_trusted_document_index(
     if actual_version != saved_version.trim().to_ascii_lowercase() {
         return Err("保存后文件版本与写入版本不一致，索引未刷新".into());
     }
-    let updated = session
+    if new_identity != installed_identity {
+        return Err("保存后的文件对象与本次写入对象不一致，索引未刷新".into());
+    }
+    let outcome = session
         .documents()
-        .update_trusted_existing(
+        .update_trusted_existing_outcome(
             &root_key,
             &rel,
             size,
@@ -13203,23 +13493,80 @@ pub(crate) fn refresh_trusted_document_index(
             None,
         )
         .map_err(|e| e.to_string())?;
-    if !updated {
-        return Err("文档索引记录已变化或待核对，未刷新".into());
+    match outcome {
+        rclaw_store::document::TrustedExistingUpdate::Updated => Ok(()),
+        // 「该路径没有索引行」≠「刷新失败」（codex R7 #45）：本就未入索引的
+        // 普通文件没有可刷新的对象，静默成功即可，绝不能入队一条永远无法
+        // 解析的核对记录。既有记录存在但身份/状态不匹配才是真失败。
+        rclaw_store::document::TrustedExistingUpdate::NoIndexRow => Ok(()),
+        rclaw_store::document::TrustedExistingUpdate::Rejected => {
+            Err("文档索引记录已变化或待核对，未刷新".into())
+        }
     }
-    Ok(())
+}
+
+/// 可信保存已落盘但索引刷新失败时把核对记录持久入队（替代仅记日志），
+/// 由后续扫描/打开时按当前文件对象身份条件刷新索引。返回 Err 表示入队失败
+/// （codex R7 #13：调用方必须把失败暴露给编辑器，不允许静默成功——否则后续
+/// 扫描会把已保存的新身份当成外部替换退役掉）。文件事实（大小/修改时间）在
+/// 替换现场尽力捕获；读取失败时入队不携带事实（值为 null），由重放侧在锁内
+/// 重新核对补齐，绝不因瞬时元数据故障把整条记录丢掉。
+fn enqueue_trusted_document_reconciliation(
+    session: &rclaw_store::SessionStore,
+    base: &std::path::Path,
+    full: &std::path::Path,
+    previous_identity: &str,
+    installed_identity: &str,
+    saved_version: &str,
+) -> Result<(), String> {
+    let Some(rel) = host_doc_rel_under(base, full) else {
+        return Err("无法归一文档路径，待核对记录未入队".into());
+    };
+    let metadata = std::fs::metadata(full).ok();
+    let (size, modified_at) = match metadata.as_ref() {
+        Some(metadata) => {
+            let modified_at = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            (Some(metadata.len() as i64), Some(modified_at))
+        }
+        None => (None, None),
+    };
+    let root_key = base.to_string_lossy().into_owned();
+    documents::record_document_reconciliation(
+        session,
+        serde_json::json!({
+            "root_key": root_key,
+            "rel_path": rel,
+            "previous_identity": previous_identity,
+            "new_identity": installed_identity,
+            "version": saved_version.trim().to_ascii_lowercase(),
+            "size": size,
+            "modified_at": modified_at,
+        }),
+    )
+    .map_err(|error| format!("写入待核对记录失败: {error}"))
 }
 
 /// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：更严路径解析 +
-/// 与 agent 写工具同一把规范路径锁 + [`save_workspace_doc_locked`]。返回新内容
-/// 的 SHA-256 hex。
+/// 与 agent 写工具同一把规范路径锁 + [`save_workspace_doc_locked`]。返回
+/// `(新内容 SHA-256 hex, 新文件对象身份)`——身份随版本一起回传，编辑器把
+/// 两个基线字段成组更新（codex R7 #9：原子替换会换对象，只更新哈希会让
+/// 下一次保存把应用自己的上一次保存误判成外部替换）。
 async fn save_workspace_doc_with_lock(
     roots: &[std::path::PathBuf],
     workspace: Option<String>,
     path: &str,
     content: &[u8],
     expected_sha256: &str,
-    session: Option<rclaw_store::SessionStore>,
-) -> Result<String, String> {
+    expected_identity: Option<String>,
+    session: rclaw_store::SessionStore,
+    home: std::path::PathBuf,
+    chat_id: Option<String>,
+) -> Result<(String, String), String> {
     // P2-03（codex R1）+ P2-04（codex R2）：绑定校验、选根、锁内复核、原子落盘
     // 整体在阻塞池——项目工作目录可能是网络盘，同步 canonicalize/读写不得占住
     // async worker。tokio Mutex 的 blocking_lock 不依赖 runtime，阻塞池内取锁与
@@ -13228,6 +13575,9 @@ async fn save_workspace_doc_with_lock(
     let path = path.to_string();
     let content = content.to_vec();
     let expected_sha256 = expected_sha256.to_string();
+    let expected_identity = expected_identity
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     tauri::async_runtime::spawn_blocking(move || {
         // P1-03（codex R1）+ P1-02（codex R2）：绑定根 = 读取时命中的根身份，
         // 与候选根按**原始字符串直比**（同会话内同一构造方产出，值稳定）——
@@ -13282,34 +13632,64 @@ async fn save_workspace_doc_with_lock(
         if full_now != full {
             return Err("保存目标在等待期间被移动，已取消（请重试）".into());
         }
-        let previous_identity = session
-            .as_ref()
-            .and_then(|session| trusted_doc_previous_identity(session, &base, &full));
+        ensure_doc_path_not_sensitive(&full)?;
+        // 锁内按当前授权复核项目工作目录（codex R7 #10 / R8 #12）：等锁期间
+        // 项目可能被删除/取消目录授权，或会话已从项目 P 移到 Q——必须按发起
+        // 会话**当前归属**的项目重新判定，而不是接受任意仍配置的项目；会话
+        // 身份缺失时只允许存储根。取数前捕获的授权快照不作数。
+        ensure_doc_save_base_authorized(&session, &home, chat_id.as_deref(), &base)?;
+        let expected_identity = expected_identity
+            .ok_or_else(|| "缺少读时文件身份，请重新打开文档后再保存".to_string())?;
         let rel_path = host_doc_rel_under(&base, &full)
             .ok_or_else(|| "保存目标路径无法归一，已取消保存".to_string())?;
-        let new_version = save_workspace_doc_locked(
+        // codex R9 #25：请求路径与实际 canonical 相对路径都过共享敏感策略。
+        ensure_doc_not_sensitive(&path)?;
+        ensure_doc_not_sensitive(&rel_path)?;
+        // codex R9 #24：未知/未验证来源不得经聊天卡保存获得可写与编辑信任
+        // （必须在写盘前按现有索引记录的来源/身份复核）。
+        let root_key = base.to_string_lossy();
+        // codex R10 #27：先把本路径待核对的受信任迁移链落到索引，避免上一次
+        // 保存返回的新身份（B）因索引仍停 A 而把本次保存永久拒掉。
+        documents::reconcile_pending_edit_transition(&session, &root_key, &rel_path)?;
+        if !doc_record_edit_trusted(&session, &root_key, &rel_path, &expected_identity)? {
+            return Err("文档来源未验证或对象已变化，只读不可编辑；请重新扫描或打开文档".into());
+        }
+        let (new_version, new_identity) = save_workspace_doc_locked(
             &base,
             &rel_path,
             &full,
             &content,
             &expected_sha256,
-            previous_identity.as_deref(),
+            Some(&expected_identity),
         )?;
         // 可信保存路径（聊天卡阅读器编辑）已原子替换文件对象：在仍持锁时把既有
         // 文档索引的文件身份与事实刷新到新值，保留收藏/来源/查看历史，避免随后的
-        // 扫描把它当作外部替换而墓碑化/重键。
-        if let Some(session) = &session {
-            if let Err(error) = refresh_trusted_document_index(
-                session,
+        // 扫描把它当作外部替换而墓碑化/重键。核对入队失败必须对编辑器可见
+        // （codex R7 #13）：文件已落盘、基线已推进，但核对记录丢失会让下一次
+        // 扫描把本次保存退役掉——按「已保存 + 版本」的明确错误回报。
+        if let Err(error) = refresh_trusted_document_index(
+            &session,
+            &base,
+            &full,
+            &new_version,
+            Some(&expected_identity),
+            &new_identity,
+        ) {
+            if let Err(enqueue_error) = enqueue_trusted_document_reconciliation(
+                &session,
                 &base,
                 &full,
+                &expected_identity,
+                &new_identity,
                 &new_version,
-                previous_identity.as_deref(),
             ) {
-                tracing::warn!("保存后文档索引刷新失败: {error}");
+                return Err(format!(
+                    "文件已保存（新版本 {new_version}），但索引核对记录写入失败，未刷新索引；请重新扫描文档核对: {enqueue_error}"
+                ));
             }
+            tracing::warn!("保存后文档索引刷新失败，已入队待核对: {error}");
         }
-        Ok(new_version)
+        Ok((new_version, new_identity))
     })
     .await
     .map_err(|e| format!("保存文档任务失败: {e}"))?
@@ -13319,18 +13699,26 @@ async fn save_workspace_doc_with_lock(
 /// [`save_workspace_doc_with_lock`]。`path` 是读取时回传的 `resolvedPath`
 /// （精确命中 = 原请求路径；技能包短路径兜底 = `skills/<技能>/<path>`）——
 /// 保存只做精确解析，不再重新搜索，原目标消失就拒绝（codex 方案评审 P1）。
-/// 返回新内容的 SHA-256 hex。
+/// 返回新内容的 SHA-256 与**新安装的文件对象身份**（codex R7 #9：前端把两个
+/// 基线字段成组更新，下一次保存才不会拒绝应用自己的上一次保存）。
+#[derive(Debug, serde::Serialize)]
+pub struct MediaDocWriteResult {
+    pub version: String,
+    pub identity: String,
+}
+
 #[tauri::command]
 pub async fn media_doc_write(
     state: State<'_, AppState>,
     path: String,
     content: String,
     expected_sha256: String,
+    expected_identity: Option<String>,
     blob: Option<String>,
     chat_id: Option<String>,
     workspace: Option<String>,
     storage_only: Option<bool>,
-) -> Result<String, String> {
+) -> Result<MediaDocWriteResult, String> {
     // 来源绑定（codex R3 P1-5）：同步附件引用（blob）的文档只读——读写两侧
     // 同政策，不给绕过 UI 的调用留口子。磁盘哈希校验保持不变。
     if blob.is_some() {
@@ -13346,16 +13734,116 @@ pub async fn media_doc_write(
     // P1-03（codex R1）+ P2-04（codex R2）：读取时命中的根身份（MediaPayload
     // .workspace，Rust 产出）回传钉死同一棵树；绑定校验（canonicalize 对比）在
     // 保存阻塞闭包内做，不占 async worker。
-    let session = state.session();
-    save_workspace_doc_with_lock(
+    // codex R8 #12：会话存储必填（缺会话不跳过锁内授权复核），并把发起会话身份
+    // 与数据目录一起带入锁内，按会话当前归属重新判定项目授权。
+    let session = state.session().ok_or("agent 尚未启动，无法核对文档授权")?;
+    let home = state.home.clone();
+    let (version, identity) = save_workspace_doc_with_lock(
         &roots,
         workspace,
         &path,
         content.as_bytes(),
         &expected_sha256,
+        expected_identity,
         session,
+        home,
+        chat_id,
     )
+    .await?;
+    Ok(MediaDocWriteResult { version, identity })
+}
+
+/// 解析聊天卡对应的当前文档代数（codex R7 #11）：卡片生产方只有路径/blob，
+/// 文档删除重建后同一历史路径被墓碑挡住——这里按「来源会话 + 消息 + 路径/blob」
+/// 找到当前可用记录的 doc_id，让打开/复核路由能绑定新代数。找不到或歧义
+/// （同会话同消息命中多个不同 doc_id）返回 None，调用方按旧路径语义处理。
+#[tauri::command]
+pub async fn media_doc_resolve_card(
+    state: State<'_, AppState>,
+    path: String,
+    chat_id: Option<String>,
+    blob: Option<String>,
+    msg_id: Option<i64>,
+    storage_only: Option<bool>,
+) -> Result<Option<String>, String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    // codex R10 #63：先按授权候选根解析 canonical 根 + 路径，再在索引里按
+    // (root_key, rel_path) 精确选代次；不再丢弃 storage_only 后跨所有索引根
+    // 比较原始相对拼写（同相对路径的 storage/project 文档会歧义/误选）。
+    let roots = if blob.is_some() || storage_only == Some(true) {
+        vec![storage_workspace_root(&state.home)]
+    } else {
+        doc_workspace_roots(&state, chat_id.as_deref()).await?
+    };
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let docs = session.documents();
+        let records = docs.list_records(true, true).map_err(|e| e.to_string())?;
+        let origins = docs.list_all_origins().unwrap_or_default();
+        let chat = chat_id.as_deref().map(str::trim).unwrap_or("");
+        let path_norm = path.replace('\\', "/").trim_start_matches('/').to_string();
+        // 授权根解析出的 (root_key, 完整相对路径) 集合（精确命中才参与匹配）。
+        let mut resolved_pairs: Vec<(String, String)> = Vec::new();
+        if !path_norm.is_empty() && blob.is_none() {
+            for root in &roots {
+                if let Ok(full) = resolve_media_file(root, &path_norm) {
+                    if let Some(rel) = host_doc_rel_under(root, &full) {
+                        resolved_pairs.push((root.to_string_lossy().into_owned(), rel));
+                    }
+                }
+            }
+        }
+        let mut matched: Vec<String> = Vec::new();
+        for record in records {
+            if record.status != "available" {
+                continue;
+            }
+            // blob 卡：按对象 + 来源会话精确匹配（媒体回执卡 storageOnly 也带 blob）。
+            let blob_match = blob
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|blob| {
+                    record.kind == "sync_ref"
+                        && record.sync_blob.as_deref() == Some(blob)
+                        && record.sync_chat.as_deref() == Some(chat)
+                })
+                .unwrap_or(false);
+            // 工作区卡：只有记录根与经授权解析出的 canonical 根一致、且完整
+            // 相对路径精确相等才算（basename 不参与；也不跨根拼写比较）。
+            let path_match = record.kind == "file"
+                && !resolved_pairs.is_empty()
+                && resolved_pairs.iter().any(|(root_key, rel)| {
+                    record.root_key.as_str() == root_key.as_str()
+                        && record.rel_path.as_str() == rel.as_str()
+                });
+            if !blob_match && !path_match {
+                continue;
+            }
+            // 来源必须挂在同一会话上；带消息 id 时还要对上同一消息行。
+            // 无会话上下文（chat 为空）时不按来源过滤，唯一性由聚合处判重。
+            if !chat.is_empty() {
+                let Some(record_origins) = origins.get(&record.doc_id) else {
+                    continue;
+                };
+                let origin_hit = record_origins.iter().any(|origin| {
+                    origin.chat_id == chat
+                        && msg_id.map_or(true, |msg_id| origin.message_id == Some(msg_id))
+                });
+                if !origin_hit {
+                    continue;
+                }
+            }
+            if !matched.iter().any(|existing| existing == &record.doc_id) {
+                matched.push(record.doc_id.clone());
+            }
+        }
+        match matched.len() {
+            1 => Ok(matched.pop()),
+            _ => Ok(None),
+        }
+    })
     .await
+    .map_err(|e| format!("解析文档卡失败: {e}"))?
 }
 
 /// 任务窗 JNI 保存（`NativeBridge.saveDocContent`）用：DOC_TASK_OPEN_LOCK 句柄。
@@ -13374,38 +13862,277 @@ pub(crate) fn doc_task_open_lock() -> &'static std::sync::Mutex<()> {
     not(all(target_os = "android", feature = "apk-host")),
     allow(dead_code)
 )]
+#[cfg(test)]
 pub(crate) fn save_workspace_doc_with_lock_blocking(
     base: &std::path::Path,
     path: &str,
     content: &[u8],
     expected_sha256: &str,
 ) -> Result<String, String> {
-    save_workspace_doc_with_lock_blocking_inner(base, path, content, expected_sha256, None)
+    let full = resolve_workspace_doc_save_path(base, path).map_err(save_resolve_hint)?;
+    let identity = rclaw_store::document::file_object_identity(&full);
+    if identity.is_empty() {
+        return Err("无法取得文件对象身份".to_string());
+    }
+    save_workspace_doc_with_lock_blocking_inner(
+        base,
+        path,
+        content,
+        expected_sha256,
+        Some(&identity),
+        None,
+        None,
+        None,
+    )
+    .map(|(version, _)| version)
+}
+
+/// 文档可编辑来源判定（codex R9 #24）：既有索引记录必须处于 available、对象身份
+/// 与本次读/写对象一致，且已有确认来源（document_origin 非空）或持久编辑信任；
+/// 未知/未验证来源（含无索引记录）不可编辑/保存，避免保存为未知来源新增编辑信任。
+fn doc_record_edit_trusted(
+    session: &rclaw_store::SessionStore,
+    root_key: &str,
+    rel_path: &str,
+    expected_identity: &str,
+) -> Result<bool, String> {
+    let expected_identity = expected_identity.trim();
+    if expected_identity.is_empty() {
+        return Ok(false);
+    }
+    let docs = session.documents();
+    let Some(record) = docs
+        .find_by_path(root_key, rel_path)
+        .map_err(|e| format!("读取文档来源失败: {e}"))?
+    else {
+        return Ok(false);
+    };
+    if record.kind != "file"
+        || record.status != "available"
+        || record.root_key != root_key
+        || record.rel_path != rel_path
+        || record.file_identity.trim().is_empty()
+        || record.file_identity.trim() != expected_identity
+    {
+        return Ok(false);
+    }
+    if docs
+        .edit_trusted(&record.doc_id)
+        .map_err(|e| format!("读取文档编辑信任失败: {e}"))?
+    {
+        return Ok(true);
+    }
+    let origins = docs
+        .list_origins(&record.doc_id)
+        .map_err(|e| format!("读取文档来源失败: {e}"))?;
+    Ok(!origins.is_empty())
+}
+
+/// 已验证索引文档 ID（codex R10 #15）：按根 + 完整相对路径查现有记录，要求
+/// available/file 且对象身份与本次打开读到的一致；解析失败返回 None（调用方
+/// 回退只读，不注册 docId 为空的可写任务窗/外部编辑快照）。
+fn verified_doc_id_for_path(
+    session: &rclaw_store::SessionStore,
+    root_key: &str,
+    rel_path: &str,
+    identity: &str,
+) -> Result<Option<String>, String> {
+    let identity = identity.trim();
+    if identity.is_empty() || root_key.is_empty() || rel_path.is_empty() {
+        return Ok(None);
+    }
+    let docs = session.documents();
+    let Some(record) = docs
+        .find_by_path(root_key, rel_path)
+        .map_err(|e| format!("读取文档索引失败: {e}"))?
+    else {
+        return Ok(None);
+    };
+    if record.kind != "file"
+        || record.status != "available"
+        || record.root_key != root_key
+        || record.rel_path != rel_path
+        || record.file_identity.trim().is_empty()
+        || record.file_identity.trim() != identity
+    {
+        return Ok(None);
+    }
+    let doc_id = record.doc_id.trim();
+    Ok((!doc_id.is_empty()).then(|| doc_id.to_string()))
+}
+
+/// 任务窗查看记账的来源消息行 id（codex R9 #48 + R10 #58）：**使用用户点击的
+/// 消息 id**，并对照采用文档的来源记录校验（不再由后端从本会话第一条 origin
+/// 反推成另一条消息）；校验不过/未携带一律留空，查看侧退回不带消息区分的严格
+/// 字段核对，绝不把查看记到错误消息上。
+fn doc_task_clicked_message_id(
+    session: &rclaw_store::SessionStore,
+    chat_id: &str,
+    doc_id: &str,
+    blob: &str,
+    root_key: &str,
+    rel_path: &str,
+    clicked_msg_id: Option<i64>,
+) -> Option<i64> {
+    let clicked = clicked_msg_id.filter(|value| *value > 0)?;
+    if chat_id.is_empty() {
+        return None;
+    }
+    let docs = session.documents();
+    let record = if !doc_id.is_empty() {
+        docs.get(doc_id).ok()??
+    } else if !blob.is_empty() {
+        // blob 卡：按 blob + 来源会话 + 完整存储路径找唯一记录（歧义不猜）。
+        let records = docs.list_records(true, true).ok()?;
+        let path_norm = rel_path.replace('\\', "/");
+        let path_norm = path_norm.trim_start_matches('/').to_string();
+        let mut hits = records.into_iter().filter(|record| {
+            record.kind == "sync_ref"
+                && record.status == "available"
+                && record.sync_blob.as_deref() == Some(blob)
+                && record.sync_chat.as_deref() == Some(chat_id)
+                && doc_record_origin_message_id(&docs, record, chat_id) == Some(clicked)
+                && {
+                    let tail = record
+                        .sync_path
+                        .as_deref()
+                        .and_then(|sync_path| sync_path.rsplit('\u{1f}').next())
+                        .unwrap_or("")
+                        .replace('\\', "/");
+                    let tail = tail.trim_start_matches('/');
+                    !path_norm.is_empty() && tail == path_norm
+                }
+        });
+        let record = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        record
+    } else {
+        if root_key.is_empty() || rel_path.is_empty() {
+            return None;
+        }
+        docs.find_by_path(root_key, rel_path).ok()??
+    };
+    if record.kind == "sync_ref" {
+        return (doc_record_origin_message_id(&docs, &record, chat_id) == Some(clicked))
+            .then_some(clicked);
+    }
+    let origins = docs.list_origins(&record.doc_id).ok()?;
+    origins
+        .iter()
+        .any(|origin| origin.chat_id == chat_id && origin.message_id == Some(clicked))
+        .then_some(clicked)
+}
+
+/// 单条记录的来源消息 id：sync_ref 的消息行 id 内嵌在 sync_path
+/// （`sid\u{1f}message_id\u{1f}path`）；工作区记录取本会话 conversation 来源里
+/// 带消息 id 的那条（与查看确认侧同构）。
+fn doc_record_origin_message_id(
+    docs: &rclaw_store::document::DocumentStore,
+    record: &rclaw_store::document::DocumentRecord,
+    chat_id: &str,
+) -> Option<i64> {
+    if record.kind == "sync_ref" {
+        let sync_path = record.sync_path.as_deref()?;
+        let mut fields = sync_path.splitn(3, '\u{1f}');
+        let (_sid, message_id, path) = (fields.next()?, fields.next()?, fields.next()?);
+        if path.is_empty() {
+            return None;
+        }
+        return message_id.parse::<i64>().ok();
+    }
+    let origins = docs.list_origins(&record.doc_id).ok()?;
+    origins
+        .iter()
+        .find(|origin| {
+            origin.origin_type == "conversation"
+                && origin.chat_id == chat_id
+                && origin.message_id.is_some()
+        })
+        .and_then(|origin| origin.message_id)
+}
+
+/// 桌面阅读器保存（聊天卡/文件面板）的锁内当前授权复核（codex R8 #12）：
+/// 存储根恒可写；项目根必须等于**发起会话当前归属项目**的有效目录（会话从 P
+/// 移到 Q 后 P 即使仍配置也不再授权本会话的排队保存；会话身份缺失/纯分组/
+/// 项目失效一律拒绝）。与 `doc_workspace_roots` 的读侧口径一致，但每次保存
+/// 在文件锁内重查当前归属。
+fn ensure_doc_save_base_authorized(
+    session: &rclaw_store::SessionStore,
+    home: &std::path::Path,
+    chat_id: Option<&str>,
+    base: &std::path::Path,
+) -> Result<(), String> {
+    let storage = storage_workspace_root(home);
+    if same_path_key(&storage, base) {
+        return Ok(());
+    }
+    let Some(chat_id) = chat_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err("文档所属项目工作区授权已移除，请重新打开文档后再保存".into());
+    };
+    let layout = session.layout();
+    let source = session
+        .projects()
+        .project_dir_source(CHANNEL_DESKTOP, chat_id)
+        .map_err(|e| format!("读取项目授权失败: {e}"))?;
+    let authorized = match source {
+        rclaw_store::project::DirSource::Project(dir) => {
+            rclaw_runtime::turn::validate_workspace_hint(&dir, layout)
+                .is_some_and(|root| same_path_key(&root, base))
+        }
+        _ => false,
+    };
+    if authorized {
+        Ok(())
+    } else {
+        Err("文档所属项目工作区授权已移除，请重新打开文档后再保存".into())
+    }
 }
 
 /// Android 任务窗 JNI 保存：与异步保存共享同一可信索引刷新路径（写前记录身份
 /// → 写后身份/版本核对 → 条件刷新），避免合法 Android 编辑被浏览器当成外部替换。
+/// codex R9 #7/#24/#25：携带采纳的 chat 身份与 home，锁内按会话当前归属项目
+/// 授权（与 media_doc_write 同一 `ensure_doc_save_base_authorized`），并复核
+/// 来源编辑信任与敏感文档策略。
 #[cfg_attr(
     not(all(target_os = "android", feature = "apk-host")),
     allow(dead_code)
 )]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_workspace_doc_with_lock_blocking_and_index(
     base: &std::path::Path,
     path: &str,
     content: &[u8],
     expected_sha256: &str,
+    expected_identity: &str,
     session: &rclaw_store::SessionStore,
-) -> Result<String, String> {
-    save_workspace_doc_with_lock_blocking_inner(base, path, content, expected_sha256, Some(session))
+    home: &std::path::Path,
+    chat_id: Option<&str>,
+) -> Result<(String, String), String> {
+    save_workspace_doc_with_lock_blocking_inner(
+        base,
+        path,
+        content,
+        expected_sha256,
+        Some(expected_identity),
+        Some(session),
+        Some(home),
+        chat_id,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_workspace_doc_with_lock_blocking_inner(
     base: &std::path::Path,
     path: &str,
     content: &[u8],
     expected_sha256: &str,
+    expected_identity: Option<&str>,
     session: Option<&rclaw_store::SessionStore>,
-) -> Result<String, String> {
+    home: Option<&std::path::Path>,
+    chat_id: Option<&str>,
+) -> Result<(String, String), String> {
     // 身份检查要求调用方传入 **canonical** 候选根（JNI：meta.base / validate
     // 返回值 / canonical 存储根；测试传 canonical 化后的临时目录根）。入口不再
     // canonicalize——项目根被换成指向存储的链接时，入口重解释会绕过身份检查
@@ -13418,26 +14145,69 @@ fn save_workspace_doc_with_lock_blocking_inner(
     if full_now != full {
         return Err("保存目标在等待期间被移动，已取消（请重试）".into());
     }
-    let previous_identity =
-        session.and_then(|session| trusted_doc_previous_identity(session, base, &full));
+    ensure_doc_path_not_sensitive(&full)?;
+    let expected_identity = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "缺少读时文件身份，请重新打开文档后再保存".to_string())?;
+    if let Some(session) = session {
+        // codex R9 #7：与 media_doc_write 相同的锁内会话级项目授权（聊天 P→Q
+        // 后旧安卓任务不得再写 P）；home 缺失时 fail-closed（仅存储根无法判定）。
+        if let Some(home) = home {
+            ensure_doc_save_base_authorized(session, home, chat_id, base)?;
+        } else {
+            return Err("缺少数据目录，无法核对文档项目授权".into());
+        }
+    }
     let rel_path = host_doc_rel_under(base, &full)
         .ok_or_else(|| "保存目标路径无法归一，已取消保存".to_string())?;
-    let new_version = save_workspace_doc_locked(
+    // codex R9 #25：敏感配置/凭据文档拒绝保存（请求路径与实际归一后的路径）。
+    ensure_doc_not_sensitive(path)?;
+    ensure_doc_not_sensitive(&rel_path)?;
+    // codex R9 #24：未知/未验证来源不得经保存新增编辑信任。
+    if let Some(session) = session {
+        let root_key = base.to_string_lossy();
+        // codex R10 #27：同样先应用本路径待核对的受信任身份迁移链。
+        documents::reconcile_pending_edit_transition(session, &root_key, &rel_path)?;
+        if !doc_record_edit_trusted(session, &root_key, &rel_path, expected_identity)? {
+            return Err("文档来源未验证或对象已变化，只读不可编辑；请重新打开文档".into());
+        }
+    }
+    let (new_version, new_identity) = save_workspace_doc_locked(
         base,
         &rel_path,
         &full,
         content,
         expected_sha256,
-        previous_identity.as_deref(),
+        Some(expected_identity),
     )?;
-    if let (Some(session), Some(previous)) = (session, previous_identity.as_deref()) {
-        if let Err(error) =
-            refresh_trusted_document_index(session, base, &full, &new_version, Some(previous))
-        {
-            tracing::warn!("Android 保存后文档索引刷新失败: {error}");
+    if let Some(session) = session {
+        if let Err(error) = refresh_trusted_document_index(
+            session,
+            base,
+            &full,
+            &new_version,
+            Some(expected_identity),
+            &new_identity,
+        ) {
+            // 入队失败必须可见（codex R7 #13）：按「已保存 + 版本」的明确错误
+            // 回报，不静默成功——否则后续扫描会把本次保存当成外部替换退役。
+            if let Err(enqueue_error) = enqueue_trusted_document_reconciliation(
+                session,
+                base,
+                &full,
+                expected_identity,
+                &new_identity,
+                &new_version,
+            ) {
+                return Err(format!(
+                    "文件已保存（新版本 {new_version}），但索引核对记录写入失败，未刷新索引；请重新扫描文档核对: {enqueue_error}"
+                ));
+            }
+            tracing::warn!("Android 保存后文档索引刷新失败，已入队待核对: {error}");
         }
     }
-    Ok(new_version)
+    Ok((new_version, new_identity))
 }
 
 /// Android 独立文档任务窗打开结果（v2.8.83，codex R1 P2-04）：
@@ -13679,6 +14449,21 @@ pub(crate) fn reclaim_doc_task_orphans(home: &std::path::Path) {
     }
 }
 
+/// 载荷文件内容核对（codex R8 #6）：必须是非链接普通文件且 SHA-256 与本次发布
+/// 内容一致才允许复用内容寻址载荷；既有共享载荷被外部改写/破坏时不得复用。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
+fn doc_task_payload_matches(path: &std::path::Path, expected_sha256: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || is_redirect_meta(&meta) {
+        return false;
+    }
+    std::fs::read(path)
+        .map(|existing| doc_sha256_hex(&existing) == expected_sha256)
+        .unwrap_or(false)
+}
+
 /// 发布一份文档任务代次（载荷内容寻址落盘 + meta 原子写 + latest 指针原子重写 +
 /// .tmp 残片清理）。调用方必须已持有 [`DOC_TASK_OPEN_LOCK`]——指针「只由锁内
 /// 单写者写」的不变量靠它维持；任务窗编辑保存（JNI saveDocContent）发布新代时
@@ -13696,6 +14481,11 @@ pub(crate) fn publish_doc_task_generation(
     extension: &str,
     writable: bool,
     workspace_base: &std::path::Path,
+    file_identity: &str,
+    doc_id: &str,
+    blob: &str,
+    chat_id: &str,
+    msg_id: &str,
 ) -> Result<PublishedDocTask, String> {
     let payload_dir = home.join("doc_task");
     std::fs::create_dir_all(&payload_dir).map_err(|e| format!("创建文档任务目录失败: {e}"))?;
@@ -13713,15 +14503,42 @@ pub(crate) fn publish_doc_task_generation(
     };
     // 全量 SHA-256：md 编辑保存（任务窗 writeContent 桥）的「读时哈希」基线。
     let content_sha256 = doc_sha256_hex(bytes);
-    let payload_path = payload_dir.join(format!("payload-{content_id}.{extension}"));
-    if !payload_path.is_file() {
-        let tmp_path = payload_dir.join(format!("payload-{content_id}.{extension}.tmp"));
+    // 内容寻址载荷保持**不可变**（codex R8 #6）：既有同名文件必须先核对
+    // 非链接普通文件 + 内容摘要一致才复用；不符（旧版外部编辑破坏/被替换）时
+    // 不覆盖共享文件，改写本篇独立的随机后缀载荷，meta 指向新副本。
+    let canonical_payload = payload_dir.join(format!("payload-{content_id}.{extension}"));
+    let write_payload = |target: &std::path::Path| -> Result<(), String> {
+        let tmp_path = payload_dir.join(format!(
+            ".payload-{}.tmp",
+            rclaw_sync::ids::random_hex::<8>()
+        ));
         std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入文档载荷失败: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp_path, &payload_path) {
+        if let Err(e) = std::fs::rename(&tmp_path, target) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("写入文档载荷失败: {e}"));
         }
-    }
+        if !doc_task_payload_matches(target, &content_sha256) {
+            return Err("写入文档载荷后内容校验失败".to_string());
+        }
+        Ok(())
+    };
+    let canonical_missing = matches!(
+        std::fs::symlink_metadata(&canonical_payload),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    let payload_path = if canonical_missing {
+        write_payload(&canonical_payload)?;
+        canonical_payload
+    } else if doc_task_payload_matches(&canonical_payload, &content_sha256) {
+        canonical_payload
+    } else {
+        let unique_payload = payload_dir.join(format!(
+            "payload-{content_id}-{}.{extension}",
+            rclaw_sync::ids::random_hex::<8>()
+        ));
+        write_payload(&unique_payload)?;
+        unique_payload
+    };
     let payload = payload_path.to_string_lossy().to_string();
     // latest 指针路径与旧内容备份（先于 gen 计算：gen 取「now 与上一代
     // nanos+1」较大者，系统时钟回拨不会让代次排序反向）。
@@ -13801,12 +14618,21 @@ pub(crate) fn publish_doc_task_generation(
         "gen": gen.as_str(),
         "sha256": content_sha256.as_str(),
         "writable": writable,
+        "identity": file_identity,
         "docKey": doc_key,
         // 文档卡工作区根（v2.8.82 项目工作目录读侧对齐）：本篇在打开时命中的
         // 那棵树（项目工作目录或存储根）。任务窗编辑保存（JNI saveDocContent）
         // 凭它把改动写回同一棵树——否则项目会话的文档会写错树。v2.8.81 及更早
         // 的 meta 无此字段 = 存储根（JNI 侧按缺省回退，保持旧行为）。
         "base": workspace_base.to_string_lossy(),
+        // 查看记账的身份绑定（codex R8 #40）：精确文档记录 ID + 同步附件/会话
+        // 来源，让查看事件按对象/同步引用身份匹配而不是按路径猜。
+        // codex R9 #48：来源消息行 id（打开时从索引来源解析，十进制串或空）——
+        // 查看确认按它把候选限定到同一来源消息，不按路径/basename 猜。
+        "docId": doc_id,
+        "blob": blob,
+        "chatId": chat_id,
+        "msgId": msg_id,
     });
     let meta_tmp = payload_dir.join(format!("meta-{doc_key}-{gen}.json.tmp"));
     std::fs::write(&meta_tmp, meta_json.to_string())
@@ -13845,6 +14671,26 @@ pub(crate) fn publish_doc_task_generation(
             }
         }
     }
+    // 新代已发布：清除残留的「已采用身份」回退记录，但 codex R9 #8 下若该回退
+    // 记录的身份与摘要正好等于本代发布的事实（保存成功但快照失败后重开同一份
+    // 文件），保留记录让仍停在旧代的脏稿可验证推进；身份/摘要不匹配才清理。
+    let adopted_path = payload_dir.join(format!("adopted-{doc_key}.json"));
+    if let Ok(raw) = std::fs::read_to_string(&adopted_path) {
+        let keep = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .is_some_and(|value| {
+                let identity_matches =
+                    value.get("identity").and_then(|x| x.as_str()) == Some(file_identity);
+                let sha_matches = value
+                    .get("sha256")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&content_sha256));
+                identity_matches && sha_matches
+            });
+        if !keep {
+            let _ = std::fs::remove_file(&adopted_path);
+        }
+    }
     Ok(PublishedDocTask {
         content_id,
         content_sha256,
@@ -13881,6 +14727,8 @@ pub async fn doc_task_open(
     blob: Option<String>,
     theme: Option<String>,
     storage_only: Option<bool>,
+    doc_id: Option<String>,
+    msg_id: Option<i64>,
 ) -> Result<DocTaskOpenResult, String> {
     #[cfg(all(target_os = "android", feature = "apk-host"))]
     {
@@ -13896,6 +14744,11 @@ pub async fn doc_task_open(
             resolved_path: None,
         };
         if let Err(e) = doc_mime(&path) {
+            return Ok(locate_fail(e));
+        }
+        // codex R9 #25：请求路径先过共享敏感文档策略（实际解析后的路径在 read 后
+        // 再核对；历史同步附件来源检查由 documents.rs 覆盖 item.rel_path）。
+        if let Err(e) = ensure_doc_not_sensitive(&path) {
             return Ok(locate_fail(e));
         }
         let home = state.home.clone();
@@ -13929,19 +14782,38 @@ pub async fn doc_task_open(
             Ok(read) => read,
             Err(e) => return Ok(locate_fail(e)),
         };
-        if blob.is_none() && !read.root_used.as_os_str().is_empty() {
-            if let Some(session) = state.session() {
-                let root_key = read.root_used.to_string_lossy();
-                if session
-                    .documents()
-                    .tombstone_any_for_path(&root_key, &read.resolved_rel)
-                    .unwrap_or(false)
-                {
-                    return Ok(locate_fail(
-                        "文档已删除（旧链接不再指向同路径后来重建的文件）；请从文档浏览器打开新文档"
-                            .to_string(),
-                    ));
-                }
+        // codex R9 #25：实际解析后的 canonical 相对路径同样受敏感策略约束。
+        if let Err(e) = ensure_doc_not_sensitive(&read.resolved_rel) {
+            return Ok(locate_fail(e));
+        }
+        // codex R10 #34：完整 canonical 路径（含祖先目录）同样受敏感策略约束。
+        if !read.root_used.as_os_str().is_empty() {
+            let full_path = read.root_used.join(&read.resolved_rel);
+            if let Err(e) = ensure_doc_path_not_sensitive(&full_path) {
+                return Ok(locate_fail(e));
+            }
+        }
+        // 任何工作区落点读取（含同步附件核对失败回退工作区字节，codex R8 #15）
+        // 都要核对文档代数与活动索引身份；同步附件成功按对象读取时 root_used
+        // 为空，跳过。codex R9 #24：未知/未验证来源（或对象不一致）只读。
+        let mut edit_trusted = false;
+        if !read.root_used.as_os_str().is_empty() {
+            let Some(session) = state.session() else {
+                return Ok(locate_fail("agent 尚未启动，无法核对文档代数".into()));
+            };
+            let root_key = read.root_used.to_string_lossy();
+            if let Err(error) = check_chat_doc_link_generation(
+                &session,
+                &root_key,
+                &read.resolved_rel,
+                doc_id.as_deref(),
+                &read.identity,
+            ) {
+                return Ok(locate_fail(error));
+            }
+            match doc_record_edit_trusted(&session, &root_key, &read.resolved_rel, &read.identity) {
+                Ok(trusted) => edit_trusted = trusted,
+                Err(error) => return Ok(locate_fail(error)),
             }
         }
         let extension = path.rsplit('.').next().unwrap_or("md").to_ascii_lowercase();
@@ -13963,15 +14835,75 @@ pub async fn doc_task_open(
         // P2-03（codex R1）：锁内整段（重读/发布/回滚/回收）全是同步文件 I/O，
         // 项目工作目录可能是网络盘——整体移入阻塞池，锁也在闭包内自取，不跨
         // await 持有 std 锁。锁序不变：OPEN_LOCK 内不取路径锁。
+        let resolved_full = read.root_used.join(&read.resolved_rel);
         let save_supported = blob.is_none()
             && !read.root_used.as_os_str().is_empty()
-            && documents::platform_atomic_save_supported(&read.root_used);
+            && documents::platform_atomic_save_supported(
+                resolved_full.parent().unwrap_or(read.root_used.as_path()),
+            );
         let chat_id_clone = chat_id.clone();
         let blob_clone = blob.clone();
+        // meta 身份绑定字段（codex R8 #40 + R10 #15）：精确文档记录 ID 提示 +
+        // 同步附件来源。未显式传入 docId 时，按本次已核对的根+路径+对象身份解析
+        // 已验证索引 ID；解析不到则保持空串（可写性判据会回退只读）。
+        let meta_doc_id = {
+            let requested = doc_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let resolved = if requested.is_some() {
+                requested
+            } else if !read.root_used.as_os_str().is_empty() {
+                let root_key_str = read.root_used.to_string_lossy();
+                state.session().and_then(|session| {
+                    verified_doc_id_for_path(
+                        &session,
+                        &root_key_str,
+                        &read.resolved_rel,
+                        &read.identity,
+                    )
+                    .ok()
+                    .flatten()
+                })
+            } else {
+                None
+            };
+            resolved.unwrap_or_default()
+        };
+        let meta_blob = blob_clone.clone().unwrap_or_default();
+        let meta_chat = chat_id_clone.clone().unwrap_or_default();
+        // codex R9 #48 + R10 #58：查看记录使用**用户点击的消息 id**，并对照采用
+        // 文档的来源校验。仅未点击具体消息时允许空值；未核实的点击不记查看。
+        let meta_msg_id: String = {
+            let root_key_str = read.root_used.to_string_lossy().into_owned();
+            state
+                .session()
+                .and_then(|session| {
+                    doc_task_clicked_message_id(
+                        &session,
+                        meta_chat.trim(),
+                        &meta_doc_id,
+                        &meta_blob,
+                        &root_key_str,
+                        &read.resolved_rel,
+                        msg_id,
+                    )
+                })
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| {
+                    if msg_id.is_some() {
+                        "invalid".into()
+                    } else {
+                        String::new()
+                    }
+                })
+        };
         let first_root = read.root_used;
         let resolved_rel = read.resolved_rel;
         let bytes = read.bytes;
         let verified = read.verified;
+        let read_identity = read.identity;
         // 已定位的绑定（宿主 / 桥接失败回退应用内阅读器时沿用，避免二次搜索）。
         let resolved_rel_result = resolved_rel.clone();
         let outcome = tauri::async_runtime::spawn_blocking(
@@ -13983,7 +14915,14 @@ pub async fn doc_task_open(
                 // 的文档被原地改写后，原消息按内容寻址的校验会永久失配，卡片再也打不开
                 // ——codex 方案评审 P1-2，与 agent 写工具的冻结副本禁令同一政策）。
                 // chatId 只是会话上下文（聊天卡片恒带 sessionKey），不影响可写性。
-                let writable = blob_clone.is_none() && save_supported;
+                // codex R9 #24：未知/未验证来源（无索引记录 / 无来源且无编辑信任 /
+                // 对象身份不一致）不得经聊天卡打开变可写。
+                // codex R10 #15：可写任务窗/外部编辑快照必须绑定到已验证索引 ID；
+                // docId 为空（无记录/身份不符/解析失败）一律回退只读。
+                let writable = blob_clone.is_none()
+                    && save_supported
+                    && edit_trusted
+                    && !meta_doc_id.trim().is_empty();
                 // P1-3：取数（锁外）与发布（锁内）之间，可写文档可能已被编辑保存——
                 // 锁内重读发布，保证发布的代次不比磁盘旧。首读命中（含技能包短路径
                 // 兜底）已带回选中的根与完整相对路径：锁内只按该根 + 该相对路径
@@ -13994,13 +14933,30 @@ pub async fn doc_task_open(
                 let bytes = if writable {
                     let full = resolve_workspace_doc_path(&first_root, &resolved_rel)
                         .map_err(|e| (false, e.to_string()))?;
-                    let fresh = read_regular_file_capped(&full).map_err(|e| (false, e))?;
+                    ensure_doc_path_not_sensitive(&full).map_err(|e| (false, e))?;
+                    // 锁内重读（codex R7 #1）：必须用带对象身份的限量读取——
+                    // 重读命中「另一个对象」（取数与发布之间文件被外部替换成
+                    // 新 inode）时，首读的身份（read_identity）已不成立，发布它
+                    // 会让任务窗保存以旧对象身份校验失败、或把 A 的字节配上 B
+                    // 的身份。身份不符按定位类失败直接拒绝重试。
+                    let (fresh, fresh_identity) =
+                        read_regular_file_capped_with_identity(&full).map_err(|e| (false, e))?;
+                    if fresh_identity != read_identity {
+                        return Err((
+                            false,
+                            "文档对象在打开期间被替换，请重新打开后再试".to_string(),
+                        ));
+                    }
                     workspace_base = first_root;
                     fresh
                 } else {
-                    // 只读（同步附件引用）：附件字节已核对，工作区根不参与保存；发布
-                    // 记存储根（canonical，与候选根形态一致）。
-                    workspace_base = storage_workspace_root(&home);
+                    // 只读：同步附件引用按存储根记身份；普通本地文件（例如 Android
+                    // 无原子交换能力的卷）仍保留读出时命中的根，只读不改写身份归属。
+                    workspace_base = if blob_clone.is_some() || first_root.as_os_str().is_empty() {
+                        storage_workspace_root(&home)
+                    } else {
+                        first_root
+                    };
                     bytes
                 };
                 // P1-05（codex R1）：文档身份纳入选中根——双根下两树同名文档
@@ -14024,6 +14980,11 @@ pub async fn doc_task_open(
                     &extension,
                     writable,
                     &workspace_base,
+                    &read_identity,
+                    &meta_doc_id,
+                    &meta_blob,
+                    &meta_chat,
+                    &meta_msg_id,
                 )
                 .map_err(|e| (true, e))?;
                 // 注意：打开成功 ≠ 旧代可退役——Activity 可能因脏稿拒收新代仍指向旧代
@@ -14086,14 +15047,21 @@ pub async fn doc_task_open(
         )
         .await;
         match outcome {
-            Ok(Ok((verified, _doc_key))) => Ok(DocTaskOpenResult {
-                launched: true,
-                verified,
-                message: None,
-                fallback: false,
-                workspace: workspace_str,
-                resolved_path: Some(resolved_rel_result),
-            }),
+            Ok(Ok((verified, _doc_key))) => {
+                // 查看记录不再在启动回执当下写入（codex R7 #46）：Activity 接受
+                // 启动 ≠ 页面成功展示（页面可能拒收新代/加载失败），也不覆盖
+                // 系统最近任务重激活。查看改由页面完成展示后的显式确认回报
+                // （NativeBridge.reportDocTaskViewed，携带实际采用的代次），
+                // 原生端按 meta 核对后才记。
+                Ok(DocTaskOpenResult {
+                    launched: true,
+                    verified,
+                    message: None,
+                    fallback: false,
+                    workspace: workspace_str,
+                    resolved_path: Some(resolved_rel_result),
+                })
+            }
             Ok(Err((fallback, message))) => Ok(DocTaskOpenResult {
                 launched: false,
                 verified: false,
@@ -14114,7 +15082,17 @@ pub async fn doc_task_open(
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
     {
-        let _ = (state, path, display, chat_id, blob, theme, storage_only);
+        let _ = (
+            state,
+            path,
+            display,
+            chat_id,
+            blob,
+            theme,
+            storage_only,
+            doc_id,
+            msg_id,
+        );
         Err("独立文档任务窗仅 Android 可用".into())
     }
 }
@@ -14333,14 +15311,9 @@ fn resolve_media_in_roots(
 /// openMediaUnderFiles / shareFileUnderFiles 打开/转发这份副本。返回 rel-under-files。
 /// 顺带清理 24h 前的旧副本（外部应用通常当场读取；读不走的极长尾接受失效）。
 /// 阻塞 I/O（调用方负责放入阻塞池）。文件不存在时返回 Err（消息透传）。
-#[cfg(target_os = "android")]
-fn stage_media_share_copy(
-    home: &std::path::Path,
-    full: &std::path::Path,
-) -> Result<String, String> {
-    let share_dir = home.join(".media_share");
+fn prune_media_share_dir(share_dir: &std::path::Path) {
     // 24h 前的旧副本清掉（按子目录 mtime；失败容忍——只是泄漏几个暂存文件）。
-    if let Ok(entries) = std::fs::read_dir(&share_dir) {
+    if let Ok(entries) = std::fs::read_dir(share_dir) {
         let cutoff = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -14363,25 +15336,22 @@ fn stage_media_share_copy(
             }
         }
     }
+}
+
+/// 把一份**已打开且已核对**的句柄流式复制到 `.media_share/<rand>/<name>`（该
+/// 句柄是唯一数据源，不再按路径二次打开；codex R10 #32）。
+fn copy_open_handle_to_media_share(
+    home: &std::path::Path,
+    src: &mut std::fs::File,
+    name: &str,
+) -> Result<String, String> {
+    let share_dir = home.join(".media_share");
+    prune_media_share_dir(&share_dir);
     let rand = rclaw_sync::ids::random_hex::<6>();
-    let name = full
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "share.bin".into());
     let dest_dir = share_dir.join(&rand);
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建暂存目录失败: {e}"))?;
-    let dest = dest_dir.join(&name);
-    // 从核对过的同一句柄流式复制（codex R1 P1-02）：解析与复制之间父目录可能
-    // 被换成指向别处的链接——先核对打开句柄的真实落点仍是 `full`，再复制该句柄。
-    // P2-02（codex R2）：用 open_regular_file（Unix O_NONBLOCK + 句柄普通文件核对）
-    // 打开，防解析后原位换成 FIFO 在 open 处阻塞、句柄类型不符合也拦得住。
+    let dest = dest_dir.join(name);
     let copied = (|| -> Result<(), String> {
-        let mut src = rclaw_tools::files::open_regular_file(full)
-            .map_err(|e| format!("暂存副本失败: {e}"))?;
-        let real = handle_path(&src).ok_or_else(|| "无法核对源文件真实路径".to_string())?;
-        if !same_path_key(&normalize_handle_path(real), full) {
-            return Err("源文件在复制前发生变化，请重试".to_string());
-        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -14392,7 +15362,7 @@ fn stage_media_share_copy(
         let mut dest_file = options
             .open(&dest)
             .map_err(|e| format!("暂存副本失败: {e}"))?;
-        std::io::copy(&mut src, &mut dest_file).map_err(|e| format!("暂存副本失败: {e}"))?;
+        std::io::copy(src, &mut dest_file).map_err(|e| format!("暂存副本失败: {e}"))?;
         dest_file
             .sync_all()
             .map_err(|e| format!("暂存副本失败: {e}"))?;
@@ -14402,7 +15372,74 @@ fn stage_media_share_copy(
         let _ = std::fs::remove_dir_all(&dest_dir);
         return Err(e);
     }
-    Ok(format!(".media_share/{rand}/{name}",))
+    Ok(format!(".media_share/{rand}/{name}"))
+}
+
+/// 项目工作目录/工作区文件交给系统打开/转发前的暂存副本：打开核对句柄真实
+/// 落点仍是 `full` 后，用同一句柄复制（不按路径重开）。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn stage_media_share_copy(
+    home: &std::path::Path,
+    full: &std::path::Path,
+) -> Result<String, String> {
+    // 从核对过的同一句柄流式复制（codex R1 P1-02）：解析与复制之间父目录可能
+    // 被换成指向别处的链接——先核对打开句柄的真实落点仍是 `full`，再复制该句柄。
+    // P2-02（codex R2）：用 open_regular_file（Unix O_NONBLOCK + 句柄普通文件核对）
+    // 打开，防解析后原位换成 FIFO 在 open 处阻塞、句柄类型不符合也拦得住。
+    let mut src =
+        rclaw_tools::files::open_regular_file(full).map_err(|e| format!("暂存副本失败: {e}"))?;
+    let real = handle_path(&src).ok_or_else(|| "无法核对源文件真实路径".to_string())?;
+    if !same_path_key(&normalize_handle_path(real), full) {
+        return Err("源文件在复制前发生变化，请重试".to_string());
+    }
+    let name = full
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "share.bin".into());
+    copy_open_handle_to_media_share(home, &mut src, &name)
+}
+
+/// 聊天文档卡的系统打开快照（codex R10 #32）：在**同一个已验证句柄**上完成
+/// 身份取值 → 文档代数/索引身份校验 → 复制快照；阻止「先验证 A、再按路径交给
+/// 系统或重新打开」之间 A 被替换成 B 而以 A 之名打开 B。返回 `.media_share/...`
+/// 相对路径（Android 交 open_media_under_files，桌面用其绝对路径）。
+fn stage_chat_doc_snapshot_validated(
+    home: &std::path::Path,
+    full: &std::path::Path,
+    session: &rclaw_store::SessionStore,
+    root_key: &str,
+    rel_path: &str,
+    doc_id: Option<&str>,
+    expected_identity: Option<&str>,
+) -> Result<String, String> {
+    let mut src =
+        rclaw_tools::files::open_regular_file(full).map_err(|e| format!("打开文档失败: {e}"))?;
+    let real = handle_path(&src).ok_or_else(|| "无法核对源文件真实路径".to_string())?;
+    if !same_path_key(&normalize_handle_path(real), full) {
+        return Err("源文件在打开前发生变化，请重试".to_string());
+    }
+    let meta = src.metadata().map_err(|e| format!("打开文档失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("文档不是普通文件".to_string());
+    }
+    let identity = rclaw_store::document::file_object_identity_from_handle(&src);
+    if identity.is_empty() {
+        return Err("无法核对文档对象身份".to_string());
+    }
+    if let Some(expected) = expected_identity
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if identity != expected {
+            return Err("文档内容已在打开后发生变化，请重新打开文档后再试".to_string());
+        }
+    }
+    check_chat_doc_link_generation(session, root_key, rel_path, doc_id, &identity)?;
+    let name = full
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "share.bin".into());
+    copy_open_handle_to_media_share(home, &mut src, &name)
 }
 
 /// `full`（canonical）落在存储工作区（`home/agent`）内时返回它相对 agent 根的
@@ -14449,6 +15486,8 @@ fn resolve_media_file(
     if has_parent_segment(rel) || rel.contains('\\') || rel.starts_with('/') {
         return Err(DocResolveError::Denied("非法媒体路径".into()));
     }
+    // codex R10 #33：媒体路径同样过共享敏感策略（请求相对路径 + 下方 canonical 源）。
+    ensure_doc_not_sensitive(rel).map_err(DocResolveError::Denied)?;
     let root = base;
     // P1-04（codex R3）：先复核根（同 resolve_workspace_doc_path）——根失效
     // 不是「该树没有此文件」，禁止跨树回退。
@@ -14463,6 +15502,8 @@ fn resolve_media_file(
     }
     // 技能包边界：系统打开 / 保存 / 转发也只认包内真实目标（与读侧同一把尺子）。
     check_skill_pkg_boundary(root, rel, &full)?;
+    // codex R10 #33/#34：完整 canonical 源路径（含祖先目录）同样过敏感策略。
+    ensure_doc_path_not_sensitive(&full).map_err(DocResolveError::Denied)?;
     Ok(full)
 }
 
@@ -14555,7 +15596,12 @@ pub async fn open_media(
     chat_id: Option<String>,
     storage_only: Option<bool>,
     workspace: Option<String>,
+    doc_id: Option<String>,
+    expected_identity: Option<String>,
 ) -> Result<(), String> {
+    // codex R10 #33：请求路径先过共享敏感策略（canonical 源路径在解析后再核）。
+    ensure_doc_not_sensitive(&path)?;
+    ensure_doc_path_not_sensitive(std::path::Path::new(&path))?;
     let roots = if storage_only == Some(true) {
         vec![storage_workspace_root(&state.home)]
     } else {
@@ -14603,33 +15649,61 @@ pub async fn open_media(
     })
     .await
     .map_err(|e| format!("打开媒体任务失败: {e}"))??;
-    // 聊天文档卡（pdf/docx/pptx 等走系统打开）同样遵守文档删除墓碑：旧链接
-    // 不再指向同路径重建的另一份文件。
-    if is_chat_doc_card_ext(&path) && storage_only != Some(true) {
-        if let Some(session) = state.session() {
-            let root_key = located_root.to_string_lossy();
-            if session
-                .documents()
-                .tombstone_any_for_path(&root_key, &located_rel)
-                .unwrap_or(false)
-            {
-                return Err(
-                    "文档已删除（旧链接不再指向同路径后来重建的文件）；请从文档浏览器打开新文档"
-                        .to_string(),
-                );
-            }
-        }
+    // codex R10 #33/#34：实际解析后的完整相对路径与 canonical 源路径都过敏感策略
+    //（resolve_media_file 已核 canonical 源；这里补技能包兜底展开后的 rel）。
+    ensure_doc_not_sensitive(&located_rel)?;
+    ensure_doc_path_not_sensitive(&full)?;
+    // 聊天文档卡（pdf/docx/pptx 等走系统打开）同样遵守文档删除墓碑与代数核对，
+    // 并从**同一已验证句柄**复制出快照再派发（codex R10 #32）——不再验证路径
+    // 身份后把可变公共路径交给系统/或重新打开做 staging。
+    let mut doc_snapshot_rel: Option<String> = None;
+    if is_chat_doc_card_ext(&path) {
+        let session = state.session().ok_or("agent 尚未启动，无法核对文档代数")?;
+        let root_key = located_root.to_string_lossy().into_owned();
+        let rel_for_check = located_rel.clone();
+        let home_for_snapshot = state.home.clone();
+        let full_for_snapshot = full.clone();
+        let doc_id_owned = doc_id.clone();
+        let expected_owned = expected_identity.clone();
+        let snapshot_rel = run_blocking("准备文档快照", move || {
+            stage_chat_doc_snapshot_validated(
+                &home_for_snapshot,
+                &full_for_snapshot,
+                &session,
+                &root_key,
+                &rel_for_check,
+                doc_id_owned.as_deref(),
+                expected_owned.as_deref(),
+            )
+        })
+        .await?;
+        doc_snapshot_rel = Some(snapshot_rel);
     }
     #[cfg(not(target_os = "android"))]
     let _ = &storage_rel;
 
     #[cfg(target_os = "android")]
     {
-        // FileProvider 的 URI 需要调用方包名上下文，转交 Java 侧执行。Java 侧
-        // 按相对路径在应用私有 agent/ 下解析：
-        // - 存储根命中 → 解析后的实际 agent 相对路径直开（v2.8.83）；
-        // - 项目根命中 → 复制暂存副本到 files/.media_share 后交
-        //   openMediaUnderFiles 打开副本（FileProvider config_root 覆盖整个 files）。
+        // FileProvider 的 URI 需要调用方包名上下文，转交 Java 侧执行。
+        // 文档卡一律发派验证过的 .media_share 快照（项目根/存储根同路，杜绝把
+        // 可变的存储路径交给 Java 再按路径重开）；普通媒体保持旧路由。
+        if let Some(rel) = doc_snapshot_rel {
+            if let Err(e) = rclaw_android::open_media_under_files(&rel) {
+                let home = state.home.clone();
+                let rel_cleanup = rel.clone();
+                let _ = run_blocking("清理暂存", move || -> Result<(), String> {
+                    let mut comps = std::path::Path::new(&rel_cleanup).components();
+                    let _ = comps.next(); // .media_share
+                    if let Some(rand) = comps.next() {
+                        let _ = std::fs::remove_dir_all(home.join(".media_share").join(rand));
+                    }
+                    Ok(())
+                })
+                .await;
+                return Err(format!("打开媒体失败: {e}"));
+            }
+            return Ok(());
+        }
         if let Some(rel) = storage_rel {
             return rclaw_android::open_media(&rel).map_err(|e| format!("打开媒体失败: {e}"));
         }
@@ -14659,8 +15733,13 @@ pub async fn open_media(
     }
     #[cfg(not(target_os = "android"))]
     {
+        // 文档卡派发经核对句柄复制出的不可变快照；普通媒体沿用解析后的路径。
+        let dispatch_path = match doc_snapshot_rel {
+            Some(rel) => join_relative_components(&state.home, &rel)?,
+            None => full,
+        };
         // 同 open_url：文件名（来自模型/技能输出）可能含 & 等字符，不走 cmd。
-        let shell_path = full.to_string_lossy().to_string();
+        let shell_path = dispatch_path.to_string_lossy().to_string();
         std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", &shell_path])
             .spawn()
@@ -14704,6 +15783,9 @@ pub async fn save_media(
     blob: Option<String>,
     storage_only: Option<bool>,
 ) -> Result<String, String> {
+    // codex R10 #33：请求路径（含附件源路径）先过共享敏感策略。
+    ensure_doc_not_sensitive(&path)?;
+    ensure_doc_path_not_sensitive(std::path::Path::new(&path))?;
     let kind = media_kind_of(&path);
     // 同步附件：保存的必须是核对过的那份内容——先把它按对象核对并复制成暂存副本
     // （流式，大文件也行），再保存这份副本（不再「核对路径 → 再按路径复制」）。
@@ -15048,6 +16130,9 @@ pub async fn share_media(
     blob: Option<String>,
     storage_only: Option<bool>,
 ) -> Result<(), String> {
+    // codex R10 #33：请求路径/附件源先过共享敏感策略（canonical 源解析后再核）。
+    ensure_doc_not_sensitive(&path)?;
+    ensure_doc_path_not_sensitive(std::path::Path::new(&path))?;
     #[cfg(target_os = "android")]
     {
         // 转发的 chooser 打开之后对方才来读文件：不能把可变的工作区路径交出去。
@@ -19079,6 +20164,7 @@ mod skill_fallback_tests {
             writable: None,
             sha256: Some("x".into()),
             workspace: Some("/r".into()),
+            identity: None,
             resolved_path: Some("skills/a/reports/x.md".into()),
         };
         let json = serde_json::to_string(&payload).expect("序列化");
@@ -19094,6 +20180,7 @@ mod skill_fallback_tests {
             writable: None,
             sha256: None,
             workspace: None,
+            identity: None,
             resolved_path: None,
         };
         let json = serde_json::to_string(&none).expect("序列化");

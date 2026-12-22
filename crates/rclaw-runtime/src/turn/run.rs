@@ -78,6 +78,36 @@ struct StatusError {
     message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactEffectKind {
+    Written,
+    Deleted,
+    /// 目录删除（codex R7 #26）：其下所有产物的写入回执随之失效。
+    DirDeleted,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ArtifactEffect {
+    /// 工具回执捕获的解析后路径（通常为绝对路径）。
+    path: String,
+    /// 同一对象的工作区相对路径（codex R8 #27；旧落盘元数据可能没有）：与目标文本
+    /// 里的相对 token（`output/note`）按同一身份比较。
+    workspace_path: Option<String>,
+    kind: ArtifactEffectKind,
+}
+
+impl ArtifactEffect {
+    pub(super) fn matches_artifact(&self, token: &str) -> bool {
+        let key = normalize_artifact_path(token);
+        !key.is_empty()
+            && (normalize_artifact_path(&self.path) == key
+                || self
+                    .workspace_path
+                    .as_deref()
+                    .is_some_and(|rel| normalize_artifact_path(rel) == key))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ToolFingerprintState {
     tool: String,
@@ -94,15 +124,17 @@ pub(crate) fn artifact_token_mentioned(haystack: &str, token: &str) -> bool {
         return false;
     }
     #[cfg(windows)]
-    let (haystack, token) = (
+    let (haystack_owned, token_owned) = (
         haystack.to_lowercase().replace('\\', "/"),
         token.to_lowercase().replace('\\', "/"),
     );
+    #[cfg(windows)]
+    let (haystack, token) = (haystack_owned.as_str(), token_owned.as_str());
     #[cfg(not(windows))]
-    let token = token.to_string();
-    let boundary = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\'));
-    let haystack = haystack.as_str();
+    let (haystack, token) = (haystack, token.to_string());
+    #[cfg(not(windows))]
     let token = token.as_str();
+    let boundary = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '\\'));
     let mut from = 0usize;
     while let Some(pos) = haystack[from..].find(token) {
         let abs = from + pos;
@@ -268,11 +300,30 @@ struct AgentStatus {
     pending_work: std::collections::BTreeMap<String, String>,
     /// 后台子 Agent 的未解决失败（与等待中任务分开保存；恢复/显式处置前持续阻塞）。
     unresolved_execution_failures: std::collections::BTreeMap<String, String>,
+    /// 按执行顺序记录的成功产物副作用（write/edit 写入、delete 删除）；
+    /// 用于让后续删除/替换使更早的写入回执失效。
+    artifact_effects: Vec<ArtifactEffect>,
     last_error: Option<StatusError>,
     circuit_trips: u32,
     completion_rejections: u32,
     last_gate: Option<CompletionGateReport>,
     active_manifest_tools: Vec<String>,
+    /// 目标待办账本的持久化读取失败（codex R7 #30）：上次持久化状态未知，
+    /// 自动推进一律阻塞直至读取恢复；不能用「空账本」顶替未知状态。
+    pending_ledger_unresolved: bool,
+    /// 目标待办账本的持久化写入失败（codex R7 #30）：本轮账本可能没落库，
+    /// 自动推进阻塞直至写入恢复（下一批次重试成功后清除）。
+    pending_ledger_uncertain: bool,
+    /// 目标状态本身读取失败（codex R9 #36）：读失败 ≠ 无目标，自动推进阻塞
+    /// 直至成功重读（保留最后已验证绑定，不得按「无目标」重绑清账本）。
+    goal_state_unresolved: bool,
+    /// 保留生命周期输入。迟读时按恢复出的在册键重新解释列表、前驱和终态。
+    observed_ledger_events: Vec<LedgerEvent>,
+    /// 上一批工具回执 id（与 metadata 槽位同序，codex R10 #41）：把结构化产物
+    /// metadata 与产生它的回执关联，legacy fallback 据此排除有结构化路径的回执。
+    metadata_receipt_ids: Vec<String>,
+    /// 回执对应的结构化效果下标，进展、去重与删除核验共用同一对象。
+    receipt_effect_indices: HashMap<String, usize>,
 }
 
 /// 终态状态名（结构化工具 / 子任务执行返回）。
@@ -294,6 +345,8 @@ fn pending_status_is_terminal(status: &str) -> bool {
             | "succeeded"
             | "cancelled"
             | "canceled"
+            | "stopped"
+            | "errored"
             | "unknown"
             | "no_slot"
             | "resolved"
@@ -320,6 +373,8 @@ fn pending_status_is_waiting(status: &str) -> bool {
             | "pending_user"
             | "submitted"
             | "queued"
+            | "stopping"
+            | "cancelling"
             | "escalated"
             | "needs_input"
             | "started"
@@ -392,15 +447,12 @@ fn pending_tool_namespace(tool: &str) -> Option<&'static str> {
         "Agent" | "Task" | "AgentStatus" | "AgentWait" | "AgentCancel" | "AgentResume" => {
             Some("agent")
         }
-        "CreateWorkflow"
-        | "WorkflowRun"
-        | "AmendWorkflow"
-        | "ResumeWorkflowRun"
-        | "CancelWorkflowRun"
-        | "GetWorkflowRun"
-        | "ListWorkflowRuns"
-        | "escalate"
-        | "ResolveWorkflowQuestion" => Some("workflow"),
+        // 提问通道与工作流运行分开记账：应答问题只清 question 条目，绝不能把
+        // 仍在续跑的父 workflow run 从待办里移除。
+        "escalate" | "ResolveWorkflowQuestion" => Some("workflow_question"),
+        "PlanRun" => Some("plan"),
+        "CreateWorkflow" | "WorkflowRun" | "AmendWorkflow" | "ResumeWorkflowRun"
+        | "CancelWorkflowRun" | "GetWorkflowRun" | "ListWorkflowRuns" => Some("workflow"),
         _ => None,
     }
 }
@@ -410,10 +462,12 @@ fn pending_raw_id(
     execution: Option<&serde_json::Map<String, serde_json::Value>>,
     namespace: &str,
 ) -> Option<String> {
-    let keys: &[&str] = if namespace == "question" {
+    let keys: &[&str] = if namespace == "question" || namespace == "workflow_question" {
         &["question_id", "id"]
+    } else if namespace == "plan" {
+        &["plan_id", "run_id", "task_id", "job_id", "id"]
     } else if namespace == "workflow" {
-        &["run_id", "question_id", "task_id", "job_id", "id"]
+        &["run_id", "task_id", "job_id", "id"]
     } else {
         &["run_id", "task_id", "job_id", "agentId", "agent_id", "id"]
     };
@@ -436,9 +490,33 @@ fn pending_key_for(namespace: &str, raw_id: Option<&str>) -> String {
 }
 
 fn execution_status_is_failure(status: &str) -> bool {
+    // codex R8 #36：shell 的非零数字退出码与「轮询时进程表已无此任务」
+    // （unknown_untracked，如重启后）都算未验证的失败态，必须进入失败账本，
+    // 不能因终态清掉 pending 后就当作成功完成。
+    if status == "unknown_untracked" {
+        return true;
+    }
+    if !status.is_empty() && status.bytes().all(|b| b.is_ascii_digit()) {
+        return status.parse::<i64>().map(|code| code != 0).unwrap_or(true);
+    }
     matches!(
         status,
-        "failed" | "error" | "terminated_by_signal" | "crashed" | "aborted" | "timed_out"
+        "failed"
+            | "error"
+            | "errored"
+            | "terminated_by_signal"
+            | "crashed"
+            | "aborted"
+            | "timed_out"
+    )
+}
+
+fn pending_namespace_tracks_failures(namespace: &str) -> bool {
+    matches!(
+        namespace,
+        // codex R8 #36：shell 失败/未知终态同样持久化，直到后续轮询证实成功
+        // （状态 0）或用户显式处置。
+        "shell" | "agent" | "workflow" | "workflow_question" | "plan"
     )
 }
 
@@ -470,14 +548,82 @@ fn apply_pending_work_record(
         .map(|value| value.trim().to_ascii_lowercase());
     let raw_id = pending_raw_id(record, execution, namespace);
     let key = pending_key_for(namespace, raw_id.as_deref());
-    if existing_only && !pending.contains_key(&key) && !failures.contains_key(&key) {
+    let mut changed = false;
+    let mut predecessor_reconciled = false;
+    let mut inherited_block = false;
+    if namespace == "workflow" {
+        // codex R7 #34：amend/retry 的后继关系对账——记录带 superseded_run_id /
+        // resumed_from（后继 run 指向前驱）时，前驱的挂起/失败条目立即收口：
+        // 前驱已被后继取代，其失败不得无限期阻塞目标自动推进。放在 existing_only
+        // 闸门之前：清单对账时后继不在本 turn 账本里也要能收口已知前驱。
+        let predecessor = record_string_field(record, &["superseded_run_id", "resumed_from"])
+            .or_else(|| {
+                execution.and_then(|value| {
+                    record_string_field(value, &["superseded_run_id", "resumed_from"])
+                })
+            });
+        if let Some(predecessor) = predecessor {
+            let predecessor_key = pending_key_for(namespace, Some(predecessor.as_str()));
+            if predecessor_key != key {
+                let removed_pending = pending.remove(&predecessor_key).is_some();
+                let removed_failure = failures.remove(&predecessor_key).is_some();
+                if removed_pending || removed_failure {
+                    changed = true;
+                    predecessor_reconciled = true;
+                    inherited_block = true;
+                }
+            }
+        }
+        // codex R8 #35 / R10 #51：本条 run 已被后继取代（superseded_by 非空）——
+        // 它自己的挂起/失败条目收口后不得再以 stopping 等未终态重新挂回账本；
+        // 后继记录负责登记。阻塞沿取代链传递：本条自身带阻塞，或刚从前驱收口
+        // 继承阻塞（A tracked → B resumed_from A, superseded_by C），后继 C 必须
+        // 先按未验证挂起登记，直到 C 的终态被实际观察验证才解除。
+        let superseded_by = record_string_field(record, &["superseded_by"])
+            .or_else(|| execution.and_then(|value| record_string_field(value, &["superseded_by"])));
+        if let (Some(raw_id), Some(successor)) = (raw_id.as_deref(), superseded_by.as_deref()) {
+            let successor = successor.trim();
+            if !successor.is_empty() && raw_id != successor {
+                let own_block = pending.remove(&key).is_some() | failures.remove(&key).is_some();
+                if own_block {
+                    changed = true;
+                }
+                if own_block || inherited_block {
+                    let successor_key = pending_key_for(namespace, Some(successor));
+                    if !pending.contains_key(&successor_key)
+                        && !failures.contains_key(&successor_key)
+                    {
+                        let summary = safe_pending_summary(tool, Some("running"), Some(successor));
+                        pending.insert(successor_key, summary);
+                        changed = true;
+                    }
+                }
+                return changed;
+            }
+        }
+    }
+    if existing_only
+        && !predecessor_reconciled
+        && !pending.contains_key(&key)
+        && !failures.contains_key(&key)
+    {
         return false;
     }
-    let mut changed = false;
-    if namespace == "agent" {
-        // AgentCancel 对已终态执行同样返回原快照（state=failed）：这是调用方的
-        // 显式处置，清掉等待与失败标记而不是再次登记失败。
-        if tool == "AgentCancel" {
+    // codex R9 #40 / R10 #52：workflow 的 stopped 不是自动的终态成功——必须同时
+    // 评估 stop_reason 与 stop_origin。restart 可产生 stop_origin=user 但
+    // stop_reason=interrupted（用户发起停止后宿主重启），这种未解决中断仍须保留
+    // 阻塞（pending 转入 failures）；只有 origin=user 且 reason 也是 user/缺失
+    // 才是显式用户处置（收口挂起与失败）。
+    if namespace == "workflow" && status.as_deref() == Some("stopped") {
+        let stop_reason = record_string_field(record, &["stop_reason"])
+            .or_else(|| execution.and_then(|value| record_string_field(value, &["stop_reason"])))
+            .map(|value| value.trim().to_ascii_lowercase());
+        let stop_origin = record_string_field(record, &["stop_origin"])
+            .or_else(|| execution.and_then(|value| record_string_field(value, &["stop_origin"])))
+            .map(|value| value.trim().to_ascii_lowercase());
+        let explicit_user_stop = stop_origin.as_deref() == Some("user")
+            && stop_reason.as_deref().is_none_or(|reason| reason == "user");
+        if explicit_user_stop {
             if pending.remove(&key).is_some() {
                 changed = true;
             }
@@ -486,7 +632,51 @@ fn apply_pending_work_record(
             }
             return changed;
         }
-        if status.as_deref().is_some_and(execution_status_is_failure) {
+        if pending.remove(&key).is_some() {
+            changed = true;
+        }
+        let summary = safe_pending_summary(tool, status.as_deref(), raw_id.as_deref());
+        if failures.get(&key) != Some(&summary) {
+            failures.insert(key, summary);
+            changed = true;
+        }
+        return changed;
+    }
+    // codex R9 #46：unknown_untracked（终态轮询已把任务移出进程表 / 来自其它进程
+    // 的旧任务 / 无关 job）只对仍在账本里的【未解决 tracked 启动】记失败——
+    // 已终态验证成功（终态轮询已收走）或从未跟踪的 job 重复轮询不得制造持久
+    // 失败。若尚未恢复持久账本，后续按原顺序重放本次轮询再判断。
+    if status.as_deref() == Some("unknown_untracked")
+        && namespace == "shell"
+        && !pending.contains_key(&key)
+    {
+        return false;
+    }
+    let failure = status.as_deref().is_some_and(execution_status_is_failure);
+    if namespace == "agent" && tool == "AgentCancel" {
+        // 取消请求返回 cancelling 时子任务仍在收尾，必须继续挂在 pending 账本里，
+        // 直到观察到终态快照才移除；只有终态快照才视为调用方的显式处置。
+        let cancelling = status
+            .as_deref()
+            .is_some_and(|status| matches!(status, "cancelling" | "canceling"));
+        if cancelling {
+            let summary = safe_pending_summary(tool, status.as_deref(), raw_id.as_deref());
+            if pending.get(&key) != Some(&summary) {
+                pending.insert(key, summary);
+                changed = true;
+            }
+            return changed;
+        }
+        if pending.remove(&key).is_some() {
+            changed = true;
+        }
+        if failures.remove(&key).is_some() {
+            changed = true;
+        }
+        return changed;
+    }
+    if namespace == "agent" {
+        if failure {
             if pending.remove(&key).is_some() {
                 changed = true;
             }
@@ -504,8 +694,43 @@ fn apply_pending_work_record(
         {
             changed = true;
         }
+    } else if pending_namespace_tracks_failures(namespace) {
+        if failure {
+            if pending.remove(&key).is_some() {
+                changed = true;
+            }
+            let summary = safe_pending_summary(tool, status.as_deref(), raw_id.as_deref());
+            if failures.get(&key) != Some(&summary) {
+                failures.insert(key, summary);
+                changed = true;
+            }
+            return changed;
+        }
+        if status.as_deref().is_some_and(|status| {
+            pending_status_is_waiting(status) || pending_status_is_terminal(status)
+        }) && failures.remove(&key).is_some()
+        {
+            changed = true;
+        }
     }
     let answered = record.get("answered").and_then(serde_json::Value::as_bool);
+    if matches!(namespace, "question" | "workflow_question") {
+        // codex R7 #33：显式取代——后续提问/应答记录声明取代的旧未决问题 ID，
+        // 其挂起条目随之收口。旧条目用的是旧 ID，不显式取代就永远阻塞目标。
+        if let Some(superseded) = record
+            .get("supersedes")
+            .and_then(serde_json::Value::as_array)
+        {
+            for id in superseded.iter().filter_map(serde_json::Value::as_str) {
+                let superseded_key = pending_key_for(namespace, Some(id.trim()));
+                if pending.remove(&superseded_key).is_some()
+                    | failures.remove(&superseded_key).is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
     let mut terminal = status.as_deref().is_some_and(pending_status_is_terminal);
     let mut waiting = status.as_deref().is_some_and(pending_status_is_waiting)
         || record
@@ -564,6 +789,201 @@ fn pending_header_fields(content: &str) -> (Option<String>, Option<String>) {
     (status_line, job_id)
 }
 
+/// 把路径文本归一为比较身份（codex R8 #27）：Windows 小写、反斜杠转正斜杠、
+/// 去掉前导 `./` 与尾部斜杠。相对路径与绝对路径各自归一，供同一身份的精确/段边界比较。
+pub(super) fn normalize_artifact_path(text: &str) -> String {
+    let mut text = text.trim().replace('\\', "/");
+    loop {
+        let trimmed = text.strip_prefix("./").unwrap_or(&text).to_string();
+        if trimmed == text {
+            break;
+        }
+        text = trimmed;
+    }
+    #[cfg(windows)]
+    {
+        text = text.to_lowercase();
+    }
+    text.trim_end_matches('/').to_string()
+}
+
+/// 路径是否位于目录之下（codex R7 #26 / R8 #27，词法比较）：两侧先归一成比较身份；
+/// Windows 大小写不敏感，统一小写并归一反斜杠。
+fn path_within_dir(path: &str, dir: &str) -> bool {
+    let path = normalize_artifact_path(path);
+    let dir = normalize_artifact_path(dir);
+    if path.is_empty() || dir.is_empty() {
+        return false;
+    }
+    path.starts_with(&format!("{dir}/"))
+}
+
+/// 效果路径是否命中目标 token（codex R8 #27 / R9 #31）：回执带结构化
+/// `workspace_path` 时它就是权威身份——只按「相对路径精确相等」或「绝对路径
+/// 精确相等」比较，不再回退后缀/边界匹配（`archive/output/report.md` 不得凭
+/// 后缀命中 `output/report.md`）；只有无结构化路径的回执才允许段边界后缀匹配
+/// （`output/note` 命中 `/root/output/note`，`a.md` 不会命中 `data.md`）。
+fn artifact_path_matches(effect_path: &str, workspace_path: Option<&str>, token: &str) -> bool {
+    let token_norm = normalize_artifact_path(token);
+    if token_norm.is_empty() {
+        return false;
+    }
+    let path_norm = normalize_artifact_path(effect_path);
+    if workspace_path.is_some() {
+        // codex R9 #31：结构化相对路径权威——精确相等才算命中，失败不回退。
+        let rel_matched = workspace_path
+            .map(normalize_artifact_path)
+            .is_some_and(|rel| rel == token_norm);
+        return rel_matched || (!path_norm.is_empty() && path_norm == token_norm);
+    }
+    if path_norm.is_empty() {
+        return false;
+    }
+    if path_norm == token_norm {
+        return true;
+    }
+    if !token_norm.contains(':') && !token_norm.starts_with('/') {
+        if path_norm.ends_with(&format!("/{token_norm}")) {
+            return true;
+        }
+    }
+    artifact_token_mentioned(effect_path, token)
+}
+
+/// 文本（多数是回执摘要）是否提到目标 token：支持绝对/相对两种写法（codex R8 #27）——
+/// 除完整 token 边界匹配外，还会把文本切成路径片段归一后按整段/后缀/唯一 basename
+/// 比较，`/root/output/note` 能命中相对 token `output/note`，而 `a.md` 不会命中
+/// `data.md`。
+pub(super) fn artifact_evidence_mentions(haystack: &str, token: &str) -> bool {
+    if artifact_token_mentioned(haystack, token) {
+        return true;
+    }
+    let token_norm = normalize_artifact_path(token);
+    if token_norm.is_empty() || token_norm.contains(':') {
+        return false;
+    }
+    let needs_basename = !token_norm.contains('/');
+    for raw in haystack.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | '<'
+                    | '>'
+                    | '|'
+            )
+    }) {
+        let normalized = normalize_artifact_path(
+            raw.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '！' | '？')),
+        );
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized == token_norm || normalized.ends_with(&format!("/{token_norm}")) {
+            return true;
+        }
+        if needs_basename && normalized.rsplit('/').next() == Some(token_norm.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 回执的效果身份文本（codex R7 #40）：工具名 + 结构化入参里的操作数字段
+/// （path/to/recipient/chat_id/command 等）。自由文本字段（content/text/body/
+/// message/prompt 等被写入的【内容】）不参与匹配——早前目标写过的文件正文里
+/// 出现同款指令文本（"send report.md to Alice"）不得把「写文件」错记成
+/// 「已发送」。结果摘要同样不进身份：它可能回显任意正文。
+fn receipt_effect_identity(receipt: &ToolReceipt) -> String {
+    let mut parts: Vec<String> = vec![receipt.tool.clone()];
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&receipt.input) {
+        if let Some(map) = value.as_object() {
+            collect_operand_fields(map, &mut parts);
+        }
+    }
+    parts.join("\n")
+}
+
+/// 效果身份/跨 turn 归档共用的操作数字段（codex R7 #40 / R8 #49）：自由文本字段
+/// （被写入的【内容】）不进身份；归档缩减也必须保留这些字段（含收件人 to/recipient
+/// 与目标对象），否则历史回执的重复检测会丢掉收件人身份。
+pub(super) const RECEIPT_OPERAND_FIELDS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "from",
+    "to",
+    "recipient",
+    "chat_id",
+    "channel",
+    "target",
+    "url",
+    "source",
+    "destination",
+    "dest",
+    "command",
+    "query",
+    "job_id",
+    "agent_id",
+    "session_id",
+    "action",
+    "key",
+];
+
+/// 从结构化入参对象收集操作数字段值（codex R7 #40）：自由文本字段（被写入的
+/// 【内容】）与结果摘要不进效果身份；嵌套数组（memory operations 等）逐对象下钻。
+fn collect_operand_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+    parts: &mut Vec<String>,
+) {
+    const FREE_TEXT_FIELDS: &[&str] = &[
+        "content", "text", "body", "message", "prompt", "notes", "data", "input",
+    ];
+    for (key, item) in map {
+        if FREE_TEXT_FIELDS.contains(&key.as_str()) {
+            continue;
+        }
+        if RECEIPT_OPERAND_FIELDS.contains(&key.as_str()) {
+            let operand = |text: &str| {
+                if matches!(
+                    key.as_str(),
+                    "to" | "recipient" | "destination" | "dest" | "target" | "chat_id"
+                ) {
+                    format!(" to {text}")
+                } else {
+                    text.to_string()
+                }
+            };
+            if let Some(text) = item.as_str() {
+                parts.push(operand(text));
+            } else if let Some(entries) = item.as_array() {
+                for entry in entries {
+                    if let Some(text) = entry.as_str() {
+                        parts.push(operand(text));
+                    } else if let Some(entry) = entry.as_object() {
+                        collect_operand_fields(entry, parts);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 只取文本开头第一个完整 JSON 对象（工具渲染可能在 JSON 后追加媒体控制行/披露块；
 /// 仍必须是从第一个字节开始的合法对象，不扫描进程输出）。
 fn parse_leading_json_object(content: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -606,7 +1026,233 @@ fn parse_leading_json_object(content: &str) -> Option<serde_json::Map<String, se
     None
 }
 
+/// 从工具返回值捕获 shell 后台生命周期结构化元数据（在脱敏/落盘 spill 之前调用）。
+/// 后台启动响应由 `shell.rs` 直接回传 metadata；`shell_poll` 的头部（含已 spill 的
+/// 终态轮询）在这里提前结构化，避免只依赖可能被 spill 前缀破坏的文本解析。
+pub(crate) fn shell_lifecycle_metadata(
+    tool: &str,
+    input: &str,
+    content: &str,
+) -> Option<serde_json::Value> {
+    let parsed_input = serde_json::from_str::<serde_json::Value>(input).ok();
+    let expected_job_id = match tool {
+        "shell" => {
+            let background = parsed_input
+                .as_ref()
+                .and_then(|value| value.get("background"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !background {
+                return None;
+            }
+            None
+        }
+        "shell_poll" => {
+            let job_id = parsed_input
+                .as_ref()
+                .and_then(|value| value.get("job_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            Some(job_id.to_string())
+        }
+        _ => return None,
+    };
+    let trimmed = content.trim();
+    let (status, job_id) = if trimmed.starts_with('{') {
+        let map = parse_leading_json_object(trimmed)?;
+        let status = map
+            .get("status")
+            .and_then(serde_json::Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        let job_id = map
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)?
+            .trim()
+            .to_string();
+        (status, job_id)
+    } else {
+        let (status, job_id) = pending_header_fields(trimmed);
+        (status?, job_id?)
+    };
+    if job_id.is_empty() || job_id.chars().count() > 256 || job_id.chars().any(|ch| ch.is_control())
+    {
+        return None;
+    }
+    if let Some(expected) = expected_job_id.as_deref() {
+        if job_id != expected {
+            return None;
+        }
+    }
+    Some(serde_json::json!({
+        "pending_work": {
+            "namespace": "shell",
+            "tool": tool,
+            "existing_only": false,
+            "payload": {
+                "status": status,
+                "job_id": job_id,
+            },
+        }
+    }))
+}
+
+/// 从工具返回值捕获工作流生命周期结构化元数据（在脱敏/落盘 spill 之前调用，codex R7 #35）。
+/// 足够大的工作流快照会被 spill 前言替换，事后 `parse_leading_json_object` 解析不到
+/// 状态——失败进不了账本、完成残留 pending。这里在 spill 前把 {status, run_id,
+/// superseded_run_id} 结构化成 pending_work 载荷；ListWorkflowRuns 的 runs 数组
+/// 走 existing_only 对账。
+pub(crate) fn workflow_lifecycle_metadata(tool: &str, content: &str) -> Option<serde_json::Value> {
+    if pending_tool_namespace(tool) != Some("workflow") {
+        return None;
+    }
+    let map = parse_leading_json_object(content.trim())?;
+    if let Some(runs) = map.get("runs").and_then(serde_json::Value::as_array) {
+        return Some(serde_json::json!({
+            "pending_work": {
+                "namespace": "workflow",
+                "tool": tool,
+                "existing_only": true,
+                "payload": { "runs": runs },
+            }
+        }));
+    }
+    let status = map
+        .get("status")
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_string();
+    if status.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "status".to_string(),
+        serde_json::Value::String(status.clone()),
+    );
+    if let Some(run_id) = map.get("run_id") {
+        payload.insert("run_id".to_string(), run_id.clone());
+    }
+    // codex R9 #40：stopped 的语义由停止原因决定（user = 显式处置；interrupted 等
+    // 中断保留未解决失败）——spill 前把 stop_reason/stop_origin 一并结构化，避免
+    // 大快照被 spill 前言替换后只剩 status、中断被误当终态成功收口。
+    for key in [
+        "superseded_run_id",
+        "resumed_from",
+        "superseded_by",
+        "stop_reason",
+        "stop_origin",
+        "successors",
+    ] {
+        if let Some(value) = map.get(key) {
+            if !value.is_null() {
+                payload.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    Some(serde_json::json!({
+        "pending_work": {
+            "namespace": "workflow",
+            "tool": tool,
+            "existing_only": tool == "ListWorkflowRuns",
+            "payload": serde_json::Value::Object(payload),
+        }
+    }))
+}
+
+/// 从 ask_user 工具结果捕获提问生命周期元数据（codex R10 #53）：取消/超时/应答
+/// 都必须把 question 状态带进 metadata sink（即使工具结果因取消被丢弃，已完成的
+/// 结果也能经 metadata 入账，不让未决审批消失）。
+pub(crate) fn question_lifecycle_metadata(tool: &str, content: &str) -> Option<serde_json::Value> {
+    if tool != "ask_user" {
+        return None;
+    }
+    let map = parse_leading_json_object(content.trim())?;
+    let question_id = map
+        .get("question_id")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if question_id.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "question_id".to_string(),
+        serde_json::Value::String(question_id.to_string()),
+    );
+    for key in ["status", "answered", "terminal", "supersedes"] {
+        if let Some(value) = map.get(key) {
+            if !value.is_null() {
+                payload.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    Some(serde_json::json!({
+        "pending_work": {
+            "namespace": "question",
+            "tool": tool,
+            "existing_only": false,
+            "payload": serde_json::Value::Object(payload),
+        }
+    }))
+}
+
+#[derive(Debug, Clone)]
+struct LedgerEvent {
+    tool: String,
+    namespace: String,
+    payload: serde_json::Map<String, serde_json::Value>,
+    existing_only: bool,
+}
+
+// 只留账本实际使用的字段，避免把结果正文、脚本或大段日志保留到回合结束。
+fn lifecycle_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    map.iter()
+        .filter_map(|(key, value)| {
+            let field = match key.as_str() {
+                "execution" => Value::Object(lifecycle_fields(value.as_object()?)),
+                "runs" | "successors" | "executions" => Value::Array(
+                    value
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .map(|row| Value::Object(lifecycle_fields(row)))
+                        .collect(),
+                ),
+                "status" | "state" | "run_id" | "agent_id" | "agentId" | "task_id" | "job_id"
+                | "plan_id" | "question_id" | "id" | "answered" | "backgrounded" | "supersedes"
+                | "stop_origin" | "stop_reason" | "superseded_run_id" | "resumed_from"
+                | "superseded_by" => value.clone(),
+                _ => return None,
+            };
+            Some((key.clone(), field))
+        })
+        .collect()
+}
+
 fn apply_pending_work_payload(
+    pending: &mut std::collections::BTreeMap<String, String>,
+    failures: &mut std::collections::BTreeMap<String, String>,
+    tool: &str,
+    namespace: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    existing_only: bool,
+    events: &mut Vec<LedgerEvent>,
+) -> bool {
+    events.push(LedgerEvent {
+        tool: tool.to_string(),
+        namespace: namespace.to_string(),
+        payload: lifecycle_fields(map),
+        existing_only,
+    });
+    apply_ledger_event(pending, failures, tool, namespace, map, existing_only)
+}
+
+fn apply_ledger_event(
     pending: &mut std::collections::BTreeMap<String, String>,
     failures: &mut std::collections::BTreeMap<String, String>,
     tool: &str,
@@ -678,6 +1324,163 @@ fn apply_pending_work_payload(
         }
         return apply_pending_work_record(pending, failures, tool, namespace, map, existing_only);
     }
+    if namespace == "workflow" {
+        // codex R7 #34：ListWorkflowRuns 的 runs 数组只做【对账】（existing_only）：
+        // 已登记 ID 的状态随清单更新/移除；未登记的 run 绝不从清单导入账本，
+        // 否则其它会话/更早目标的工作流会被误挂进当前账本。
+        let successors = map.get("successors").and_then(serde_json::Value::as_array);
+        if let Some(runs) = map
+            .get("runs")
+            .and_then(serde_json::Value::as_array)
+            .or(successors)
+        {
+            // codex R8 #35 / R10 #51：先在整份快照上传递解析取代链（与列表顺序
+            // 无关）：前驱在账本中、或由已入链记录以前驱/后继边可达的 run 都获得
+            // 对账授权；随后按前驱→后继拓扑序处理，终态评估不会被 newest-first
+            // 列表顺序颠倒（C 先于 B 被跳过/误判）。
+            let wf_predecessors = |record: &serde_json::Map<String, serde_json::Value>| {
+                let execution = record
+                    .get("execution")
+                    .and_then(serde_json::Value::as_object);
+                let mut preds = Vec::new();
+                if let Some(predecessor) =
+                    record_string_field(record, &["superseded_run_id", "resumed_from"]).or_else(
+                        || {
+                            execution.and_then(|value| {
+                                record_string_field(value, &["superseded_run_id", "resumed_from"])
+                            })
+                        },
+                    )
+                {
+                    preds.push(predecessor);
+                }
+                preds
+            };
+            let wf_successor = |record: &serde_json::Map<String, serde_json::Value>| {
+                let execution = record
+                    .get("execution")
+                    .and_then(serde_json::Value::as_object);
+                record_string_field(record, &["superseded_by"])
+                    .or_else(|| {
+                        execution.and_then(|value| record_string_field(value, &["superseded_by"]))
+                    })
+                    .map(|successor| successor.trim().to_string())
+                    .filter(|successor| !successor.is_empty())
+            };
+            // get 的根记录在顶层，list 的所有记录都在 runs 内。
+            let root = successors
+                .and_then(|_| map.get("run_id"))
+                .and_then(serde_json::Value::as_str);
+            let records: Vec<_> = root
+                .map(|_| map)
+                .into_iter()
+                .chain(runs.iter().filter_map(serde_json::Value::as_object))
+                .filter(|record| record.get("run_id").is_some() || record.get("status").is_some())
+                .collect();
+            let ids: Vec<Option<String>> = records
+                .iter()
+                .map(|record| record_string_field(record, &["run_id"]))
+                .collect();
+            let mut in_chain: HashSet<String> = HashSet::new();
+            for key in pending.keys().chain(failures.keys()) {
+                if let Some(run_id) = key.strip_prefix("workflow:") {
+                    in_chain.insert(run_id.to_string());
+                }
+            }
+            if let Some(id) = root {
+                in_chain.insert(id.to_string());
+            }
+            let mut propagated = true;
+            while propagated {
+                propagated = false;
+                for (index, record) in records.iter().enumerate() {
+                    let Some(run_id) = ids[index].as_deref() else {
+                        continue;
+                    };
+                    let mut member = in_chain.contains(run_id);
+                    if !member {
+                        for predecessor in wf_predecessors(record) {
+                            if in_chain.contains(&predecessor) {
+                                member = true;
+                                break;
+                            }
+                        }
+                    }
+                    if member && in_chain.insert(run_id.to_string()) {
+                        propagated = true;
+                    }
+                    if in_chain.contains(run_id) {
+                        if let Some(successor) = wf_successor(record) {
+                            if in_chain.insert(successor) {
+                                propagated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // 前驱→后继依赖图（两个方向边都纳入），DFS 拓扑排序；环保守按原序。
+            let index_of: std::collections::HashMap<&str, usize> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(index, id)| id.as_deref().map(|id| (id, index)))
+                .collect();
+            let mut deps: Vec<Vec<usize>> = vec![Vec::new(); records.len()];
+            for (index, record) in records.iter().enumerate() {
+                for predecessor in wf_predecessors(record) {
+                    if let Some(&pred_index) = index_of.get(predecessor.as_str()) {
+                        if pred_index != index {
+                            deps[index].push(pred_index);
+                        }
+                    }
+                }
+                if let Some(successor) = wf_successor(record) {
+                    if let Some(&succ_index) = index_of.get(successor.as_str()) {
+                        if succ_index != index {
+                            deps[succ_index].push(index);
+                        }
+                    }
+                }
+            }
+            let mut order: Vec<usize> = Vec::new();
+            let mut state = vec![0u8; records.len()];
+            fn visit(index: usize, deps: &[Vec<usize>], state: &mut [u8], order: &mut Vec<usize>) {
+                if state[index] != 0 {
+                    return;
+                }
+                state[index] = 1;
+                for &dep in &deps[index] {
+                    if state[dep] == 0 {
+                        visit(dep, deps, state, order);
+                    }
+                }
+                state[index] = 2;
+                order.push(index);
+            }
+            for index in 0..records.len() {
+                if state[index] == 0 {
+                    visit(index, &deps, &mut state, &mut order);
+                }
+            }
+            let mut any = false;
+            let mut changed = false;
+            for index in order {
+                let record = records[index];
+                any = true;
+                let existing_only = !ids[index]
+                    .as_deref()
+                    .is_some_and(|run_id| in_chain.contains(run_id));
+                changed |= apply_pending_work_record(
+                    pending,
+                    failures,
+                    tool,
+                    namespace,
+                    record,
+                    existing_only,
+                );
+            }
+            return any && changed;
+        }
+    }
     let has_status = map
         .get("status")
         .and_then(serde_json::Value::as_str)
@@ -691,6 +1494,7 @@ fn apply_pending_work_payload(
             .and_then(serde_json::Value::as_object)
             .is_some();
     let has_id = map.get("run_id").is_some()
+        || map.get("plan_id").is_some()
         || map.get("question_id").is_some()
         || map.get("id").is_some()
         || map
@@ -714,6 +1518,7 @@ fn update_pending_work_from_call(
     failures: &mut std::collections::BTreeMap<String, String>,
     call: &ToolCall,
     content: &str,
+    events: &mut Vec<LedgerEvent>,
 ) -> bool {
     let Some(namespace) = pending_tool_namespace(&call.name) else {
         return false;
@@ -758,7 +1563,7 @@ fn update_pending_work_from_call(
                 }
             }
             return apply_pending_work_payload(
-                pending, failures, &call.name, namespace, &map, false,
+                pending, failures, &call.name, namespace, &map, false, events,
             );
         }
         let (status, job_id) = pending_header_fields(trimmed);
@@ -779,7 +1584,7 @@ fn update_pending_work_from_call(
         let record = serde_json::json!({ "status": status, "job_id": job_id });
         if let Some(map) = record.as_object() {
             return apply_pending_work_payload(
-                pending, failures, &call.name, namespace, map, false,
+                pending, failures, &call.name, namespace, map, false, events,
             );
         }
         return false;
@@ -800,6 +1605,7 @@ fn update_pending_work_from_call(
         namespace,
         &map,
         existing_only,
+        events,
     )
 }
 
@@ -819,11 +1625,18 @@ impl AgentStatus {
             unresolved_effect_errors: HashMap::new(),
             pending_work: std::collections::BTreeMap::new(),
             unresolved_execution_failures: std::collections::BTreeMap::new(),
+            artifact_effects: Vec::new(),
             last_error: None,
             circuit_trips: 0,
             completion_rejections: 0,
             last_gate: None,
             active_manifest_tools: Vec::new(),
+            pending_ledger_unresolved: false,
+            pending_ledger_uncertain: false,
+            goal_state_unresolved: false,
+            observed_ledger_events: Vec::new(),
+            metadata_receipt_ids: Vec::new(),
+            receipt_effect_indices: HashMap::new(),
         }
     }
 
@@ -912,6 +1725,7 @@ impl AgentStatus {
             } => Some((content.as_str(), *is_error)),
             _ => None,
         });
+        let mut batch_receipt_ids: Vec<String> = vec![String::new(); outcome.tool_calls.len()];
         for (index, (call, (content, is_error))) in
             outcome.tool_calls.iter().zip(blocks).enumerate()
         {
@@ -921,14 +1735,19 @@ impl AgentStatus {
                 &mut self.unresolved_execution_failures,
                 call,
                 content,
+                &mut self.observed_ledger_events,
             );
+            let receipt_id = format!(
+                "r{}-{}-{}",
+                self.iteration,
+                index + 1,
+                short_fingerprint(&tool_call_fingerprint(call))
+            );
+            if let Some(slot) = batch_receipt_ids.get_mut(index) {
+                *slot = receipt_id.clone();
+            }
             let receipt = ToolReceipt {
-                id: format!(
-                    "r{}-{}-{}",
-                    self.iteration,
-                    index + 1,
-                    short_fingerprint(&tool_call_fingerprint(call))
-                ),
+                id: receipt_id,
                 tool: call.name.clone(),
                 input: call.input.clone(),
                 succeeded: !is_error,
@@ -969,6 +1788,7 @@ impl AgentStatus {
             }
             self.receipts.push(receipt);
         }
+        self.metadata_receipt_ids = batch_receipt_ids;
     }
 
     fn evaluate_completion(&mut self, text: &str) -> CompletionGateReport {
@@ -1421,6 +2241,11 @@ impl<A: RunAdapter> Run<A> {
         }
     }
 
+    fn receipt_artifact(&self, receipt: &ToolReceipt) -> Option<&ArtifactEffect> {
+        let index = *self.status.receipt_effect_indices.get(&receipt.id)?;
+        self.status.artifact_effects.get(index)
+    }
+
     /// 只含成功回执的摘要（目标审计运行时核对证据用；失败/列举类输出不得为
     /// 产物存在性背书）。
     pub(crate) fn successful_receipt_summary(&self) -> String {
@@ -1431,7 +2256,16 @@ impl<A: RunAdapter> Run<A> {
             .filter(|receipt| receipt.succeeded)
             .rev()
             .take(12)
-            .map(|receipt| format!("{} {} ok — {}", receipt.id, receipt.tool, receipt.summary))
+            .map(|receipt| {
+                let rel = self
+                    .receipt_artifact(receipt)
+                    .and_then(|effect| effect.workspace_path.as_deref())
+                    .unwrap_or("");
+                format!(
+                    "{} {} ok {rel} — {}",
+                    receipt.id, receipt.tool, receipt.summary
+                )
+            })
             .collect::<Vec<_>>();
         if receipts.is_empty() {
             "（本轮无成功工具回执）".to_string()
@@ -1440,36 +2274,262 @@ impl<A: RunAdapter> Run<A> {
         }
     }
 
-    /// 某产物是否由本 turn 的成功 write/edit 回执明确写出（回执摘要按完整路径
-    /// 边界匹配；只读/列举/失败回执不算）。
-    pub(crate) fn successful_write_receipt_mentions(&self, token: &str) -> bool {
+    /// 某产物经过本 turn 的成功副作用后的最终状态：`Some(true)` = 最近一次有效
+    /// 写入（write/edit），`Some(false)` = 最近一次有效删除（delete 或其父目录被删），
+    /// `None` = 没有命中该产物的结构化效果。结构化效果按时间顺序应用（codex R8 #27：
+    /// 先发生的目录删除不得作废其后重新写入的产物；先写后删才作废）。
+    fn artifact_effect_state(&self, token: &str) -> Option<bool> {
         let needle = token.trim();
         if needle.is_empty() {
-            return false;
+            return None;
         }
-        self.status.receipts.iter().any(|receipt| {
-            receipt.succeeded
-                && matches!(receipt.tool.as_str(), "write" | "edit")
-                && artifact_token_mentioned(&receipt.summary, needle)
-        })
+        let mut outcome: Option<bool> = None;
+        let mut latest_written: Option<(String, Option<String>)> = None;
+        for effect in &self.status.artifact_effects {
+            let matches = effect.matches_artifact(needle);
+            match effect.kind {
+                ArtifactEffectKind::Written => {
+                    if matches {
+                        latest_written = Some((effect.path.clone(), effect.workspace_path.clone()));
+                        outcome = Some(true);
+                    }
+                }
+                ArtifactEffectKind::Deleted => {
+                    if matches {
+                        latest_written = None;
+                        outcome = Some(false);
+                    }
+                }
+                ArtifactEffectKind::DirDeleted => {
+                    let removes_latest =
+                        latest_written
+                            .as_ref()
+                            .is_some_and(|(written_path, written_rel)| {
+                                path_within_dir(written_path, &effect.path)
+                                    || match (
+                                        written_rel.as_deref(),
+                                        effect.workspace_path.as_deref(),
+                                    ) {
+                                        (Some(written), Some(dir)) => path_within_dir(written, dir),
+                                        _ => false,
+                                    }
+                            });
+                    if matches || removes_latest {
+                        latest_written = None;
+                        outcome = Some(false);
+                    }
+                }
+            }
+        }
+        outcome
     }
 
-    /// 本 turn 已记录的成功副作用回执的语义身份（工具名+规范入参指纹，不含迭代/序号）：
-    /// 相同操作跨迭代重复执行不会因回执 id 变化被当成新进展。
-    pub(crate) fn successful_effect_receipt_ids(&self) -> Vec<String> {
+    /// 回执输入里的工具路径参数（`path` / `file_path`）。
+    fn receipt_input_path(receipt: &ToolReceipt) -> Option<String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(&receipt.input).ok()?;
+        ["path", "file_path"]
+            .iter()
+            .find_map(|key| parsed.get(*key).and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+    }
+
+    /// 回执级（结构化元数据缺失时）的产物最终状态回退（codex R8 #27/#48）：按执行
+    /// 顺序应用成功的 write/edit/delete；相对/绝对路径归一后按段边界匹配；目录删除
+    /// （摘要注明「已删除目录」）同时作废其下先前写入的产物。
+    fn receipt_fallback_artifact_state(&self, token: &str) -> Option<bool> {
+        let mut state: Option<bool> = None;
+        let mut written_paths: Vec<String> = Vec::new();
+        for receipt in &self.status.receipts {
+            if !receipt.succeeded {
+                continue;
+            }
+            // codex R10 #41：带有结构化 workspace_path 元数据的回执其路径身份
+            // 已由结构化效果裁决（精确相等，不做后缀）；不得再走本 legacy fallback
+            // 用原始输入路径的后缀匹配（archive/output/report.md ≠ output/report.md）。
+            if self.receipt_artifact(receipt).is_some() {
+                continue;
+            }
+            let input_path = Self::receipt_input_path(receipt);
+            let token_matches = |needle: &str| -> bool {
+                input_path
+                    .as_deref()
+                    .is_some_and(|path| artifact_path_matches(path, None, needle))
+                    || artifact_evidence_mentions(&receipt.summary, needle)
+            };
+            match receipt.tool.as_str() {
+                "write" | "edit" => {
+                    if token_matches(token) {
+                        state = Some(true);
+                        let written = input_path
+                            .as_deref()
+                            .map(normalize_artifact_path)
+                            .unwrap_or_else(|| normalize_artifact_path(token));
+                        written_paths.retain(|existing| existing != &written);
+                        written_paths.push(written);
+                    }
+                }
+                "delete" => {
+                    let is_dir = receipt.summary.contains("已删除目录");
+                    let dir = input_path.as_deref().map(normalize_artifact_path);
+                    let hits_token = token_matches(token);
+                    let removes_written = is_dir
+                        && dir.as_deref().is_some_and(|dir| {
+                            written_paths
+                                .iter()
+                                .any(|written| path_within_dir(written, dir))
+                                || path_within_dir(&normalize_artifact_path(token), dir)
+                        });
+                    if hits_token || removes_written {
+                        state = Some(false);
+                        written_paths.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        state
+    }
+
+    /// 某产物是否由本 turn 的成功 write/edit 回执明确写出（回执摘要按完整路径
+    /// 边界匹配；只读/列举/失败回执不算）。按执行顺序跟踪同一路径的最新副作用：
+    /// 某产物是否由本 turn 的成功 delete 回执证明已删除（codex R8 #48：删除型目标的
+    /// 最终状态是「不存在 + 有删除证据」，而不是「存在或写回执」）。
+    pub(crate) fn successful_delete_receipt_mentions(&self, token: &str) -> bool {
+        if let Some(state) = self.artifact_effect_state(token) {
+            return !state;
+        }
+        matches!(self.receipt_fallback_artifact_state(token), Some(false))
+    }
+
+    /// 审计提出的下一步是否已由本 turn 的成功副作用回执实际完成：
+    /// 动作（动词/操作类别）、操作数（产物）与收件人身份都匹配同一成功回执时，
+    /// 不论它是否被当作“新进展”，都禁止再次自动续跑重复同一副作用。
+    /// 匹配只看【效果身份】（工具名 + 结构化入参字段，codex R7 #40）：不再把
+    /// 工具输入正文与结果摘要当匹配文本——早前目标写过的文件内容里出现同款
+    /// 指令文本（content 含 "send report.md to Alice"）不得把「写文件」错记成
+    /// 「已发送」。
+    pub(crate) fn next_step_already_completed(&self, next_step: &str) -> bool {
+        let next_step = next_step.trim();
+        if next_step.is_empty() {
+            return false;
+        }
+        let next_lower = next_step.to_lowercase();
+        let actions = super::goal_action_verbs(&next_lower);
+        let artifacts = super::goal_artifact_tokens(next_step);
+        let operations = super::goal_operation_categories(next_step);
+        if actions.is_empty() && artifacts.is_empty() && operations.is_empty() {
+            return false;
+        }
+        // 收件人/对象身份锚点（codex R7 #24）：剔除产物、动作与顺带时间词
+        // （today/今天）——已完成回执不因提议步骤新增顺带词而匹配失败。
+        let recipients = super::goal_effect_recipients(next_step, &artifacts)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let required_anchors: Vec<String> = super::goal_evidence_anchors(next_step)
+            .into_iter()
+            .filter(|anchor| anchor.chars().count() >= 2)
+            .filter(|anchor| !super::goal_is_generic_requirement_anchor(anchor))
+            .filter(|anchor| !super::goal_incidental_time_anchor(anchor))
+            .filter(|anchor| {
+                !actions.iter().any(|action| {
+                    *action == anchor.as_str()
+                        || (action.chars().all(|c| !c.is_ascii())
+                            && (anchor.contains(*action) || action.contains(anchor.as_str())))
+                })
+            })
+            .filter(|anchor| {
+                !artifacts
+                    .iter()
+                    .any(|token| token.contains(anchor.as_str()) || anchor.contains(token.as_str()))
+            })
+            .collect();
+        let receipts = self
+            .status
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.succeeded && receipt.effectful)
+            .chain(
+                self.status
+                    .seeded_receipts
+                    .iter()
+                    .map(|archived| &archived.receipt)
+                    .filter(|receipt| receipt.succeeded && receipt.effectful),
+            );
+        for receipt in receipts {
+            let haystack = receipt_effect_identity(receipt);
+            let haystack_lower = haystack.to_lowercase();
+            let receipt_operations = super::goal_operation_categories(&haystack);
+            let action_verb_ok = !actions.is_empty()
+                && actions
+                    .iter()
+                    .all(|action| super::goal_clause_mentions_action(&haystack_lower, *action));
+            let operation_ok = !operations.is_empty()
+                && operations.iter().all(|op| receipt_operations.contains(*op));
+            let action_ok = if actions.is_empty() && operations.is_empty() {
+                true
+            } else if actions.is_empty() {
+                operation_ok
+            } else if operations.is_empty() {
+                action_verb_ok
+            } else {
+                action_verb_ok || operation_ok
+            };
+            if !action_ok {
+                continue;
+            }
+            let effect = self.receipt_artifact(receipt);
+            if !artifacts.iter().all(|token| match effect {
+                Some(effect) => effect.matches_artifact(token),
+                None => artifact_evidence_mentions(&haystack, token),
+            }) {
+                continue;
+            }
+            if !required_anchors.is_empty() {
+                let receipt_anchors = super::goal_evidence_anchors(&haystack);
+                if required_anchors
+                    .iter()
+                    .any(|anchor| !receipt_anchors.contains(anchor))
+                {
+                    continue;
+                }
+            }
+            // 收件人身份一致（codex R7 #24）：提议「发送给 Alice」不得被「已发送
+            // 给 Bob」的回执抵扣；回执未点名收件人时不反证（回执可能是泛化操作）。
+            if !recipients.is_empty() {
+                let receipt_recipients = super::goal_effect_recipients(&haystack, &artifacts);
+                if !receipt_recipients.is_empty()
+                    && recipients
+                        .iter()
+                        .any(|recipient| !receipt_recipients.contains(recipient))
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 规范入参指纹用于跨迭代去重，同一条回执的效果身份用于匹配目标。
+    pub(super) fn successful_effect_receipts(
+        &self,
+    ) -> impl Iterator<Item = (String, String, Option<&ArtifactEffect>)> + '_ {
         self.status
             .receipts
             .iter()
             .filter(|receipt| receipt.succeeded && receipt.effectful)
-            .map(|receipt| {
+            .map(move |receipt| {
                 let call = ToolCall {
                     id: String::new(),
                     name: receipt.tool.clone(),
                     input: receipt.input.clone(),
                 };
-                format!("{}\u{0}{}", receipt.tool, tool_call_fingerprint(&call))
+                (
+                    tool_call_fingerprint(&call),
+                    receipt_effect_identity(receipt),
+                    self.receipt_artifact(receipt),
+                )
             })
-            .collect()
     }
 
     /// 本 turn 已记录的成功副作用回执（turn 末尾归档进跨 turn 账本的原料）。
@@ -1519,6 +2579,26 @@ impl<A: RunAdapter> Run<A> {
     /// 是否存在尚未解决的副作用工具错误（过程验证的输入之一）。
     /// 是否仍有结构化待办（后台任务/等待确认），以及其说明。
     pub(crate) fn pending_goal_work(&self) -> Option<String> {
+        // codex R7 #30：持久化读取/写入失败时不能用「空账本」推进——状态未知
+        // 与状态为空是两回事，自动推进一律阻塞直至对账恢复。
+        if self.status.pending_ledger_unresolved {
+            return Some(
+                "目标待办账本持久化读取失败（上次状态未知），暂停自动推进直至读取恢复".to_string(),
+            );
+        }
+        if self.status.pending_ledger_uncertain {
+            return Some(
+                "目标待办账本持久化写入失败（本轮状态不确定），暂停自动推进直至写入恢复"
+                    .to_string(),
+            );
+        }
+        // codex R9 #36：目标状态本身读取失败 ≠ 无目标——自动推进阻塞直至成功
+        // 重读（否则读失败窗口里启动的工作会挂错/丢失绑定）。
+        if self.status.goal_state_unresolved {
+            return Some(
+                "目标状态读取失败（存在性未知），暂停自动推进直至目标读取恢复".to_string(),
+            );
+        }
         if let Some((key, summary)) = self.status.pending_work.iter().next() {
             return Some(format!("仍有等待中/后台任务（{key}）：{summary}"));
         }
@@ -1531,9 +2611,118 @@ impl<A: RunAdapter> Run<A> {
         None
     }
 
+    /// 标记目标待办账本持久化读取失败（codex R7 #30）：阻塞自动推进。
+    pub(crate) fn mark_pending_ledger_unresolved(&mut self) {
+        self.status.pending_ledger_unresolved = true;
+    }
+
+    /// 账本当前是否仍处于「上次读取失败、状态未知」态（codex R8 #30：持久化前必须
+    /// 先成功重读对账，恢复前拒绝覆盖/删除既有账本）。
+    pub(crate) fn pending_ledger_unresolved(&self) -> bool {
+        self.status.pending_ledger_unresolved
+    }
+
+    /// 成功重读并合并既有账本后清除「读取失败」标记（codex R8 #30）。
+    pub(crate) fn clear_pending_ledger_unresolved(&mut self) {
+        self.status.pending_ledger_unresolved = false;
+    }
+
+    /// 目标快照在轮内重绑时清空内存待办/失败与不确定标志（codex R8 #32）。
+    /// 新目标代次的账本与旧目标无关，写失败/读失败的旧代次标记一并作废。
+    pub(crate) fn reset_pending_work(&mut self) {
+        self.status.pending_work.clear();
+        self.status.unresolved_execution_failures.clear();
+        self.status.pending_ledger_unresolved = false;
+        self.status.pending_ledger_uncertain = false;
+        self.status.observed_ledger_events.clear();
+    }
+
+    /// 标记目标待办账本持久化写入失败（codex R7 #30）：阻塞自动推进；
+    /// 下一批次写入成功后由 [`Run::clear_pending_ledger_uncertain`] 清除。
+    pub(crate) fn mark_pending_ledger_uncertain(&mut self) {
+        self.status.pending_ledger_uncertain = true;
+    }
+
+    pub(crate) fn clear_pending_ledger_uncertain(&mut self) {
+        self.status.pending_ledger_uncertain = false;
+    }
+
+    /// 标记目标状态读取失败（codex R9 #36）：存在性未知，自动推进阻塞。
+    pub(crate) fn mark_goal_state_unresolved(&mut self) {
+        self.status.goal_state_unresolved = true;
+    }
+
+    /// 目标读取恢复后清除阻塞标记（codex R9 #36）。
+    pub(crate) fn clear_goal_state_unresolved(&mut self) {
+        self.status.goal_state_unresolved = false;
+    }
+
+    /// 目标轮内换绑（codex R9 #47）：分区/重置全部 goal 专属 effects——旧目标
+    /// 代次的种子回执、换绑前累积的本轮回执、产物效果与未解决副作用错误全部
+    /// 作废；旧 goal 的 effects 不得在新 generation 下导出（effect_receipt_ledger）
+    /// 或行使否决（next_step_already_completed / 完成闸门）。调用方随后按新
+    /// generation 重新播种（[`Run::seed_effect_receipts`]）。
+    pub(crate) fn reset_goal_effects(&mut self) {
+        self.status.seeded_receipts.clear();
+        self.status.receipts.clear();
+        self.status.artifact_effects.clear();
+        self.status.unresolved_effect_errors.clear();
+        self.status.metadata_receipt_ids.clear();
+        self.status.receipt_effect_indices.clear();
+    }
+
     /// 消费工具返回的结构化生命周期元数据（渲染/脱敏/截断之前捕获的事实）。
     pub(crate) fn record_tool_metadata(&mut self, metadata: &[Option<serde_json::Value>]) {
-        for value in metadata.iter().flatten() {
+        // codex R10 #41：上一批回执 id 与 metadata 槽位同序；结构化路径 metadata
+        // 关联到回执 id，legacy 后缀 fallback 据此排除有结构化路径的回执。
+        let batch_receipt_ids = std::mem::take(&mut self.status.metadata_receipt_ids);
+        for (metadata_index, value) in metadata.iter().enumerate() {
+            let Some(value) = value else {
+                continue;
+            };
+            let receipt_id = batch_receipt_ids
+                .get(metadata_index)
+                .filter(|id| !id.is_empty())
+                .cloned();
+            if let Some(path) = value
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+            {
+                let kind = if value.get("version").is_some() && value.get("identity").is_some() {
+                    Some(ArtifactEffectKind::Written)
+                } else if value.get("before_identity").is_some() {
+                    Some(ArtifactEffectKind::Deleted)
+                } else if value
+                    .get("dir_deleted")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    // 目录删除（codex R7 #26）：其后代产物的写入回执随之失效。
+                    Some(ArtifactEffectKind::DirDeleted)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    let workspace_path = value
+                        .get("workspace_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_string);
+                    // 任何带结构化路径 metadata 的回执都以结构化效果为准，排除于
+                    // legacy 后缀 fallback 之外（codex R10 #41）。
+                    if let Some(id) = receipt_id {
+                        let index = self.status.artifact_effects.len();
+                        self.status.receipt_effect_indices.insert(id, index);
+                    }
+                    self.status.artifact_effects.push(ArtifactEffect {
+                        path: path.to_string(),
+                        workspace_path,
+                        kind,
+                    });
+                }
+            }
             let Some(pending) = value
                 .get("pending_work")
                 .and_then(serde_json::Value::as_object)
@@ -1565,8 +2754,55 @@ impl<A: RunAdapter> Run<A> {
                 namespace,
                 payload,
                 existing_only,
+                &mut self.status.observed_ledger_events,
             );
         }
+    }
+
+    /// 待办/失败账本快照（跨 turn 持久化用）。
+    pub(crate) fn pending_work_snapshot(
+        &self,
+    ) -> (
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+    ) {
+        (
+            self.status.pending_work.clone(),
+            self.status.unresolved_execution_failures.clone(),
+        )
+    }
+
+    /// 恢复上一 turn 持久化的待办/失败账本（仅注入同目标代次的条目）。
+    /// 以完整持久状态为起点，按原顺序重放本轮工具事件。
+    pub(crate) fn restore_pending_work(
+        &mut self,
+        pending: std::collections::BTreeMap<String, String>,
+        failures: std::collections::BTreeMap<String, String>,
+    ) {
+        self.status.pending_work = pending;
+        self.status.unresolved_execution_failures = failures;
+        for event in &self.status.observed_ledger_events {
+            apply_ledger_event(
+                &mut self.status.pending_work,
+                &mut self.status.unresolved_execution_failures,
+                &event.tool,
+                &event.namespace,
+                &event.payload,
+                event.existing_only,
+            );
+        }
+    }
+
+    /// 按已核验目标代次替换种子回执（codex R10 #47）：保留本 turn 已产生的实证
+    /// 回执，只清除 None/旧代次下播种的历史回执。
+    pub(crate) fn replace_seeded_effect_receipts(&mut self, receipts: Vec<ArchivedEffect>) {
+        self.status.seeded_receipts = receipts;
+    }
+
+    /// 取消批量前清空 metadata 回执 id 映射（codex R10 #41）：避免把上一个批次
+    /// 的回执 id 关联到被取消批次的 metadata 槽位。
+    pub(crate) fn clear_metadata_receipt_ids(&mut self) {
+        self.status.metadata_receipt_ids.clear();
     }
 
     pub(crate) fn has_unresolved_effect_errors(&self) -> bool {

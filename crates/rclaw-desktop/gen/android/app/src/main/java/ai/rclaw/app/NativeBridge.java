@@ -24,14 +24,31 @@ public final class NativeBridge {
 
     /** 文档任务窗 md 编辑保存（Rust android_host.rs）：与桌面 media_doc_write 同一
      *  保存核心（路径守卫/路径锁/读时哈希并发校验/原子写），保存成功后发布新代次。
-     *  返回 JSON：成功 {ok,sha256,contentId,gen,payload,meta}，失败 {error}。 */
+     *  adoptedGen 是页面**实际采用的代次**（脏稿拒收新代时停在被采用的旧代），
+     *  原生端按它与最新 meta 的 gen 严格核对后才落盘（codex R7 #8）。
+     *  返回 JSON：成功 {ok,sha256,identity,contentId,gen,payload,meta}，
+     *  快照刷新失败 {ok,sha256,identity,snapshotError}，失败 {error}。 */
     static native String saveDocContent(
             String path,
             String content,
             String expectedSha256,
             String display,
             String theme,
-            String docKey);
+            String docKey,
+            String adoptedGen,
+            String adoptedIdentity);
+
+    /** 文档任务窗查看确认（codex R7 #46 / R9 #49）：页面成功渲染后由 Activity
+     *  携带实际采用的代次与**已核对渲染摘要**回报；原生端核对对应 meta 存在、
+     *  磁盘载荷字节哈希 = meta 基线 = 回传摘要（非空）、来源消息与精确文档身份
+     *  匹配后才记查看。返回是否已记录。 */
+    static native boolean reportDocTaskViewed(String docKey, String adoptedGen, String renderedSha256);
+
+    /** 任务窗「系统打开」可写编辑快照（codex R9 #3）：Rust 按摘要核对采用代次
+     *  载荷后，复制进可恢复快照存储（.doc_open/<id>/.rclaw-open-meta.json，与
+     *  桌面同一登记/检查/导回/清理流程）并经既有 Java 桥以 ACTION_EDIT 交给外部
+     *  编辑器。任何一步失败返回 false（调用方回退只读打开）。 */
+    static native boolean openDocEditSnapshotExternal(String docKey, String adoptedGen);
 
     /** 用系统浏览器打开外部链接（Rust open_url 的 JNI 入口）。 */
     /** 启动 `:weblogin` 进程的独立登录 WebView（每次会话独立数据目录）。 */
@@ -365,6 +382,53 @@ public final class NativeBridge {
             return false;
         }
         return openOrShareIn(context, context.getFilesDir(), relativePath, false);
+    }
+
+    /** 受控外部编辑快照（codex R8 #41）：把 filesDir 下 containment 校验通过的
+     *  快照（如浏览器打开动作的 .doc_open 副本）以 ACTION_EDIT + 读写 URI 授权
+     *  交给系统编辑器，ClipData 确保接收方能写回；无 ACTION_EDIT 处理器时回退
+     *  只读 ACTION_VIEW（与 openOrShareIn 相同的 canonical containment 守卫）。 */
+    static boolean openMediaEditableUnderFiles(String relativePath) {
+        android.content.Context context = appContext;
+        if (context == null || relativePath == null || relativePath.isEmpty()) {
+            return false;
+        }
+        try {
+            java.io.File root = context.getFilesDir();
+            java.io.File file = new java.io.File(root, relativePath);
+            if (!file.getCanonicalPath().startsWith(
+                            root.getCanonicalPath() + java.io.File.separator)
+                    || !file.isFile()) {
+                return false;
+            }
+            android.net.Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                    context, context.getPackageName() + ".fileprovider", file);
+            String mime = sharedMime(context, file, uri);
+            String type = mime != null ? mime : "application/octet-stream";
+            android.content.Intent edit =
+                    new android.content.Intent(android.content.Intent.ACTION_EDIT);
+            edit.setDataAndType(uri, type);
+            edit.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            edit.setClipData(android.content.ClipData.newRawUri("", uri));
+            try {
+                context.startActivity(edit);
+                return true;
+            } catch (Exception noEditor) {
+                // 无 ACTION_EDIT 处理器：回退只读查看。
+            }
+            android.content.Intent view =
+                    new android.content.Intent(android.content.Intent.ACTION_VIEW);
+            view.setDataAndType(uri, type);
+            view.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(view);
+            return true;
+        } catch (Exception error) {
+            android.util.Log.e("NativeBridge", "openMediaEditableUnderFiles failed", error);
+            return false;
+        }
     }
 
     /** 在给定根内解析 rel → FileProvider 只读 URI → ACTION_VIEW / ACTION_SEND。

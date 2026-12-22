@@ -40,6 +40,403 @@ const MAX_OTHER_CHARS: usize = 1000;
 const MAX_ANSWERS_BYTES: usize = 16 * 1024;
 /// 终态 tombstone 保留时长：覆盖「超时瞬间与迟到应答」的竞态窗口；过期后按 unknown。
 const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
+/// 未获应答问题的持久取代记录 kv 前缀（codex R8 #34）：按会话持久保存未获应答的
+/// 问题及其目标/决策作用域与显式取代关系，跨重启保留（取代此前 24 小时内存 TTL；
+/// 持久待办账本不会随 TTL/重启消失，取代关系也不能消失）。
+const ASK_UNANSWERED_KEY_PREFIX: &str = "ask-user-unanswered/";
+/// 每会话保留的未获应答条目 / 取代关系上限（只需覆盖近期决策）。
+const ASK_UNANSWERED_ENTRY_CAP: usize = 64;
+const ASK_UNANSWERED_REPLACEMENT_CAP: usize = 128;
+
+/// 提问登记时的目标快照（channel/chat 维度）：取代关系只在同一目标代次内成立
+/// （codex R8 #34）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AskGoalScope {
+    objective: String,
+    created_at: i64,
+    generation: i64,
+}
+
+/// 一条已收口但未获应答（超时/取消/中止）的决策记录。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UnansweredDecision {
+    question_id: String,
+    #[serde(default)]
+    settled_at_ms: u64,
+    /// 终态生命周期元数据（timed_out / cancelled / aborted）：取消恢复与持久状态
+    /// 对账必须保留「这条决策是怎么收口的」，不能只留一个 question_id（codex R9 #42/#43）。
+    #[serde(default)]
+    terminal: String,
+    #[serde(default)]
+    record_id: Option<i64>,
+    #[serde(default)]
+    goal: Option<AskGoalScope>,
+    /// 决策签名：问题 header + 正文 + 选项值/标签/描述 + 作答模式（codex R9 #41）。
+    #[serde(default)]
+    decision: String,
+}
+
+/// 显式取代关系：`superseded_id` 被同会话、同目标、同决策的 `replacement_id` 取代。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AskReplacement {
+    superseded_id: String,
+    replacement_id: String,
+    #[serde(default)]
+    record_id: Option<i64>,
+    #[serde(default)]
+    goal: Option<AskGoalScope>,
+    #[serde(default)]
+    decision: String,
+    /// 后继问题的终态（codex R9 #42）：只有后继真正被回答（answered）时才允许
+    /// 取代前驱；超时/取消/中止的替换不得把前一个未决审批从账本里抹掉。旧 R8
+    /// 持久记录缺省为空串，按「未证实已作答」忽略（fail closed）。
+    #[serde(default)]
+    replacement_terminal: String,
+    #[serde(default)]
+    resolved_at_ms: u64,
+}
+
+/// 持久化的未决/取代状态（`ask-user-unanswered/<channel>/<chat_id>` 的 kv 值）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DurableUnanswered {
+    #[serde(default)]
+    entries: Vec<UnansweredDecision>,
+    #[serde(default)]
+    replacements: Vec<AskReplacement>,
+}
+
+fn ask_unanswered_key(channel: &str, chat_id: &str) -> String {
+    format!("{ASK_UNANSWERED_KEY_PREFIX}{channel}/{chat_id}")
+}
+
+/// 问题决策签名（codex R9 #41）：同一 header + 相同正文但选项/作答模式不同的两个
+/// 提示不是同一决策，不得互相取代。签名把选项 value / label / description 与
+/// allowFreeText / multiSelect 一并纳入，操作数保持大小写敏感（不做 lowercase）。
+fn question_decision_signature(questions: &[AskQuestion]) -> String {
+    let mut parts: Vec<String> = questions
+        .iter()
+        .map(|question| {
+            let options: Vec<Value> = question
+                .options
+                .iter()
+                .map(|option| {
+                    json!({
+                        "value": option.value.as_str(),
+                        "label": option.label.as_str(),
+                        "description": option.description.as_str(),
+                    })
+                })
+                .collect();
+            serde_json::to_string(&json!({
+                "header": question.header.trim(),
+                "question": question.question.trim(),
+                "options": options,
+                "allow_free_text": question.allow_free_text,
+                "multi_select": question.multi_select,
+            }))
+            .unwrap_or_default()
+        })
+        .collect();
+    parts.sort();
+    parts.join("\u{1f}")
+}
+
+/// 当前会话目标快照（读不到/无目标 = None）。
+fn current_ask_goal_scope(
+    journal: &rclaw_store::JournalStore,
+    channel: &str,
+    chat_id: &str,
+) -> Option<AskGoalScope> {
+    let goal_key = rclaw_store::session::session_goal_key(channel, chat_id);
+    let gen_key = rclaw_store::session::session_goal_generation_key(channel, chat_id);
+    let (goal, generation_value) = journal.kv_get_two(&goal_key, &gen_key).ok()?;
+    let goal = goal?;
+    Some(AskGoalScope {
+        objective: goal.get("objective")?.as_str()?.to_string(),
+        created_at: goal.get("created_at")?.as_i64()?,
+        generation: generation_value
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0),
+    })
+}
+
+/// 严格读取持久未决状态（codex R10 #54）：读失败 / KV 畸形值返回 `Err`，绝不伪装成
+/// 空状态。写入路径必须用它在同一条件事务内解码+合并，否则「读失败 → 空派生状态」
+/// 会把旧未决决策与取代别名从持久状态里擦掉。
+fn load_durable_unanswered_state_checked(
+    journal: &rclaw_store::JournalStore,
+    channel: &str,
+    chat_id: &str,
+) -> std::result::Result<DurableUnanswered, String> {
+    let key = ask_unanswered_key(channel, chat_id);
+    match journal.kv_get_strict(&key) {
+        Ok(None) => Ok(DurableUnanswered::default()),
+        Ok(Some(value)) => serde_json::from_value::<DurableUnanswered>(value)
+            .map_err(|error| format!("未决状态畸形: {error}")),
+        Err(error) => Err(format!("未决状态读取失败: {error}")),
+    }
+}
+
+/// 只读路径的容错读取：读失败 / 畸形值告警后按空状态处理（这些调用方只做查询/
+/// 取代匹配，从不把结果写回 KV）。写入路径走
+/// [`sync_durable_unanswered_state`] 的事务内严格解码。
+fn load_durable_unanswered_state(
+    journal: &rclaw_store::JournalStore,
+    channel: &str,
+    chat_id: &str,
+) -> DurableUnanswered {
+    match load_durable_unanswered_state_checked(journal, channel, chat_id) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!("ask_user 持久未决状态不可读，按空状态只读处理: {error}");
+            DurableUnanswered::default()
+        }
+    }
+}
+
+fn matching_unanswered_ids(
+    entries: &[UnansweredDecision],
+    record_id: Option<i64>,
+    goal: Option<&AskGoalScope>,
+    decision: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = entries
+        .iter()
+        .filter(|entry| {
+            entry.record_id == record_id
+                && entry.goal.as_ref() == goal
+                && entry.decision == decision
+        })
+        .map(|entry| entry.question_id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 把内存未决清单与持久记录合并后写回 kv（best-effort，失败只记日志）。
+///
+/// codex R9 #42/#43 修正：
+/// - 会话身份见证：读取/写入都在当前会话行存在且等于 `record_id`（若提供）时进行，
+///   通过 `kv_set_if_session` 把行核对与 KV 写入放进同一事务；删除/重建会话后迟到的
+///   结算绝不会把旧问答/目标文本写回；
+/// - 只保留当前会话行的内存条目（顺带惰性清理已删除/换代会话的残留在内存里的
+///   未决条目）；
+/// - `superseded_ids` 指定的前驱条目与 replacement 关系在同一份状态对象、同一次
+///   KV 写入中原子提交：不会出现「取代关系已落盘但后继状态/账本没入账」的半截态。
+fn sync_durable_unanswered_state(
+    journal: &rclaw_store::JournalStore,
+    registry: &AskUserRegistry,
+    channel: &str,
+    chat_id: &str,
+    record_id: Option<i64>,
+    superseded_ids: &[String],
+    new_replacements: &[AskReplacement],
+) {
+    let current_session =
+        match rclaw_store::session::journal_session_row_id(journal, channel, chat_id) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!("ask_user 未决状态持久化前无法核对会话身份: {error}");
+                return;
+            }
+        };
+    // 会话已删除（或尚未建立）：清理内存残留条目与遗留 KV，绝不写回（#43）。
+    let Some(current_row) = current_session else {
+        registry.purge_unanswered_not_for_session(channel, chat_id, None);
+        let _ = journal.kv_delete_if_session(
+            &ask_unanswered_key(channel, chat_id),
+            channel,
+            chat_id,
+            None,
+            true,
+        );
+        return;
+    };
+    // 本轮登记的会话行与当前库中行不一致：旧轮次的迟到结算不得写入（#43）。
+    if let Some(expected) = record_id {
+        if expected != current_row {
+            registry.purge_unanswered_not_for_session(channel, chat_id, Some(current_row));
+            return;
+        }
+    }
+    // 清掉不属于当前会话行的内存条目（同键删除/重建后旧轮的未决条目不得复活）。
+    registry.purge_unanswered_not_for_session(channel, chat_id, Some(current_row));
+    if !superseded_ids.is_empty() {
+        registry.remove_unanswered_ids(channel, chat_id, superseded_ids);
+    }
+    // 快照当前内存未决条目（purge/remove 之后）；随后在同一条件事务里与持久状态
+    // 严格解码、合并、写回（codex R10 #54）。
+    let memory_entries = registry.unanswered_entries_for_chat(channel, chat_id);
+    let key = ask_unanswered_key(channel, chat_id);
+    let db = journal.db();
+    let outcome = db.transaction(|tx| {
+        use rusqlite::OptionalExtension as _;
+        // 同一事务内重新核对会话行见证：调用开始时的核对与写事务之间可能已被删除/
+        // 重建；失配则不写任何内容。
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM session WHERE channel = ?1 AND chat_id = ?2",
+                rusqlite::params![channel, chat_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current != Some(current_row) {
+            return Ok(false);
+        }
+        // 持久状态在该事务内严格解码：读失败/畸形值不得当成空状态覆盖旧记录
+        // （旧未决决策与只存在于持久状态的取代别名会因此丢失）。
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                rusqlite::params![&key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut state: DurableUnanswered = match raw {
+            None => DurableUnanswered::default(),
+            Some(text) => serde_json::from_str::<DurableUnanswered>(&text).map_err(|error| {
+                rclaw_store::StoreError::Other(format!(
+                    "ask_user 持久未决状态畸形，拒绝覆盖: {error}"
+                ))
+            })?,
+        };
+        // 持久状态同样按当前会话行过滤，防止旧键残留把旧会话数据挂到新会话。
+        let belongs = |entry_record: Option<i64>| match entry_record {
+            Some(id) => id == current_row,
+            None => true,
+        };
+        state.entries.retain(|entry| belongs(entry.record_id));
+        state.replacements.retain(|replacement| {
+            belongs(replacement.record_id) && replacement.replacement_terminal == "answered"
+        });
+        state
+            .entries
+            .retain(|entry| !superseded_ids.iter().any(|id| id == &entry.question_id));
+        for entry in &memory_entries {
+            if !belongs(entry.record_id) {
+                continue;
+            }
+            if entry.record_id.is_some() && entry.record_id != Some(current_row) {
+                continue;
+            }
+            if let Some(existing) = state
+                .entries
+                .iter_mut()
+                .find(|existing| existing.question_id == entry.question_id)
+            {
+                *existing = entry.clone();
+            } else {
+                state.entries.push(entry.clone());
+            }
+        }
+        for replacement in new_replacements {
+            if replacement.replacement_terminal != "answered" {
+                // 只有已被用户实际回答的后继才允许携带取代关系（#42）。
+                continue;
+            }
+            if let Some(existing) = state.replacements.iter_mut().find(|existing| {
+                existing.superseded_id == replacement.superseded_id
+                    && existing.replacement_id == replacement.replacement_id
+            }) {
+                *existing = replacement.clone();
+            } else {
+                state.replacements.push(replacement.clone());
+            }
+        }
+        state.entries.sort_by_key(|entry| entry.settled_at_ms);
+        if state.entries.len() > ASK_UNANSWERED_ENTRY_CAP {
+            let excess = state.entries.len() - ASK_UNANSWERED_ENTRY_CAP;
+            state.entries.drain(0..excess);
+        }
+        if state.replacements.len() > ASK_UNANSWERED_REPLACEMENT_CAP {
+            let excess = state.replacements.len() - ASK_UNANSWERED_REPLACEMENT_CAP;
+            state.replacements.drain(0..excess);
+        }
+        let value = serde_json::to_value(&state).map_err(|error| {
+            rclaw_store::StoreError::Other(format!("ask_user 未决状态序列化失败: {error}"))
+        })?;
+        let text = serde_json::to_string(&value)?;
+        tx.execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![&key, text, rclaw_store::db::now_ms()],
+        )?;
+        Ok(true)
+    });
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!("ask_user 未决取代记录未写入（会话记录已变化或删除）")
+        }
+        Err(error) => {
+            // 包括：事务内读到畸形 KV / 读失败 → 已拒绝写入并保留原持久值。
+            tracing::debug!("ask_user 未决取代记录未写入（持久状态不可读/畸形，保留原值）: {error}")
+        }
+    }
+}
+
+/// 从同一份持久状态恢复本会话、本目标的已取代和仍未获答的问题。
+pub(crate) fn question_ids_for_goal_checked(
+    journal: &rclaw_store::JournalStore,
+    channel: &str,
+    chat_id: &str,
+    objective: &str,
+    created_at: i64,
+    generation: i64,
+) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+    let current = rclaw_store::session::journal_session_row_id(journal, channel, chat_id)
+        .map_err(|error| error.to_string())?;
+    let belongs = |row: Option<i64>| current.is_some() && (row.is_none() || row == current);
+    let state = load_durable_unanswered_state_checked(journal, channel, chat_id)?;
+    let matches = |scope: &Option<AskGoalScope>| {
+        scope.as_ref().is_some_and(|goal| {
+            goal.objective == objective
+                && goal.created_at == created_at
+                && goal.generation == generation
+        })
+    };
+    let mut superseded: Vec<String> = state
+        .replacements
+        .into_iter()
+        .filter(|item| {
+            belongs(item.record_id)
+                && matches(&item.goal)
+                && item.replacement_terminal == "answered"
+        })
+        .map(|item| item.superseded_id)
+        .collect();
+    superseded.sort();
+    superseded.dedup();
+    let mut unresolved: Vec<String> = state
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            belongs(entry.record_id)
+                && matches(&entry.goal)
+                && superseded.binary_search(&entry.question_id).is_err()
+        })
+        .map(|entry| entry.question_id)
+        .collect();
+    unresolved.sort();
+    unresolved.dedup();
+    Ok((superseded, unresolved))
+}
+
+/// 取消路径用持久问题补充本轮内存记录。
+
+pub fn unresolved_question_ids_for_goal(
+    journal: &rclaw_store::JournalStore,
+    channel: &str,
+    chat_id: &str,
+    objective: &str,
+    created_at: i64,
+    generation: i64,
+) -> Vec<String> {
+    question_ids_for_goal_checked(journal, channel, chat_id, objective, created_at, generation)
+        .map(|(_, unresolved)| unresolved)
+        .unwrap_or_default()
+}
 /// 等待时长上限（docs §3；构造时钳制，codex r1 P1-13）。
 const ASK_USER_WAIT_SECS_MAX: u64 = 86_400;
 
@@ -172,6 +569,10 @@ struct PendingAsk {
     /// 注册时的会话行身份（R11-P2-01）：换代绑定用；None = 该轮没有行身份
     /// （非桌面发送路径），退回墙钟/序号防线。
     record_id: Option<i64>,
+    /// 注册时的目标快照（codex R8 #34）：未获应答记录的取代作用域。
+    goal: Option<AskGoalScope>,
+    /// 本次提问的决策签名（codex R8 #34）。
+    decision: String,
     questions: Vec<AskQuestion>,
     deadline: tokio::time::Instant,
     sender: Option<oneshot::Sender<Vec<AskAnswer>>>,
@@ -208,6 +609,11 @@ pub(crate) struct AskUserRegistry {
     seq: std::sync::atomic::AtomicU64,
     asks: Mutex<HashMap<String, PendingAsk>>,
     tombstones: Mutex<HashMap<String, TombstoneEntry>>,
+    /// 每会话「未获应答」的问题清单（codex R7 #33 / R8 #34）：(channel, chat) →
+    /// [UnansweredDecision]（含目标、会话行身份与决策签名）。只有针对同一目标代次、
+    /// 同一 session 行、同一决策的后续提问才会显式取代旧条目；记录同时持久化到
+    /// journal kv，跨重启保留。
+    unanswered: Mutex<HashMap<(String, String), Vec<UnansweredDecision>>>,
     events: broadcast::Sender<AskUserEvent>,
     wait: Duration,
     max_per_chat: usize,
@@ -225,6 +631,7 @@ impl AskUserRegistry {
             seq: std::sync::atomic::AtomicU64::new(0),
             asks: Mutex::new(HashMap::new()),
             tombstones: Mutex::new(HashMap::new()),
+            unanswered: Mutex::new(HashMap::new()),
             events,
             wait: Duration::from_secs(wait_secs.min(ASK_USER_WAIT_SECS_MAX)),
             max_per_chat,
@@ -258,14 +665,32 @@ impl AskUserRegistry {
         self.register_with_record(channel, chat_id, None, questions)
     }
 
-    /// 登记：容量（每 chat / 全局）与查重在同一临界区原子完成；发布 Pending。
+    /// 登记（测试专用；生产路径走 `register_with_scope`）：容量（每 chat / 全局）
+    /// 与查重在同一临界区原子完成；发布 Pending。
     /// 返回 (question_id, 应答接收端, 单调 deadline, deadline 绝对毫秒)。
     /// `record_id` = 本轮会话行身份（R11-P2-01；见 [`ASK_CHAT_RECORD_ID`]）。
+    #[cfg(test)]
     fn register_with_record(
         &self,
         channel: &str,
         chat_id: &str,
         record_id: Option<i64>,
+        questions: Vec<AskQuestion>,
+    ) -> Result<AskRegistration, String> {
+        let decision = question_decision_signature(&questions);
+        self.register_with_scope(channel, chat_id, record_id, None, decision, questions)
+    }
+
+    /// 带目标/决策作用域的登记（codex R8 #34）：未获应答记录沿用这些作用域，
+    /// 后续提问只取代同作用域的旧决策。
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_scope(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+        goal: Option<AskGoalScope>,
+        decision: String,
         questions: Vec<AskQuestion>,
     ) -> Result<AskRegistration, String> {
         let mut asks = self.asks.lock().expect("ask_user 注册锁中毒");
@@ -330,6 +755,8 @@ impl AskUserRegistry {
                 channel: channel.to_string(),
                 chat_id: chat_id.to_string(),
                 record_id,
+                goal,
+                decision,
                 questions: questions.clone(),
                 deadline,
                 sender: Some(sender),
@@ -403,6 +830,39 @@ impl AskUserRegistry {
         }
         tombstones.insert(question_id.to_string(), (recorded, now, delivered.clone()));
         drop(tombstones);
+        if recorded != AskTerminal::Answered {
+            // codex R7 #33 / R8 #34：未获应答的终态（超时/取消/中止）进「未决清单」——
+            // 同会话、同目标、同决策的后续提问才据此显式取代旧条目；记录保留目标/
+            // 决策/会话行作用域并持久化（见 sync_durable_unanswered_state）。
+            let settled_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            let record = UnansweredDecision {
+                question_id: question_id.to_string(),
+                settled_at_ms,
+                terminal: match recorded {
+                    AskTerminal::TimedOut => "timed_out",
+                    AskTerminal::Cancelled => "cancelled",
+                    AskTerminal::Aborted => "aborted",
+                    AskTerminal::Answered => "answered",
+                }
+                .to_string(),
+                record_id: entry.record_id,
+                goal: entry.goal.clone(),
+                decision: entry.decision.clone(),
+            };
+            let mut unanswered = self.unanswered.lock().expect("ask_user 未决清单锁中毒");
+            let entries = unanswered
+                .entry((entry.channel.clone(), entry.chat_id.clone()))
+                .or_default();
+            entries.retain(|existing| existing.question_id != record.question_id);
+            entries.push(record);
+            if entries.len() > ASK_UNANSWERED_ENTRY_CAP {
+                let excess = entries.len() - ASK_UNANSWERED_ENTRY_CAP;
+                entries.drain(0..excess);
+            }
+        }
         // R3-P1-03：Settled 的 seq 分配与广播同锁完成（与 register 对称）——
         // seq 与表状态原子对齐，任何序号不会对应两份不同的成员集合；
         // 同一 ID 的事件序必然 Pending 先于 Settled。
@@ -444,6 +904,70 @@ impl AskUserRegistry {
             .expect("tombstone 锁中毒")
             .get(question_id)
             .and_then(|(_, _, answers)| answers.clone())
+    }
+
+    /// 本会话已收口但【未获应答】且与给定作用域（会话行 + 目标快照 + 决策签名）
+    /// 完全一致的问题 ID（codex R8 #34，超时/取消/中止）。后续提问只取代同一决策
+    /// 的旧条目，不再清空同会话其它无关的未决决策。
+    fn unanswered_ids_for_scope(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        record_id: Option<i64>,
+        goal: Option<&AskGoalScope>,
+        decision: &str,
+    ) -> Vec<String> {
+        let unanswered = self.unanswered.lock().expect("ask_user 未决清单锁中毒");
+        let Some(entries) = unanswered.get(&(channel.to_string(), chat_id.to_string())) else {
+            return Vec::new();
+        };
+        matching_unanswered_ids(entries, record_id, goal, decision)
+    }
+
+    /// 本会话全部内存未获应答记录（持久化合并用）。
+    fn unanswered_entries_for_chat(&self, channel: &str, chat_id: &str) -> Vec<UnansweredDecision> {
+        self.unanswered
+            .lock()
+            .expect("ask_user 未决清单锁中毒")
+            .get(&(channel.to_string(), chat_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 清理不属于当前会话行的未决条目（codex R9 #43）：会话删除/同键重建后旧轮次
+    /// 留在注册表里的问答文本不得在新会话里被合并写回持久状态。`current = None`
+    /// 表示会话已不存在，清空该 chat 全部条目。
+    fn purge_unanswered_not_for_session(&self, channel: &str, chat_id: &str, current: Option<i64>) {
+        let key = (channel.to_string(), chat_id.to_string());
+        let mut map = self.unanswered.lock().expect("ask_user 未决清单锁中毒");
+        let Some(entries) = map.get_mut(&key) else {
+            return;
+        };
+        entries.retain(|entry| match (entry.record_id, current) {
+            (Some(id), Some(current)) => id == current,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        });
+        if entries.is_empty() {
+            map.remove(&key);
+        }
+    }
+
+    /// 从内存未决清单移除已被实际作答的后继所取代的前驱条目（codex R9 #42）。
+    fn remove_unanswered_ids(&self, channel: &str, chat_id: &str, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let key = (channel.to_string(), chat_id.to_string());
+        let mut map = self.unanswered.lock().expect("ask_user 未决清单锁中毒");
+        let Some(entries) = map.get_mut(&key) else {
+            return;
+        };
+        entries.retain(|entry| !ids.iter().any(|id| id == &entry.question_id));
+        if entries.is_empty() {
+            map.remove(&key);
+        }
     }
 
     /// 注册项的会话作用域（R12-P2-01）：channel + 注册时的行身份。
@@ -700,6 +1224,11 @@ fn parse_questions(input: &Value) -> Result<Vec<AskQuestion>, String> {
 struct AbortGuard {
     registry: Arc<AskUserRegistry>,
     question_id: String,
+    /// 会话作用域（Drop 路径持久化未决取代记录用，codex R8 #34）。
+    channel: String,
+    chat_id: String,
+    /// 本轮会话行身份（codex R9 #42/#43）：取消恢复写持久状态时按它做会话见证。
+    record_id: Option<i64>,
     /// 本轮取消令牌（execute 入口捕获，Drop 时已不可再取 task_local）。
     cancel: Option<tokio_util::sync::CancellationToken>,
     /// journal 句柄：Drop 路径也要补终态元数据（正常路径由工具收尾写入）。
@@ -730,6 +1259,17 @@ impl Drop for AbortGuard {
         // 终态取墓碑里的**实际**裁决——并发应答已收口时不把已送达的答案误标成
         // cancelled/aborted。正常路径（取走了句柄）不经过这里，不重复。
         if let Some((journal, label)) = &self.journal_label {
+            // codex R8 #34 / R9 #42/#43：中止/取消若留下未获应答记录，连同终态
+            // 生命周期元数据一并持久化；不写任何取代关系（后继未作答不得抹掉前驱）。
+            sync_durable_unanswered_state(
+                journal,
+                &self.registry,
+                &self.channel,
+                &self.chat_id,
+                self.record_id,
+                &[],
+                &[],
+            );
             let recorded = self.registry.terminal_outcome(&self.question_id);
             if let Err(error) = journal.append(
                 "ask_user",
@@ -854,13 +1394,21 @@ impl Tool for AskUserTool {
                     .to_string(),
             );
         }
+        // codex R8 #34：取代作用域 = 会话行身份 + 当前目标快照 + 决策签名；后续
+        // 提问只取代同一决策的旧未决条目（格式问题不会清掉无关的未批决策）。
+        let turn_record_id = current_ask_chat_record_id();
+        let goal_scope =
+            current_ask_goal_scope(&self.runtime.journal, &scope.channel, &scope.chat_id);
+        let decision_signature = question_decision_signature(&questions);
         let (question_id, mut rx, deadline, deadline_epoch_ms) = match self
             .runtime
             .ask_registry()
-            .register_with_record(
+            .register_with_scope(
                 &scope.channel,
                 &scope.chat_id,
-                current_ask_chat_record_id(),
+                turn_record_id,
+                goal_scope.clone(),
+                decision_signature.clone(),
                 questions.clone(),
             ) {
             Ok(ok) => ok,
@@ -896,6 +1444,9 @@ impl Tool for AskUserTool {
         let mut guard = AbortGuard {
             registry: self.runtime.ask_registry_arc(),
             question_id: question_id.clone(),
+            channel: scope.channel.clone(),
+            chat_id: scope.chat_id.clone(),
+            record_id: turn_record_id,
             cancel: rclaw_tools::turn_state::turn_cancel(),
             journal_label: Some((
                 self.runtime.journal.clone(),
@@ -921,7 +1472,7 @@ impl Tool for AskUserTool {
                 }
             } => Err(WaitLoss::Cancelled),
         };
-        let result = match wait {
+        let mut result = match wait {
             // 应答路径：resolve 已 settle(Answered) 并发布 Settled，这里只组装结果。
             Ok(answers) => json!({
                 "status": "answered",
@@ -977,6 +1528,68 @@ impl Tool for AskUserTool {
                 "note": "提问未获得应答；继续前请显式声明你采用的假设。",
             }),
         };
+        // codex R7 #33 / R8 #34 / R9 #42：显式取代——只取代【同会话行 + 同目标代次 +
+        // 同一决策】下先前已收口但未获应答的问题（超时/取消/中止）。仅当本次后继
+        // 提问**被用户实际回答**时才产生取代关系：后继超时/取消/中止时不得把前驱
+        // 未决审批从账本里抹掉（替换和后继状态同一次持久化写入，且旧 R8 别名因缺
+        // replacement_terminal 被忽略，fail closed）。当前问题自身也被排除。
+        let answered = result.get("status").and_then(Value::as_str) == Some("answered");
+        let supersedes: Vec<String> = if answered {
+            let durable = load_durable_unanswered_state(
+                &self.runtime.journal,
+                &scope.channel,
+                &scope.chat_id,
+            );
+            let mut ids = self.runtime.ask_registry().unanswered_ids_for_scope(
+                &scope.channel,
+                &scope.chat_id,
+                turn_record_id,
+                goal_scope.as_ref(),
+                &decision_signature,
+            );
+            ids.extend(matching_unanswered_ids(
+                &durable.entries,
+                turn_record_id,
+                goal_scope.as_ref(),
+                &decision_signature,
+            ));
+            ids.retain(|id| id != &question_id);
+            ids.sort();
+            ids.dedup();
+            ids
+        } else {
+            Vec::new()
+        };
+        let resolved_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let replacements: Vec<AskReplacement> = supersedes
+            .iter()
+            .map(|superseded_id| AskReplacement {
+                superseded_id: superseded_id.clone(),
+                replacement_id: question_id.clone(),
+                record_id: turn_record_id,
+                goal: goal_scope.clone(),
+                decision: decision_signature.clone(),
+                replacement_terminal: "answered".to_string(),
+                resolved_at_ms,
+            })
+            .collect();
+        sync_durable_unanswered_state(
+            &self.runtime.journal,
+            self.runtime.ask_registry(),
+            &scope.channel,
+            &scope.chat_id,
+            turn_record_id,
+            &supersedes,
+            &replacements,
+        );
+        if !supersedes.is_empty() {
+            if let Some(object) = result.as_object_mut() {
+                object.insert("supersedes".to_string(), serde_json::json!(supersedes));
+            }
+        }
         // 终态审计（P2-05 + R3-P2-04）：唯一写入点在工具收尾——先取走守卫的
         // journal 句柄再写终态（不写题面与应答）；future 中途被丢弃时句柄仍在
         // 守卫里，由 Drop 补写。两条路径互斥，每个 ID 只落一条终态。
@@ -1404,6 +2017,9 @@ mod tests {
         let mut guard = AbortGuard {
             registry: reg.clone(),
             question_id: id.clone(),
+            channel: "desktop".to_string(),
+            chat_id: "chat-1".to_string(),
+            record_id: None,
             cancel: None,
             journal_label: Some((journal.clone(), "desktop:chat-1".to_string())),
         };
@@ -1425,6 +2041,9 @@ mod tests {
         let guard2 = AbortGuard {
             registry: reg.clone(),
             question_id: id2.clone(),
+            channel: "desktop".to_string(),
+            chat_id: "chat-2".to_string(),
+            record_id: None,
             cancel: None,
             journal_label: Some((journal.clone(), "desktop:chat-2".to_string())),
         };

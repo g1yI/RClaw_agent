@@ -1,3 +1,4 @@
+use super::plan::assert_plan_result;
 use super::*;
 use async_trait::async_trait;
 use rclaw_core::RuntimeChannelInfo;
@@ -3079,11 +3080,7 @@ async fn verified_plan_exhausts_rounds_and_marks_failed() {
             "max_verdict_rounds": 1
         }))
         .await;
-    assert!(
-        !result.is_error,
-        "计划执行完毕是正常返回: {}",
-        result.content
-    );
+    assert_plan_result(&result, "failed", &[]);
     // 对抗环行（处置提示里也提到「轮次耗尽」，只认这一行的措辞）。
     assert!(
         result.content.contains("1 轮后仍未通过（轮次耗尽"),
@@ -3166,7 +3163,7 @@ async fn malformed_verdict_twice_fails_pair_without_counting_rounds() {
             ]
         }))
         .await;
-    assert!(!result.is_error, "{}", result.content);
+    assert_plan_result(&result, "failed", &[]);
     assert!(
         result
             .content
@@ -3245,7 +3242,7 @@ async fn verifier_error_then_malformed_reports_the_mixed_label() {
             ]
         }))
         .await;
-    assert!(!result.is_error, "{}", result.content);
+    assert_plan_result(&result, "failed", &[]);
     let label = "连续两次未能给出 verdict（一次执行失败、一次输出不规范）";
     assert!(
         result.content.contains(&format!(
@@ -3506,7 +3503,7 @@ async fn verifier_infra_errors_retry_once_then_fail_pair_and_resume_reruns_only_
     ]);
     let result = tool.execute(json!({"steps": steps})).await;
     // 两次 is_error 不是 verdict、不计轮次：重试一次后双双 Failed，目标摘要标「未验证」。
-    assert!(!result.is_error, "{}", result.content);
+    assert_plan_result(&result, "failed", &[]);
     assert!(
         result
             .content
@@ -3567,7 +3564,7 @@ async fn verifier_infra_errors_retry_once_then_fail_pair_and_resume_reruns_only_
     let resumed = tool
         .execute(json!({"steps": steps, "resume_plan_id": streams[0]}))
         .await;
-    assert!(!resumed.is_error, "{}", resumed.content);
+    assert_plan_result(&resumed, "completed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         4,
@@ -3615,7 +3612,7 @@ async fn unbuildable_reference_set_fails_the_target_without_dispatching_the_veri
         {"id": "prove", "task": "验证实现"}
     ]);
     let result = tool.execute(json!({"steps": steps})).await;
-    assert!(!result.is_error, "{}", result.content);
+    assert_plan_result(&result, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
@@ -3725,7 +3722,7 @@ async fn unbuildable_reference_set_fails_the_target_without_dispatching_the_veri
     let resumed = tool
         .execute(json!({"steps": steps, "resume_plan_id": streams[0]}))
         .await;
-    assert!(!resumed.is_error, "{}", resumed.content);
+    assert_plan_result(&resumed, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         2,
@@ -3768,7 +3765,7 @@ async fn reference_set_precheck_failure_does_not_block_the_rest_of_the_wave() {
         {"id": "dep", "task": "基于 impl 继续", "depends_on": ["impl"]}
     ]);
     let result = tool.execute(json!({"steps": steps})).await;
-    assert!(!result.is_error, "{}", result.content);
+    assert_plan_result(&result, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         3,
@@ -3861,7 +3858,7 @@ async fn precheck_failure_on_an_inherited_target_discards_its_brief_and_inherite
     let resumed = tool
         .execute(json!({"steps": steps, "resume_plan_id": "plan-inherit"}))
         .await;
-    assert!(!resumed.is_error, "{}", resumed.content);
+    assert_plan_result(&resumed, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         0,
@@ -3922,7 +3919,7 @@ async fn precheck_failure_on_an_inherited_target_discards_its_brief_and_inherite
     let again = tool
         .execute(json!({"steps": steps, "resume_plan_id": "plan-inherit"}))
         .await;
-    assert!(!again.is_error, "{}", again.content);
+    assert_plan_result(&again, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
@@ -4125,7 +4122,7 @@ async fn exhausted_verified_pair_stays_failed_on_resume_until_the_budget_is_rais
     let first = tool
         .execute(json!({"steps": steps, "max_verdict_rounds": 1}))
         .await;
-    assert!(!first.is_error, "{}", first.content);
+    assert_plan_result(&first, "failed", &[]);
     assert!(
         first.content.contains("1 轮后仍未通过（轮次耗尽"),
         "{}",
@@ -4139,7 +4136,7 @@ async fn exhausted_verified_pair_stays_failed_on_resume_until_the_budget_is_rais
     let same_budget = tool
         .execute(json!({"steps": steps, "max_verdict_rounds": 1, "resume_plan_id": streams[0]}))
         .await;
-    assert!(!same_budget.is_error, "{}", same_budget.content);
+    assert_plan_result(&same_budget, "failed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         2,
@@ -4173,7 +4170,7 @@ async fn exhausted_verified_pair_stays_failed_on_resume_until_the_budget_is_rais
     let raised = tool
         .execute(json!({"steps": steps, "max_verdict_rounds": 2, "resume_plan_id": streams[0]}))
         .await;
-    assert!(!raised.is_error, "{}", raised.content);
+    assert_plan_result(&raised, "completed", &[]);
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         4,

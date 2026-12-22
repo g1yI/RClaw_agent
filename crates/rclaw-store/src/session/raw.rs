@@ -14,7 +14,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{
     artifact_chat_key, fork_lineage_key, insert_model_meta, insert_tool_call_metas,
     parse_tool_call_meta, remove_artifact_dir, session_goal_confirm_key,
-    session_goal_generation_key, session_goal_key, session_id, session_model_key, session_pin_key,
+    session_goal_generation_key, session_goal_key, session_goal_pending_key,
+    session_goal_pending_uncertain_key, session_id, session_model_key, session_pin_key,
     session_pin_pending_key, validate_compaction_anchors, CompactionMeta, ModelMetaRecord,
     SessionStore, SessionSummary, ToolCallMetaRecord,
 };
@@ -266,7 +267,69 @@ pub fn message_goal_stage_of(
         .flatten())
 }
 
-/// 一条聚合回复行抑制的全部阶段进展行（本地 message id 升序）。
+/// 该消息是否携带初始暂存的 goal_stage 出处、但尚未关联聚合行（`goal_stage_of`
+/// 为 NULL 或空白，codex R10 #55）。同步导出据此把暂存候选的 provenance 带上
+/// 线上（见 wire.rs），接收端才能在最终聚合行到达后接受反向关联。
+pub fn message_goal_stage_pending(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+) -> Result<bool> {
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT goal_stage_of FROM message_meta \
+             WHERE message_id = ?1 AND session_id = ?2 AND source = 'internal' \
+             AND summary_provenance = 'goal_stage'",
+            params![message_id, session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    Ok(match row {
+        None => false,
+        Some(None) => true,
+        Some(Some(value)) => value.trim().is_empty(),
+    })
+}
+
+/// 未解析前向引用的存储前缀（codex R8 #37/#52）：`goal_stage_of` 列同时承载
+/// 本地聚合行 id（十进制字符串）与尚未落地的聚合行 GID。GID 此前直接存裸串，
+/// SQLite `CAST(... AS INTEGER)` 会把 `42abcdef...` 截成整数 42，命中无关的
+/// 本地消息 42 而错误抑制阶段行；加显式前缀与十进制 id 区分，所有抑制判定另
+/// 要求精确的规范十进制相等。
+pub const GOAL_STAGE_GID_PREFIX: &str = "gid:";
+
+/// `goal_stage_of` 值中的未解析前向 GID（`gid:` 前缀，或兼容 R7 旧库存的裸
+/// GID：含 `.` 且非纯十进制）。
+pub fn unresolved_goal_stage_gid(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix(GOAL_STAGE_GID_PREFIX) {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if trimmed.contains('.') && !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed);
+    }
+    None
+}
+
+/// 规范化 `goal_stage_of` 取值：本地行 id 统一成规范十进制字符串；其余按
+/// 未解析 GID 加前缀存储（幂等）。
+pub fn normalize_goal_stage_reference(reference: &str) -> String {
+    let trimmed = reference.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = trimmed.parse::<i64>() {
+            if id > 0 {
+                return id.to_string();
+            }
+        }
+    }
+    if trimmed.starts_with(GOAL_STAGE_GID_PREFIX) {
+        return trimmed.to_string();
+    }
+    format!("{GOAL_STAGE_GID_PREFIX}{trimmed}")
+}
+
+/// 一条聚合回复行抑制的全部阶段进展行（本地 message id 升序）。只匹配规范
+/// 本地 id（未解析 GID 带前缀，永不等于十进制 id）。
 pub fn goal_stage_rows_for_aggregate(
     conn: &Connection,
     session_id: i64,
@@ -274,26 +337,113 @@ pub fn goal_stage_rows_for_aggregate(
 ) -> Result<Vec<i64>> {
     let aggregate = aggregate_message_id.to_string();
     let mut stmt = conn.prepare_cached(
-        "SELECT message_id FROM message_meta WHERE session_id = ?1 AND source = 'internal' \
-         AND summary_provenance = 'goal_stage' AND goal_stage_of = ?2 ORDER BY message_id",
+        "SELECT mm.message_id FROM message_meta mm          JOIN message stage ON stage.id = mm.message_id AND stage.session_id = mm.session_id          WHERE mm.session_id = ?1 AND mm.source = 'internal'            AND mm.summary_provenance = 'goal_stage' AND mm.goal_stage_of = ?2            AND stage.role = 'assistant' AND stage.meta IS NULL AND stage.id < ?3 ORDER BY mm.message_id",
     )?;
-    let rows = stmt.query_map(params![session_id, aggregate], |row| row.get(0))?;
+    let rows = stmt.query_map(
+        params![session_id, aggregate, aggregate_message_id],
+        |row| row.get(0),
+    )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// 标记一条导入的消息为 goal_stage，并记录聚合行引用（本地行 id 或 gid）。
+/// 标记一条导入的消息为 goal_stage，并记录聚合行引用（本地行 id 或未解析 gid）。
+///
+/// codex R9 #45：冲突时只允许更新本来就被标记为 goal_stage 的同一行；已有其它
+/// `message_meta` 类别（来源/对话分类等）的行绝不被覆盖，返回 false 由调用方拒绝
+/// 该关联。新行（无既有元数据）正常写入并返回 true。
 pub fn mark_message_goal_stage(
     conn: &Connection,
     session_id: i64,
     message_id: i64,
     aggregate_ref: &str,
-) -> Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO message_meta(message_id, session_id, source, turn_kind, \
-         summary_provenance, goal_stage_of) VALUES (?1, ?2, 'internal', 'tool', 'goal_stage', ?3)",
-        params![message_id, session_id, aggregate_ref],
+) -> Result<bool> {
+    let normalized = normalize_goal_stage_reference(aggregate_ref);
+    let changed = conn.execute(
+        "INSERT INTO message_meta(message_id, session_id, source, turn_kind, \
+         summary_provenance, goal_stage_of) VALUES (?1, ?2, 'internal', 'tool', 'goal_stage', ?3) \
+         ON CONFLICT(message_id) DO UPDATE SET goal_stage_of = excluded.goal_stage_of \
+         WHERE message_meta.session_id = excluded.session_id \
+           AND message_meta.source = 'internal' \
+           AND message_meta.summary_provenance = 'goal_stage' \
+           AND EXISTS (SELECT 1 FROM message m WHERE m.id = excluded.message_id \
+             AND m.session_id = excluded.session_id AND m.role = 'assistant')",
+        params![message_id, session_id, normalized],
     )?;
-    Ok(())
+    Ok(changed > 0)
+}
+
+/// 聚合行反向阶段清单里的关联是否与该阶段行已确立的出处兼容（codex R9 #45 /
+/// R10 #55）。
+///
+/// 该行**现有**元数据本身就是 `goal_stage`（source=internal / turn_kind=tool /
+/// summary_provenance=goal_stage）时，允许两种情况：
+/// - 初始暂存候选：`goal_stage_of` 为空 / NULL（暂存阶段行尚未绑定聚合行，
+///   codex R10 #55）——后续聚合行的反向引用可以把它升级为正式关联；
+/// - 已关联：`goal_stage_of` 指向同一个聚合行（本地 id、规范化的 `gid:` 引用，
+///   或旧库存的裸 GID）。
+/// 缺少 message_meta（例如普通旧回复或伪造未声明阶段的 assistant 行）或指向其它
+/// 聚合/其它元数据类别一律拒绝，导入绝不覆盖已确立的消息元数据。
+pub fn goal_stage_association_compatible(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+    aggregate_id: i64,
+    aggregate_gid: &str,
+) -> Result<bool> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT source, turn_kind, summary_provenance, goal_stage_of FROM message_meta \
+             WHERE message_id = ?1 AND session_id = ?2",
+            params![message_id, session_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((source, turn_kind, provenance, goal_stage_of)) = row else {
+        return Ok(false);
+    };
+    if source != "internal" || turn_kind != "tool" || provenance.as_deref() != Some("goal_stage") {
+        return Ok(false);
+    }
+    let Some(existing) = goal_stage_of else {
+        // 初始暂存候选（尚无聚合行引用）：允许后续聚合行反向关联并升级。
+        return Ok(true);
+    };
+    let existing = existing.trim();
+    if existing.is_empty() {
+        return Ok(true);
+    }
+    let normalized_existing = normalize_goal_stage_reference(existing);
+    let normalized_local = normalize_goal_stage_reference(&aggregate_id.to_string());
+    let normalized_gid = normalize_goal_stage_reference(aggregate_gid);
+    Ok(normalized_existing == normalized_local
+        || normalized_existing == normalized_gid
+        || existing == aggregate_gid.trim())
+}
+
+/// 记录一条阶段行的 goal_stage 出处但暂不绑定聚合行（初始暂存候选，codex R10 #55）。
+/// 已有其它类别 `message_meta` 的行绝不覆盖（`INSERT OR IGNORE` 保留既有元数据）；
+/// 返回是否写入了新的出处记录。后续聚合行的反向关联由
+/// [`goal_stage_association_compatible`] + [`mark_message_goal_stage`] 升级。
+pub fn mark_message_goal_stage_pending(
+    conn: &Connection,
+    session_id: i64,
+    message_id: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO message_meta(message_id, session_id, source, turn_kind, \
+         summary_provenance, goal_stage_of) \
+         SELECT id, session_id, 'internal', 'tool', 'goal_stage', NULL FROM message \
+         WHERE id = ?1 AND session_id = ?2 AND role = 'assistant'",
+        params![message_id, session_id],
+    )?;
+    Ok(changed > 0)
 }
 
 /// 聚合行落地后，把引用了它 gid 的阶段行归一为本地聚合行 id。
@@ -303,10 +453,18 @@ pub fn resolve_goal_stage_reference(
     aggregate_gid: &str,
     aggregate_message_id: i64,
 ) -> Result<usize> {
+    let legacy = aggregate_gid.trim();
+    let prefixed = format!("{GOAL_STAGE_GID_PREFIX}{legacy}");
     let changed = conn.execute(
-        "UPDATE message_meta SET goal_stage_of = ?1 WHERE session_id = ?2 AND goal_stage_of = ?3 \
+        "UPDATE message_meta SET goal_stage_of = ?1 WHERE session_id = ?2 \
+         AND goal_stage_of IN (?3, ?4) \
          AND source = 'internal' AND summary_provenance = 'goal_stage'",
-        params![aggregate_message_id.to_string(), session_id, aggregate_gid],
+        params![
+            aggregate_message_id.to_string(),
+            session_id,
+            legacy,
+            prefixed
+        ],
     )?;
     Ok(changed)
 }
@@ -1138,16 +1296,20 @@ fn delete_session_tx(
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。
     tx.execute(
-        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             session_goal_key(channel, chat_id),
             session_goal_generation_key(channel, chat_id),
             session_goal_confirm_key(channel, chat_id),
+            session_goal_pending_key(channel, chat_id),
+            session_goal_pending_uncertain_key(channel, chat_id),
             fork_lineage_key(channel, chat_id),
             session_title_key(channel, chat_id),
             session_model_key(channel, chat_id),
             session_pin_key(channel, chat_id),
-            session_pin_pending_key(channel, chat_id)
+            session_pin_pending_key(channel, chat_id),
+            // codex R8 #34：提问未决/取代记录是会话级状态，不随重建会话继承。
+            format!("ask-user-unanswered/{channel}/{chat_id}")
         ],
     )?;
     // 文档来源随会话删除解除（docs/document-browser-design.md）：独立产物与星标保留，

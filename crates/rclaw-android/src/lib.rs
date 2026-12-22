@@ -611,6 +611,23 @@ pub fn open_media_under_files(rel_under_files: &str) -> Result<()> {
     }
 }
 
+/// 受控外部编辑快照（filesDir 下 .doc_open 等快照，codex R8 #41）：在 files
+/// 根内做 containment 校验后以 ACTION_EDIT + 读写 URI 授权交给系统编辑器；
+/// 无 ACTION_EDIT 处理器时回退只读 ACTION_VIEW（NativeBridge.openMediaEditableUnderFiles）。
+pub fn open_media_editable_under_files(rel_under_files: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::open_media_editable_under_files(rel_under_files)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = rel_under_files;
+        Err(anyhow!(
+            "open_media_editable_under_files 仅 Android 宿主支持"
+        ))
+    }
+}
+
 /// 项目工作目录文件的系统转发（暂存副本同上）。
 pub fn share_file_under_files(rel_under_files: &str) -> Result<()> {
     #[cfg(target_os = "android")]
@@ -4618,6 +4635,35 @@ pub mod jni_bridge {
             })?;
         if !result.z().unwrap_or(false) {
             return Err(anyhow!("系统未受理打开请求（暂存副本不存在或无可用应用）"));
+        }
+        Ok(())
+    }
+
+    /// 受控外部编辑快照：暂存副本在 files 目录下，以 ACTION_EDIT + 读写授权
+    /// 交给系统编辑器（无编辑器时 NativeBridge 内回退只读 ACTION_VIEW）。
+    pub(super) fn open_media_editable_under_files(rel_under_files: &str) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .context("附加打开编辑快照线程到 JavaVM 失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jpath = env.new_string(rel_under_files)?;
+        let result = env
+            .call_static_method(
+                class,
+                "openMediaEditableUnderFiles",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&JObject::from(jpath))],
+            )
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                anyhow!("调用 NativeBridge.openMediaEditableUnderFiles 失败: {error}")
+            })?;
+        if !result.z().unwrap_or(false) {
+            return Err(anyhow!(
+                "系统未受理打开编辑快照请求（快照不存在或无可用应用）"
+            ));
         }
         Ok(())
     }

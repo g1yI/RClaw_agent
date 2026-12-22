@@ -11391,7 +11391,7 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
             stage_tool_call("b1", "B"),
             stage_text("阶段 B 结果：已撰写纪要。"),
             stage_tool_call("c1", "C"),
-            stage_text("阶段 C 结果：已列出待办。"),
+            stage_text("阶段 C 结果：已列出待办。已核对待办。"),
         ],
         vec![
             r#"{"decision":"continue","completed":["整理会议记录"],"remaining":["撰写纪要","核对并列出待办"],"evidence":["阶段 A 结果：已整理会议记录。"],"next_step":"撰写纪要","reason":"继续"}"#.to_string(),

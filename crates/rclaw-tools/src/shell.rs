@@ -145,13 +145,28 @@ impl Tool for Shell {
                         .replace('\\', "/")
                         .replace('\r', "\\r")
                         .replace('\n', "\\n");
-                    ToolResult::ok(format!(
+                    let job_id = spawn.job_id.clone();
+                    let mut result = ToolResult::ok(format!(
                         "status: started\ncommand: {command_label}\ncwd: {cwd_label}\njob_id: {}\noutput file: {output_label}\n\n\
                          后台任务已启动（stdout+stderr 合并落盘）。用 shell_poll(job_id=\"{}\") \
                          查看输出头尾与最终退出码；终态轮询会自动移出进程表。",
                         spawn.job_id,
                         spawn.job_id
-                    ))
+                    ));
+                    // 结构化生命周期元数据：调用方在脱敏/spill 之前消费，不依赖
+                    // 可能被长输出截断或 spill 前导破坏的文本头部。
+                    result.metadata = Some(serde_json::json!({
+                        "pending_work": {
+                            "namespace": "shell",
+                            "tool": "shell",
+                            "existing_only": false,
+                            "payload": {
+                                "status": "started",
+                                "job_id": job_id,
+                            },
+                        }
+                    }));
+                    result
                 }
                 Err(e) => ToolResult::err(e),
             };

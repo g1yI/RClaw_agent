@@ -588,6 +588,9 @@ export interface ChatHistorySnapshot {
   has_older?: boolean;
   /** 会话行主键（旧页请求校验会话代次）。 */
   record_id?: number | null;
+  /** 阶段进展行已被聚合回复吸收隐藏的当前完整集合（与快照原子返回；首屏前
+   *  已被抑制、增量前释放的阶段行靠它才能在收缩时按行 id 回查，codex R9 #53）。 */
+  suppressed_ids?: number[];
 }
 
 /** 向前翻页结果：更早的一页条目 + 本页下界 + 是否还有更早 + 会话代次。 */
@@ -632,6 +635,8 @@ export interface DocumentItem {
   session_label: string;
   origin?: DocumentOrigin | null;
   origins: DocumentOrigin[];
+  /** 来源已确认（可编辑 / 可物理删除源文件；codex R8 #18）。 */
+  provenance_confirmed?: boolean;
   editable: boolean;
   readonly: boolean;
   reader_kind: "text" | "spreadsheet" | "external" | (string & {});
@@ -695,6 +700,37 @@ export interface DocumentReadResult {
 export interface DocumentCopyResult {
   doc_id: string;
   name: string;
+}
+
+export interface ExternalSnapshotInfo {
+  snapshot_id: string;
+  doc_id?: string | null;
+  name: string;
+  baseline_version?: string | null;
+  created_at?: number | null;
+  file?: string | null;
+}
+
+export interface ExternalSnapshotsInfo {
+  dir: string;
+  snapshots: ExternalSnapshotInfo[];
+  /** 本次检查生成的令牌：绑定面板展示的快照对象/版本，清理与导回必须回传。 */
+  inspection_token: string;
+  /** 当前平台是否支持安全删除外部打开副本（Unix 为 false：清理只核对并保留）。 */
+  cleanup_supported?: boolean;
+}
+
+/** 文档展示回报的可选标识字段（codex R9 #50）：documentId 绑定索引记录代次
+ *  （doc_id，string——文档代次 ID 在索引里是字符串，后端按 record.doc_id 等值
+ *  核对），docKey 绑定打开时的文件对象身份（sync_ref 为 blob）；任一提供且不
+ *  匹配时后端直接忽略，不把旧展示记到同路径新代次上。 */
+export interface DocumentViewedOptions {
+  messageId?: number | null;
+  documentId?: string | null;
+  docKey?: string | null;
+  /** 读取/渲染时捕获的文件对象身份（普通文件 dev:ino / Windows file id）：提供时
+   *  必须与当前索引记录的 file_identity 一致，同路径替换后的迟到回调不得记账。 */
+  fileIdentity?: string | null;
 }
 
 export interface DocumentForwardResult {
@@ -1288,6 +1324,9 @@ export interface MediaPayload {
   /** 仅 media_doc_read 普通工作区文档返回：当前文件系统是否支持安全原子交换
    *  保存；false 时阅读器应只读，避免进入编辑后保存必失败。 */
   writable?: boolean;
+  /** 仅 media_doc_read 普通工作区文档返回：打开时文件对象身份；保存时原样
+   *  回传，后端要求当前对象仍是同一身份。 */
+  identity?: string;
   /** 本次读取实际命中的完整工作区相对路径（Rust 产出）。只有 media_doc_read
    *  的本地读取返回：精确命中 = 请求路径原样；技能包短路径兜底命中 =
    *  `skills/<技能>/<path>`。保存 / 系统打开回传它，后端只做精确解析、不再重新
@@ -1309,6 +1348,20 @@ export interface DocTaskOpenResult {
   /** 已定位的绑定（回退应用内阅读器时沿用，避免二次搜索选到另一份）。 */
   workspace?: string | null;
   resolvedPath?: string | null;
+}
+
+/** 内置 md 阅读器保存结果（media_doc_write，codex R7 #9）：版本与新安装的
+ *  文件对象身份一起返回，前端把两个基线字段成组更新。 */
+export interface MediaDocWriteResult {
+  version: string;
+  identity: string;
+}
+
+/** 文档删除结果（document_delete，codex R7 #19）：「退役索引记录」与「源文件
+ *  已核验删除」是不同结局——只有 source_deleted 才能宣告源删除/关闭草稿。 */
+export interface DocumentDeleteOutcome {
+  source_deleted: boolean;
+  retired: boolean;
 }
 
 export interface UpdateInfo {
@@ -2408,6 +2461,7 @@ export const api = {
     storageOnly?: boolean,
     workspace?: string,
     resolvedPath?: string,
+    docId?: string,
   ) =>
     invoke<MediaPayload>("media_doc_read", {
       path,
@@ -2416,15 +2470,17 @@ export const api = {
       storageOnly,
       workspace,
       resolvedPath,
+      docId,
     }),
 
   /** 内置 md 阅读器保存（写回侧）：expectedSha256 是读取时的内容哈希——编辑
    *  期间文件被 agent/其它程序改写会拒绝并报错，绝不静默覆盖。返回新内容的
-   *  SHA-256（前端更新基线，连续保存不需要重读文件）。`chatId` 用于项目工作
-   *  目录会话的同树回写；`workspace` 是读取时后端返回的根身份（钉死同一棵树，
-   *  防双根同名文件读 A 写 B）；`storageOnly` 同 docRead。v2.8.83：`path` 传
-   *  读取响应里的 `resolvedPath`（无则原 path）——后端保存只做精确解析、不再
-   *  重新搜索。 */
+   *  SHA-256 **与新安装的文件对象身份**（codex R7 #9：原子替换会换对象，前端
+   *  必须把哈希与身份两个基线字段成组更新，否则下一次保存会把应用自己的上一
+   *  次保存误判成外部替换）。`chatId` 用于项目工作目录会话的同树回写；
+   *  `workspace` 是读取时后端返回的根身份（钉死同一棵树，防双根同名文件读 A
+   *  写 B）；`storageOnly` 同 docRead。v2.8.83：`path` 传读取响应里的
+   *  `resolvedPath`（无则原 path）——后端保存只做精确解析、不再重新搜索。 */
   docWrite: (
     path: string,
     content: string,
@@ -2433,15 +2489,35 @@ export const api = {
     chatId?: string,
     workspace?: string,
     storageOnly?: boolean,
+    expectedIdentity?: string,
   ) =>
-    invoke<string>("media_doc_write", {
+    invoke<MediaDocWriteResult>("media_doc_write", {
       path,
       content,
       expectedSha256,
+      expectedIdentity,
       blob,
       chatId,
       workspace,
       storageOnly,
+    }),
+
+  /** 解析聊天卡对应的当前文档代数（codex R7 #11）：删除重建后按「会话 + 消息 +
+   *  路径/blob」定位当前可用记录的 doc_id，让打开/复核绑定新代而不是撞历史
+   *  墓碑。找不到/歧义返回 null。 */
+  mediaDocResolveCard: (
+    path: string,
+    chatId?: string | null,
+    blob?: string | null,
+    msgId?: number | null,
+    storageOnly?: boolean,
+  ) =>
+    invoke<string | null>("media_doc_resolve_card", {
+      path,
+      chatId: chatId ?? null,
+      blob: blob ?? null,
+      msgId: msgId ?? null,
+      storageOnly: storageOnly ?? null,
     }),
 
   /** Android 独立文档任务窗：读文档（同样先核对同步附件）写入私有载荷并拉起
@@ -2456,6 +2532,8 @@ export const api = {
     blob?: string | null,
     theme?: string,
     storageOnly?: boolean,
+    docId?: string,
+    msgId?: number | null,
   ) =>
     invoke<DocTaskOpenResult>("doc_task_open", {
       path,
@@ -2464,6 +2542,8 @@ export const api = {
       blob,
       theme,
       storageOnly,
+      docId,
+      msgId: msgId ?? null,
     }),
 
   /** 文档浏览器：列表（元数据 + 来源摘要 + 操作能力 + 下一页游标）。 */
@@ -2495,14 +2575,33 @@ export const api = {
     workspace?: string | null,
     resolvedPath?: string | null,
     path?: string | null,
+    chatId?: string | null,
+    blob?: string | null,
     openedAtMs?: number | null,
-  ) =>
-    invoke<boolean>("document_viewed_path", {
+    messageIdOrOptions?: number | null | DocumentViewedOptions,
+    options?: DocumentViewedOptions,
+  ) => {
+    const resolvedOptions =
+      messageIdOrOptions !== null && typeof messageIdOrOptions === "object"
+        ? messageIdOrOptions
+        : options;
+    const resolvedMessageId =
+      typeof messageIdOrOptions === "number"
+        ? messageIdOrOptions
+        : resolvedOptions?.messageId ?? null;
+    return invoke<boolean>("document_viewed_path", {
       workspace: workspace ?? null,
-      resolvedPath: resolvedPath ?? null,
+      resolved_path: resolvedPath ?? null,
       path: path ?? null,
-      openedAtMs: openedAtMs ?? null,
-    }),
+      chat_id: chatId ?? null,
+      blob: blob ?? null,
+      opened_at_ms: openedAtMs ?? null,
+      message_id: resolvedMessageId,
+      document_id: resolvedOptions?.documentId ?? null,
+      doc_key: resolvedOptions?.docKey ?? null,
+      file_identity: resolvedOptions?.fileIdentity ?? null,
+    });
+  },
   /** 保存文本类文档（精确版本校验 + 文件锁 + 原子写），返回新版本。 */
   documentSave: (id: string, expectedVersion: string, content: string) =>
     invoke<string>("document_save", { id, expectedVersion, content }),
@@ -2512,9 +2611,10 @@ export const api = {
   /** 设置收藏状态（幂等）。 */
   documentFavorite: (id: string, enabled: boolean) =>
     invoke<boolean>("document_favorite", { id, enabled }),
-  /** 删除文档（确认后删除源文件并移除索引；只读引用仅移出列表）。 */
+  /** 删除文档（确认后删除源文件并移除索引；只读引用仅移出列表）。返回区分
+   *  「退役索引记录」与「源文件已核验删除」的结局（codex R7 #19）。 */
   documentDelete: (id: string, expectedVersion: string, deleteSource = false) =>
-    invoke<boolean>("document_delete", { id, expectedVersion, deleteSource }),
+    invoke<DocumentDeleteOutcome>("document_delete", { id, expectedVersion, deleteSource }),
   /** 安卓系统分享：后端自行在应用私有区生成并校验快照后直接交给系统，不经可变工作区。 */
   documentShareSystem: (id: string, expectedVersion: string) =>
     invoke<void>("document_share_system", { id, expectedVersion }),
@@ -2537,9 +2637,49 @@ export const api = {
   /** 丢弃未使用/已取消的转发暂存快照。 */
   documentDiscardStaged: (stagedRel: string) =>
     invoke<void>("document_discard_staged", { stagedRel }),
-  /** 显式清理系统打开生成的过渡副本（media/cache/doc_open）。 */
-  documentsCleanupExternalSnapshots: () =>
-    invoke<number>("documents_cleanup_external_snapshots"),
+  /** 显式清理系统打开生成的过渡副本（应用私有 `.doc_open` 目录）。codex R7 #22：
+   *  只清理检查面板确认过的快照集合（snapshotIds）；缺失/损坏/面板之后新建的
+   *  条目后端一律保留并回传 retained。 */
+  documentsCleanupExternalSnapshots: (snapshotIds: string[], inspectionToken: string) =>
+    invoke<{ removed: number; retained: number; platform_unsupported?: number }>(
+      "documents_cleanup_external_snapshots",
+      {
+        action: "cleanup",
+        snapshotId: null,
+        snapshotIds,
+        docId: null,
+        inspectionToken,
+      },
+    ),
+  /** 查看外部编辑快照实际目录、归属与基线版本。 */
+  documentsExternalSnapshotsInspect: () =>
+    invoke<ExternalSnapshotsInfo>("documents_cleanup_external_snapshots", {
+      action: "inspect",
+      snapshotId: null,
+      docId: null,
+    }),
+  /** 把外部编辑后的文本快照按打开基线版本导回原文档（冲突则拒绝）。 */
+  documentsExternalSnapshotImport: (
+    snapshotId: string,
+    docId?: string | null,
+    inspectionToken?: string | null,
+  ) =>
+    invoke<{ ok: boolean; version: string }>("documents_cleanup_external_snapshots", {
+      action: "import",
+      snapshotId,
+      docId: docId ?? null,
+      inspectionToken: inspectionToken ?? null,
+    }),
+  /** 把外部编辑后的快照另存为工作区 output/documents 下的独立副本。 */
+  documentsExternalSnapshotSaveAs: (snapshotId: string, docId?: string | null) =>
+    invoke<{ ok: boolean; doc_id: string; name: string }>(
+      "documents_cleanup_external_snapshots",
+      {
+        action: "save_as",
+        snapshotId,
+        docId: docId ?? null,
+      },
+    ),
 
   /** 媒体的屏幕级预览图（大图缩到长边 1440 缓存于 media/cache/preview）。
    *  卡片与查看器 1x 显示都用它，避免前端解码 12MP 原图。 */
@@ -2565,8 +2705,14 @@ export const api = {
    *  安卓项目目录文件走暂存副本（FileProvider 只覆盖应用私有存储）。
    *  v2.8.83：聊天文档卡首次打开（无 workspace、blob、chatId 有值、非媒体）
    *  带技能包短路径兜底；阅读器绑定（workspace / resolvedPath）只做精确解析。 */
-  openMedia: (path: string, chatId?: string, storageOnly?: boolean, workspace?: string) =>
-    invoke<void>("open_media", { path, chatId, storageOnly, workspace }),
+  openMedia: (
+    path: string,
+    chatId?: string,
+    storageOnly?: boolean,
+    workspace?: string,
+    docId?: string,
+  ) =>
+    invoke<void>("open_media", { path, chatId, storageOnly, workspace, docId }),
 
   /** 浏览器快捷入口：桌面 = 无头 ↔ 可见浏览器窗口切换（与助手共用会话）；
    *  安卓 = 展开应用内浏览器面板（手动上网/过码）。返回可见模式状态。 */
