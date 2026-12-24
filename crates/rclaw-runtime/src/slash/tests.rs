@@ -54,6 +54,18 @@ fn resolves_only_supported_models_case_insensitively() {
     assert_eq!(deepseek.context_length, 1_048_576);
     assert_eq!(deepseek.media_wire, "deepseek");
 
+    let kimi = resolve_model_spec("Kimi-K3.2-Flash").expect("kimi-k3.2-flash");
+    assert_eq!(kimi.label, "Kimi K3.2 Flash");
+    assert_eq!(kimi.provider, "kimi");
+    assert_eq!(kimi.context_length, 1_048_576);
+    assert_eq!(kimi.max_tokens, 131_072);
+    assert_eq!(kimi.max_tokens_key, "max_completion_tokens");
+    assert_eq!(kimi.thinking, "enabled");
+    assert_eq!(kimi.reasoning_effort, "high");
+    assert_eq!(kimi.media_wire, "openai");
+
+    assert_eq!(resolve_model_spec("hy4").unwrap().label, "混元 Hy4");
+    assert_eq!(resolve_model_spec("hy3").unwrap().label, "混元 Hy3");
     let hy_flash = resolve_model_spec("hy4-flash").expect("hy4-flash");
     assert_eq!(hy_flash.provider, "hunyuan");
     assert_eq!(hy_flash.base_url, "https://tokenhub.tencentmaas.com/v1");
@@ -150,7 +162,7 @@ fn model_state_lists_three_models_and_current() {
     assert!(state.supported);
     assert_eq!(state.model, "glm-5.3");
     assert_eq!(state.provider, "zhipu");
-    assert_eq!(state.models.len(), 10);
+    assert_eq!(state.models.len(), 11);
     // 新增三家 provider 的候选模型 + 档位集（与 MODEL_PROFILES / thinking.rs 同口径）。
     let efforts_of = |model: &str| -> Vec<String> {
         let found = state
@@ -191,6 +203,7 @@ fn model_state_lists_three_models_and_current() {
         vec!["disabled", "low", "medium", "xhigh"]
     );
     // qwen3.5（不在选择器白名单，无候选）；kimi-k3 / k3.1-pro：low/high/max。
+    assert_eq!(efforts_of("kimi-k3.2-flash"), vec!["low", "high", "max"]);
     assert_eq!(efforts_of("kimi-k3.1-pro"), vec!["low", "high", "max"]);
     assert_eq!(efforts_of("kimi-k3"), vec!["low", "high", "max"]);
     // hy4 / hy4-flash：官方仅 high / no_think（关闭由 disabled 表达）；

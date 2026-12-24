@@ -53,6 +53,8 @@ function shortModelLabel(model: string): string {
       return "Qwen4M";
     case "qwen3.8-flash":
       return "Qwen3.8F";
+    case "kimi-k3.2-flash":
+      return "k3.2F";
     case "kimi-k3.1-pro":
       return "k3.1pro";
     case "kimi-k3":
@@ -267,11 +269,14 @@ export default function ModelThinkingPicker({
 
   if (!state.model.supported) return null;
 
+  // 手填 Kimi Code 短 ID 时匹配同一行，提交仍用原始 state 校验当前模型。
+  const selectedId =
+    state.model.model === "k3.2-flash" ? "kimi-k3.2-flash" : state.model.model;
   const currentModel =
-    state.model.models.find((option) => option.model === state.model.model) ?? null;
+    state.model.models.find((option) => option.model === selectedId) ?? null;
   const fullModelLabel = currentModel?.label ?? state.model.model;
   const displayModelLabel = compact
-    ? shortModelLabel(state.model.model)
+    ? shortModelLabel(selectedId)
     : fullModelLabel;
   const unavailableReason = state.model.unavailable_reason ?? null;
   const reasonLabel =
@@ -292,15 +297,12 @@ export default function ModelThinkingPicker({
   // 「默认（跟随厂商）」项的渲染与选中判定（r2/r3 评审 P2-1）：仅免费模型；
   // 目录默认档未被档位行列出时必须提供（唯一恢复路径）；当前档等于默认档
   // （含未选档=null）即视为已选中，防重复提交。
-  const currentModelOption = state.model.models.find(
-    (option) => option.model === state.model.model,
-  );
-  const defaultThinking = currentModelOption?.default_thinking ?? null;
+  const defaultThinking = currentModel?.default_thinking ?? null;
   const defaultRenderedAsLevel =
     defaultThinking != null &&
     effortOptions.some((option) => option.value === defaultThinking);
   const showDefaultItem =
-    currentModelOption?.tier === "free" &&
+    currentModel?.tier === "free" &&
     effortOptions.length > 0 &&
     (defaultThinking == null || !defaultRenderedAsLevel);
   const defaultItemSelected =
@@ -315,7 +317,7 @@ export default function ModelThinkingPicker({
 
   // 模型行渲染（付费/免费共用；免费行带徽章/登录态/凭据管理）。
   const renderModelRow = (option: ModelOption, tier: "paid" | "free") => {
-    const selected = option.model === state.model.model;
+    const selected = option.model === selectedId;
     // 清言游客可聊（方案 B）：glm-web 的模型行不被 needs_login 禁用。
     const needsLogin =
       tier === "free" &&

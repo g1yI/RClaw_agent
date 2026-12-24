@@ -67,7 +67,20 @@ impl ChatProtocol for OpenAiCompat {
         stream: bool,
     ) -> Result<Value> {
         let mut body = json!({});
-        body["model"] = json!(cfg.default_model);
+        // 同一选择器条目在 Kimi Code 必须用短 ID，长 ID 可能被静默路由到旧模型。
+        let kimi_code_flash = cfg.default_model == "kimi-k3.2-flash"
+            && cfg.flavor == ProviderFlavor::Moonshot
+            && reqwest::Url::parse(&cfg.base_url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.port().is_none()
+                    && matches!(url.host_str(), Some("api.kimi.com" | "api.kimi.ai"))
+                    && url.path().trim_end_matches('/') == "/coding/v1"
+            });
+        body["model"] = if kimi_code_flash {
+            json!("k3.2-flash")
+        } else {
+            json!(cfg.default_model)
+        };
 
         // 限制输出 token 的字段名依方言选择。
         let mt_key = match cfg.dialect.max_tokens_key {

@@ -864,8 +864,20 @@ class WebLoginActivity : ComponentActivity() {
         }
     }
 
-    private fun legacyShimScript(origin: String): String =
-        "$LEGACY_WEBVIEW_SHIM(${JSONObject.quote(origin)});"
+    private fun legacyShimScript(origin: String): String {
+        val quotedOrigin = JSONObject.quote(origin)
+        val shim = "$LEGACY_WEBVIEW_SHIM($quotedOrigin);"
+        if (mode != "login" || vendor != "yuanbao-web" || origin != "https://yuanbao.tencent.com") {
+            return shim
+        }
+        // 登录回站可能重建文档，首轮轮询前页面就已发完携带 x-uskey 的请求。
+        // 与桌面端一致，每份新文档在启动时安装观察脚本，仍由轮询和身份接口确认登录。
+        return shim + """
+            if (window === window.top && location.origin === $quotedOrigin) {
+                try { void ($extractJs); } catch (e) {}
+            }
+        """.trimIndent()
+    }
 
     private fun injectFallbackShim(view: WebView, url: String?) {
         val origin = allowedNavigationOrigin(url) ?: return
@@ -958,7 +970,6 @@ class WebLoginActivity : ComponentActivity() {
             "glm-web" -> "chatglm.cn"
             "deepseek-web" -> "deepseek.com"
             "kimi-web" -> "kimi.com"
-            "yuanbao-web" -> "tencent.com"
             // 2026-12-09 站点迁移：登录主域已是 mimo.mi.com（旧域
             // xiaomimimo.com 只剩 302）。passport 在 account.xiaomi.com
             // （xiaomi.com），不在白名单上，仅作展示；同 host 已由

@@ -1280,6 +1280,35 @@ fn kimi_k3_sends_reasoning_effort_only() {
     assert!(body["max_completion_tokens"].as_i64().is_some());
 }
 
+#[test]
+fn kimi_flash_uses_the_short_id_only_on_kimi_code() {
+    let mut cfg = kimi_cfg("kimi-k3.2-flash");
+    cfg.reasoning.thinking = Some(true);
+    cfg.reasoning.effort = Some("high".into());
+    cfg.dialect.max_tokens_key = MaxTokensKey::MaxCompletionTokens;
+    assert!(cfg.supports_multimodal());
+    for (url, model) in [
+        ("https://api.moonshot.cn/v1", "kimi-k3.2-flash"),
+        ("https://api.moonshot.ai/v1", "kimi-k3.2-flash"),
+        ("https://api.kimi.com/coding/v1", "k3.2-flash"),
+        ("https://api.kimi.ai/coding/v1/", "k3.2-flash"),
+        ("https://api.kimi.ai/v1", "kimi-k3.2-flash"),
+        ("https://api.kimi.com:8443/coding/v1", "kimi-k3.2-flash"),
+        ("https://proxy.example/coding/v1", "kimi-k3.2-flash"),
+    ] {
+        cfg.base_url = url.into();
+        for stream in [false, true] {
+            let body = OpenAiCompat::new()
+                .build_request_body(&cfg, &plain_request(), stream)
+                .unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["reasoning_effort"], "high");
+            assert!(body.get("thinking").is_none());
+            assert!(body["max_completion_tokens"].is_number());
+        }
+    }
+}
+
 /// Kimi K2.x：thinking 对象开关；不发档位。
 #[test]
 fn kimi_k2_sends_thinking_object_only() {

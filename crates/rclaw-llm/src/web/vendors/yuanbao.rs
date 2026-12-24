@@ -10,7 +10,7 @@
 //! - `prompt`/`displayPrompt` 是**纯文本**（官网轨迹实锤；历史由调用方展平，
 //!   ~8KB 软上限——超长上游直接断连）；思考档位由 `chatModelId` +
 //!   `chatModelExtInfo` 的 modelId/subModelId 组合表达；
-//! - SSE：`data: {type,msg|content}`，`[DONE]` 结束；无 `[DONE]` 的 EOF 视为传输关闭；
+//! - SSE：顶层 msg/content 或 deepSearchAgent.contents 中的文本增量，`[DONE]` 结束；
 //! - 图片/文件上传（COS）未验证，首版不开放。
 
 use serde_json::{json, Value};
@@ -461,15 +461,29 @@ impl StreamState {
             self.vendor_stop = Some("length".to_string());
         }
         match kind {
+            "deepSearchAgent" => {
+                // 混元/T1 真机流：每个 text 都是增量，think 与正文分开。
+                // 分组、标题和 finished 帧可能没有 contents，结束仍以 [DONE] 为准。
+                if let Some(parts) = value.get("contents").and_then(Value::as_array) {
+                    for part in parts {
+                        let Some(delta) = part.get("text").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => self.push_text(delta, on_text),
+                            Some("think") => self.push_reasoning(delta, on_reasoning),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             "text" => {
-                self.text_frames += 1;
                 if let Some(text) = ["msg", "content"]
                     .into_iter()
                     .filter_map(|key| value.get(key)?.as_str())
                     .find(|s| !s.is_empty())
                 {
-                    self.text.push_str(text);
-                    on_text(text);
+                    self.push_text(text, on_text);
                 }
             }
             "think" | "deep_think" | "reasoner" => {
@@ -478,12 +492,7 @@ impl StreamState {
                     .and_then(Value::as_str)
                     .or_else(|| value.get("msg").and_then(Value::as_str))
                     .unwrap_or("");
-                if !text.is_empty() {
-                    self.reasoning
-                        .get_or_insert_with(String::new)
-                        .push_str(text);
-                    on_reasoning(text);
-                }
+                self.push_reasoning(text, on_reasoning);
             }
             "message_revoke" | "message_cutoff" => {
                 self.vendor_stop
@@ -492,6 +501,23 @@ impl StreamState {
             _ => {}
         }
         Control::Continue
+    }
+
+    fn push_text(&mut self, delta: &str, on_text: &OnText) {
+        if !delta.is_empty() {
+            self.text_frames += 1;
+            self.text.push_str(delta);
+            on_text(delta);
+        }
+    }
+
+    fn push_reasoning(&mut self, delta: &str, on_reasoning: &OnReasoning) {
+        if !delta.is_empty() {
+            self.reasoning
+                .get_or_insert_with(String::new)
+                .push_str(delta);
+            on_reasoning(delta);
+        }
     }
 }
 
@@ -1090,6 +1116,39 @@ mod chat_shape_tests {
         assert_eq!(decode(frames).end, StreamEnd::TransportClosed);
         let reply = decode(&format!("{frames}data: [DONE]\n\n"));
         assert_eq!(reply.into_outcome(WebVendor::Yuanbao).unwrap().text, "甲乙");
+    }
+
+    #[test]
+    fn deep_search_agent_streams_answer_and_thinking_in_order() {
+        let frames = concat!(
+            "data: {\"type\":\"text\"}\n\n",
+            "event: speech_type\ndata: deep_search_agent\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":null,\"title\":\"跳过\"}\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":[{\"type\":\"think\",\"text\":\"思\"}]}\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":[{\"type\":\"think\",\"text\":\"考\"},{\"type\":\"think\",\"title\":\"结束\"}]}\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":[{\"type\":\"text\",\"text\":\"O\"},{\"type\":\"search\",\"text\":\"跳过\"}]}\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":[{\"type\":\"text\",\"text\":\" \"},{\"type\":\"text\",\"text\":\"K\"}]}\n\n",
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":null,\"finished\":true}\n\n",
+        );
+        assert_eq!(decode(frames).end, StreamEnd::TransportClosed);
+        let reply = decode(&format!("{frames}data: [DONE]\n\n"));
+        let outcome = reply.into_outcome(WebVendor::Yuanbao).unwrap();
+        assert_eq!(outcome.text, "O K");
+        assert_eq!(outcome.reasoning.as_deref(), Some("思考"));
+    }
+
+    #[test]
+    fn deep_search_agent_never_treats_metadata_or_errors_as_an_answer() {
+        let frame = r#"{"type":"deepSearchAgent","text":"skip","contents":[{"type":"text","title":"skip"},{"type":"card","text":"skip"},{"text":"skip"}]}"#;
+        let empty = decode(&format!("data: {frame}\n\ndata: [DONE]\n\n"));
+        assert!(empty.text.is_empty());
+        assert!(empty.reasoning.is_none());
+        let failed = decode(concat!(
+            "data: {\"type\":\"deepSearchAgent\",\"contents\":[{\"type\":\"text\",\"text\":\"partial\"}]}\n\n",
+            "event: error\ndata: 服务繁忙，请稍后再试。\n\ndata: [DONE]\n\n",
+        ));
+        assert_eq!(failed.error, Some(WebErrorKind::RateLimited));
+        assert!(failed.into_outcome(WebVendor::Yuanbao).is_err());
     }
 
     #[test]

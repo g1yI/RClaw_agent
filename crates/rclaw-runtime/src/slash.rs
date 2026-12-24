@@ -67,7 +67,7 @@ struct ModelProfile {
 ///   effort none/low/high/max，可关闭思考；
 /// - `qwen4-max` / `qwen3.8-flash`：阿里云百炼最新一代（原生多模态，1M），
 ///   档位直传 reasoning_effort（low/medium/xhigh）；
-/// - `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
+/// - `kimi-k3.2-flash` / `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
 ///   effort low/high/max；
 /// - `hy4` / `hy4-flash` / `hy3`：腾讯混元 TokenHub（1M），hy4 与 hy4-flash 多模态、
 ///   思考默认 high（支持高/关闭），hy3 纯文本、思考开关。
@@ -147,6 +147,19 @@ const MODEL_PROFILES: &[ModelProfile] = &[
         max_tokens_key: "max_tokens",
     },
     ModelProfile {
+        model: "kimi-k3.2-flash",
+        label: "Kimi K3.2 Flash",
+        provider: "kimi",
+        base_url: "https://api.moonshot.cn/v1",
+        context_length: 1_048_576,
+        max_tokens: 131_072,
+        thinking: "enabled",
+        reasoning_effort: "high",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_completion_tokens",
+    },
+    ModelProfile {
         model: "kimi-k3.1-pro",
         label: "Kimi K3.1-Pro",
         provider: "kimi",
@@ -178,7 +191,7 @@ const MODEL_PROFILES: &[ModelProfile] = &[
     },
     ModelProfile {
         model: "hy4",
-        label: "Hunyuan Hy4",
+        label: "混元 Hy4",
         provider: "hunyuan",
         // 腾讯 TokenHub 统一网关（OpenAI 兼容）。经典混元端点
         // api.hunyuan.cloud.tencent.com/v1 的 hunyuan-turbos 等模型名按需手改。
@@ -196,7 +209,7 @@ const MODEL_PROFILES: &[ModelProfile] = &[
     },
     ModelProfile {
         model: "hy4-flash",
-        label: "混元 Hy4.1 flash",
+        label: "混元 Hy4.1 Flash",
         provider: "hunyuan",
         base_url: "https://tokenhub.tencentmaas.com/v1",
         // 2026-12-24 https://cloud.tencent.com/tokenhub/hy4-flash
@@ -211,7 +224,7 @@ const MODEL_PROFILES: &[ModelProfile] = &[
     },
     ModelProfile {
         model: "hy3",
-        label: "Hunyuan Hy3",
+        label: "混元 Hy3",
         provider: "hunyuan",
         base_url: "https://tokenhub.tencentmaas.com/v1",
         // hy3：1M 上下文，纯文本，思考开关（enabled/disabled）。
@@ -3289,7 +3302,7 @@ fn search_unknown_provider(input: &str) -> String {
 fn hy41_flash_keeps_tokenhub_model_id() {
     let profile = resolve_model_spec("hy4-flash").expect("Hy4.1 flash");
     assert_eq!(profile.model, "hy4-flash");
-    assert_eq!(profile.label, "混元 Hy4.1 flash");
+    assert_eq!(profile.label, "混元 Hy4.1 Flash");
     assert_eq!(profile.thinking, "enabled");
     assert_eq!(profile.media_wire, "openai");
     assert_eq!(profile.reasoning_field, "reasoning_content");

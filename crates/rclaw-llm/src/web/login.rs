@@ -277,9 +277,10 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
       const origFetch = window.fetch;
       window.fetch = function (input, init) {
         try {
-          const url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-          if (allowed(url)) {
-            const headers = init && init.headers;
+          const url = input && input.url ? input.url : input;
+          if (url && allowed(url)) {
+            // fetch(Request) 可以没有 init，显式 init.headers 则替换 Request 上的头。
+            const headers = init && init.headers !== undefined ? init.headers : input.headers;
             if (headers) {
               if (typeof Headers !== 'undefined' && headers instanceof Headers) {
                 headers.forEach((value, key) => pickHeader(key, value));
@@ -927,7 +928,12 @@ mod tests {
         assert_eq!(credential.get("uskey"), Some("cap-uskey"));
         capture.script = json!({"token": "only-token"});
         assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
+        // Cookie 齐全时也要等页面发起带 x-uskey 的请求，下一轮采到即可继续。
+        capture.script = json!({"user_id": "42"});
+        let err = build_credential(WebVendor::Yuanbao, &capture).unwrap_err();
+        assert!(err.to_string().contains("x-uskey"));
         capture.script = json!({"user_id": "42", "uskey": "cap-uskey"});
+        assert!(build_credential(WebVendor::Yuanbao, &capture).is_ok());
         let profile = capture
             .cookies_by_url
             .remove(YUANBAO_IDENTITY_URLS[0])
@@ -936,9 +942,6 @@ mod tests {
             "https://yuanbao.tencent.com/api/userinfo/getuserconfig".into(),
             profile,
         );
-        assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
-        // uskey 缺失同样不过（等待页面 /api 请求的包装捕获）。
-        capture.script = json!({"user_id": "42"});
         assert!(build_credential(WebVendor::Yuanbao, &capture).is_err());
     }
 

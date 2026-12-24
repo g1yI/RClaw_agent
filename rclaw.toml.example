@@ -182,7 +182,9 @@ flavor = "qwen"
 
 # Kimi（Moonshot）：kimi-k3.1-pro = 最新旗舰（1M 上下文 / 128K 输出，多模态，
 # 思考常开不可关闭，档位 low/high/max）；kimi-k3 为标准版。
-# 国际站 key 把 base_url 换成 https://api.moonshot.ai/v1。
+# 开放平台国际站使用 https://api.moonshot.ai/v1。K3.2 Flash 需有 kimi-k3.2-flash 权限。
+# Kimi Code 使用独立的 key，base_url 设为 https://api.kimi.com/coding/v1
+# 或 https://api.kimi.ai/coding/v1（海外）。选中 K3.2 Flash 后自动发送 k3.2-flash。
 [[llm.providers]]
 name = "kimi"
 base_url = "https://api.moonshot.cn/v1"
