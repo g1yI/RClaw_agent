@@ -668,7 +668,7 @@ pub struct WebReply {
     pub vendor_stop: Option<String>,
     /// 业务错误分类（`end == BusinessError` 时有意义）。
     pub error: Option<WebErrorKind>,
-    /// 业务错误帧里的**厂商原始错误码**（白名单提取；诊断透传——分类不认识的
+    /// 业务错误或空回复的**厂商原始错误码**（白名单提取；诊断透传——分类不认识的
     /// 码落 Forbidden 等固定类别时，没有它就无法定位真实原因，r2-R-K）。
     pub vendor_code: Option<String>,
 }
@@ -747,12 +747,18 @@ impl WebReply {
                 .is_some_and(|text| !text.trim().is_empty())
             {
                 "流中只收到思考过程，没有正文，请稍后重试"
+            } else if vendor == WebVendor::Yuanbao {
+                "已收到结束标记，未解析到正文或思考内容"
             } else {
                 "可能是登录失效或被风控拦截"
             };
             return Err(LlmError::Web {
                 kind: WebErrorKind::EmptyAnswer,
-                message: format!("{} 没有返回可读文本（{cause}）", vendor.label()),
+                message: with_vendor_code(
+                    vendor,
+                    format!("{} 没有返回可读文本（{cause}）", vendor.label()),
+                    self.vendor_code.as_deref(),
+                ),
             });
         }
         Ok(ChatOutcome {
@@ -771,6 +777,8 @@ fn business_message(vendor: WebVendor, kind: WebErrorKind, vendor_code: Option<&
         WebErrorKind::Captcha => format!("{} 需要完成人机验证后才能继续", vendor.label()),
         WebErrorKind::QuotaExhausted => format!("{} 今日额度已用尽，请稍后再试", vendor.label()),
         WebErrorKind::RateLimited => format!("{} 请求过于频繁，请稍后再试", vendor.label()),
+        // Connect 参数、服务端等错误也可能落入默认分类，不能据此断言账号无权。
+        WebErrorKind::Forbidden if vendor == WebVendor::Kimi => "Kimi 返回了错误帧".to_string(),
         WebErrorKind::Forbidden => format!("{} 拒绝：当前账号无权使用该模型", vendor.label()),
         WebErrorKind::RenewalBlocked => format!(
             "{} 暂时无法核实登录状态，请稍后重试；若持续失败请重新登录",
@@ -781,9 +789,15 @@ fn business_message(vendor: WebVendor, kind: WebErrorKind, vendor_code: Option<&
         }
         _ => format!("{} 返回业务错误（{}）", vendor.label(), kind.as_str()),
     };
-    // 厂商原始码白名单透传（诊断）：固定文案会掩盖真实原因（如 llj 的
-    // 未知业务码被归到 Forbidden），括号附码后一次定位。
-    match vendor_code.filter(|code| !code.is_empty()) {
+    with_vendor_code(vendor, base, vendor_code)
+}
+
+fn with_vendor_code(vendor: WebVendor, base: String, vendor_code: Option<&str>) -> String {
+    // WebReply 可由外部构造，显示出口也按完整码值复核。
+    match vendor_code.filter(|code| {
+        vendors::util::KNOWN_VENDOR_CODES.contains(code)
+            || (vendor == WebVendor::Kimi && vendors::kimi::CONNECT_CODES.contains(code))
+    }) {
         Some(code) => format!("{base}（厂商码 {code}）"),
         None => base,
     }
@@ -1107,6 +1121,27 @@ mod tests {
             ..Default::default()
         };
         assert!(reply.into_outcome(WebVendor::Kimi).is_ok());
+    }
+
+    #[test]
+    fn display_rechecks_vendor_code_scope_even_for_public_replies() {
+        for end in [StreamEnd::BusinessError, StreamEnd::Completed] {
+            for (vendor, code, allowed) in [
+                (WebVendor::Kimi, "invalid_argument", true),
+                (WebVendor::Kimi, "invalid_argument ", false),
+                (WebVendor::Yuanbao, "invalid_argument", false),
+                (WebVendor::Yuanbao, "4321", false),
+                (WebVendor::Glm, "10061", true),
+            ] {
+                let reply = WebReply {
+                    end,
+                    vendor_code: Some(code.to_string()),
+                    ..Default::default()
+                };
+                let message = reply.into_outcome(vendor).unwrap_err().to_string();
+                assert_eq!(message.contains(code), allowed);
+            }
+        }
     }
 
     #[test]

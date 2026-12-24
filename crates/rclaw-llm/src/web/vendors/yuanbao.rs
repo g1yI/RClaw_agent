@@ -5,7 +5,7 @@
 //! 全量捕获；官方实现与 Go 参考在 t1/plugin/supportFunctions 上有版本差异，
 //! 以官网轨迹为准）。
 //! - 凭据是整段 cookie；聊天 `POST /api/chat/{conversation_id}`，conversation_id
-//!   是客户端生成的 15 位 base62 nanoid（首条消息即建会话，无独立 create 端点），
+//!   优先使用服务端 create 返回的单段 id，失败回落本地 11 位 base62 nanoid，
 //!   `isTemporary:false`；
 //! - `prompt`/`displayPrompt` 是**纯文本**（官网轨迹实锤；历史由调用方展平，
 //!   ~8KB 软上限——超长上游直接断连）；思考档位由 `chatModelId` +
@@ -61,7 +61,7 @@ fn hdr_mode() -> &'static str {
 /// 会话 id 缓存（按凭据指纹）：原始包实锤网页端**同一对话复用
 /// conversation_id**（后续消息仍打到 `/api/chat/<同一个 id>`）。此前每条消息
 /// 新建一个会话，服务端按刷量处理 → 真机「请求过于频繁」（新会话创建风控）。
-/// 凭据轮换（新指纹）自然换新 id；服务端拒绝旧会话时由失败路径清除后重建。
+/// 同一账号重登可保持同一指纹；服务端拒绝旧会话时由失败路径清除后重建。
 fn conversation_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
         std::sync::OnceLock::new();
@@ -82,12 +82,14 @@ fn conversation_id_for(credential: &WebCredential) -> String {
 }
 
 /// 丢弃当前凭据的会话 id（服务端判定会话失效/拒绝后，下一条消息重建）。
-fn clear_conversation_id(credential: &WebCredential) {
+fn clear_conversation_id(credential: &WebCredential, failed_id: &str) {
     let key = credential.fingerprint();
     let mut guard = conversation_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.remove(&key);
+    if guard.get(&key).is_some_and(|id| id == failed_id) {
+        guard.remove(&key);
+    }
 }
 
 /// 已缓存的会话 id（peek，不生成新 id）。
@@ -132,8 +134,8 @@ pub async fn chat(
     // 400。create 失败回落本地 11 位 base62 nanoid（旧行为，保底可发）。
     // **同一对话复用同一 id**（原始包：后续消息仍打同一路径）；每条消息换
     // 新 id 会被按刷量限流。Cookie 按 `/api/chat/` 父路径采样，对任意子会话适用。
-    let conversation_id = match cached_conversation_id(credential) {
-        Some(id) => id,
+    let (conversation_id, source) = match cached_conversation_id(credential) {
+        Some(id) => (id, "cached"),
         None => {
             let create_headers = headers(credential, cookie, "", "")?;
             let created: Option<String> = async {
@@ -148,14 +150,17 @@ pub async fn chat(
                 if !response.status().is_success() {
                     return None;
                 }
-                let value: Value = response.json().await.ok()?;
-                value.get("id")?.as_str().map(str::to_string)
+                let body = sse::read_body_strict(response, "元宝建会话", 64 * 1024)
+                    .await
+                    .ok()?;
+                let value: Value = serde_json::from_str(&body).ok()?;
+                created_id(&value).map(str::to_string)
             }
             .await;
             match created {
                 Some(id) => {
                     cache_conversation_id(credential, &id);
-                    id
+                    (id, "created")
                 }
                 None => {
                     tracing::warn!(
@@ -163,7 +168,7 @@ pub async fn chat(
                         kind = "conversation_create_failed",
                         "create 端点未返回会话 id，回落本地 nanoid"
                     );
-                    conversation_id_for(credential)
+                    (conversation_id_for(credential), "local")
                 }
             }
         }
@@ -207,57 +212,29 @@ pub async fn chat(
 
     let mut state = StreamState::default();
     let outcome = sse::read_sse_with(response, SseLimits::default(), false, false, |event| {
-        let data = event.data.trim();
-        if data.is_empty() {
-            return Ok(Control::Continue);
-        }
-        if data == "[DONE]" {
-            state.done = true;
-            return Ok(Control::Stop);
-        }
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            // 2026-12-05 官网流实锤：非 JSON data 行是**常规标记**——
-            // `[plugin: …]`/`[MSGINDEX:n]` 与具名事件（event: speech_type +
-            // data: status/deep_search_agent）都会以裸词 data 行出现；旧实现
-            // 一律 abort → 真机「返回业务错误(protocol_aborted)」。改为跳过
-            // （诊断日志只记长度，r6-P1 约定）；真异常流自然以无 [DONE] 的
-            // EOF 收束成 TransportClosed。
-            tracing::warn!(
-                vendor = "yuanbao",
-                kind = "marker_frame_skipped",
-                frame_len = data.chars().count(),
-                "元宝 SSE 非 JSON 标记帧，已跳过"
-            );
-            return Ok(Control::Continue);
-        };
-        state.apply(&value, &on_text, &on_reasoning);
-        Ok(Control::Continue)
+        Ok(state.handle_event(event, &on_text, &on_reasoning))
     })
     .await?;
 
-    // 业务错误且没有任何增量：会话可能已被服务端丢弃/拒绝——清除缓存 id，
-    // 下一条消息用新会话重试（原始包语义：会话失效由客户端重建）。
-    if state.business_error && state.text.is_empty() {
-        clear_conversation_id(credential);
+    // 限流、额度、验证错误不能靠新建会话解决；并发旧请求不得清掉新 id。
+    if state.text.is_empty()
+        && matches!(
+            state.error,
+            Some(WebErrorKind::Forbidden | WebErrorKind::ProtocolAborted)
+        )
+    {
+        clear_conversation_id(credential, &conversation_id);
     }
-    let end = if state.business_error {
-        StreamEnd::BusinessError
-    } else if state.done {
-        StreamEnd::Completed
-    } else {
-        match outcome {
-            ReadOutcome::Completed => StreamEnd::Completed,
-            ReadOutcome::Eof => StreamEnd::TransportClosed,
-        }
-    };
-    Ok(WebReply {
-        text: state.text,
-        reasoning: state.reasoning,
-        usage: None,
-        end,
-        vendor_stop: state.vendor_stop,
-        error: state.error,
-        vendor_code: None,
+    Ok(state.into_reply(outcome, source))
+}
+
+// 会话 id 同时进入 URL 和请求体，只接受非空的单个路径段（§19.2）。
+fn created_id(value: &Value) -> Option<&str> {
+    value.get("id")?.as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     })
 }
 
@@ -365,26 +342,134 @@ fn chat_body(
 struct StreamState {
     text: String,
     reasoning: Option<String>,
-    done: bool,
-    business_error: bool,
     error: Option<WebErrorKind>,
+    vendor_code: Option<String>,
     vendor_stop: Option<String>,
+    json_frames: usize,
+    text_frames: usize,
+    markers: usize,
+    has_code: bool,
 }
 
 impl StreamState {
-    fn apply(&mut self, value: &Value, on_text: &OnText, on_reasoning: &OnReasoning) {
+    fn into_reply(self, outcome: ReadOutcome, source: &str) -> WebReply {
+        let end = if self.error.is_some() {
+            StreamEnd::BusinessError
+        } else if outcome == ReadOutcome::Completed {
+            StreamEnd::Completed
+        } else {
+            StreamEnd::TransportClosed
+        };
+        let empty = end == StreamEnd::Completed
+            && self.vendor_stop.as_deref() != Some("length")
+            && self.text.trim().is_empty();
+        let diagnostic = empty || self.error.is_some();
+        if diagnostic {
+            // 只记计数、会话来源与白名单码，不记录会话 id、事件名、上游正文。
+            tracing::warn!(
+                vendor = "yuanbao",
+                conversation = source,
+                json_frames = self.json_frames,
+                text_frames = self.text_frames,
+                markers = self.markers,
+                filtered = self.vendor_stop.as_deref() == Some("content_filter"),
+                has_code = self.has_code,
+                vendor_code = self.vendor_code.as_deref(),
+                kind = self.error.map(|k| k.as_str()).unwrap_or("empty_answer"),
+                "元宝 SSE 诊断"
+            );
+        }
+        WebReply {
+            text: self.text,
+            reasoning: self.reasoning,
+            usage: None,
+            end,
+            vendor_stop: self.vendor_stop,
+            error: self.error,
+            vendor_code: if diagnostic { self.vendor_code } else { None },
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        event: &sse::SseEvent,
+        on_text: &OnText,
+        on_reasoning: &OnReasoning,
+    ) -> Control {
+        let data = event.data.trim();
+        let named_error = event.event == "error";
+        if !named_error && data == "[DONE]" {
+            return Control::Stop;
+        }
+        let value = match serde_json::from_str::<Value>(data) {
+            Ok(value) => {
+                self.json_frames += 1;
+                value
+            }
+            Err(_) if named_error => Value::String(data.to_string()),
+            Err(_) => {
+                // 官网的 [plugin: …]、[MSGINDEX:n] 和 speech_type 可带非 JSON 标记。
+                self.markers += 1;
+                return Control::Continue;
+            }
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        // 嵌套错误优先。顶层码也可能是状态帧元数据，只在明确失败或空回复时显示。
+        let mut failed = named_error || kind == "error";
+        let mut display = None;
+        // SSE 自由文本可能回显提问，不能据此清凭据；登录失效仍由 HTTP 401 判定。
+        let classify = |v: &Value| {
+            util::classify_code(v.as_str()?).filter(|k| *k != WebErrorKind::AuthExpired)
+        };
+        let mut classified = None;
+        let mut has_code = false;
+        for (scope, nested) in [(value.get("error"), true), (Some(&value), false)] {
+            let Some(scope) = scope else { continue };
+            for key in ["code", "error_code", "errorCode", "biz_code"] {
+                let Some(code) = scope.get(key) else { continue };
+                match code {
+                    Value::String(s) if !s.trim().is_empty() && s.trim() != "0" => {}
+                    Value::Number(n) if n.as_f64() != Some(0.0) => {}
+                    _ => continue,
+                }
+                failed |= nested;
+                has_code = true;
+                if display.is_none() {
+                    let safe = util::sanitize_vendor_code(code);
+                    display = (!safe.is_empty()).then_some(safe);
+                }
+                classified = classified.or_else(|| classify(code));
+            }
+        }
+        if failed {
+            self.error = classified
+                .or_else(|| value.pointer("/error/message").and_then(classify))
+                .or_else(|| value.get("msg").and_then(classify))
+                .or_else(|| value.get("message").and_then(classify))
+                .or_else(|| classify(&value))
+                .or(Some(WebErrorKind::ProtocolAborted));
+            self.vendor_code = display;
+            self.has_code = has_code;
+            return Control::Stop;
+        }
+        self.has_code |= has_code;
+        if display.is_some() {
+            self.vendor_code = display;
+        }
         // 截断优先于成功终止（§15.6）：任何厂商的 length/max_tokens 停止都不落库。
-        if self.vendor_stop.is_none() && util::length_stop(value) {
+        if util::length_stop(&value) {
             self.vendor_stop = Some("length".to_string());
         }
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "text" => {
-                if let Some(text) = value.get("msg").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        self.text.push_str(text);
-                        on_text(text);
-                    }
+                self.text_frames += 1;
+                if let Some(text) = ["msg", "content"]
+                    .into_iter()
+                    .filter_map(|key| value.get(key)?.as_str())
+                    .find(|s| !s.is_empty())
+                {
+                    self.text.push_str(text);
+                    on_text(text);
                 }
             }
             "think" | "deep_think" | "reasoner" => {
@@ -400,31 +485,13 @@ impl StreamState {
                     on_reasoning(text);
                 }
             }
-            "error" => {
-                self.business_error = true;
-                let message = value.get("msg").and_then(Value::as_str).unwrap_or("");
-                // 日志只记分类结果与长度，不落上游原文（r6-P1：帧可能含
-                // 用户输入回显）；用户文案由 business_message 固定给出。
-                let classified = util::classify_code(message);
-                tracing::warn!(
-                    vendor = "yuanbao",
-                    kind = classified.map(|k| k.as_str()).unwrap_or("protocol_aborted"),
-                    msg_len = message.chars().count(),
-                    "元宝错误帧"
-                );
-                self.error = Some(classified.unwrap_or(WebErrorKind::ProtocolAborted));
-            }
             "message_revoke" | "message_cutoff" => {
-                self.vendor_stop = Some("content_filter".to_string());
-            }
-            "status" => {
-                let status = value.get("msg").and_then(Value::as_str).unwrap_or("");
-                if status == "finish" || status == "done" {
-                    self.done = true;
-                }
+                self.vendor_stop
+                    .get_or_insert_with(|| "content_filter".to_string());
             }
             _ => {}
         }
+        Control::Continue
     }
 }
 
@@ -997,6 +1064,111 @@ use std::time::Duration;
 mod chat_shape_tests {
     use super::*;
 
+    fn decode(stream: &str) -> WebReply {
+        let mut state = StreamState::default();
+        let mut decoder = sse::SseDecoder::new(SseLimits::default());
+        let on_text: OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: OnReasoning = std::sync::Arc::new(|_| {});
+        for event in decoder.push(stream.as_bytes()).unwrap() {
+            if state.handle_event(&event, &on_text, &on_reasoning) == Control::Stop {
+                return state.into_reply(ReadOutcome::Completed, "cached");
+            }
+        }
+        state.into_reply(ReadOutcome::Eof, "cached")
+    }
+
+    #[test]
+    fn text_fallback_is_scoped_and_done_is_required() {
+        let frames = concat!(
+            "event: speech_type\ndata: status\n\n",
+            "data: [MSGINDEX:1]\n\n",
+            "data: {\"type\":\"meta\",\"content\":\"skip\"}\n\n",
+            "data: {\"type\":\"text\",\"msg\":\"甲\",\"content\":\"duplicate\"}\n\n",
+            "data: {\"type\":\"text\",\"msg\":\"\",\"content\":\"乙\"}\n\n",
+            "data: {\"type\":\"status\",\"msg\":\"finish\"}\n\n",
+        );
+        assert_eq!(decode(frames).end, StreamEnd::TransportClosed);
+        let reply = decode(&format!("{frames}data: [DONE]\n\n"));
+        assert_eq!(reply.into_outcome(WebVendor::Yuanbao).unwrap().text, "甲乙");
+    }
+
+    #[test]
+    fn explicit_errors_win_over_done_and_never_echo_messages() {
+        for frame in [
+            "event: error\ndata: 服务繁忙，请稍后再试",
+            "event: error\ndata: {\"code\":10061,\"message\":\"busy\"}",
+            "data: {\"type\":\"error\",\"code\":10061,\"msg\":\"busy\"}",
+            "data: {\"error\":{\"code\":10061,\"message\":\"busy\"}}",
+        ] {
+            let reply = decode(&format!("{frame}\n\ndata: [DONE]\n\n"));
+            assert_eq!(reply.end, StreamEnd::BusinessError);
+            assert_eq!(reply.error, Some(WebErrorKind::RateLimited));
+            let message = reply
+                .into_outcome(WebVendor::Yuanbao)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message.contains("厂商码 10061"), frame.contains("10061"));
+            assert!(!message.contains("busy") && !message.contains("服务繁忙"));
+        }
+    }
+
+    #[test]
+    fn explicit_error_owns_its_code_and_cannot_clear_credentials_by_text() {
+        let reply = decode(concat!(
+            "data: {\"code\":10061}\n\n",
+            "event: error\ndata: author\n\n",
+        ));
+        assert_eq!(reply.vendor_code, None);
+        assert_eq!(reply.error, Some(WebErrorKind::ProtocolAborted));
+        let reply = decode("data: {\"code\":10061,\"error\":{\"code\":40012}}\n\n");
+        assert_eq!(reply.vendor_code.as_deref(), Some("40012"));
+        for code in [json!(0), json!("0"), json!(false), json!({})] {
+            let frame = json!({"type":"text","msg":"ok","error":{"code":code}});
+            let reply = decode(&format!("data: {frame}\n\ndata: [DONE]\n\n"));
+            assert_eq!(reply.end, StreamEnd::Completed);
+        }
+    }
+
+    #[test]
+    fn length_wins_over_filter_and_empty_answer() {
+        let filter = json!({"type":"message_cutoff"});
+        let length = json!({"finish_reason":"length"});
+        for (a, b) in [(&filter, &length), (&length, &filter)] {
+            let reply = decode(&format!("data: {a}\n\ndata: {b}\n\ndata: [DONE]\n\n"));
+            assert_eq!(reply.vendor_stop.as_deref(), Some("length"));
+            assert!(matches!(
+                reply.into_outcome(WebVendor::Yuanbao),
+                Err(LlmError::BadResponse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_stream_diagnosis_only_exposes_whitelisted_codes() {
+        for code in ["10061", "4321", "invalid_argument", " 10061"] {
+            let frame = json!({"type":"status", "code":code, "msg":"private"});
+            let reply = decode(&format!("data: {frame}\n\ndata: [DONE]\n\n"));
+            let err = reply.into_outcome(WebVendor::Yuanbao).unwrap_err();
+            assert!(matches!(
+                err,
+                LlmError::Web {
+                    kind: WebErrorKind::EmptyAnswer,
+                    ..
+                }
+            ));
+            assert_eq!(err.to_string().contains("厂商码"), code == "10061");
+            assert!(!err.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn server_id_must_be_a_single_path_segment() {
+        assert_eq!(created_id(&json!({"id":"a-B_1"})), Some("a-B_1"));
+        for id in ["", " ", "..", "a/b", "%2f", "a?b", "a#b"] {
+            assert_eq!(created_id(&json!({"id":id})), None);
+        }
+    }
+
     /// 官网 2026-12-05 轨迹样本原文（混元 T1，搜索关）——yb_chat_t1b.jsonl。
     const OFFICIAL_T1: &str = r#"{"model":"gpt_175B_0404","prompt":"reply with one word: echo","plugin":"Adaptive","displayPrompt":"reply with one word: echo","displayPromptType":1,"agentId":"naQivTmsDa","isTemporary":false,"projectId":"","chatModelId":"hunyuan_t1","supportFunctions":["openAutoSearchSwitch","autoInternetSearch"],"docOpenid":"","options":{"imageIntention":{"needIntentionModel":true,"backendUpdateFlag":2,"intentionStatus":true}},"multimedia":[],"supportHint":1,"chatModelExtInfo":"{\"modelId\":\"hunyuan_gpt_175B_0404\",\"agentModeModelSetting\":{\"modelId\":\"hunyuan_t1\"},\"supportFunctions\":{\"internetSearch\":\"\"},\"internetSearch\":\"autoInternetSearch\"}","applicationIdList":[],"version":"v2","extReportParams":null,"isAtomInput":false,"conversationId":"0Scuw0DMOKe","offsetOfHour":8,"offsetOfMinute":0}"#;
 
@@ -1471,14 +1643,21 @@ mod conversation_tests {
         assert_eq!(conversation_id_for(&one), first);
         // 不同凭据互不串用。
         let two = credential("u-conv-test-two");
-        assert_ne!(conversation_id_for(&two), first);
+        let other = conversation_id_for(&two);
+        assert_ne!(other, first);
         // 失效清除后重建新会话。
-        clear_conversation_id(&one);
+        clear_conversation_id(&one, &first);
         let second = conversation_id_for(&one);
         assert_eq!(second.len(), 11);
         assert_ne!(second, first);
+        // 旧请求的延迟失败不能清掉已经重建的会话。
+        clear_conversation_id(&one, &first);
+        assert_eq!(
+            cached_conversation_id(&one).as_deref(),
+            Some(second.as_str())
+        );
         // 测试卫生：清掉本测试写入的缓存。
-        clear_conversation_id(&one);
-        clear_conversation_id(&two);
+        clear_conversation_id(&one, &second);
+        clear_conversation_id(&two, &other);
     }
 }

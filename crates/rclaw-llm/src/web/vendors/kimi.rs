@@ -26,6 +26,26 @@ use super::util;
 
 const BASE: &str = "https://www.kimi.com";
 const CHAT_PATH: &str = "/apiv2/kimi.gateway.chat.v1.ChatService/Chat";
+// 仅限 Kimi 的 Connect error.code，逐值匹配，不扩大其他厂商的显示白名单。
+// https://connectrpc.com/docs/protocol/#error-codes
+pub(in crate::web) const CONNECT_CODES: &[&str] = &[
+    "canceled",
+    "unknown",
+    "invalid_argument",
+    "deadline_exceeded",
+    "not_found",
+    "already_exists",
+    "permission_denied",
+    "resource_exhausted",
+    "failed_precondition",
+    "aborted",
+    "out_of_range",
+    "unimplemented",
+    "internal",
+    "unavailable",
+    "data_loss",
+    "unauthenticated",
+];
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub async fn chat(
@@ -116,16 +136,7 @@ pub async fn chat(
     })
     .await?;
 
-    let end = state.end();
-    Ok(WebReply {
-        text: state.text,
-        reasoning: state.reasoning,
-        usage: None,
-        end,
-        vendor_stop: state.vendor_stop,
-        error: state.error,
-        vendor_code: None,
-    })
+    Ok(state.into_reply())
 }
 
 fn scenario_for(vendor_model: &str) -> &'static str {
@@ -141,14 +152,14 @@ struct StreamState {
     text: String,
     reasoning: Option<String>,
     trailer_seen: bool,
-    business_error: bool,
     error: Option<WebErrorKind>,
+    vendor_code: Option<String>,
     vendor_stop: Option<String>,
 }
 
 impl StreamState {
     fn end(&self) -> StreamEnd {
-        if self.business_error {
+        if self.error.is_some() {
             StreamEnd::BusinessError
         } else if self.trailer_seen {
             StreamEnd::Completed
@@ -157,29 +168,72 @@ impl StreamState {
         }
     }
 
+    fn into_reply(self) -> WebReply {
+        WebReply {
+            end: self.end(),
+            text: self.text,
+            reasoning: self.reasoning,
+            usage: None,
+            vendor_stop: self.vendor_stop,
+            error: self.error,
+            vendor_code: self.vendor_code,
+        }
+    }
+
     fn apply(&mut self, frame: &ConnectFrame, on_text: &OnText, on_reasoning: &OnReasoning) {
         // 只有帧头 flag 才是 trailer 的类型来源；正文帧里伪造 `__trailer`
         // 之类字段不能改变终止语义（§15.6/§17.5）。
         let value = match frame {
-            ConnectFrame::Trailer => {
+            ConnectFrame::Trailer(value) => {
                 self.trailer_seen = true;
-                return;
+                value
             }
             ConnectFrame::Data(value) => value,
         };
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            let code = error.get("code").filter(|value| {
+                value.is_number() || value.as_str().is_some_and(|s| !s.is_empty())
+            });
+            let raw = code.and_then(Value::as_str);
+            let frame_code = match raw {
+                Some(text) if CONNECT_CODES.contains(&text) => Some(text.to_string()),
+                _ => code
+                    .map(util::sanitize_vendor_code)
+                    .filter(|s| !s.is_empty()),
+            };
+            // 续期/清凭据只认明确的鉴权码，不能由自由文本的 auth 子串触发。
+            let classified = raw
+                .or_else(|| {
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|_| !self.trailer_seen)
+                })
+                .and_then(util::classify_code)
+                .filter(|kind| {
+                    *kind != WebErrorKind::AuthExpired || raw == Some("unauthenticated")
+                });
+            if matches!(frame, ConnectFrame::Trailer(_)) {
+                tracing::warn!(
+                    vendor = "kimi",
+                    vendor_code = frame_code.as_deref(),
+                    has_code = code.is_some(),
+                    "Kimi 返回了错误终止帧"
+                );
+            }
+            // 新码即使不能显示也要覆盖旧分类；空错误不覆盖先前的诊断。
+            if self.error.is_none() || code.is_some() || classified.is_some() {
+                self.error = Some(classified.unwrap_or(WebErrorKind::Forbidden));
+                self.vendor_code = frame_code;
+            }
+            return;
+        }
+        if self.trailer_seen || self.error.is_some() {
+            return;
+        }
         // 截断优先于成功终止（§15.6）：任何厂商的 length/max_tokens 停止都不落库。
         if self.vendor_stop.is_none() && util::length_stop(value) {
             self.vendor_stop = Some("length".to_string());
-        }
-        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-            self.business_error = true;
-            let code = error
-                .get("code")
-                .and_then(Value::as_str)
-                .or_else(|| error.get("message").and_then(Value::as_str))
-                .unwrap_or("");
-            self.error = Some(util::classify_code(code).unwrap_or(WebErrorKind::Forbidden));
-            return;
         }
         if value.get("done").is_some() || value.get("heartbeat").is_some() {
             return;
@@ -253,7 +307,7 @@ fn connect_frame(value: &Value) -> Vec<u8> {
 /// 与正文内容无关（防止正文伪造终止字段）。
 enum ConnectFrame {
     Data(Value),
-    Trailer,
+    Trailer(Value),
 }
 
 /// Connect 流读取器：按帧解析，`0x02` 为 trailer。
@@ -304,24 +358,17 @@ async fn read_connect(
                         "Kimi 终止帧不是 JSON 对象".to_string(),
                     ));
                 }
-                if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-                    let code = error
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    return Err(LlmError::Web {
-                        kind: util::classify_code(&code).unwrap_or(WebErrorKind::Forbidden),
-                        // 只保留本地分类，不回显上游原始 code（§14.2/§16.2）。
-                        message: "Kimi 返回了错误终止帧".to_string(),
-                    });
-                }
                 // trailer 是帧序列终点：重复出现或之后还有正文都按协议失败。
                 if trailer_seen {
                     return Err(LlmError::BadResponse("Kimi 返回了重复的终止帧".to_string()));
                 }
                 trailer_seen = true;
-                on_event(ConnectFrame::Trailer)?;
+                let failed = value.get("error").is_some_and(|error| !error.is_null());
+                on_event(ConnectFrame::Trailer(value))?;
+                if failed {
+                    // 与原错误路径一样立即结束，避免后续传输错误覆盖已收到的业务错误。
+                    return Ok(());
+                }
                 continue;
             }
             if trailer_seen {
@@ -671,6 +718,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connect_errors_keep_only_exact_codes_and_override_done() {
+        let on_text: OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: OnReasoning = std::sync::Arc::new(|_| {});
+        for (code, expected) in [
+            (json!("invalid_argument"), Some("invalid_argument")),
+            (json!("unauthenticated"), Some("unauthenticated")),
+            (json!(10061), Some("10061")),
+            (json!(" invalid_argument"), None),
+            (json!("4321"), None),
+            (Value::Null, None),
+        ] {
+            let mut state = StreamState::default();
+            state.apply(
+                &ConnectFrame::Data(json!({"done":true})),
+                &on_text,
+                &on_reasoning,
+            );
+            state.apply(
+                &ConnectFrame::Trailer(json!({"error":{"code":code, "message":"private"}})),
+                &on_text,
+                &on_reasoning,
+            );
+            let reply = state.into_reply();
+            assert_eq!(reply.end, StreamEnd::BusinessError);
+            assert_eq!(reply.vendor_code.as_deref(), expected);
+            let message = reply.into_outcome(WebVendor::Kimi).unwrap_err().to_string();
+            assert!(!message.contains("private"));
+            assert_eq!(message.contains("厂商码"), expected.is_some());
+            if let Some(code) = expected {
+                assert!(message.contains(&format!("厂商码 {code}）")));
+            }
+        }
+    }
+
+    #[test]
+    fn trailer_code_and_classification_come_from_the_same_frame() {
+        let on_text: OnText = std::sync::Arc::new(|_| {});
+        let on_reasoning: OnReasoning = std::sync::Arc::new(|_| {});
+        for code in ["invalid_argument", "unlisted"] {
+            let mut state = StreamState::default();
+            state.apply(
+                &ConnectFrame::Data(json!({"error":{"message":"author"}})),
+                &on_text,
+                &on_reasoning,
+            );
+            assert_eq!(state.error, Some(WebErrorKind::Forbidden));
+            state.apply(
+                &ConnectFrame::Data(json!({"error":{"code":"unauthenticated"}})),
+                &on_text,
+                &on_reasoning,
+            );
+            assert_eq!(state.error, Some(WebErrorKind::AuthExpired));
+            state.apply(
+                &ConnectFrame::Trailer(json!({"error":{"code":code}})),
+                &on_text,
+                &on_reasoning,
+            );
+            assert_eq!(state.error, Some(WebErrorKind::Forbidden));
+            assert_eq!(
+                state.vendor_code.as_deref(),
+                (code == "invalid_argument").then_some(code)
+            );
+        }
+    }
+
+    #[test]
     fn connect_trailer_terminates_without_a_business_done_marker() {
         let mut state = StreamState::default();
         let on_text: OnText = std::sync::Arc::new(|_| {});
@@ -684,7 +797,7 @@ mod tests {
         assert_eq!(state.text, "answer");
         assert_eq!(state.end(), StreamEnd::TransportClosed);
 
-        state.apply(&ConnectFrame::Trailer, &on_text, &on_reasoning);
+        state.apply(&ConnectFrame::Trailer(json!({})), &on_text, &on_reasoning);
         assert_eq!(state.end(), StreamEnd::Completed);
         state.apply(
             &ConnectFrame::Data(json!({"error":{"code":"rate_limit"}})),
@@ -692,6 +805,7 @@ mod tests {
             &on_reasoning,
         );
         assert_eq!(state.end(), StreamEnd::BusinessError);
+        assert_eq!(state.error, Some(WebErrorKind::RateLimited));
     }
 
     #[test]
