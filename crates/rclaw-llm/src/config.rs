@@ -606,6 +606,15 @@ mod tests {
         assert!(!model_supports_multimodal("deepseek-v4-pro"));
     }
 
+    #[test]
+    fn hy41_flash_keeps_vision_and_normalizes_legacy_effort() {
+        let model = "hy4-flash";
+        assert!(model_supports_multimodal(model));
+        assert!(is_hunyuan_effort_model(model));
+        assert_eq!(normalize_effort_for_model(model, "low"), "high");
+        assert_eq!(normalize_effort_for_model(model, "high"), "high");
+    }
+
     /// 千问 / Kimi / 混元的档位值域与思考开关校验（三家方言各自不同）。
     #[test]
     fn validates_new_provider_flavor_effort_ranges() {

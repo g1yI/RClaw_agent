@@ -1407,5 +1407,30 @@ impl StreamParser for OpenAiSseParser {
 // ---------------------------------------------------------------------------
 // 单测：覆盖请求构造与响应/流式解析的关键路径（不触网）。
 // ---------------------------------------------------------------------------
+#[test]
+fn hy41_flash_non_streaming_keeps_tokenhub_id_and_effort() {
+    let mut cfg = ProviderConfig::deepseek(secrecy::SecretString::from(String::from("sk-test")));
+    cfg.name = "hunyuan".into();
+    cfg.base_url = "https://tokenhub.tencentmaas.com/v1".into();
+    cfg.flavor = ProviderFlavor::detect(&cfg.base_url);
+    cfg.default_model = "hy4-flash".into();
+    cfg.media_wire = MediaWire::OpenAiCompat;
+    cfg.dialect = Dialect::openai_compat();
+    cfg.dialect.max_tokens_key = MaxTokensKey::MaxCompletionTokens;
+    let req = ChatRequest::new(None, vec![Message::plain(Role::User, "hi")]);
+    for (enabled, kind, effort) in [(true, "enabled", "high"), (false, "disabled", "no_think")] {
+        cfg.reasoning.thinking = Some(enabled);
+        cfg.reasoning.effort = enabled.then(|| "high".into());
+        let body = OpenAiCompat::new()
+            .build_request_body(&cfg, &req, false)
+            .unwrap();
+        assert_eq!(body["model"], "hy4-flash");
+        assert_eq!(body["max_completion_tokens"], req.max_tokens);
+        assert_eq!(body["thinking"]["type"], kind);
+        assert_eq!(body["reasoning_effort"], effort);
+        assert_eq!(body["enable_thinking"], enabled);
+    }
+}
+
 #[cfg(test)]
 mod tests;

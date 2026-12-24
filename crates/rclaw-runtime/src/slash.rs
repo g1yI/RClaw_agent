@@ -196,11 +196,11 @@ const MODEL_PROFILES: &[ModelProfile] = &[
     },
     ModelProfile {
         model: "hy4-flash",
-        label: "Hunyuan Hy4 Flash",
+        label: "混元 Hy4.1 flash",
         provider: "hunyuan",
         base_url: "https://tokenhub.tencentmaas.com/v1",
-        // hy4-flash：1M 上下文 / 64K 输出，多模态（视觉理解），轻量主力模型，
-        // 深度思考默认 high（支持 high / no_think，关闭由 disabled 表达）。
+        // 2026-12-24 https://cloud.tencent.com/tokenhub/hy4-flash
+        // Hy4.1 flash 沿用 hy4-flash，1M 上下文 / 64K 输出，支持图片理解和深度思考。
         context_length: 1_000_000,
         max_tokens: 65_536,
         thinking: "enabled",
@@ -3283,6 +3283,21 @@ fn search_unknown_provider(input: &str) -> String {
     format!(
         "未知搜索方式「{input}」。支持：zhipu / tavily / deepseek / doubao-custom / doubao-global"
     )
+}
+
+#[test]
+fn hy41_flash_keeps_tokenhub_model_id() {
+    let profile = resolve_model_spec("hy4-flash").expect("Hy4.1 flash");
+    assert_eq!(profile.model, "hy4-flash");
+    assert_eq!(profile.label, "混元 Hy4.1 flash");
+    assert_eq!(profile.thinking, "enabled");
+    assert_eq!(profile.media_wire, "openai");
+    assert_eq!(profile.reasoning_field, "reasoning_content");
+    let count = SlashRegistry::paid_model_choices()
+        .iter()
+        .filter(|(model, label)| model == profile.model || label == profile.label)
+        .count();
+    assert_eq!(count, 1);
 }
 
 #[cfg(test)]
