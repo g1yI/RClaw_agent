@@ -423,7 +423,7 @@ pub fn row_to_wire(
     } else {
         let reference = raw::message_goal_stage_of(conn, row.session_id, row.id)?;
         let pending = match reference.as_deref().map(str::trim) {
-            Some(value) if value.is_empty() => true,
+            Some("") => true,
             Some(_) => false,
             None => raw::message_goal_stage_pending(conn, row.session_id, row.id)?,
         };

@@ -899,10 +899,12 @@ impl Tool for ListDir {
                          请在设置›项目管理修正该项目的目录后重试"
                     ));
                 }
-                crate::access::TurnWorkspace::Project(_) => match resolve_path(&self.base, ".", PathOp::List).await {
-                    Ok(path) => path,
-                    Err(error) => return error,
-                },
+                crate::access::TurnWorkspace::Project(_) => {
+                    match resolve_path(&self.base, ".", PathOp::List).await {
+                        Ok(path) => path,
+                        Err(error) => return error,
+                    }
+                }
                 crate::access::TurnWorkspace::Storage => {
                     let _ = rclaw_store::ensure_dir(&self.base);
                     self.base.clone()
@@ -940,7 +942,12 @@ fn normalize_alias(base: &Path, root: &Path) -> PathBuf {
 
 /// 递归收集 base 下相对路径以 prefix 过滤的文件清单。
 /// `display_base` 是条目展示路径的前缀域（可能与遍历用的真实根存在别名差异）。
-fn collect_entries(storage: &Path, base: &Path, display_base: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
+fn collect_entries(
+    storage: &Path,
+    base: &Path,
+    display_base: &Path,
+    prefix: &str,
+) -> std::io::Result<Vec<String>> {
     let mut out = Vec::new();
     // 从深度 0（base 自身这一层）开始递归。
     walk_depth(storage, base, base, display_base, prefix, &mut out, 0)?;
@@ -1014,7 +1021,9 @@ fn search_entry_allowed(base: &Path, entry: &Path) -> bool {
     if crate::access::walk_entry_is_protected(entry) || walk_entry_is_state_db(base, entry) {
         return false;
     }
-    !(entry.file_name().is_some_and(|name| same_name_folded(name, std::ffi::OsStr::new("groups")))
+    !(entry
+        .file_name()
+        .is_some_and(|name| same_name_folded(name, std::ffi::OsStr::new("groups")))
         && is_group_room_state_path(base, entry))
 }
 
@@ -1044,7 +1053,8 @@ impl FilePattern {
         if self.basename || root == path {
             self.matcher.is_match(path.file_name().unwrap_or_default())
         } else {
-            self.matcher.is_match(path.strip_prefix(root).unwrap_or(path))
+            self.matcher
+                .is_match(path.strip_prefix(root).unwrap_or(path))
         }
     }
 }
@@ -1121,9 +1131,7 @@ impl Tool for Glob {
                 continue;
             };
             let file = entry.path();
-            if !entry.file_type().is_file()
-                || !pattern.matches(&root, file)
-            {
+            if !entry.file_type().is_file() || !pattern.matches(&root, file) {
                 continue;
             }
             let name = file.strip_prefix(&root).unwrap_or(file).to_string_lossy();
@@ -1242,7 +1250,10 @@ impl Tool for Grep {
         } else {
             pattern
         };
-        let re = match regex::RegexBuilder::new(expression).case_insensitive(ignore_case).build() {
+        let re = match regex::RegexBuilder::new(expression)
+            .case_insensitive(ignore_case)
+            .build()
+        {
             Ok(re) => re,
             Err(e) => return ToolResult::err(format!("非法正则: {e}")),
         };
@@ -1288,7 +1299,10 @@ impl Tool for Grep {
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                if filter.as_ref().is_some_and(|f| !f.matches(&path, entry.path())) {
+                if filter
+                    .as_ref()
+                    .is_some_and(|f| !f.matches(&path, entry.path()))
+                {
                     continue;
                 }
                 let display = entry.path().to_string_lossy().replace('\\', "/");

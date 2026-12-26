@@ -3021,7 +3021,7 @@ pub(crate) mod nt {
         let head = unsafe { &*(buffer.as_ptr() as *const FILE_DIRECTORY_INFORMATION) };
         let name_len = head.file_name_length as usize;
         let name_start = FILE_DIRECTORY_INFORMATION_NAME_OFFSET;
-        if name_len == 0 || name_len % 2 != 0 || name_start + name_len > returned {
+        if name_len == 0 || !name_len.is_multiple_of(2) || name_start + name_len > returned {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "目录枚举条目文件名长度异常，已拒绝删除",
@@ -3043,10 +3043,7 @@ fn remove_owned_archive_children(dir_handle: isize) -> std::io::Result<()> {
     // 发现非预期子项/子目录/重解析点时整个目录保持原样（codex R10 #5）。
     let mut owned: Vec<(Vec<u16>, String)> = Vec::new();
     let mut restart = true;
-    loop {
-        let Some(name) = next_entry(dir_handle, restart)? else {
-            break;
-        };
+    while let Some(name) = next_entry(dir_handle, restart)? {
         restart = false;
         if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
             continue;
@@ -3580,7 +3577,7 @@ impl DeleteSlot {
         }
     }
 
-    fn slot<'a>(self, txn: &'a GroupDeleteTxn) -> &'a GroupDeleteTxnSlot {
+    fn slot(self, txn: &GroupDeleteTxn) -> &GroupDeleteTxnSlot {
         match self {
             DeleteSlot::Archive => &txn.archive,
             DeleteSlot::Legacy => &txn.legacy,
@@ -3588,7 +3585,7 @@ impl DeleteSlot {
         }
     }
 
-    fn slot_mut<'a>(self, txn: &'a mut GroupDeleteTxn) -> &'a mut GroupDeleteTxnSlot {
+    fn slot_mut(self, txn: &mut GroupDeleteTxn) -> &mut GroupDeleteTxnSlot {
         match self {
             DeleteSlot::Archive => &mut txn.archive,
             DeleteSlot::Legacy => &mut txn.legacy,
@@ -3659,6 +3656,7 @@ fn is_generated_delete_hidden_name(id: &str, slot: DeleteSlot, name: &str) -> bo
 
 /// 由已验证的暂存隐藏名推导「清理独占目录」名（Unix 破坏性清理用，codex R10 #21）：
 /// 保留同样的 id/nonce/suffix，只是前缀换成 `.rclaw-cleanup-`（仍是单段、非 `.json`）。
+#[cfg(unix)]
 fn cleanup_dir_name_for_hidden(hidden: &str) -> Option<String> {
     let rest = hidden.strip_prefix(".rclaw-deleting-")?;
     if rest.is_empty()
@@ -4120,14 +4118,15 @@ impl GroupStore {
     /// 后续保存可据此恢复；普通更新遇到归属冲突只隔离不销毁（重建才允许清空）。
     fn ensure_archived(
         &self,
-        id: &str,
-        instance_id: &str,
+        stored: &GroupRoom,
         current_version: u64,
         committed_boundary: u64,
-        target_version: u64,
         dropped: &[GroupLine],
         verified_recreation: bool,
     ) -> Result<()> {
+        let id = stored.id.as_str();
+        let instance_id = stored.instance_id.as_str();
+        let target_version = stored.version;
         if instance_id.trim().is_empty() {
             return Err(StoreError::Other("群聊实例身份为空，无法写归档".into()));
         }
@@ -4329,7 +4328,7 @@ impl GroupStore {
             min
         };
         let room_oldest = room_hot_first;
-        let has_older = archived_min > 0 && room_oldest.map_or(true, |first| archived_min < first);
+        let has_older = archived_min > 0 && room_oldest.is_none_or(|first| archived_min < first);
         let retained_from = if archived_min > 0 {
             archived_min.min(room_oldest.unwrap_or(archived_min))
         } else if room_oldest.is_none() {
@@ -4411,7 +4410,7 @@ impl GroupStore {
             u64::MAX
         };
         let limit = limit.max(1);
-        let mut room_candidates: Vec<GroupLine> = room
+        let room_candidates: Vec<GroupLine> = room
             .lines
             .iter()
             .filter(|line| line.seq < before_seq)
@@ -4437,7 +4436,7 @@ impl GroupStore {
                 archived_desc.extend(selected);
             }
         }
-        let mut combined: Vec<GroupLine> = room_candidates.drain(..).collect();
+        let mut combined = room_candidates;
         combined.extend(archived_desc);
         combined.sort_by_key(|line| std::cmp::Reverse(line.seq));
         combined.truncate(limit);
@@ -4616,16 +4615,7 @@ impl GroupStore {
         // 下次保存从旧房间重建；成功提交后归档才对当前版本可见。
         // 归档失败 → 返回错误、不提交房间替换（磁盘仍是裁剪前的完整窗口）。
         if allow_create {
-            let dropped = stored.pending_evicted.clone();
-            self.ensure_archived(
-                &stored.id,
-                &stored.instance_id,
-                0,
-                0,
-                next,
-                &dropped,
-                current.is_none(),
-            )?;
+            self.ensure_archived(&stored, 0, 0, &stored.pending_evicted, current.is_none())?;
         } else if let Some(current) = current.as_ref() {
             let room_seqs: std::collections::HashSet<u64> =
                 stored.lines.iter().map(|line| line.seq).collect();
@@ -4652,11 +4642,9 @@ impl GroupStore {
             // 即使本次没有新行移出热窗口也要核对归档：元数据版本领先于当前
             // 房间（或残留热窗口内 seq）的失败保存尾部必须在这里清理。
             self.ensure_archived(
-                &stored.id,
-                &stored.instance_id,
+                &stored,
                 current.version,
                 committed_boundary,
-                next,
                 &dropped,
                 false,
             )?;
@@ -4686,6 +4674,7 @@ impl GroupStore {
     /// - 删除可逆：先在同目录隐藏名**暂存**归档目录、旧归档与活房间 JSON（全部
     ///   句柄相对无覆盖 rename），任一步失败立即还原已暂存对象并报错——归档与
     ///   历史在逻辑删除提交前绝不被销毁；全部暂存完成才算提交。
+    ///
     /// codex R9 #9/#10 修正：删除意图先持久化为事务清单（见
     /// [`GroupDeleteTxn`]），每推进一步都同步更新；任何房间读、写、删除入口先
     /// 按清单恢复中断的事务（staging=还原公共名，committed=核验身份后清理），

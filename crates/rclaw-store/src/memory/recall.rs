@@ -66,13 +66,17 @@ impl MemoryStore {
             let sanitized = crate::redact_sensitive_text(&String::from_utf8_lossy(&bytes));
             for raw in sanitized.lines() {
                 let line = raw.trim().trim_start_matches("- ").trim();
-                if line.is_empty() || line.starts_with('#') || line.len() > 4800
+                if line.is_empty()
+                    || line.starts_with('#')
+                    || line.len() > 4800
                     || first_memory_threat(line).is_some()
                 {
                     continue;
                 }
                 let normalized = line.to_lowercase();
-                if !terms.iter().all(|term| normalized.contains(term)) || !seen.insert(normalized.clone()) {
+                if !terms.iter().all(|term| normalized.contains(term))
+                    || !seen.insert(normalized.clone())
+                {
                     continue;
                 }
                 if let Some(i) = index.get(&normalized) {
@@ -93,7 +97,10 @@ impl MemoryStore {
             }
             Ok(true)
         };
-        for (kind, name) in [(MemoryTarget::Memory, "MEMORY.md"), (MemoryTarget::User, "USER.md")] {
+        for (kind, name) in [
+            (MemoryTarget::Memory, "MEMORY.md"),
+            (MemoryTarget::User, "USER.md"),
+        ] {
             if target.is_none_or(|t| t == kind) {
                 self.check_target_path(kind)?;
                 visit(name, self.file_for(kind), false)?;

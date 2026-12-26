@@ -429,7 +429,7 @@ fn prepare(ctx: &Ctx, opts: &SealOptions<'_>, pending: Vec<Pending>) -> Result<V
                     new_refs = Some(stored.to_column());
                 }
                 let message_id = row.message_id;
-                let line = Op::Msg(MsgOp { sid, msg: row.msg }).to_line(&item.hlc)?;
+                let line = Op::Msg(Box::new(MsgOp { sid, msg: row.msg })).to_line(&item.hlc)?;
                 Ready {
                     outbox_id: item.outbox_id,
                     line: Some(line),

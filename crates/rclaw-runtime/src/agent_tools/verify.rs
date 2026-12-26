@@ -34,7 +34,10 @@ pub(super) async fn verify_candidate_patch(
         .cloned()
         .collect();
     schemas.sort_by(|a, b| a.name.cmp(&b.name));
-    if !["read", "list", "grep"].iter().all(|name| schemas.iter().any(|s| s.name == *name)) {
+    if !["read", "list", "grep"]
+        .iter()
+        .all(|name| schemas.iter().any(|s| s.name == *name))
+    {
         // 注册表缺只读工具（被禁用 / 嵌入方裁剪）：交叉验证不可用，静默跳过。
         tracing::debug!("交叉验证跳过：只读工具面不完整");
         return None;

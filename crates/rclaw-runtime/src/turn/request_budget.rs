@@ -10,7 +10,11 @@ use crate::options::AgentOptions;
 
 pub(super) fn preserve_recovery_info(original: &str, preview: &mut String) {
     if original.starts_with("[工具输出超出预算已落盘") {
-        if let Some(path) = original.lines().nth(1).filter(|s| s.starts_with("完整内容已存至: ")) {
+        if let Some(path) = original
+            .lines()
+            .nth(1)
+            .filter(|s| s.starts_with("完整内容已存至: "))
+        {
             if !preview.contains(path) {
                 preview.push('\n');
                 preview.push_str(path);
@@ -37,7 +41,10 @@ pub(crate) fn fit(
     }
     let limit = retry_limit.unwrap_or(opts.compression_threshold_tokens);
     let last_call = request.messages.iter().rposition(|m| {
-        m.role == Role::Assistant && m.content.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        m.role == Role::Assistant
+            && m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
     });
     let mut candidates = Vec::new();
     for (i, message) in request.messages.iter().enumerate() {
@@ -49,14 +56,21 @@ pub(crate) fn fit(
                 _ => continue,
             };
             if bytes > 1536 {
-                candidates.push((last_call.is_some_and(|last| i >= last), input, Reverse(bytes), i, j));
+                candidates.push((
+                    last_call.is_some_and(|last| i >= last),
+                    input,
+                    Reverse(bytes),
+                    i,
+                    j,
+                ));
             }
         }
     }
     if candidates.is_empty() {
         return None;
     }
-    let mut size = estimate_request_tokens(request.system.as_deref(), &request.messages, &request.tools);
+    let mut size =
+        estimate_request_tokens(request.system.as_deref(), &request.messages, &request.tools);
     // Prefer old output over arguments, keep the newest batch as long as possible.
     candidates.sort_unstable();
     for (_, _, _, i, j) in candidates {
@@ -68,7 +82,8 @@ pub(crate) fn fit(
             ContentBlock::ToolResult { content, .. } | ContentBlock::Text { text: content } => {
                 let mut preview = head_tail_truncate(content, 1024).into_text();
                 preserve_recovery_info(content, &mut preview);
-                let saved = estimate_text_tokens(content).saturating_sub(estimate_text_tokens(&preview));
+                let saved =
+                    estimate_text_tokens(content).saturating_sub(estimate_text_tokens(&preview));
                 if saved > 0 && fits {
                     return Some((size / 2).max(1));
                 }
@@ -108,33 +123,49 @@ mod tests {
             let id = format!("call-{n}");
             let mut call = Message::plain(Role::Assistant, "");
             call.content = vec![ContentBlock::ToolUse {
-                name: "read".into(), id: id.clone(), input: json!({"path":format!("log-{n}")}),
+                name: "read".into(),
+                id: id.clone(),
+                input: json!({"path":format!("log-{n}")}),
             }];
             let mut result = Message::plain(Role::User, "");
             result.content = vec![ContentBlock::ToolResult {
-                tool_use_id:id, content: format!("{n} {} END", "字".repeat(10_000)), is_error:n==0,
+                tool_use_id: id,
+                content: format!("{n} {} END", "字".repeat(10_000)),
+                is_error: n == 0,
             }];
             messages.extend([call, result]);
         }
         messages.push(Message::plain(Role::User, "保持目标与最新指令"));
-        ChatRequest { system: Some("规则".repeat(2000)), messages, tools: vec![], max_tokens: 1000, stream:false }
+        ChatRequest {
+            system: Some("规则".repeat(2000)),
+            messages,
+            tools: vec![],
+            max_tokens: 1000,
+            stream: false,
+        }
     }
 
     #[test]
     fn first_turn_fits_without_dropping_pairs_or_mutating_original() {
         let original = request();
         let mut req = original.clone();
-        let opts = AgentOptions { compression_threshold_tokens: 64_000, ..AgentOptions::default() };
+        let opts = AgentOptions {
+            compression_threshold_tokens: 64_000,
+            ..AgentOptions::default()
+        };
         let retry = fit(&mut req, &opts, None);
-        let size = |r: &ChatRequest| estimate_request_tokens(r.system.as_deref(), &r.messages, &r.tools);
+        let size =
+            |r: &ChatRequest| estimate_request_tokens(r.system.as_deref(), &r.messages, &r.tools);
         assert!(size(&original) > 100_000);
         assert!(size(&req) <= 64_000);
         assert_eq!(req.messages.len(), original.messages.len());
-        for i in [0,19,20,21] {
+        for i in [0, 19, 20, 21] {
             assert_eq!(req.messages[i].content, original.messages[i].content);
         }
-        assert!(matches!(&req.messages[2].content[0], ContentBlock::ToolResult { tool_use_id, content, is_error:true }
-            if tool_use_id=="call-0" && content.contains("omitted") && content.ends_with("END")));
+        assert!(
+            matches!(&req.messages[2].content[0], ContentBlock::ToolResult { tool_use_id, content, is_error:true }
+            if tool_use_id=="call-0" && content.contains("omitted") && content.ends_with("END"))
+        );
         let before = size(&req);
         fit(&mut req, &opts, retry);
         assert!(size(&req) < before);
@@ -149,13 +180,15 @@ mod tests {
         }
         req.messages[2] = Message::plain(Role::Tool, "y".repeat(60_000));
         req.messages[2].tool_call_id = Some("call-0".into());
-        req.messages.push(Message::plain(Role::User,"保留插话"));
+        req.messages.push(Message::plain(Role::User, "保留插话"));
         fit(&mut req, &AgentOptions::default(), Some(6000));
         assert!(estimate_request_tokens(req.system.as_deref(), &req.messages, &[]) <= 6000);
-        assert_eq!(req.messages[2].tool_call_id.as_deref(),Some("call-0"));
-        assert_eq!(req.messages[3].content[0].as_text(),Some("保留插话"));
-        assert!(matches!(&req.messages[1].content[0], ContentBlock::ToolUse { id, input, .. }
-            if id=="call-0" && input["path"]=="a.txt" && input["content"].as_str().unwrap().contains("truncated")));
+        assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("call-0"));
+        assert_eq!(req.messages[3].content[0].as_text(), Some("保留插话"));
+        assert!(
+            matches!(&req.messages[1].content[0], ContentBlock::ToolUse { id, input, .. }
+            if id=="call-0" && input["path"]=="a.txt" && input["content"].as_str().unwrap().contains("truncated"))
+        );
     }
 
     #[test]
@@ -171,12 +204,18 @@ mod tests {
     #[test]
     fn respects_switches_and_preserves_long_artifact_paths() {
         let mut req = request();
-        let opts = AgentOptions { in_turn_compression_enabled:false, ..AgentOptions::default() };
+        let opts = AgentOptions {
+            in_turn_compression_enabled: false,
+            ..AgentOptions::default()
+        };
         assert!(fit(&mut req, &opts, Some(1)).is_none());
         assert_eq!(req.messages[2].content, request().messages[2].content);
         let path = format!("完整内容已存至: logs/{}.txt", "x".repeat(600));
         let mut preview = String::new();
-        preserve_recovery_info(&format!("[工具输出超出预算已落盘]\n{path}\n..."), &mut preview);
+        preserve_recovery_info(
+            &format!("[工具输出超出预算已落盘]\n{path}\n..."),
+            &mut preview,
+        );
         assert!(preview.contains(&path));
     }
 }

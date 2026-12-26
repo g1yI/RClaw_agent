@@ -1481,7 +1481,7 @@ impl CollaborationState {
         let mut items = executions
             .values()
             .filter(|record| {
-                scope.map_or(true, |(channel, chat_id)| {
+                scope.is_none_or(|(channel, chat_id)| {
                     record.snapshot.spec.source_channel == channel
                         && record.snapshot.spec.origin_chat_id == chat_id
                 })

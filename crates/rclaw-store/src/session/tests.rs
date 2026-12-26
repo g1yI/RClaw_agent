@@ -14,7 +14,12 @@ fn retry_first_message_returns_same_record_as_commit_ledger() {
     let (_dir, s) = store();
     // 让会话行号和消息行号不同，防止两者被误换。
     raw_insert_msg(&s, "desktop", "old", &Message::plain(Role::User, "one"));
-    raw_insert_msg(&s, "desktop", "old", &Message::plain(Role::Assistant, "two"));
+    raw_insert_msg(
+        &s,
+        "desktop",
+        "old",
+        &Message::plain(Role::Assistant, "two"),
+    );
     s.save_pending_commit(&PendingCommitRecord {
         commit_key: "first".into(),
         channel: "desktop".into(),
@@ -54,15 +59,20 @@ fn retry_first_message_returns_same_record_as_commit_ledger() {
     };
     let (row, message) = retry();
     assert_eq!(s.session_row_id("desktop", "new").unwrap(), Some(row));
-    assert_eq!(s.session_tail_message_id("desktop", "new").unwrap(), message);
+    assert_eq!(
+        s.session_tail_message_id("desktop", "new").unwrap(),
+        message
+    );
     assert_eq!(retry(), (row, message));
     assert_eq!(
-        s.lookup_persisted_commit("desktop", "new", "first").unwrap(),
+        s.lookup_persisted_commit("desktop", "new", "first")
+            .unwrap(),
         Some((row, message))
     );
     s.delete_session("desktop", "new").unwrap();
     assert_eq!(
-        s.lookup_persisted_commit("desktop", "new", "first").unwrap(),
+        s.lookup_persisted_commit("desktop", "new", "first")
+            .unwrap(),
         None
     );
 }

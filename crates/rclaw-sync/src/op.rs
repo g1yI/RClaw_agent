@@ -134,7 +134,7 @@ pub enum Op {
         fork_of: Option<ForkOf>,
     },
     #[serde(rename = "msg")]
-    Msg(MsgOp),
+    Msg(Box<MsgOp>),
     #[serde(rename = "session.set")]
     SessionSet {
         sid: String,
@@ -377,7 +377,7 @@ mod tests {
     const HLC: &str = "1763438400000-0001-0123456789abcdef";
 
     fn sample_msg() -> Op {
-        Op::Msg(MsgOp {
+        Op::Msg(Box::new(MsgOp {
             sid: "a".repeat(24),
             msg: WireMsg {
                 gid: "0123456789abcdef.0123456789abcdef".into(),
@@ -394,7 +394,7 @@ mod tests {
                 refs: Vec::new(),
                 artifacts: Vec::new(),
             },
-        })
+        }))
     }
 
     #[test]

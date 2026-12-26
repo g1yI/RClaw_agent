@@ -140,7 +140,7 @@ pub(crate) fn artifact_token_mentioned(haystack: &str, token: &str) -> bool {
         let abs = from + pos;
         let before = haystack[..abs].chars().next_back();
         let after = haystack[abs + token.len()..].chars().next();
-        if before.map_or(true, boundary) && after.map_or(true, boundary) {
+        if before.is_none_or(boundary) && after.is_none_or(boundary) {
             return true;
         }
         let step = haystack[abs + token.len()..]
@@ -172,7 +172,8 @@ pub(crate) struct ToolReceipt {
 impl ToolReceipt {
     fn usable_for_goal_audit(&self) -> bool {
         // Private working notes and recalled text must not certify delivery.
-        !(self.tool == "update_plan" || (self.tool == "memory" && !self.effectful)
+        !(self.tool == "update_plan"
+            || (self.tool == "memory" && !self.effectful)
             || (self.tool == "shell_poll" && !self.effectful))
     }
 }
@@ -850,10 +851,11 @@ fn artifact_path_matches(effect_path: &str, workspace_path: Option<&str>, token:
     if path_norm == token_norm {
         return true;
     }
-    if !token_norm.contains(':') && !token_norm.starts_with('/') {
-        if path_norm.ends_with(&format!("/{token_norm}")) {
-            return true;
-        }
+    if !token_norm.contains(':')
+        && !token_norm.starts_with('/')
+        && path_norm.ends_with(&format!("/{token_norm}"))
+    {
+        return true;
     }
     artifact_token_mentioned(effect_path, token)
 }
@@ -896,9 +898,7 @@ pub(super) fn artifact_evidence_mentions(haystack: &str, token: &str) -> bool {
                     | '|'
             )
     }) {
-        let normalized = normalize_artifact_path(
-            raw.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '！' | '？')),
-        );
+        let normalized = normalize_artifact_path(raw.trim_end_matches(['.', '!', '?', '！', '？']));
         if normalized.is_empty() {
             continue;
         }
@@ -1747,11 +1747,13 @@ impl AgentStatus {
             );
             // A live poll is not evidence of a completed action. Only bounded
             // waits on a matching, running job reset the repetition circuit.
-            let running_poll = call.name == "shell_poll" && !is_error
+            let running_poll = call.name == "shell_poll"
+                && !is_error
                 && shell_lifecycle_metadata(&call.name, &call.input, content)
                     .is_some_and(|v| v["pending_work"]["payload"]["status"] == "running");
-            if running_poll && serde_json::from_str::<serde_json::Value>(&call.input)
-                .is_ok_and(|args| matches!(args["wait_ms"].as_u64(), Some(1000..=30_000)))
+            if running_poll
+                && serde_json::from_str::<serde_json::Value>(&call.input)
+                    .is_ok_and(|args| matches!(args["wait_ms"].as_u64(), Some(1000..=30_000)))
             {
                 self.fingerprints.remove(&tool_call_fingerprint(call));
             }
@@ -2381,16 +2383,14 @@ impl<A: RunAdapter> Run<A> {
                     || artifact_evidence_mentions(&receipt.summary, needle)
             };
             match receipt.tool.as_str() {
-                "write" | "edit" => {
-                    if token_matches(token) {
-                        state = Some(true);
-                        let written = input_path
-                            .as_deref()
-                            .map(normalize_artifact_path)
-                            .unwrap_or_else(|| normalize_artifact_path(token));
-                        written_paths.retain(|existing| existing != &written);
-                        written_paths.push(written);
-                    }
+                "write" | "edit" if token_matches(token) => {
+                    state = Some(true);
+                    let written = input_path
+                        .as_deref()
+                        .map(normalize_artifact_path)
+                        .unwrap_or_else(|| normalize_artifact_path(token));
+                    written_paths.retain(|existing| existing != &written);
+                    written_paths.push(written);
                 }
                 "delete" => {
                     let is_dir = receipt.summary.contains("已删除目录");
@@ -2486,7 +2486,7 @@ impl<A: RunAdapter> Run<A> {
             let action_verb_ok = !actions.is_empty()
                 && actions
                     .iter()
-                    .all(|action| super::goal_clause_mentions_action(&haystack_lower, *action));
+                    .all(|action| super::goal_clause_mentions_action(&haystack_lower, action));
             let operation_ok = !operations.is_empty()
                 && operations.iter().all(|op| receipt_operations.contains(*op));
             let action_ok = if actions.is_empty() && operations.is_empty() {

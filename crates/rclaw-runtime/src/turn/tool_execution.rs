@@ -374,7 +374,6 @@ fn skill_invocation_label(invocations: &[SkillInvocation]) -> Option<String> {
 /// 串行执行路径（原 `execute_tool_batch` 主循环）：逐条处理，允许工具间的状态
 /// 副作用（Skill 激活 / 媒体门禁 / 熔断检查）影响同批后续调用。
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn execute_tool_batch_serial(
     outcome: &rclaw_core::ChatOutcome,
     registry: &ToolRegistry,
@@ -398,9 +397,9 @@ async fn execute_tool_batch_serial(
     let mut index = 0;
     while index < outcome.tool_calls.len() {
         if witness_guard.as_ref().is_some_and(|check| !check()) {
-            for rest in index..outcome.tool_calls.len() {
-                slots[rest] = Some(rejected_call(
-                    &outcome.tool_calls[rest],
+            for (slot, call) in slots.iter_mut().zip(&outcome.tool_calls).skip(index) {
+                *slot = Some(rejected_call(
+                    call,
                     "目标或会话设置已变化，剩余工具调用已取消执行",
                 ));
             }
@@ -682,9 +681,9 @@ async fn execute_tool_batch_serial(
         // memory 失败上限：同一 turn 内连续失败 ≥3 次后不再执行，返回终态拒绝，
         // 防止记忆触顶/反复未命中把整个回复循环卡到预算耗尽。
         if witness_guard.as_ref().is_some_and(|check| !check()) {
-            for rest in index..outcome.tool_calls.len() {
-                slots[rest] = Some(rejected_call(
-                    &outcome.tool_calls[rest],
+            for (slot, call) in slots.iter_mut().zip(&outcome.tool_calls).skip(index) {
+                *slot = Some(rejected_call(
+                    call,
                     "目标或会话设置已变化，剩余工具调用已取消执行",
                 ));
             }
@@ -811,7 +810,10 @@ async fn execute_tool_batch_serial(
         }
         media_blocks.extend(result.attachments);
         result.content = redact_sensitive_text(&result.content);
-        if tc.name == "update_plan" && !result.is_error && !callable_dynamic_tools.contains(&tc.name) {
+        if tc.name == "update_plan"
+            && !result.is_error
+            && !callable_dynamic_tools.contains(&tc.name)
+        {
             state.plan = Some(result.content.clone());
         }
         super::artifact::spill_if_over_budget(
@@ -836,7 +838,10 @@ async fn execute_tool_batch_serial(
 /// `list` 是纯读，且与工具内部分派同序优先于 `operations` 判定；
 /// 无 action/operations 的入参在工具内必然报错，不会走到成功分支。
 fn is_memory_write_call(input: &Value) -> bool {
-    if matches!(input.get("action").and_then(Value::as_str), Some("list" | "search")) {
+    if matches!(
+        input.get("action").and_then(Value::as_str),
+        Some("list" | "search")
+    ) {
         return false;
     }
     if input.get("operations").is_some() {

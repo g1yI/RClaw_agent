@@ -82,7 +82,8 @@ impl TurnState {
     pub(crate) fn apply_persona(&mut self, persona: Option<&crate::bots::BotPersona>) {
         self.denied_tools.clear();
         if let Some(bot) = persona {
-            self.denied_tools.extend(bot.def.denied_tools.iter().cloned());
+            self.denied_tools
+                .extend(bot.def.denied_tools.iter().cloned());
         }
     }
 

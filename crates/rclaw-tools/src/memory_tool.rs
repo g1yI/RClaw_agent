@@ -349,17 +349,28 @@ mod tests {
             MemoryStore::new(layout)
         };
         let main = store("main");
-        main.add_entry(MemoryTarget::Memory,"shared main").unwrap();
+        main.add_entry(MemoryTarget::Memory, "shared main").unwrap();
         let bot = store("bot");
         bot.append_today("shared bot").unwrap();
         let tool = MemoryTool::new(main);
-        let result = turn_state::scope_top_level(Some(bot),None,
-            tool.execute(json!({"action":"search","query":"shared"}))).await;
-        assert!(result.content.contains("shared bot"),"{}",result.content);
+        let result = turn_state::scope_top_level(
+            Some(bot),
+            None,
+            tool.execute(json!({"action":"search","query":"shared"})),
+        )
+        .await;
+        assert!(result.content.contains("shared bot"), "{}", result.content);
         assert!(!result.content.contains("shared main"));
-        for bad in [json!({"limit":0}),json!({"days":366}),json!({"operations":[]})] {
+        for bad in [
+            json!({"limit":0}),
+            json!({"days":366}),
+            json!({"operations":[]}),
+        ] {
             let mut input = json!({"action":"search","query":"shared"});
-            input.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
             assert!(tool.execute(input).await.is_error);
         }
     }

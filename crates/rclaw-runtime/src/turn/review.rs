@@ -5,7 +5,8 @@ use rclaw_tools::{CuratorConfig, SkillCurator};
 
 async fn append_recurrent_observations(instruction: &mut String, memory: &MemoryStore) {
     let store = memory.clone();
-    let Ok(Ok(notes)) = tokio::task::spawn_blocking(move || store.recurring_daily_notes()).await else {
+    let Ok(Ok(notes)) = tokio::task::spawn_blocking(move || store.recurring_daily_notes()).await
+    else {
         return;
     };
     if !notes.is_empty() {
@@ -348,7 +349,11 @@ impl ReviewLifecycle {
                 // existing cadence. It is never sufficient permission to edit.
                 let correction = msg.source() == MessageSource::User
                     && rclaw_tools::looks_like_user_correction(&msg.content);
-                let due = if correction { skill_interval.div_ceil(2) } else { skill_interval };
+                let due = if correction {
+                    skill_interval.div_ceil(2)
+                } else {
+                    skill_interval
+                };
                 if state.skill_iters >= due {
                     state.skill_iters = 0;
                     evolve_due = true;
@@ -723,7 +728,8 @@ impl ReviewLifecycle {
                 threshold => threshold.min(limit),
             };
             request_budget::fit(&mut req, &self.opts, Some(limit));
-            let estimated = estimate_request_tokens(req.system.as_deref(), &req.messages, &req.tools) as u64;
+            let estimated =
+                estimate_request_tokens(req.system.as_deref(), &req.messages, &req.tools) as u64;
             if input_budget > 0 && estimated > remaining {
                 tracing::info!(estimated, remaining, "复盘请求仍超出剩余输入预算，结束复盘");
                 break;

@@ -191,9 +191,9 @@ impl StreamState {
             ConnectFrame::Data(value) => value,
         };
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-            let code = error.get("code").filter(|value| {
-                value.is_number() || value.as_str().is_some_and(|s| !s.is_empty())
-            });
+            let code = error
+                .get("code")
+                .filter(|value| value.is_number() || value.as_str().is_some_and(|s| !s.is_empty()));
             let raw = code.and_then(Value::as_str);
             let frame_code = match raw {
                 Some(text) if CONNECT_CODES.contains(&text) => Some(text.to_string()),

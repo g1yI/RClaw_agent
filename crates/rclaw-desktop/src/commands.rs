@@ -1014,10 +1014,10 @@ fn same_path_key(left: &std::path::Path, right: &std::path::Path) -> bool {
 pub(crate) fn downloads_dir(home: &std::path::Path) -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
-        return std::env::var_os("USERPROFILE")
+        std::env::var_os("USERPROFILE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf())
-            .join("Downloads");
+            .join("Downloads")
     }
     #[cfg(target_os = "macos")]
     {
@@ -2587,7 +2587,11 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
     let session = state.session().ok_or("agent 尚未启动")?;
     let layout = state.layout();
     // 查询开始前已有回执的行若不在快照里，说明已删除。查询期间新建的行留待下次。
-    let before = state.created_sessions.lock().ok().and_then(|m| m.keys().copied().max());
+    let before = state
+        .created_sessions
+        .lock()
+        .ok()
+        .and_then(|m| m.keys().copied().max());
     let mut chats = run_blocking("读取会话列表", move || {
         // 用户自定义会话名（存在库里）优先于派生标题。标题、置顶、摘要、派生标题
         // 在同一读事务里取：删除并重建同一 chat_id 时，分几次读会互相串新旧记录。
@@ -12289,6 +12293,7 @@ fn doc_mime(path: &str) -> Result<&'static str, String> {
 ///   两棵树都没有文件，静默回落只会给出误导性 ENOENT；
 /// - DB 错误：明确报错（fail-closed，与 runtime 把 Err 归一 Unavailable 同哲学）；
 /// - 无会话上下文 / agent 未启动：[存储根]（升级前行为）。
+///
 /// DB 查询与目录物理校验（canonicalize / is_dir）都在阻塞池——断开的网络盘
 /// 不得占住 worker（与 turn 侧 R3-P3-05 同理由）。
 async fn doc_workspace_roots(
@@ -12633,6 +12638,7 @@ fn skill_pkg_of(rel: &str) -> Result<Option<&str>, DocResolveError> {
 /// - 明确不存在的普通分量 / 叶子是目录 / 中间分量是普通文件 → `Missing`
 ///   （非命中，可继续查找；中间分量是普通文件也不等 canonicalize 的
 ///   NotADirectory 分类，codex R2 P2-01）。
+///
 /// 非技能包路径直接 `Ok`（既有宽口径不变）。
 fn precheck_skill_pkg_components(base: &std::path::Path, rel: &str) -> Result<(), DocResolveError> {
     if skill_pkg_of(rel)?.is_none() {
@@ -12671,6 +12677,7 @@ fn check_skill_pkg_boundary(
 ///   [`skill_pkg_marker_present`]），用同一 `resolve_one` 尝试
 ///   `skills/<技能>/<rel>`。跨根合计恰好一个命中才采用；零个返回阶段一最后
 ///   的 `Missing`（错误文案与升级前一致）；两个及以上拒绝（歧义）。
+///
 /// 技能目录读取 / 枚举 / 识别出错、候选被守卫拒绝都 fail-closed 报错，不吞错
 /// （否则「唯一命中」不可证明）；返回唯一结果前复核参与查找的根仍有效。
 fn locate_in_roots(
@@ -13035,6 +13042,10 @@ fn check_chat_doc_link_generation(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri 按前端现有字段名逐项绑定命令参数，合并参数将改变 IPC 协议"
+)]
 pub async fn media_doc_read(
     state: State<'_, AppState>,
     path: String,
@@ -13383,7 +13394,7 @@ fn resolve_workspace_doc_save_path(
     }
     // 运行时保留对象（codex R1 P1-5）：真实落点命中 state.sqlite 族或
     // bots/groups 群房间子树一律拒绝（别名落点也要拦，复用既有判定）。
-    if is_state_db_target(&root, &full) || is_room_state_target(&root, &full) {
+    if is_state_db_target(root, &full) || is_room_state_target(root, &full) {
         return Err("保存目标命中运行时保留文件，已拒绝".into());
     }
     Ok(full)
@@ -13627,6 +13638,13 @@ fn enqueue_trusted_document_reconciliation(
     .map_err(|error| format!("写入待核对记录失败: {error}"))
 }
 
+/// 保存时在路径锁内重新验证当前会话对工作区的授权。
+struct DocSaveContext {
+    session: rclaw_store::SessionStore,
+    home: std::path::PathBuf,
+    chat_id: Option<String>,
+}
+
 /// 内置阅读器 Markdown 保存（`media_doc_read` 的写回侧）：更严路径解析 +
 /// 与 agent 写工具同一把规范路径锁 + [`save_workspace_doc_locked`]。返回
 /// `(新内容 SHA-256 hex, 新文件对象身份)`——身份随版本一起回传，编辑器把
@@ -13639,10 +13657,13 @@ async fn save_workspace_doc_with_lock(
     content: &[u8],
     expected_sha256: &str,
     expected_identity: Option<String>,
-    session: rclaw_store::SessionStore,
-    home: std::path::PathBuf,
-    chat_id: Option<String>,
+    context: DocSaveContext,
 ) -> Result<(String, String), String> {
+    let DocSaveContext {
+        session,
+        home,
+        chat_id,
+    } = context;
     // P2-03（codex R1）+ P2-04（codex R2）：绑定校验、选根、锁内复核、原子落盘
     // 整体在阻塞池——项目工作目录可能是网络盘，同步 canonicalize/读写不得占住
     // async worker。tokio Mutex 的 blocking_lock 不依赖 runtime，阻塞池内取锁与
@@ -13784,6 +13805,10 @@ pub struct MediaDocWriteResult {
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri 按前端现有字段名逐项绑定命令参数，合并参数将改变 IPC 协议"
+)]
 pub async fn media_doc_write(
     state: State<'_, AppState>,
     path: String,
@@ -13821,9 +13846,11 @@ pub async fn media_doc_write(
         content.as_bytes(),
         &expected_sha256,
         expected_identity,
-        session,
-        home,
-        chat_id,
+        DocSaveContext {
+            session,
+            home,
+            chat_id,
+        },
     )
     .await?;
     Ok(MediaDocWriteResult { version, identity })
@@ -13903,7 +13930,7 @@ pub async fn media_doc_resolve_card(
                 };
                 let origin_hit = record_origins.iter().any(|origin| {
                     origin.chat_id == chat
-                        && msg_id.map_or(true, |msg_id| origin.message_id == Some(msg_id))
+                        && msg_id.is_none_or(|msg_id| origin.message_id == Some(msg_id))
                 });
                 if !origin_hit {
                     continue;
@@ -14007,6 +14034,7 @@ fn doc_record_edit_trusted(
 /// 已验证索引文档 ID（codex R10 #15）：按根 + 完整相对路径查现有记录，要求
 /// available/file 且对象身份与本次打开读到的一致；解析失败返回 None（调用方
 /// 回退只读，不注册 docId 为空的可写任务窗/外部编辑快照）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
 fn verified_doc_id_for_path(
     session: &rclaw_store::SessionStore,
     root_key: &str,
@@ -14041,6 +14069,7 @@ fn verified_doc_id_for_path(
 /// 消息 id**，并对照采用文档的来源记录校验（不再由后端从本会话第一条 origin
 /// 反推成另一条消息）；校验不过/未携带一律留空，查看侧退回不带消息区分的严格
 /// 字段核对，绝不把查看记到错误消息上。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
 fn doc_task_clicked_message_id(
     session: &rclaw_store::SessionStore,
     chat_id: &str,
@@ -14104,6 +14133,7 @@ fn doc_task_clicked_message_id(
 /// 单条记录的来源消息 id：sync_ref 的消息行 id 内嵌在 sync_path
 /// （`sid\u{1f}message_id\u{1f}path`）；工作区记录取本会话 conversation 来源里
 /// 带消息 id 的那条（与查看确认侧同构）。
+#[cfg(all(target_os = "android", feature = "apk-host"))]
 fn doc_record_origin_message_id(
     docs: &rclaw_store::document::DocumentStore,
     record: &rclaw_store::document::DocumentRecord,
@@ -14795,6 +14825,10 @@ pub(crate) fn publish_doc_task_generation(
 /// APK 宿主可用；其它平台返回错误（桌面走应用内阅读器，桌面支持同时保留多
 /// 篇）。
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri 按前端现有字段名逐项绑定命令参数，合并参数将改变 IPC 协议"
+)]
 pub async fn doc_task_open(
     state: State<'_, AppState>,
     path: String,
@@ -15573,7 +15607,7 @@ fn resolve_media_file(
     precheck_skill_pkg_components(root, rel)?;
     let full = root.join(rel);
     let full = canonicalize_classified(&full, "媒体文件不存在")?;
-    if !full.starts_with(&root) {
+    if !full.starts_with(root) {
         return Err(DocResolveError::Denied("媒体路径越出工作区".into()));
     }
     // 技能包边界：系统打开 / 保存 / 转发也只认包内真实目标（与读侧同一把尺子）。
@@ -15989,7 +16023,7 @@ fn save_document(home: &std::path::Path, abs: &std::path::Path) -> Result<String
     }
     #[cfg(not(target_os = "android"))]
     {
-        let base = downloads_dir(&home);
+        let base = downloads_dir(home);
         let dir = base.join("RClaw");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
         let name = abs.file_name().ok_or("非法文件名")?;
@@ -20000,7 +20034,7 @@ mod skill_fallback_tests {
         let root = storage_workspace_root(&home);
         write_skill_report(&root, "demo-skill", "reports/x.md", "# hi");
         let located = locate_in_roots(
-            &[root.clone()],
+            std::slice::from_ref(&root),
             "reports/x.md",
             true,
             &super::resolve_workspace_doc_path,
@@ -20025,7 +20059,7 @@ mod skill_fallback_tests {
         std::fs::create_dir_all(root.join("reports")).expect("建目录");
         std::fs::write(root.join("reports").join("x.md"), "exact").expect("写精确文件");
         let located = locate_in_roots(
-            &[root.clone()],
+            std::slice::from_ref(&root),
             "reports/x.md",
             true,
             &super::resolve_workspace_doc_path,
@@ -20177,8 +20211,8 @@ mod skill_fallback_tests {
         let (_dir, home) = workspace();
         let root = storage_workspace_root(&home);
         write_skill_report(&root, "demo-skill", "reports/x.pdf", "pdf");
-        let located =
-            resolve_media_in_roots(&[root.clone()], "reports/x.pdf", true).expect("启用兜底应命中");
+        let located = resolve_media_in_roots(std::slice::from_ref(&root), "reports/x.pdf", true)
+            .expect("启用兜底应命中");
         assert_eq!(located.rel, "skills/demo-skill/reports/x.pdf");
         let err = resolve_media_in_roots(&[root], "reports/x.pdf", false)
             .expect_err("未启用兜底应缺文件");
@@ -20361,7 +20395,7 @@ mod skill_fallback_tests {
             let doc = super::resolve_workspace_doc_path(&root, bad)
                 .expect_err("文档读：前导 ./ 技能路径必须拒绝");
             assert!(doc.to_string().contains("非法文档路径"), "{bad}: {doc}");
-            let media = resolve_media_in_roots(&[root.clone()], bad, false)
+            let media = resolve_media_in_roots(std::slice::from_ref(&root), bad, false)
                 .expect_err("媒体：前导 ./ 技能路径必须拒绝");
             assert!(media.contains("非法文档路径"), "{bad}: {media}");
         }
@@ -20380,7 +20414,7 @@ mod skill_fallback_tests {
         write_skill_report(&root, "a..b", "other/y.md", "z");
         write_skill_report(&root, "beta", "reports/x.md", "hit");
         let located = locate_in_roots(
-            &[root.clone()],
+            std::slice::from_ref(&root),
             "reports/x.md",
             true,
             &super::resolve_workspace_doc_path,

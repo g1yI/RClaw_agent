@@ -38,7 +38,11 @@ impl Tool for UpdatePlan {
     }
 
     async fn execute(&self, input: Value) -> ToolResult {
-        let Some(plan) = input.get("plan").and_then(Value::as_array).filter(|p| p.len() <= 20) else {
+        let Some(plan) = input
+            .get("plan")
+            .and_then(Value::as_array)
+            .filter(|p| p.len() <= 20)
+        else {
             return ToolResult::err("plan 必须为不超过 20 项的数组");
         };
         let mut lines = Vec::new();
@@ -75,10 +79,17 @@ mod tests {
     #[tokio::test]
     async fn checklist_is_validated_as_a_whole() {
         let item = json!({"step":"校验文件","status":"in_progress"});
-        let result = UpdatePlan.execute(json!({"plan":[item, {"step":"交付","status":"pending"}]})).await;
+        let result = UpdatePlan
+            .execute(json!({"plan":[item, {"step":"交付","status":"pending"}]}))
+            .await;
         assert_eq!(result.content, "[>] 校验文件\n[ ] 交付");
         assert_eq!(UpdatePlan.execute(json!({"plan":[]})).await.content, "[]");
-        for bad in [json!([item,item]),json!([{"step":"a\nb","status":"pending"}]),json!([{"step":"a"}]),json!(vec![item;21])] {
+        for bad in [
+            json!([item, item]),
+            json!([{"step":"a\nb","status":"pending"}]),
+            json!([{"step":"a"}]),
+            json!(vec![item; 21]),
+        ] {
             assert!(UpdatePlan.execute(json!({"plan":bad})).await.is_error);
         }
     }

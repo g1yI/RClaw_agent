@@ -27,6 +27,19 @@ use rclaw_core::{ContentBlock, Message, Role};
 /// transcript 行：消息 + compaction boundary 的 meta 原文（R6 P1-02 checked 读取）。
 type TranscriptRow = (Message, Option<String>);
 
+/// 检查点行号、路径、写入后哈希、锚点消息号、渠道、会话和会话记录号。
+pub type CheckpointScanRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    String,
+    String,
+    i64,
+);
+/// 消息行号、消息 JSON、渠道、会话和会话记录号。
+pub type AssistantScanRow = (i64, String, String, String, i64);
+
 use crate::db::{now_ms, Db};
 use crate::fs::Layout;
 use crate::journal::JournalStore;
@@ -866,8 +879,7 @@ impl SessionStore {
 
     /// 当前全局清空代次（与 `save_pending_commit` 抓取/核对同一来源）。
     pub fn pending_clear_generation(&self) -> Result<i64> {
-        self.db
-            .with(|conn| raw::pending_clear_generation_get_tx(conn))
+        self.db.with(raw::pending_clear_generation_get_tx)
     }
 
     /// 追加消息并返回 `(会话行主键, 消息行主键)`，查找/创建会话行与插入消息在
@@ -933,17 +945,7 @@ impl SessionStore {
         &self,
         after_id: i64,
         limit: usize,
-    ) -> Result<
-        Vec<(
-            i64,
-            String,
-            Option<String>,
-            Option<i64>,
-            String,
-            String,
-            i64,
-        )>,
-    > {
+    ) -> Result<Vec<CheckpointScanRow>> {
         self.db.with(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT fc.id, fc.path, fc.after_hash, fc.anchor_message_id, s.channel, s.chat_id, s.id                  FROM file_checkpoint fc JOIN session s ON s.id = fc.session_id                  WHERE fc.is_rewind = 0 AND fc.id > ?1 ORDER BY fc.id ASC LIMIT ?2",
@@ -1118,7 +1120,7 @@ impl SessionStore {
         &self,
         after_id: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, String, String, String, i64)>> {
+    ) -> Result<Vec<AssistantScanRow>> {
         self.db.with(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.data, s.channel, s.chat_id, s.id                  FROM message m JOIN session s ON s.id = m.session_id                  WHERE m.id > ?1 AND m.role = 'assistant' ORDER BY m.id ASC LIMIT ?2",
@@ -4270,10 +4272,8 @@ fn chat_page_before_on(
     }
     let oldest_id = if let Some(oldest) = kept_desc.last() {
         oldest.id
-    } else if let Some(min_scanned) = scanned_min {
-        min_scanned
     } else {
-        0
+        scanned_min.unwrap_or_default()
     };
     let has_older: Option<i64> = if before_id <= 0 {
         None

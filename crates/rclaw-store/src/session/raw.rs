@@ -13,11 +13,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     artifact_chat_key, fork_lineage_key, insert_model_meta, insert_tool_call_metas,
-    parse_tool_call_meta, remove_artifact_dir, session_goal_confirm_key,
-    session_goal_checkpoint_key, session_goal_generation_key, session_goal_key, session_goal_pending_key,
-    session_goal_pending_uncertain_key, session_id, session_model_key, session_pin_key,
-    session_pin_pending_key, validate_compaction_anchors, CompactionMeta, ModelMetaRecord,
-    SessionStore, SessionSummary, ToolCallMetaRecord,
+    parse_tool_call_meta, remove_artifact_dir, session_goal_checkpoint_key,
+    session_goal_confirm_key, session_goal_generation_key, session_goal_key,
+    session_goal_pending_key, session_goal_pending_uncertain_key, session_id, session_model_key,
+    session_pin_key, session_pin_pending_key, validate_compaction_anchors, CompactionMeta,
+    ModelMetaRecord, SessionStore, SessionSummary, ToolCallMetaRecord,
 };
 use crate::db::now_ms;
 use crate::{sync_db, Result, StoreError};
@@ -381,6 +381,7 @@ pub fn mark_message_goal_stage(
 ///   codex R10 #55）——后续聚合行的反向引用可以把它升级为正式关联；
 /// - 已关联：`goal_stage_of` 指向同一个聚合行（本地 id、规范化的 `gid:` 引用，
 ///   或旧库存的裸 GID）。
+///
 /// 缺少 message_meta（例如普通旧回复或伪造未声明阶段的 assistant 行）或指向其它
 /// 聚合/其它元数据类别一律拒绝，导入绝不覆盖已确立的消息元数据。
 pub fn goal_stage_association_compatible(

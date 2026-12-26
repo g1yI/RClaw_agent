@@ -125,7 +125,9 @@ pub fn signal_digest_for_review(skills_dir: &Path, max_entries: usize) -> Option
     // (skill, kind) -> (count, latest detail)
     // Do not replay another chat's text or continue "fixing" a skill for
     // incidents that predate its latest revision.
-    let records = crate::SkillUsageStore::new(skills_dir.to_owned()).records().ok()?;
+    let records = crate::SkillUsageStore::new(skills_dir.to_owned())
+        .records()
+        .ok()?;
     let mut counts = std::collections::BTreeMap::new();
     for signal in signals {
         let skills = if signal.skills.is_empty() {
@@ -134,9 +136,16 @@ pub fn signal_digest_for_review(skills_dir: &Path, max_entries: usize) -> Option
             signal.skills
         };
         for skill in skills {
-            if let Some(patched) = records.get(&skill).and_then(|r| r.last_patched_at.as_deref()) {
-                let Ok(patched) = chrono::DateTime::parse_from_rfc3339(patched) else { continue };
-                let Ok(when) = chrono::DateTime::parse_from_rfc3339(&signal.ts) else { continue };
+            if let Some(patched) = records
+                .get(&skill)
+                .and_then(|r| r.last_patched_at.as_deref())
+            {
+                let Ok(patched) = chrono::DateTime::parse_from_rfc3339(patched) else {
+                    continue;
+                };
+                let Ok(when) = chrono::DateTime::parse_from_rfc3339(&signal.ts) else {
+                    continue;
+                };
                 if when <= patched {
                     continue;
                 }
@@ -256,13 +265,22 @@ mod tests {
     #[test]
     fn review_prioritizes_repeats_and_forgets_pre_patch_feedback() {
         let (_temp, skills) = temp_skills();
-        for name in ["a","b","b","c"] {
-            record_signal(&skills,"user_correction",&[name.to_owned()],"private feedback","cli:other");
+        for name in ["a", "b", "b", "c"] {
+            record_signal(
+                &skills,
+                "user_correction",
+                &[name.to_owned()],
+                "private feedback",
+                "cli:other",
+            );
         }
         let usage = crate::SkillUsageStore::new(skills.clone());
         usage.record_patch("c").unwrap();
         let digest = signal_digest_for_review(&skills, 10).unwrap();
-        assert!(digest.find("b: user_correction ×2").unwrap() < digest.find("a: user_correction").unwrap());
+        assert!(
+            digest.find("b: user_correction ×2").unwrap()
+                < digest.find("a: user_correction").unwrap()
+        );
         assert!(!digest.contains("c: user_correction"));
         assert!(!digest.contains("private feedback"));
     }

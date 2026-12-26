@@ -715,17 +715,32 @@ impl AgentToolRuntime {
 
     // A recovered worker has no task-local persona. Use the persisted source
     // chat in that case, never a model-provided task name or role.
-    fn task_persona(&self, spec: &AgentTaskSpec) -> Result<Option<Arc<crate::bots::BotPersona>>, String> {
+    fn task_persona(
+        &self,
+        spec: &AgentTaskSpec,
+    ) -> Result<Option<Arc<crate::bots::BotPersona>>, String> {
         let chat = crate::turn::rewind::current_chat();
-        let (channel, id) = chat.as_ref().map(|(c,id)| (c.as_str(),id.as_str()))
+        let (channel, id) = chat
+            .as_ref()
+            .map(|(c, id)| (c.as_str(), id.as_str()))
             .unwrap_or((&spec.source_channel, &spec.origin_chat_id));
         let missing = || "来源智能体不存在，子任务已停止".to_string();
         if let Some(name) = crate::bots::current_bot_ctx().and_then(|ctx| ctx.bot_name) {
-            return self.bots.as_ref().and_then(|bots| bots.get(&name)).map(Some).ok_or_else(missing);
+            return self
+                .bots
+                .as_ref()
+                .and_then(|bots| bots.get(&name))
+                .map(Some)
+                .ok_or_else(missing);
         }
-        if channel == crate::bots::BOT_CHANNEL && (id.starts_with("bot-") || id.starts_with("grp-")) {
-            return self.bots.as_ref().and_then(|bots| bots.persona_for_chat(channel,id))
-                .map(Some).ok_or_else(missing);
+        if channel == crate::bots::BOT_CHANNEL && (id.starts_with("bot-") || id.starts_with("grp-"))
+        {
+            return self
+                .bots
+                .as_ref()
+                .and_then(|bots| bots.persona_for_chat(channel, id))
+                .map(Some)
+                .ok_or_else(missing);
         }
         Ok(None)
     }
@@ -1732,7 +1747,10 @@ impl AgentToolRuntime {
         let prepared = persona.and_then(|persona| {
             // Do not wait behind a reset while the parent is holding its read guard.
             let activity = if let Some(bot) = &persona {
-                let guard = bot.memory_activity.clone().try_read_owned()
+                let guard = bot
+                    .memory_activity
+                    .clone()
+                    .try_read_owned()
                     .map_err(|_| "来源智能体记忆正在重置，子任务已停止".to_string())?;
                 let latest = self.task_persona(&spec)?;
                 if !latest.as_ref().is_some_and(|p| Arc::ptr_eq(p, bot)) {
@@ -1767,40 +1785,43 @@ impl AgentToolRuntime {
                     .scope(
                         plan_context,
                         rclaw_tools::turn_state::scope_top_level(
-                            persona.as_ref().map(|bot| bot.memory.clone()), None, async {
-                            if let Some(error) = registration_failure {
-                                return Err(RunTaskFailure::Failed {
-                                    error: format!("团队成员注册失败: {error}"),
-                                    completed_steps: 0,
-                                    media_publish_attempted: false,
-                                });
-                            }
-                            if let Some(identity) = identity.clone() {
-                                CURRENT_AGENT
-                                    .scope(
-                                        identity.clone(),
-                                        self.run_task_inner(
-                                            &spec,
-                                            control.as_ref(),
-                                            &registry,
-                                            &static_schema,
-                                            persona.as_deref(),
-                                            &mut state,
-                                        ),
+                            persona.as_ref().map(|bot| bot.memory.clone()),
+                            None,
+                            async {
+                                if let Some(error) = registration_failure {
+                                    return Err(RunTaskFailure::Failed {
+                                        error: format!("团队成员注册失败: {error}"),
+                                        completed_steps: 0,
+                                        media_publish_attempted: false,
+                                    });
+                                }
+                                if let Some(identity) = identity.clone() {
+                                    CURRENT_AGENT
+                                        .scope(
+                                            identity.clone(),
+                                            self.run_task_inner(
+                                                &spec,
+                                                control.as_ref(),
+                                                &registry,
+                                                &static_schema,
+                                                persona.as_deref(),
+                                                &mut state,
+                                            ),
+                                        )
+                                        .await
+                                } else {
+                                    self.run_task_inner(
+                                        &spec,
+                                        control.as_ref(),
+                                        &registry,
+                                        &static_schema,
+                                        persona.as_deref(),
+                                        &mut state,
                                     )
                                     .await
-                            } else {
-                                self.run_task_inner(
-                                    &spec,
-                                    control.as_ref(),
-                                    &registry,
-                                    &static_schema,
-                                    persona.as_deref(),
-                                    &mut state,
-                                )
-                                .await
-                            }
-                        }),
+                                }
+                            },
+                        ),
                     )
                     .await;
                 turn_state = Some(state);
@@ -1951,8 +1972,10 @@ impl AgentToolRuntime {
         // skills 目录扫描每任务一次：动态上下文与激活失效共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
         let memory = persona.map(|bot| &bot.memory).unwrap_or(&self.memory);
-        let mut system = match persona.map(|bot| Ok(bot.base_prompt.as_ref().clone()))
-            .unwrap_or_else(|| self.base_system_prompt()) {
+        let mut system = match persona
+            .map(|bot| Ok(bot.base_prompt.as_ref().clone()))
+            .unwrap_or_else(|| self.base_system_prompt())
+        {
             Ok(prompt) => prompt,
             Err(error) => {
                 // 注册表尚未回填（理论上到不了这里：子代理只在装配完成后执行），
@@ -2244,7 +2267,9 @@ impl AgentToolRuntime {
                     }
                     Err(error) => {
                         run.record_llm_error(&error);
-                        if attempt < max_retries && crate::turn::error_indicates_context_exceeded(&error) {
+                        if attempt < max_retries
+                            && crate::turn::error_indicates_context_exceeded(&error)
+                        {
                             if let Some(limit) = tighter_limit.take() {
                                 crate::turn::request_budget::fit(&mut req, &self.opts, Some(limit));
                                 continue;
@@ -2508,7 +2533,8 @@ impl AgentToolRuntime {
                     // validation 声明是否可信）。验证超时/失败不阻塞交付（None = 不附言）。
                     if self.opts.verify_candidate_patches && candidate_patch_only {
                         if let Some(verdict) =
-                            verify_candidate_patch(self, spec, registry, static_schema, &final_text).await
+                            verify_candidate_patch(self, spec, registry, static_schema, &final_text)
+                                .await
                         {
                             final_text.push_str("\n\n## Cross-verification (read-only)\n");
                             final_text.push_str(&verdict);

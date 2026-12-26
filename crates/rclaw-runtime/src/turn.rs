@@ -864,9 +864,7 @@ fn goal_evidence_anchors(text: &str) -> HashSet<String> {
             }
             let raw: String = chars[start..i].iter().collect();
             // 只剥尾部句读/路径分隔，保留开头点号（.env.json 等 dotfile 不能被改成 env.json）。
-            let token = raw
-                .trim_end_matches(|ch: char| matches!(ch, '.' | '-' | '/'))
-                .to_string();
+            let token = raw.trim_end_matches(['.', '-', '/']).to_string();
             if token.is_empty() {
                 continue;
             }
@@ -997,7 +995,7 @@ fn goal_clean_artifact_candidate(raw: &str) -> String {
     let raw = goal_question_followup(raw).map_or(raw, |(_, action)| action);
     let mut candidate = raw
         .trim()
-        .trim_start_matches(|c: char| matches!(c, ',' | ';' | ':' | '。' | '；' | '：'))
+        .trim_start_matches([',', ';', ':', '。', '；', '：'])
         .trim_end_matches(|c: char| {
             matches!(
                 c,
@@ -1573,10 +1571,7 @@ fn goal_looks_like_artifact(token: &str) -> bool {
     if token.is_empty() || token.chars().count() > 260 {
         return false;
     }
-    let file_part = token
-        .rsplit(|c: char| c == '/' || c == '\\')
-        .next()
-        .unwrap_or(token);
+    let file_part = token.rsplit(['/', '\\']).next().unwrap_or(token);
     if let Some((stem, ext)) = file_part.rsplit_once('.') {
         if !stem.is_empty()
             && !ext.is_empty()
@@ -2276,12 +2271,9 @@ fn goal_question_answer_polarity(requirement: &str, answer: &str) -> Option<bool
     };
     let required = goal_question_state_anchors(question);
     let lower = question.to_lowercase();
-    let Some((_, predicate)) = lower
+    let (_, predicate) = lower
         .split_once("是否")
-        .or_else(|| lower.split_once("whether"))
-    else {
-        return None;
-    };
+        .or_else(|| lower.split_once("whether"))?;
     if goal_question_state_anchors(predicate).is_empty() {
         return None;
     }
@@ -2360,7 +2352,7 @@ fn goal_requirement_fragment_for_text(objective: &str, text: &str) -> Option<Str
         let anchor_overlap = fragment_anchors
             .iter()
             .filter(|anchor| {
-                let anchor: &String = *anchor;
+                let anchor: &String = anchor;
                 let anchor = anchor.as_str();
                 !goal_is_generic_requirement_anchor(anchor)
                     && !goal_incidental_time_anchor(anchor)
@@ -2374,7 +2366,7 @@ fn goal_requirement_fragment_for_text(objective: &str, text: &str) -> Option<Str
         let action_overlap = fragment_actions
             .iter()
             .filter(|action| {
-                let action: &str = *action;
+                let action: &str = action;
                 text_actions
                     .iter()
                     .any(|text_action| *text_action == action)
@@ -2634,7 +2626,7 @@ fn goal_destination_after_marker(lower: &str, marker_end: usize) -> Option<(Stri
             break;
         }
         // 多词并入只对 ASCII 名字段生效；CJK 连写（或下一字符非空白）即停。
-        let ascii_word = word.chars().all(|ch| ch.is_ascii());
+        let ascii_word = word.is_ascii();
         if !ascii_word || !chars.get(i).copied().is_some_and(|ch| ch.is_whitespace()) {
             break;
         }
@@ -2842,7 +2834,7 @@ fn goal_clause_non_affirmative(clause: &str, requirement: &str) -> bool {
     let requirement_lower = requirement.to_lowercase();
     let english_words = |c: char| !(c.is_ascii_alphanumeric() || c == '\'');
     for word in lower.split(english_words).filter(|word| !word.is_empty()) {
-        if matches!(
+        if (matches!(
             word,
             "not"
                 | "no"
@@ -2869,14 +2861,12 @@ fn goal_clause_non_affirmative(clause: &str, requirement: &str) -> bool {
                 | "attempt"
                 | "attempted"
                 | "attempting"
-        ) || word.ends_with("n't")
-        {
-            if !requirement_lower
+        ) || word.ends_with("n't"))
+            && !requirement_lower
                 .split(english_words)
                 .any(|token| token == word)
-            {
-                return true;
-            }
+        {
+            return true;
         }
         if matches!(
             word,
@@ -3059,7 +3049,7 @@ fn goal_text_terminal_failure_rejected(text: &str, requirement: &str) -> bool {
 /// 没被/未被`（中间可隔 `被/有/曾`）紧跟时视为否定；仅当 requirement 本身
 /// 要求该族动作（[`goal_terminal_family_allowed`]）才判非肯定。
 fn goal_cjk_negated_terminal(text_lower: &str, requirement: &str) -> bool {
-    const FAMILY_STEMS: &[(&str, &'static str)] = &[
+    const FAMILY_STEMS: &[(&str, &str)] = &[
         ("取消", "cancel"),
         ("中止", "cancel"),
         ("终止", "cancel"),
@@ -3080,7 +3070,7 @@ fn goal_cjk_negated_terminal(text_lower: &str, requirement: &str) -> bool {
         while let Some(rel) = text_lower[search..].find(stem) {
             let pos = search + rel;
             let prefix = &text_lower[..pos];
-            let trimmed = prefix.trim_end_matches(|c: char| matches!(c, '被' | '有' | '曾'));
+            let trimmed = prefix.trim_end_matches(['被', '有', '曾']);
             if NEG_PREFIXES.iter().any(|neg| trimmed.ends_with(*neg))
                 && goal_terminal_family_allowed(requirement, family)
             {
@@ -3926,7 +3916,7 @@ fn goal_evidence_grounded(
         // notes.md 已校对” 不得把两处出处拼起来为捏造的「校对 report.md」背书。
         let mut clauses = candidate_affirmative
             .into_iter()
-            .chain(receipts_affirmative.into_iter());
+            .chain(receipts_affirmative);
         let grounded_in_single_clause = clauses.any(|clause| {
             let clause_ops = goal_operation_categories(&clause);
             let operations_ok =
@@ -4009,9 +3999,9 @@ fn goal_split_actionable_ascii_conjuncts(piece: &str) -> Vec<String> {
     };
     let is_and_at = |i: usize| -> bool {
         chars[i] == ' '
-            && chars[i + 1].to_ascii_lowercase() == 'a'
-            && chars[i + 2].to_ascii_lowercase() == 'n'
-            && chars[i + 3].to_ascii_lowercase() == 'd'
+            && chars[i + 1].eq_ignore_ascii_case(&'a')
+            && chars[i + 2].eq_ignore_ascii_case(&'n')
+            && chars[i + 3].eq_ignore_ascii_case(&'d')
             && chars[i + 4] == ' '
     };
     let mut split_at: Option<usize> = None;
@@ -4175,7 +4165,7 @@ fn goal_requirement_fragments(objective: &str) -> Vec<String> {
                 }
                 let marker_chars: Vec<char> = marker.chars().collect();
                 let end = i.checked_add(marker_chars.len())?;
-                if end <= chars.len() && &chars[i..end] == &marker_chars[..] {
+                if end <= chars.len() && chars[i..end] == marker_chars[..] {
                     if goal_recipient_list_continues(
                         &current,
                         marker,
@@ -5763,8 +5753,7 @@ fn user_message_pauses_goal(content: &str) -> bool {
             "pause",
         ];
         let starts_with_pause_imperative = {
-            let stripped_once =
-                trimmed_line.trim_start_matches(|c: char| matches!(c, '请' | '先' | ' ' | '\t'));
+            let stripped_once = trimmed_line.trim_start_matches(['请', '先', ' ', '\t']);
             let stripped = stripped_once.strip_prefix("麻烦").unwrap_or(stripped_once);
             let stripped = stripped.strip_prefix("帮我").unwrap_or(stripped);
             let stripped = stripped.trim_start();
@@ -6102,15 +6091,12 @@ fn goal_confirmation_directives(text: &str) -> Vec<String> {
             || (goal_confirmation_revoked(&part) && goal_clause_conditional(&part));
         // 在小写副本上切分：确认判定的关键词匹配本身就大小写不敏感。
         let mut rest = part.to_lowercase();
-        loop {
-            // 取最早出现的对比连词，逐段切分。
-            let Some((marker, pos)) = contrastive
-                .iter()
-                .filter_map(|marker| rest.find(marker).map(|pos| (*marker, pos)))
-                .min_by_key(|(_, pos)| *pos)
-            else {
-                break;
-            };
+        // 取最早出现的对比连词，逐段切分。
+        while let Some((marker, pos)) = contrastive
+            .iter()
+            .filter_map(|marker| rest.find(marker).map(|pos| (*marker, pos)))
+            .min_by_key(|(_, pos)| *pos)
+        {
             let head = rest[..pos].trim().to_string();
             rest = rest[pos + marker.len()..].trim().to_string();
             if !head.is_empty() {
@@ -7013,8 +6999,7 @@ async fn register_turn_document_deliverables(
         }
         let mut superseded = false;
         let mut chain_tail = identity.to_string();
-        for next_index in (index + 1)..calls.len() {
-            let next_call = &calls[next_index];
+        for (next_index, next_call) in calls.iter().enumerate().skip(index + 1) {
             if next_call.name == "delete" {
                 let same_path = metadata_at(next_index)
                     .and_then(|effect| effect.get("path"))
@@ -7151,8 +7136,7 @@ fn normalize_document_candidate(raw: &str) -> Option<String> {
             s = head;
         }
     }
-    let s =
-        s.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '。' | '，' | '；'));
+    let s = s.trim_end_matches([',', ';', ')', ']', '}', '。', '，', '；']);
     let s = s.strip_prefix("./").unwrap_or(s);
     if s.is_empty() || !is_document_deliverable_ext(&document_ext_lower(s)) {
         return None;
@@ -9082,6 +9066,8 @@ static DELETED_REJECT_INFLIGHT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 const DELETED_REJECT_INFLIGHT_MAX: usize = 64;
 
+type EffectLedger = HashMap<(String, String, Option<i64>), VecDeque<ArchivedEffect>>;
+
 /// 占用回执名额的守卫：任务被取消 / panic 时 Drop 归还名额。
 struct RejectSlotGuard;
 impl Drop for RejectSlotGuard {
@@ -9135,7 +9121,7 @@ pub struct TurnManager {
     /// 对账（真机误拒实测：纯报告型回复被判「write_or_update 无回执」后整条回复被丢）。
     /// 本 turn 匹配失败时回退此账本；目标代次（`Option<i64>`，无目标 = None）隔离
     /// 不同目标（codex R8 #49）：旧目标的成功写入不得阻塞新目标要求的新写入。
-    effect_ledger: Mutex<HashMap<(String, String, Option<i64>), VecDeque<ArchivedEffect>>>,
+    effect_ledger: Mutex<EffectLedger>,
 
     /// 每阶段确认策略的内存有效值（按会话 + 目标快照）；持久化失败/不确定时据此
     /// 阻止自动续跑而不是回退到原目标重新推断。
@@ -11539,11 +11525,17 @@ impl TurnManager {
                 block.push_str("\n[Goal progress] 本目标此前阶段进展（不要重复已完成项）：");
                 if !progress.completed.is_empty() {
                     block.push_str("\n已完成：");
-                    block.push_str(&Self::bound_goal_audit_text(&format!("\n- {}",progress.completed.join("\n- ")), 2400));
+                    block.push_str(&Self::bound_goal_audit_text(
+                        &format!("\n- {}", progress.completed.join("\n- ")),
+                        2400,
+                    ));
                 }
                 if !progress.evidence.is_empty() {
                     block.push_str("\n证据：");
-                    block.push_str(&Self::bound_goal_audit_text(&format!("\n- {}",progress.evidence.join("\n- ")), 2400));
+                    block.push_str(&Self::bound_goal_audit_text(
+                        &format!("\n- {}", progress.evidence.join("\n- ")),
+                        2400,
+                    ));
                 }
                 if let Some(next) = &progress.next_step {
                     block.push_str(&format!("\n下一步：{next}"));
@@ -14906,7 +14898,11 @@ impl TurnManager {
                         goal_progress.bind(snapshot, turn_record_id);
                         if changed && !is_cron && msg.source() == MessageSource::User {
                             goal_progress.previous_stage = goal_checkpoint::load(
-                                &self.session.journal(), snapshot, &msg.channel, &msg.chat_id, turn_record_id,
+                                &self.session.journal(),
+                                snapshot,
+                                &msg.channel,
+                                &msg.chat_id,
+                                turn_record_id,
                             );
                         }
                         if !is_cron && msg.source() == MessageSource::User {
@@ -14960,7 +14956,9 @@ impl TurnManager {
                     if goal_relevant_request {
                         if goal_progress.stage_row_ids.is_empty() {
                             if let Some(previous) = &goal_progress.previous_stage {
-                                tail_message.content.push(ContentBlock::text(previous.hint(state.plan.is_none())));
+                                tail_message
+                                    .content
+                                    .push(ContentBlock::text(previous.hint(state.plan.is_none())));
                             }
                         }
                         if let Some(block) = Self::goal_reminder_block(
@@ -15943,9 +15941,17 @@ impl TurnManager {
                                                 }
                                                 if !budget_ok {
                                                     let reason = "已达到本次目标迭代上限，目标保留。请核对进度后再继续";
-                                                    goal_progress.pause_reason = Some(reason.to_string());
-                                                    let note = compose_goal_pause_note(&goal_progress, Some(&decision), reason);
-                                                    final_text = Some(goal_append_stage_bodies(&note, &goal_progress.stage_bodies));
+                                                    goal_progress.pause_reason =
+                                                        Some(reason.to_string());
+                                                    let note = compose_goal_pause_note(
+                                                        &goal_progress,
+                                                        Some(&decision),
+                                                        reason,
+                                                    );
+                                                    final_text = Some(goal_append_stage_bodies(
+                                                        &note,
+                                                        &goal_progress.stage_bodies,
+                                                    ));
                                                     break 'react;
                                                 }
                                                 let notice = goal_progress_notice(&decision);
@@ -17083,7 +17089,11 @@ impl TurnManager {
                         snapshot.generation,
                     ) {
                         Ok(true) => {
-                            goal_checkpoint::remove_stale(&self.session.journal(), &msg.channel, &msg.chat_id);
+                            goal_checkpoint::remove_stale(
+                                &self.session.journal(),
+                                &msg.channel,
+                                &msg.chat_id,
+                            );
                             self.clear_goal_confirmation(&msg.channel, &msg.chat_id);
                             let summary = goal_met_summary.take().unwrap_or_default();
                             let receipt = if summary.is_empty() {

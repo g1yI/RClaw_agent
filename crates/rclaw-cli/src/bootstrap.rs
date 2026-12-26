@@ -1460,7 +1460,8 @@ pub async fn assemble_core_with(
         agent_tools_registry.clone(),
         channel_info.clone(),
         web_search_control.clone(),
-    ).with_bot_registry(bots.clone());
+    )
+    .with_bot_registry(bots.clone());
     // Layer 2b（ZCode 移植）：子代理独立模型/推理级别——Agent 工具的 `model` 入参按
     // [[llm.providers]] 名字解析为独立 provider（入参校验期已拒绝未知名字）。
     // 必须在任何 clone 交给工具之前注入（factory 槽位对全部 clone 共享，这里只是

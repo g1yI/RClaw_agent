@@ -1466,9 +1466,9 @@ async fn file_tools_refuse_the_protected_sync_dir() {
     fs::write(zone.join("secrets.json"), r#"{"key":"needle-secret"}"#).unwrap();
     fs::write(zone.join("trash").join("old.json"), "needle-trash").unwrap();
     fs::write(home.join("note.txt"), "needle-plain").unwrap();
-    fs::write(b.join("state.sqlite"),"needle-db").unwrap();
+    fs::write(b.join("state.sqlite"), "needle-db").unwrap();
     fs::create_dir_all(b.join("bots/groups")).unwrap();
-    fs::write(b.join("bots/groups/private.json"),"needle-group").unwrap();
+    fs::write(b.join("bots/groups/private.json"), "needle-group").unwrap();
     fs::write(b.join("inside.txt"), "needle-inside").unwrap();
 
     for access in [ToolAccess::Sandboxed, ToolAccess::Unrestricted] {
@@ -1506,7 +1506,7 @@ async fn file_tools_refuse_the_protected_sync_dir() {
                 let paths = Glob::new(b.clone())
                     .execute(json!({"pattern": "**/*", "path": dir}))
                     .await;
-                assert!(paths.is_error, "{access:?} glob {dir}: {}",paths.content);
+                assert!(paths.is_error, "{access:?} glob {dir}: {}", paths.content);
                 assert!(r.is_error, "{access:?} grep {dir}: {}", r.content);
                 let r = DeleteFile::new(b.clone())
                     .execute(json!({"path": dir}))
@@ -1534,11 +1534,15 @@ async fn file_tools_refuse_the_protected_sync_dir() {
         assert!(!listed.is_error, "{}", listed.content);
         assert!(listed.content.contains("note.txt") && listed.content.contains("inside.txt"));
         assert!(!listed.content.contains("secrets.json") && !listed.content.contains("old.json"));
-        assert!(!listed.content.contains("private.json") && !listed.content.contains("state.sqlite"));
-        let paths = Glob::new(b.clone()).execute(json!({"pattern":"**/*","path":slash(&home)})).await;
-        assert!(paths.content.contains("inside.txt"),"{}",paths.content);
-        for hidden in ["private.json","state.sqlite","secrets.json","old.json"] {
-            assert!(!paths.content.contains(hidden), "{}",paths.content);
+        assert!(
+            !listed.content.contains("private.json") && !listed.content.contains("state.sqlite")
+        );
+        let paths = Glob::new(b.clone())
+            .execute(json!({"pattern":"**/*","path":slash(&home)}))
+            .await;
+        assert!(paths.content.contains("inside.txt"), "{}", paths.content);
+        for hidden in ["private.json", "state.sqlite", "secrets.json", "old.json"] {
+            assert!(!paths.content.contains(hidden), "{}", paths.content);
         }
         let found = Grep::new(b.clone())
             .execute(json!({"pattern": "needle", "path": slash(&home)}))
@@ -1587,27 +1591,49 @@ async fn file_tools_refuse_the_protected_sync_dir() {
 async fn glob_and_filtered_grep_observe_relative_paths_and_bounds() {
     let b = base();
     fs::create_dir_all(b.join("src/sub")).unwrap();
-    for file in ["a.rs", "src/a.txt", "src/sub/b.rs", "state.sqlite", "state.sqlite-wal"] {
+    for file in [
+        "a.rs",
+        "src/a.txt",
+        "src/sub/b.rs",
+        "state.sqlite",
+        "state.sqlite-wal",
+    ] {
         fs::write(b.join(file), "Ab[c\n").unwrap();
     }
     fs::create_dir_all(b.join("bots/groups")).unwrap();
-    fs::write(b.join("bots/groups/room.json"),"private room state").unwrap();
+    fs::write(b.join("bots/groups/room.json"), "private room state").unwrap();
     let glob = Glob::new(b.clone());
     let all = glob.execute(json!({"pattern":"**/*"})).await;
     assert_eq!(all.content, "a.rs\nsrc/a.txt\nsrc/sub/b.rs\n");
-    let capped = glob.execute(json!({"pattern":"*.rs","max_results":1})).await;
+    let capped = glob
+        .execute(json!({"pattern":"*.rs","max_results":1}))
+        .await;
     assert!(capped.content.starts_with("a.rs\n[已达"));
     let nested = glob.execute(json!({"pattern":"src/**/*.rs"})).await;
     assert_eq!(nested.content, "src/sub/b.rs\n");
-    for bad in [json!({"pattern":"["}), json!({"pattern":"*","path":true}), json!({"pattern":"*","max_results":0})] {
+    for bad in [
+        json!({"pattern":"["}),
+        json!({"pattern":"*","path":true}),
+        json!({"pattern":"*","max_results":0}),
+    ] {
         assert!(glob.execute(bad).await.is_error);
     }
     let grep = Grep::new(b);
-    let blocked = grep.execute(json!({"path":".","pattern":"private room state"})).await;
+    let blocked = grep
+        .execute(json!({"path":".","pattern":"private room state"}))
+        .await;
     assert!(blocked.content.starts_with("未找到匹配"));
     let hits = grep.execute(json!({"path":".","pattern":"ab[","literal":true,"ignore_case":true,"glob":"src/**/*.rs"})).await;
     assert!(hits.content.contains("src/sub/b.rs:1:"), "{}", hits.content);
     assert_eq!(hits.content.lines().count(), 1);
-    assert!(grep.execute(json!({"path":".","pattern":"a","glob":"["})).await.is_error);
-    assert!(grep.execute(json!({"path":".","pattern":"a","literal":1})).await.is_error);
+    assert!(
+        grep.execute(json!({"path":".","pattern":"a","glob":"["}))
+            .await
+            .is_error
+    );
+    assert!(
+        grep.execute(json!({"path":".","pattern":"a","literal":1}))
+            .await
+            .is_error
+    );
 }

@@ -27,7 +27,9 @@ impl Checkpoint {
 
 fn clean(text: &str, limit: usize) -> String {
     rclaw_store::redact_sensitive_text(&goal_sanitize_text(text))
-        .chars().take(limit).collect()
+        .chars()
+        .take(limit)
+        .collect()
 }
 
 pub(super) fn save(
@@ -38,7 +40,8 @@ pub(super) fn save(
     decision: &GoalAuditDecision,
     plan: Option<&str>,
 ) -> rclaw_store::Result<bool> {
-    let (Some(snapshot), Some(record_id)) = (&progress.bound_snapshot, progress.bound_record_id) else {
+    let (Some(snapshot), Some(record_id)) = (&progress.bound_snapshot, progress.bound_record_id)
+    else {
         return Ok(false);
     };
     let previous = progress.previous_stage.as_ref();
@@ -52,10 +55,17 @@ pub(super) fn save(
     completed.drain(..completed.len().saturating_sub(12));
     let stage = Checkpoint {
         completed,
-        remaining: decision.remaining.iter().take(12).map(|s| clean(s, 160)).collect(),
+        remaining: decision
+            .remaining
+            .iter()
+            .take(12)
+            .map(|s| clean(s, 160))
+            .collect(),
         next_step: decision.next_step.as_deref().map(|s| clean(s, 240)),
-        plan: plan.or_else(|| previous.and_then(|p| p.plan.as_deref()))
-            .filter(|p| *p != "[]").map(|p| clean(p, 1600)),
+        plan: plan
+            .or_else(|| previous.and_then(|p| p.plan.as_deref()))
+            .filter(|p| *p != "[]")
+            .map(|p| clean(p, 1600)),
     };
     let data = json!({
         "record_id": record_id,
@@ -93,9 +103,16 @@ pub(super) fn load(
 /// Compare-and-delete so cleanup never removes a newly committed handoff.
 pub(super) fn remove_stale(journal: &JournalStore, channel: &str, chat_id: &str) {
     let key = key(channel, chat_id);
-    let Ok(Some(data)) = journal.kv_get(&key) else { return };
-    let Ok(current) = TurnManager::goal_snapshot_at_checked(journal, channel, chat_id) else { return };
-    if !current.as_ref().is_some_and(|s| TurnManager::goal_pending_value_matches_snapshot(&data, s)) {
+    let Ok(Some(data)) = journal.kv_get(&key) else {
+        return;
+    };
+    let Ok(current) = TurnManager::goal_snapshot_at_checked(journal, channel, chat_id) else {
+        return;
+    };
+    if !current
+        .as_ref()
+        .is_some_and(|s| TurnManager::goal_pending_value_matches_snapshot(&data, s))
+    {
         if let Err(error) = journal.kv_delete_if(&key, &data) {
             tracing::warn!("旧阶段检查点清理失败: {error}");
         }

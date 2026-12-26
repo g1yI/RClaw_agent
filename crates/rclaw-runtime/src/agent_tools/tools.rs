@@ -680,12 +680,7 @@ impl Tool for ClaudeAgentTool {
                 Err(error) => return ToolResult::err(error),
             };
             let rendered = output.to_string();
-            return with_agent_pending_metadata(
-                ToolResult::ok(rendered),
-                &self.name,
-                output,
-                false,
-            );
+            return with_agent_pending_metadata(ToolResult::ok(rendered), self.name, output, false);
         }
 
         // Layer 2a（ZCode 移植）：前台自动转后台。任务从 t=0 起就是登记过的后台执行
@@ -762,12 +757,7 @@ impl Tool for ClaudeAgentTool {
                         "next": ["AgentStatus", "AgentWait", "AgentCancel"]
                     });
                     let rendered = payload.to_string();
-                    with_agent_pending_metadata(
-                        ToolResult::ok(rendered),
-                        &self.name,
-                        payload,
-                        false,
-                    )
+                    with_agent_pending_metadata(ToolResult::ok(rendered), self.name, payload, false)
                 }
             }
         }

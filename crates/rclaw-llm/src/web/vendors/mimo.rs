@@ -192,12 +192,11 @@ impl StreamState {
                 let content = value.get("content").and_then(Value::as_str).unwrap_or("");
                 self.error = Some(util::classify_code(content).unwrap_or(WebErrorKind::Forbidden));
             }
-            "sensitive_query" | "sensitive_title" => {
+            "sensitive_query" | "sensitive_title"
                 // 截断原因保留最高优先级：已记录的 length 不被过滤事件覆盖。
-                if self.vendor_stop.is_none() {
+                if self.vendor_stop.is_none() => {
                     self.vendor_stop = Some("content_filter".to_string());
                 }
-            }
             "usage" => {
                 let prompt_tokens = value
                     .get("promptTokens")

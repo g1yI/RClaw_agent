@@ -231,10 +231,7 @@ pub fn is_sensitive_document_dir_segment(segment: &str) -> bool {
 /// 同时按 `/` 与 `\` 切分路径段（codex R8 #19）：Windows 风格相对路径或原始
 /// 同步附件路径里的 `output\secrets\tokens.txt` 不能绕过敏感目录检查。
 pub fn is_sensitive_document_rel(rel: &str) -> bool {
-    let segments: Vec<&str> = rel
-        .split(|c| c == '/' || c == '\\')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     let Some(name) = segments.last().copied() else {
         return false;
     };

@@ -28,7 +28,7 @@ const DOCUMENTS_SCAN_KV: &str = "documents-scan-state";
 fn layout_of(state: &AppState) -> Layout {
     state
         .layout()
-        .unwrap_or_else(|| Layout::new(&state.home.join("agent")))
+        .unwrap_or_else(|| Layout::new(state.home.join("agent")))
 }
 
 fn normalized_ext(path_or_name: &str) -> String {
@@ -1085,15 +1085,15 @@ pub(super) fn atomic_replace_verified(
                         backup.display()
                     ));
                 }
-                return Err(format!(
+                Err(format!(
                     "保存冲突：目标在替换前/后被其他写者更新，双方版本均保留（备份 {} 与当前目标），请手动核对",
                     backup.display()
-                ));
+                ))
             }
             Err(error) => {
                 // 不确定 ReplaceFileW 是否已移动对象：保留临时文件与备份，不删任何
                 // 可能仍属于他方/旧版本的对象。
-                return Err(error);
+                Err(error)
             }
         }
     }
@@ -1118,6 +1118,7 @@ pub(super) fn atomic_replace_verified(
 /// - Unix：固定父目录句柄（O_DIRECTORY|O_NOFOLLOW）后先核对「路径当前指向的
 ///   目录对象」仍是父目录本体，再在固定句柄上 fstatat 核对 (dev,ino)，一致才
 ///   unlinkat(父句柄, 名字)。路径在其它目录的挂载/更名不影响删除作用点。
+///
 /// 返回 false = 无法确立独占所有权（打开失败/身份不符/不可核对）——调用方
 /// 必须保留对象，绝不退化为按路径盲删。
 #[cfg(windows)]
@@ -2774,6 +2775,8 @@ fn record_is_trusted_document(
         .map_err(|e| format!("读取文档编辑信任失败: {e}"))
 }
 
+type DocumentHashCache = std::collections::HashMap<String, ((String, i64, i64, String), u64, u64)>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct DocumentsScanState {
     #[serde(default)]
@@ -2811,7 +2814,7 @@ struct DocumentsScanState {
     /// 历史/输出扫描的文件事实缓存（路径+对象身份 → 版本/大小/修改时间），
     /// 同一文件被多条历史记录引用时只哈希一次。
     #[serde(default)]
-    hash_cache: std::collections::HashMap<String, ((String, i64, i64, String), u64, u64)>,
+    hash_cache: DocumentHashCache,
     #[serde(default)]
     hash_budget_spent: u64,
     /// 历史消息多候选在预算耗尽时的消息内候选偏移（避免多文件消息反复卡在同一行）。
@@ -3005,7 +3008,7 @@ pub async fn documents_list(
                 }
                 st.at = chrono::Utc::now().timestamp_millis();
                 save_scan_state(&session_bg, &st);
-                if !scan_state_pending(&st) && !(sync_available && !st.sync_enabled_seen) {
+                if !scan_state_pending(&st) && (!sync_available || st.sync_enabled_seen) {
                     break;
                 }
             }
@@ -3267,7 +3270,7 @@ pub async fn documents_scan(state: State<'_, AppState>) -> Result<DocumentScanDt
             }
             for _ in 0..8 {
                 scan_documents_batch(&session, &layout, &roots, sync.as_ref(), &mut st)?;
-                if !scan_state_pending(&st) && !(sync_available && !st.sync_enabled_seen) {
+                if !scan_state_pending(&st) && (!sync_available || st.sync_enabled_seen) {
                     break;
                 }
             }
@@ -3348,9 +3351,7 @@ fn record_is_sensitive(record: &DocumentRecord) -> bool {
         // 对实际源路径（root + rel）应用共享敏感政策（codex R8 #19/#25 / R10 #34）：
         // 根目录自身及其祖先目录、相对路径段任一命中敏感目录名都拒绝；可解析时
         // 按完整 canonical 路径再核对一次（解析符号链接后的真实祖先目录）。
-        let trimmed_root = record
-            .root_key
-            .trim_end_matches(|c: char| c == '/' || c == '\\');
+        let trimmed_root = record.root_key.trim_end_matches(['/', '\\']);
         let full_path = format!("{trimmed_root}/{}", record.rel_path);
         if is_sensitive_doc_path(&full_path) {
             return true;
@@ -4083,7 +4084,7 @@ fn file_stat_generation(path: &Path) -> (u64, u64) {
 /// 重新核对当前元数据代次，原位改写导致的代次变化会重新哈希；超过预算返回
 /// Ok(None) 由调用方暂停游标待下批重试。
 fn scan_facts_cached(
-    _cache: &mut std::collections::HashMap<String, ((String, i64, i64, String), u64, u64)>,
+    _cache: &mut DocumentHashCache,
     spent: &mut u64,
     canon: &Path,
     root: &Path,
@@ -4385,7 +4386,7 @@ fn scan_documents_batch(
                     }
                     continue;
                 }
-                match verified_file_facts_checked(&full, &root, &record.file_identity) {
+                match verified_file_facts_checked(&full, root, &record.file_identity) {
                     Ok((version, size, modified_at, observed_identity)) => {
                         if version != record.version
                             || size != record.size
@@ -5144,7 +5145,7 @@ fn resolve_sync_ref_target(
                     || item.rel_path.as_deref() == Some(parts.path.as_str()))
                 && parts
                     .message_id
-                    .map_or(true, |message_id| item.message_id == message_id)
+                    .is_none_or(|message_id| item.message_id == message_id)
         })
         .collect();
     if matches.is_empty() {
@@ -5627,7 +5628,7 @@ impl Drop for StagingDirGuard {
 }
 
 enum DocReconcileOutcome {
-    Updated(DocumentRecord),
+    Updated(Box<DocumentRecord>),
     Removed(String),
 }
 
@@ -5660,14 +5661,14 @@ async fn reconcile_doc_identity(
             || current.rel_path != snapshot.rel_path
         {
             // 可信保存/扫描已刷新同一条记录：用新身份重试，绝不拿旧快照删它。
-            return Ok(DocReconcileOutcome::Updated(current));
+            return Ok(DocReconcileOutcome::Updated(Box::new(current)));
         }
         let Some((root, _)) = roots.iter().find(|(_, key)| key == &current.root_key) else {
             return Err("文档所在项目目录未授权或已失效".to_string());
         };
         match resolve_doc_file(&current) {
             Ok(full) => match open_regular_checked(&full, root, &current.file_identity) {
-                Ok(_) => Ok(DocReconcileOutcome::Updated(current)),
+                Ok(_) => Ok(DocReconcileOutcome::Updated(Box::new(current))),
                 Err(FileOpenCheckError::IdentityChanged) => {
                     if pending_reconcile.blocks_retirement(&current.root_key, &current.rel_path) {
                         return Err("文档索引仍有待核对的身份更新，请稍后重试".to_string());
@@ -5685,7 +5686,7 @@ async fn reconcile_doc_identity(
                                         || next.root_key != current.root_key
                                         || next.rel_path != current.rel_path;
                                     if changed {
-                                        Ok(DocReconcileOutcome::Updated(next))
+                                        Ok(DocReconcileOutcome::Updated(Box::new(next)))
                                     } else {
                                         Err("文档身份核对冲突，请稍后重试".to_string())
                                     }
@@ -5714,7 +5715,7 @@ async fn reconcile_doc_identity(
                                             || next.root_key != current.root_key
                                             || next.rel_path != current.rel_path;
                                         if changed {
-                                            Ok(DocReconcileOutcome::Updated(next))
+                                            Ok(DocReconcileOutcome::Updated(Box::new(next)))
                                         } else {
                                             Err(error)
                                         }
@@ -5744,7 +5745,7 @@ async fn reconcile_doc_identity(
                                         || next.root_key != current.root_key
                                         || next.rel_path != current.rel_path;
                                     if changed {
-                                        Ok(DocReconcileOutcome::Updated(next))
+                                        Ok(DocReconcileOutcome::Updated(Box::new(next)))
                                     } else {
                                         Err(error)
                                     }
@@ -5867,7 +5868,7 @@ pub async fn document_open(
             .await?
             {
                 DocReconcileOutcome::Updated(next) => {
-                    record = next;
+                    record = *next;
                     continue;
                 }
                 DocReconcileOutcome::Removed(message) => return Err(message),
@@ -5887,7 +5888,7 @@ pub async fn document_open(
                     .await?
                     {
                         DocReconcileOutcome::Updated(next) => {
-                            record = next;
+                            record = *next;
                             continue;
                         }
                         DocReconcileOutcome::Removed(message) => return Err(message),
@@ -6085,7 +6086,7 @@ pub async fn document_read(
                 .await?
                 {
                     DocReconcileOutcome::Updated(next) => {
-                        record = next;
+                        record = *next;
                         continue;
                     }
                     DocReconcileOutcome::Removed(message) => return Err(message),
@@ -6110,7 +6111,7 @@ pub async fn document_read(
                         .await?
                         {
                             DocReconcileOutcome::Updated(next) => {
-                                record = next;
+                                record = *next;
                                 continue;
                             }
                             DocReconcileOutcome::Removed(message) => return Err(message),
@@ -6288,6 +6289,10 @@ fn doc_key_matches_record(record: &DocumentRecord, key: &str) -> bool {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri 按前端现有字段名逐项绑定命令参数，合并参数将改变 IPC 协议"
+)]
 pub async fn document_viewed_path(
     state: State<'_, AppState>,
     workspace: Option<String>,
@@ -6384,15 +6389,15 @@ pub async fn document_viewed_path(
                     || record.status != "available"
                     || record_is_sensitive(record)
                     || record.sync_blob.as_deref() != Some(blob)
-                    || !chat_filter.map_or(true, |chat| record.sync_chat.as_deref() == Some(chat))
-                    || requested_document.map_or(false, |id| record.doc_id != id)
-                    || requested_key.map_or(false, |key| !doc_key_matches_record(record, key))
+                    || chat_filter.is_some_and(|chat| record.sync_chat.as_deref() != Some(chat))
+                    || requested_document.is_some_and(|id| record.doc_id != id)
+                    || requested_key.is_some_and(|key| !doc_key_matches_record(record, key))
                     || requested_message
-                        .map_or(false, |mid| sync_ref_record_message_id(record) != Some(mid))
+                        .is_some_and(|mid| sync_ref_record_message_id(record) != Some(mid))
                 {
                     return false;
                 }
-                requested_path.map_or(true, |raw| sync_ref_path_matches_exact(record, raw))
+                requested_path.is_none_or(|raw| sync_ref_path_matches_exact(record, raw))
             })
             .collect();
         let chosen = if candidates.len() == 1 {
@@ -7266,30 +7271,26 @@ fn preserve_line_endings_delimited(
     let record_is_multiline = |record: &DelimitedRecord| record.last_line > record.first_line;
     let mid_orig_records = &orig_records[prefix..orig_mid_end];
     let mid_new_records = &new_records[prefix..new_mid_end];
-    let orig_mid_has_multiline = mid_orig_records
-        .iter()
-        .any(|record| record_is_multiline(record));
-    let new_mid_has_multiline = mid_new_records
-        .iter()
-        .any(|record| record_is_multiline(record));
+    let orig_mid_has_multiline = mid_orig_records.iter().any(&record_is_multiline);
+    let new_mid_has_multiline = mid_new_records.iter().any(&record_is_multiline);
     if (orig_mid_has_multiline || new_mid_has_multiline)
         && !mid_orig_records.is_empty()
         && !mid_new_records.is_empty()
     {
         let orig_multi: Vec<&DelimitedRecord> = mid_orig_records
             .iter()
-            .filter(|record| record_is_multiline(*record))
+            .filter(|record| record_is_multiline(record))
             .collect();
         let new_multi: Vec<&DelimitedRecord> = mid_new_records
             .iter()
-            .filter(|record| record_is_multiline(*record))
+            .filter(|record| record_is_multiline(record))
             .collect();
         let correspondence_established = orig_multi.len() == new_multi.len()
             && orig_multi
                 .iter()
                 .zip(new_multi.iter())
                 .all(|(orig_record, new_record)| {
-                    canonical(orig_slice(*orig_record)) == canonical(new_slice(*new_record))
+                    canonical(orig_slice(orig_record)) == canonical(new_slice(new_record))
                 });
         if !correspondence_established {
             return Err(reject(
@@ -8711,7 +8712,7 @@ fn read_external_snapshot_bytes(
     let meta_before = handle
         .metadata()
         .map_err(|e| format!("读取快照信息失败: {e}"))?;
-    if !meta_before.is_file() || meta_before.len() as u64 > MEDIA_MAX_BYTES {
+    if !meta_before.is_file() || meta_before.len() > MEDIA_MAX_BYTES {
         return Err("快照文件过大或类型异常".to_string());
     }
     let size_before = meta_before.len();

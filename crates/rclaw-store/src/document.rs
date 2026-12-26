@@ -516,6 +516,10 @@ impl DocumentStore {
     /// 记录/更新一份文件产物（按 `root_key + rel_path` 唯一，幂等）。
     /// 保留既有收藏与最近查看时间；`allow_missing_revive=false` 时，已标记
     /// `missing` 的旧登记不会因同路径后来出现的另一版本而被自动复活/指向。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "保留既有的公开登记接口及与带身份版本一致的参数顺序"
+    )]
     pub fn upsert_file(
         &self,
         root_key: &str,

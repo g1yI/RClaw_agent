@@ -795,9 +795,8 @@ pub(super) fn tool_is_effectful(name: &str) -> bool {
 
 pub(super) fn tool_call_is_effectful(call: &rclaw_core::ToolCall) -> bool {
     if call.name == "memory" {
-        return !serde_json::from_str::<Value>(&call.input).is_ok_and(|input| {
-            matches!(input["action"].as_str(), Some("list" | "search"))
-        });
+        return !serde_json::from_str::<Value>(&call.input)
+            .is_ok_and(|input| matches!(input["action"].as_str(), Some("list" | "search")));
     }
     if call.name != "shell" {
         return tool_is_effectful(&call.name);

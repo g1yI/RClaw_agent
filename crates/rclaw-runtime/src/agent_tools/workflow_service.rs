@@ -2457,7 +2457,7 @@ impl WorkflowService {
                 visible.push(next);
             }
         }
-        visible.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        visible.sort_by_key(|run| std::cmp::Reverse(run.updated_at));
         // codex R10 #51：除把传递可达的后继补入 runs 外，每条记录还暴露完整后继链 id
         // （successor_chain）：上游账本即使按 newest-first 顺序处理，也能从起点一次
         // 拿到 A→B→C 全部传递后继并授权/对账，不再只看到直接后继。
