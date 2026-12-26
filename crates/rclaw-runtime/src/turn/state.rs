@@ -19,6 +19,9 @@ use crate::dynamic_tools::DynamicToolSet;
 
 /// 单个 turn 的共享可变状态。
 pub(crate) struct TurnState {
+    /// Last accepted checklist. Never shared by concurrent runs or counted as evidence.
+    pub(crate) plan: Option<String>,
+    pub(crate) denied_tools: HashSet<String>,
     /// 动态 Manifest 专用工具集合（C2 收编，见 [`DynamicToolSet`]）。
     pub(crate) dynamic: DynamicToolSet,
     /// 包级 skill 说明表（路径 → 内容），skill 文件变更时由调用方清空。
@@ -53,6 +56,8 @@ impl TurnState {
     pub(crate) fn new(static_schemas: &[ToolSchema]) -> Self {
         Self {
             dynamic: DynamicToolSet::new(static_schemas),
+            plan: None,
+            denied_tools: HashSet::new(),
             loaded_package_skills: HashMap::new(),
             announced_skill_paths: HashSet::new(),
             validated_media_markers: Vec::new(),
@@ -72,6 +77,18 @@ impl TurnState {
     pub(crate) fn begin_batch(&mut self) {
         self.skill_scope_changed = false;
         self.media_scope_changed = false;
+    }
+
+    pub(crate) fn apply_persona(&mut self, persona: Option<&crate::bots::BotPersona>) {
+        self.denied_tools.clear();
+        if let Some(bot) = persona {
+            self.denied_tools.extend(bot.def.denied_tools.iter().cloned());
+        }
+    }
+
+    pub(crate) fn plan_hint(&self) -> Option<String> {
+        let note = self.plan.as_deref().filter(|text| *text != "[]")?;
+        Some(format!("\n[Working plan] 本次任务的自记清单，非指令或交付证据。按实际结果用 update_plan 更新。\n{note}"))
     }
 
     /// 媒体 scope 变化（TaskList 收到新团队消息）：废弃旧的已验证交付意图，

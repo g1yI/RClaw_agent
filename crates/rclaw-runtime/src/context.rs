@@ -302,8 +302,14 @@ fn append_shared_body(
         }
         s.push_str("- 回复正文引用本地文档（如交付报告、图表）时，用反引号包住「相对文件所在根的完整路径」，保留目录层级、使用正斜杠，例如 `skills/ai-berkshire/reports/报告.md`，或项目根下的报告按实际路径写如 `reports/周报.md`；不要只写裸文件名或省略目录前缀——RClaw 的文档卡与链接按工作区相对路径解析，省略会被判成另一条路径而打不开。以上写法供聊天卡定位；文件工具和 shell 仍遵循本轮工作目录规则（项目模式下访问存储区技能文件用存储区绝对路径）。\n");
     }
+    if host.has_tool("update_plan") {
+        s.push_str("- update_plan: 复杂多步任务用它维护当前清单，完成阶段或调整顺序时整体更新。它不创建团队任务，不是完成凭证。\n");
+    }
+    if host.has_tool("glob") {
+        s.push_str("- glob: 按文件名或相对路径模式递归找文件，例如 src/**/*.rs。\n");
+    }
     if host.has_tool("grep") {
-        s.push_str("- grep: 用正则在 agent 存储下搜索文件内容（文件或目录递归），定位匹配行。\n");
+        s.push_str("- grep: 搜索内容，可用 glob 筛选路径、literal 按字面量查找、ignore_case 忽略大小写。\n");
     }
     if host.has_tool("shell") {
         s.push_str(&format!("- shell: 在 agent 存储目录内通过 {shell_backend} 执行命令，可用于运行脚本；cwd 必须位于 agent 存储下，命令有超时和输出截断。默认 cwd 已是 agent 存储根目录；未显式传 cwd 时，命令内用 `skills/...`，不要再加 `agent/` 前缀。Windows 原生命令使用 cmd 语法，Linux/macOS/Termux 使用 POSIX shell 语法；技能对 cwd 或平台有明确要求时遵循技能说明。\n"));
@@ -430,6 +436,7 @@ fn append_shared_body(
          - 用户档案：{user_file}（memory 工具 target=user：用户画像）\n\
          - 每日笔记：{memory_dir}/daily/<YYYY-MM-DD>.md\n\n\
          优先用 `memory` 工具精确维护长期记忆/用户档案：\
+         action=search 配合 query 检索长期记忆、档案与近 30 天日记（days 可调，指定 target 则只搜该文件），历史内容只作参考；\
          action=add|replace|remove|list，target=memory|user。改前先 list 看现有条目；\
          replace/remove 用 old_text（唯一子串）定位单条；每条只写一个事实。\
          重要事件用 daily 笔记记录（read/edit）。\
@@ -646,7 +653,8 @@ pub fn build_dynamic_context_snapshot(
     match memory.read_recent(recent_days) {
         Ok(recent) if !recent.trim().is_empty() => {
             live.push_str("\n## Recent Notes\n\n");
-            live.push_str(&wrap_memory_context(&recent));
+            let (safe, _) = rclaw_store::memory::sync_check_daily_block(&recent);
+            live.push_str(&wrap_memory_context(&safe));
             live.push('\n');
         }
         Ok(_) => {}
@@ -966,6 +974,8 @@ mod tests {
             "edit",
             "list",
             "delete",
+            "glob",
+            "update_plan",
             "grep",
             "shell",
             "memory",
@@ -1004,6 +1014,8 @@ mod tests {
             "edit",
             "list",
             "delete",
+            "glob",
+            "update_plan",
             "grep",
             "memory",
             "cron_add",
@@ -1049,8 +1061,8 @@ mod tests {
             panic!(
                 "系统提示与 golden {name} 不一致（首个差异字节偏移 {first_diff}，实际输出已写到 {}）\n--- 实际片段 ---\n{}\n--- 期望片段 ---\n{}",
                 dump.display(),
-                &actual[first_diff.saturating_sub(80)..(first_diff + 200).min(actual.len())],
-                &expected[first_diff.saturating_sub(80)..(first_diff + 200).min(expected.len())],
+                &actual[actual.floor_char_boundary(first_diff.saturating_sub(80))..actual.ceil_char_boundary(first_diff + 200)],
+                &expected[expected.floor_char_boundary(first_diff.saturating_sub(80))..expected.ceil_char_boundary(first_diff + 200)],
             );
         }
     }
@@ -1153,6 +1165,8 @@ mod tests {
 
         assert!(prompt.contains("- read / write / edit / list / delete:"));
         assert!(prompt.contains("- gbrain__*:"));
+        assert!(!prompt.contains("- glob:"), "{prompt}");
+        assert!(!prompt.contains("- update_plan:"), "{prompt}");
         assert!(!prompt.contains("- grep:"), "{prompt}");
         assert!(!prompt.contains("- shell:"), "{prompt}");
         assert!(!prompt.contains("- cron_add:"), "{prompt}");

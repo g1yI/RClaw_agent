@@ -131,6 +131,11 @@ pub fn session_goal_generation_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal-gen/{channel}/{chat_id}")
 }
 
+/// Last verified stage, scoped to the local session record and goal generation.
+pub fn session_goal_checkpoint_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-checkpoint/{channel}/{chat_id}")
+}
+
 /// 会话目标的「每阶段等待确认」持久要求（绑定目标快照，随目标/会话生命周期清理）。
 pub fn session_goal_confirm_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal-confirm/{channel}/{chat_id}")
@@ -2927,7 +2932,7 @@ impl SessionStore {
             tx.execute(
                 "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-goal-gen/%' \
                  OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-goal-pending/%' \
-                 OR key LIKE 'session-goal-pending-uncertain/%' \
+                 OR key LIKE 'session-goal-pending-uncertain/%' OR key LIKE 'session-goal-checkpoint/%' \
                  OR key LIKE 'session-fork/%' \
                  OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' \
                  OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%' \

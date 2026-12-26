@@ -811,16 +811,11 @@ mod tests {
         assert!(job_id.starts_with("job-"), "{}", job_id);
 
         // 轮询直到终态（最多 ~10s）。
-        let mut final_poll: Option<ToolResult> = None;
-        for _ in 0..100 {
-            let p = poll.execute(serde_json::json!({ "job_id": job_id })).await;
-            if !p.content.contains("status: running") {
-                final_poll = Some(p);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        for invalid in [serde_json::json!(-1), serde_json::json!(30001), serde_json::json!("1")] {
+            let bad = poll.execute(serde_json::json!({"job_id":job_id, "wait_ms":invalid})).await;
+            assert!(bad.is_error);
         }
-        let p = final_poll.expect("后台任务应在超时前结束");
+        let p = poll.execute(serde_json::json!({ "job_id": job_id, "wait_ms": 10000 })).await;
         assert!(!p.is_error, "{}", p.content);
         assert!(p.content.contains("status: 0"), "{}", p.content);
         assert!(p.content.contains("bg-output"), "{}", p.content);

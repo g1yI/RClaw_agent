@@ -578,6 +578,9 @@ pub(super) fn tool_receipt_matches_action(receipt: &ToolReceipt, action: Externa
             .to_ascii_lowercase();
         return shell_command_matches_action(&command, action);
     }
+    if tool == "update_plan" {
+        return false;
+    }
     if tool == "memory" {
         return memory_input_matches_action(&input, action);
     }

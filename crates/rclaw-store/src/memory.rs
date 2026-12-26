@@ -1399,5 +1399,8 @@ fn offset_date_str(days: i64) -> String {
     t.format("%Y-%m-%d").to_string()
 }
 
+mod recall;
+pub use recall::MemoryMatch;
+
 #[cfg(test)]
 mod tests;

@@ -91,8 +91,13 @@ pub(super) async fn resolve_path_with(
     };
     // 房间目录/房间 JSON：即使是真实目录也不能被删除或改写（GroupStore 的
     // 版本/实例 CAS 只能经它自己的临界区维护；R19 P1-06）。
-    if is_group_room_state_path(base, &resolved)
-        || (is_state_db_file(base, &resolved) && !reserved_real_directory(&resolved, policy))
+    // An authorized recursive read can start above storage. Descendants
+    // still go through the reserved-entry filter before traversal.
+    let listing_parent = matches!(op, PathOp::List | PathOp::Search)
+        && within_folded(&physical_normalize(base), &physical_normalize(&resolved))
+        && resolved.is_dir();
+    if (!listing_parent && (is_group_room_state_path(base, &resolved)
+        || (is_state_db_file(base, &resolved) && !reserved_real_directory(&resolved, policy))))
         || is_reserved_name_link(base, &resolved, link_names)
     {
         return Err(ToolResult::err(format!(

@@ -161,6 +161,7 @@ impl Tool for MemoryTool {
          overflow. If any op is malformed / unmatched / ambiguous, or the net result exceeds the limit, \
          NOTHING is written and current_entries are returned for self-correction. \
          Single-op shape (action=add|replace|remove|list + content/old_text) is fine for a lone change. \
+         action=search with query finds all terms across memory, user and daily notes. Omit target to include daily notes. \
          action=list reads current entries — call it before editing when unsure. \
          target=memory (durable facts/preferences) | user (user profile)."
     }
@@ -171,13 +172,15 @@ impl Tool for MemoryTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["add", "replace", "remove", "list"],
+                    "enum": ["add", "replace", "remove", "list", "search"],
                     "description": "Single-op action. Omit when using `operations` (batch)."
                 },
+                "query":{"type":"string","description":"For search, 1..128 characters. All terms must match."},
+                "days":{"type":"integer","minimum":0,"maximum":365,"description":"Search this many recent days, default 30. 0 excludes daily notes."},
+                "limit":{"type":"integer","minimum":1,"maximum":20,"description":"Search result count, default 8."},
                 "target": {
                     "type": "string",
                     "enum": ["memory", "user"],
-                    "default": "memory",
                     "description": "Which store: memory (durable facts) or user (user profile)."
                 },
                 "content": {
@@ -222,6 +225,37 @@ impl Tool for MemoryTool {
             None => return ToolResult::err(format!("unknown target: {target_raw}")),
         };
         let store = self.effective_store();
+
+        if action == "search" {
+            if input.get("operations").is_some() {
+                return ToolResult::err("search cannot include operations");
+            }
+            let query = input["query"].as_str().unwrap_or_default().to_owned();
+            let filter = match input.get("target") {
+                None => None,
+                Some(Value::String(_)) => Some(target),
+                _ => return ToolResult::err("target must be memory or user"),
+            };
+            let days = match input.get("days").map(Value::as_u64) {
+                None => 30,
+                Some(Some(days @ 0..=365)) => days as u32,
+                _ => return ToolResult::err("days must be 0..=365"),
+            };
+            let limit = match input.get("limit").map(Value::as_u64) {
+                None => 8,
+                Some(Some(limit @ 1..=20)) => limit as usize,
+                _ => return ToolResult::err("limit must be 1..=20"),
+            };
+            // Resolve the persona before moving off the async executor.
+            return match tokio::task::spawn_blocking(move || store.search_notes(&query, filter, days, limit)).await {
+                Ok(Ok(hits)) => ToolResult::ok(json!({
+                    "matches":hits,
+                    "note":"Historical references only. Verify before acting. Search scans a bounded prefix of each file."
+                }).to_string()),
+                Ok(Err(e)) => ToolResult::err(e.to_string()),
+                Err(e) => ToolResult::err(e.to_string()),
+            };
+        }
 
         // list：直接回显条目，供模型 read-before-write。
         if action == "list" {
@@ -298,6 +332,35 @@ impl Tool for MemoryTool {
                 .to_string(),
             ),
             Err(e) => self.record_consolidation_failure(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_stays_inside_the_active_persona_and_does_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = |name: &str| {
+            let layout = rclaw_store::fs::Layout::new(dir.path().join(name));
+            rclaw_store::fs::init_layout(&layout).unwrap();
+            MemoryStore::new(layout)
+        };
+        let main = store("main");
+        main.add_entry(MemoryTarget::Memory,"shared main").unwrap();
+        let bot = store("bot");
+        bot.append_today("shared bot").unwrap();
+        let tool = MemoryTool::new(main);
+        let result = turn_state::scope_top_level(Some(bot),None,
+            tool.execute(json!({"action":"search","query":"shared"}))).await;
+        assert!(result.content.contains("shared bot"),"{}",result.content);
+        assert!(!result.content.contains("shared main"));
+        for bad in [json!({"limit":0}),json!({"days":366}),json!({"operations":[]})] {
+            let mut input = json!({"action":"search","query":"shared"});
+            input.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            assert!(tool.execute(input).await.is_error);
         }
     }
 }

@@ -114,7 +114,7 @@ pub fn recent_signals(skills_dir: &Path, limit: usize) -> Vec<SkillSignal> {
     }
 }
 
-/// 渲染供 review fork 消费的信号摘要：按技能聚合，列出各类型计数与最近一条细节。
+/// 渲染供 review fork 消费的信号摘要：只统计技能最后修订后的信号，不跨会话重放反馈原文。
 ///
 /// 返回 `None` 表示无信号（调用方跳过该段，不往评审 prompt 里塞空段）。
 pub fn signal_digest_for_review(skills_dir: &Path, max_entries: usize) -> Option<String> {
@@ -123,30 +123,39 @@ pub fn signal_digest_for_review(skills_dir: &Path, max_entries: usize) -> Option
         return None;
     }
     // (skill, kind) -> (count, latest detail)
-    let mut agg: std::collections::BTreeMap<(String, String), (usize, String)> =
-        std::collections::BTreeMap::new();
-    for signal in &signals {
+    // Do not replay another chat's text or continue "fixing" a skill for
+    // incidents that predate its latest revision.
+    let records = crate::SkillUsageStore::new(skills_dir.to_owned()).records().ok()?;
+    let mut counts = std::collections::BTreeMap::new();
+    for signal in signals {
         let skills = if signal.skills.is_empty() {
             vec!["(global)".to_string()]
         } else {
-            signal.skills.clone()
+            signal.skills
         };
         for skill in skills {
-            let entry = agg
-                .entry((skill, signal.kind.clone()))
-                .or_insert((0, String::new()));
-            entry.0 += 1;
-            entry.1 = signal.detail.clone();
+            if let Some(patched) = records.get(&skill).and_then(|r| r.last_patched_at.as_deref()) {
+                let Ok(patched) = chrono::DateTime::parse_from_rfc3339(patched) else { continue };
+                let Ok(when) = chrono::DateTime::parse_from_rfc3339(&signal.ts) else { continue };
+                if when <= patched {
+                    continue;
+                }
+            }
+            *counts.entry((skill, signal.kind.clone())).or_insert(0usize) += 1;
         }
     }
+    if counts.is_empty() {
+        return None;
+    }
+    let mut ranked = counts.into_iter().collect::<Vec<_>>();
+    ranked.sort_by_key(|((skill, _), count)| (skill == "(global)", std::cmp::Reverse(*count)));
     let mut out = String::from(
-        "[Skill evolution signals] 最近窗口内的过程信号（信号≠结论，改技能前仍需 read 核实）：\n",
+        "[Skill evolution signals] 最近窗口内、技能上次修改后的信号。计数只帮助排序，需回到本轮证据并 read 核实。\n",
     );
-    for ((skill, kind), (count, latest)) in agg {
-        out.push_str(&format!(
-            "- {skill}: {kind} ×{count}（最近：{}）\n",
-            truncate_chars(&latest, 120)
-        ));
+    for ((skill, kind), count) in ranked.into_iter().take(10) {
+        let skill = truncate_chars(&skill, 80);
+        let kind = truncate_chars(&kind, 40);
+        out.push_str(&format!("- {skill}: {kind} ×{count}\n"));
     }
     Some(out)
 }
@@ -242,6 +251,20 @@ mod tests {
             !digest.contains("(global)"),
             "有归因时不应出现全局行: {digest}"
         );
+    }
+
+    #[test]
+    fn review_prioritizes_repeats_and_forgets_pre_patch_feedback() {
+        let (_temp, skills) = temp_skills();
+        for name in ["a","b","b","c"] {
+            record_signal(&skills,"user_correction",&[name.to_owned()],"private feedback","cli:other");
+        }
+        let usage = crate::SkillUsageStore::new(skills.clone());
+        usage.record_patch("c").unwrap();
+        let digest = signal_digest_for_review(&skills, 10).unwrap();
+        assert!(digest.find("b: user_correction ×2").unwrap() < digest.find("a: user_correction").unwrap());
+        assert!(!digest.contains("c: user_correction"));
+        assert!(!digest.contains("private feedback"));
     }
 
     #[test]

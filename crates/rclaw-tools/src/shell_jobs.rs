@@ -371,6 +371,7 @@ impl Tool for ShellPoll {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "The job_id returned by shell(background=true)."},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "description": "Wait up to this long for exit, returning early on completion. Use 30000 for long jobs. Default 0."},
                 "max_bytes": {
                     "type": "integer",
                     "minimum": 256,
@@ -394,6 +395,11 @@ impl Tool for ShellPoll {
         if !is_valid_job_id(job_id) {
             return ToolResult::err(format!("非法 job_id: {job_id}"));
         }
+        let wait_ms = match input.get("wait_ms").map(Value::as_u64) {
+            None => 0,
+            Some(Some(ms @ 0..=30_000)) => ms,
+            _ => return ToolResult::err("wait_ms 必须是 0..=30000 的整数"),
+        };
         let max_bytes = match input.get("max_bytes") {
             None => DEFAULT_POLL_BYTES,
             Some(value) => match value.as_u64() {
@@ -420,6 +426,15 @@ impl Tool for ShellPoll {
             };
         };
 
+        // Never hold the job table lock or take ownership of a running job while waiting.
+        if wait_ms > 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), async {
+                while !job.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+        }
         let exit = *exit_cell(&job.exit);
         if exit != JobExit::Running {
             // 终态：取走任务，短暂等待读取任务冲刷最后几字节，再读文件。

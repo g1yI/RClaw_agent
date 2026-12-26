@@ -899,7 +899,10 @@ impl Tool for ListDir {
                          请在设置›项目管理修正该项目的目录后重试"
                     ));
                 }
-                crate::access::TurnWorkspace::Project(cwd) => cwd,
+                crate::access::TurnWorkspace::Project(_) => match resolve_path(&self.base, ".", PathOp::List).await {
+                    Ok(path) => path,
+                    Err(error) => return error,
+                },
                 crate::access::TurnWorkspace::Storage => {
                     let _ = rclaw_store::ensure_dir(&self.base);
                     self.base.clone()
@@ -910,7 +913,7 @@ impl Tool for ListDir {
         // 归一后的遍历根与调用者书写的 base 域可能不同域，条目展示路径若用归一域，
         // 调用者按 base 域书写的 prefix 永远匹配不上。展示统一重映射回调用者域。
         let display_root = normalize_alias(&self.base, &root);
-        let entries = match collect_entries(&root, &display_root, prefix) {
+        let entries = match collect_entries(&self.base, &root, &display_root, prefix) {
             Ok(e) => e,
             Err(e) => return ToolResult::err(format!("无法列出 {}: {e}", root.display())),
         };
@@ -937,10 +940,10 @@ fn normalize_alias(base: &Path, root: &Path) -> PathBuf {
 
 /// 递归收集 base 下相对路径以 prefix 过滤的文件清单。
 /// `display_base` 是条目展示路径的前缀域（可能与遍历用的真实根存在别名差异）。
-fn collect_entries(base: &Path, display_base: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
+fn collect_entries(storage: &Path, base: &Path, display_base: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
     let mut out = Vec::new();
     // 从深度 0（base 自身这一层）开始递归。
-    walk_depth(base, base, display_base, prefix, &mut out, 0)?;
+    walk_depth(storage, base, base, display_base, prefix, &mut out, 0)?;
     Ok(out)
 }
 
@@ -949,6 +952,7 @@ fn collect_entries(base: &Path, display_base: &Path, prefix: &str) -> std::io::R
 /// 不再使用单参 `walk`：加上 `depth` 既能做递归深度上限，也让签名清晰表达「这是
 /// 有界递归」。
 fn walk_depth(
+    storage: &Path,
     base: &Path,
     dir: &Path,
     display_base: &Path,
@@ -978,6 +982,9 @@ fn walk_depth(
         };
         let is_symlink = meta.file_type().is_symlink();
         let is_real_dir = meta.is_dir() && !is_symlink;
+        if !search_entry_allowed(storage, &path) {
+            continue;
+        }
         // 以 display_base 为根的相对展示路径（条目自身的路径仍在 base 下，列出它是安全的）。
         let rel = path
             .strip_prefix(base)
@@ -990,8 +997,8 @@ fn walk_depth(
             out.push(full);
         }
         // 禁区目录（多端同步的密钥与状态）只列出这一条，不进去。
-        if is_real_dir && !crate::access::walk_entry_is_protected(&path) {
-            walk_depth(base, &path, display_base, prefix, out, depth + 1)?;
+        if is_real_dir {
+            walk_depth(storage, base, &path, display_base, prefix, out, depth + 1)?;
         }
     }
     Ok(())
@@ -1000,6 +1007,143 @@ fn walk_depth(
 // ===========================================================================
 // grep
 // ===========================================================================
+
+// A recursive search from the storage root must respect the same boundaries
+// as a direct lookup. Check reserved directories before descending.
+fn search_entry_allowed(base: &Path, entry: &Path) -> bool {
+    if crate::access::walk_entry_is_protected(entry) || walk_entry_is_state_db(base, entry) {
+        return false;
+    }
+    !(entry.file_name().is_some_and(|name| same_name_folded(name, std::ffi::OsStr::new("groups")))
+        && is_group_room_state_path(base, entry))
+}
+
+/// Match slash-separated paths relative to the search root, or just a basename.
+struct FilePattern {
+    matcher: globset::GlobMatcher,
+    basename: bool,
+}
+
+impl FilePattern {
+    fn parse(pattern: &str) -> Result<Self, ToolResult> {
+        if pattern.trim().is_empty() || pattern.len() > 1024 {
+            return Err(ToolResult::err("glob 模式不能为空或超过 1024 字节"));
+        }
+        let pattern = pattern.replace('\\', "/");
+        let glob = globset::GlobBuilder::new(&pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| ToolResult::err(format!("非法 glob: {e}")))?;
+        Ok(Self {
+            matcher: glob.compile_matcher(),
+            basename: !pattern.contains('/'),
+        })
+    }
+
+    fn matches(&self, root: &Path, path: &Path) -> bool {
+        if self.basename || root == path {
+            self.matcher.is_match(path.file_name().unwrap_or_default())
+        } else {
+            self.matcher.is_match(path.strip_prefix(root).unwrap_or(path))
+        }
+    }
+}
+
+pub struct Glob {
+    base: PathBuf,
+}
+
+impl Glob {
+    pub fn new(base: PathBuf) -> Self {
+        Self { base }
+    }
+}
+
+#[async_trait]
+impl Tool for Glob {
+    fn name(&self) -> &str {
+        "glob"
+    }
+
+    fn description(&self) -> &str {
+        "Find files by relative glob (e.g. src/**/*.rs or *.md at any depth). Returns paths relative to the search root. No symlink traversal."
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn input_schema(&self) -> Value {
+        serde_json::json!({
+            "type":"object",
+            "properties":{
+                "pattern":{"type":"string","minLength":1},
+                "path":{"type":"string","description":"Search directory relative to the current workspace, default ."},
+                "max_results":{"type":"integer","minimum":1,"maximum":MAX_GREP_RESULTS}
+            },
+            "required":["pattern"]
+        })
+    }
+
+    async fn execute(&self, input: Value) -> ToolResult {
+        let pattern = match FilePattern::parse(get_str(&input, "pattern").unwrap_or("")) {
+            Ok(pattern) => pattern,
+            Err(e) => return e,
+        };
+        let path = match input.get("path") {
+            None => ".",
+            Some(Value::String(path)) => path,
+            _ => return ToolResult::err("path 必须是字符串"),
+        };
+        let root = match resolve_path(&self.base, path, PathOp::Search).await {
+            Ok(path) => path,
+            Err(e) => return e,
+        };
+        if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+            return ToolResult::err("glob 需要可访问的目录");
+        }
+        let limit = match parse_positive_usize(&input, "max_results") {
+            Ok(limit) => limit.unwrap_or(MAX_GREP_RESULTS).min(MAX_GREP_RESULTS),
+            Err(e) => return e,
+        };
+        let mut paths = String::new();
+        let mut count = 0;
+        let mut skipped = false;
+        for entry in WalkDir::new(&root)
+            .follow_root_links(false)
+            .max_depth(MAX_GREP_DEPTH)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| search_entry_allowed(&self.base, entry.path()))
+        {
+            let Ok(entry) = entry else {
+                skipped = true;
+                continue;
+            };
+            let file = entry.path();
+            if !entry.file_type().is_file()
+                || !pattern.matches(&root, file)
+            {
+                continue;
+            }
+            let name = file.strip_prefix(&root).unwrap_or(file).to_string_lossy();
+            if count == limit || paths.len() + name.len() + 1 > MAX_GREP_OUTPUT_BYTES {
+                paths.push_str("[已达返回上限，仍有更多匹配未展示]\n");
+                break;
+            }
+            paths.push_str(&name.replace(std::path::MAIN_SEPARATOR, "/"));
+            paths.push('\n');
+            count += 1;
+        }
+        if skipped {
+            paths.push_str("[部分路径无法访问]\n");
+        }
+        if paths.is_empty() {
+            paths.push_str("未找到匹配");
+        }
+        ToolResult::ok(paths)
+    }
+}
 
 /// ripgrep 风格的进程内正则搜索工具（不调用外部 `rg` 二进制）。
 ///
@@ -1051,6 +1195,9 @@ impl Tool for Grep {
         serde_json::json!({
             "type":"object",
             "properties":{
+                "glob":{"type":"string","description":"按文件名或相对路径筛选，例如 *.rs 或 src/**/*.rs"},
+                "literal":{"type":"boolean","description":"按字面量匹配而不解析正则"},
+                "ignore_case":{"type":"boolean","description":"忽略大小写"},
                 "pattern":{"type":"string","description":"正则表达式（Rust regex 语法）"},
                 "path":{"type":"string","description":format!("Absolute search root, or file/directory relative to {}/; outside paths require unrestricted access", base_str(&self.base))},
                 "max_results":{"type":"integer","minimum":1,"description":format!("最多返回匹配数（默认 {MAX_GREP_RESULTS}）")}
@@ -1072,7 +1219,30 @@ impl Tool for Grep {
             Ok(None) => MAX_GREP_RESULTS,
             Err(e) => return e,
         };
-        let re = match Regex::new(pattern) {
+        let filter = match input.get("glob") {
+            None => None,
+            Some(Value::String(glob)) => match FilePattern::parse(glob) {
+                Ok(filter) => Some(filter),
+                Err(e) => return e,
+            },
+            _ => return ToolResult::err("glob 必须是字符串"),
+        };
+        let literal = match parse_optional_bool(&input, "literal") {
+            Ok(literal) => literal,
+            Err(e) => return e,
+        };
+        let ignore_case = match parse_optional_bool(&input, "ignore_case") {
+            Ok(value) => value,
+            Err(e) => return e,
+        };
+        let escaped;
+        let expression = if literal {
+            escaped = regex::escape(pattern);
+            &escaped
+        } else {
+            pattern
+        };
+        let re = match regex::RegexBuilder::new(expression).case_insensitive(ignore_case).build() {
             Ok(re) => re,
             Err(e) => return ToolResult::err(format!("非法正则: {e}")),
         };
@@ -1094,6 +1264,9 @@ impl Tool for Grep {
             full: false,
         };
         if meta.is_file() {
+            if filter.as_ref().is_some_and(|f| !f.matches(&path, &path)) {
+                return finish_grep(acc, pattern);
+            }
             search_file(&mut acc, &re, &display_path, &display_path, max_results);
         } else if meta.is_dir() {
             for entry in WalkDir::new(&path)
@@ -1102,7 +1275,7 @@ impl Tool for Grep {
                 .into_iter()
                 // 禁区目录（多端同步的密钥与状态）整棵跳过：read 会拒绝它，从上级目录
                 // 搜下来也不能绕过。
-                .filter_entry(|entry| !crate::access::walk_entry_is_protected(entry.path()))
+                .filter_entry(|entry| search_entry_allowed(&self.base, entry.path()))
             {
                 if acc.full {
                     break;
@@ -1115,9 +1288,7 @@ impl Tool for Grep {
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                // 运行时数据库不参与全文搜索：read 会拒绝它，grep 从目录遍历进来也不能
-                // 绕过（否则把二进制页里的会话明文当匹配行喂回模型）。
-                if walk_entry_is_state_db(&self.base, entry.path()) {
+                if filter.as_ref().is_some_and(|f| !f.matches(&path, entry.path())) {
                     continue;
                 }
                 let display = entry.path().to_string_lossy().replace('\\', "/");

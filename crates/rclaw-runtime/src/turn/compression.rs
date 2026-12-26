@@ -837,7 +837,8 @@ pub(crate) fn prune_old_tool_results(
                 .get(&id_cloned)
                 .cloned()
                 .unwrap_or_else(|| ("unknown".to_string(), Value::Null));
-            let summary = summarize_tool_result(&name, &args, content_ref);
+            let mut summary = summarize_tool_result(&name, &args, content_ref);
+            super::request_budget::preserve_recovery_info(content_ref, &mut summary);
             *content_ref = summary;
             pruned += 1;
         }

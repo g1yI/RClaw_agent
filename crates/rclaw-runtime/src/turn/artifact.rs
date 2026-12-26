@@ -234,7 +234,7 @@ pub(crate) fn spill_if_over_budget(
 /// 「（回执 」标记）」的运行时格式前缀——转义字符串里条目之后的大段普通正文、
 /// 计划报告相邻的普通 `- ` 行都不会被并入或回填，spill 预算不被打破
 /// （codex 第 8-12 轮 P1）。
-fn extract_runtime_disclosure_blocks(content: &str) -> Vec<String> {
+pub(super) fn extract_runtime_disclosure_blocks(content: &str) -> Vec<String> {
     let header = super::run::RUNTIME_DISCLOSURE_HEADER;
     let mut blocks: Vec<String> = Vec::new();
     for (index, _) in content.match_indices(header) {

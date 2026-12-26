@@ -149,6 +149,7 @@ pub(crate) async fn execute_tool_batch(
         && skill_manage_preflight.is_empty()
         && outcome.tool_calls.iter().enumerate().all(|(index, tc)| {
             !is_parallel_agent_tool(&tc.name)
+                && !state.denied_tools.contains(&tc.name)
                 && !callable_dynamic_tools.contains(&tc.name)
                 && !state.dynamic.contains(&tc.name)
                 && !is_policy_blocked_tool(&policy, &tc.name)
@@ -406,6 +407,11 @@ async fn execute_tool_batch_serial(
             break;
         }
         let tc = &outcome.tool_calls[index];
+        if state.denied_tools.contains(&tc.name) {
+            slots[index] = Some(rejected_call(tc, "当前智能体已禁用此工具"));
+            index += 1;
+            continue;
+        }
         if state.skill_scope_changed {
             slots[index] = Some(rejected_call(
                 tc,
@@ -426,6 +432,7 @@ async fn execute_tool_batch_serial(
         if policy.is_foreground() && is_parallel_agent_tool(&tc.name) {
             let start = index;
             while index < outcome.tool_calls.len()
+                && !state.denied_tools.contains(&outcome.tool_calls[index].name)
                 && is_parallel_agent_tool(&outcome.tool_calls[index].name)
             {
                 index += 1;
@@ -804,6 +811,9 @@ async fn execute_tool_batch_serial(
         }
         media_blocks.extend(result.attachments);
         result.content = redact_sensitive_text(&result.content);
+        if tc.name == "update_plan" && !result.is_error && !callable_dynamic_tools.contains(&tc.name) {
+            state.plan = Some(result.content.clone());
+        }
         super::artifact::spill_if_over_budget(
             spill,
             &layout.base,
@@ -826,7 +836,7 @@ async fn execute_tool_batch_serial(
 /// `list` 是纯读，且与工具内部分派同序优先于 `operations` 判定；
 /// 无 action/operations 的入参在工具内必然报错，不会走到成功分支。
 fn is_memory_write_call(input: &Value) -> bool {
-    if input.get("action").and_then(Value::as_str) == Some("list") {
+    if matches!(input.get("action").and_then(Value::as_str), Some("list" | "search")) {
         return false;
     }
     if input.get("operations").is_some() {
@@ -1150,6 +1160,7 @@ pub(crate) fn is_candidate_patch_tool_allowed(name: &str) -> bool {
         "read"
             | "list"
             | "grep"
+            | "glob"
             | "web_search"
             | "zhipu_search"
             | "tavily_search"

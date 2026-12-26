@@ -23,6 +23,8 @@ RClaw 的「自进化」分两层：**记忆**（跨会话的稳定事实与用�
 - 写入先做提示注入 / 隐形字符等威胁扫描，再把 `sk-*`、Bearer、PAT、AWS key、密码等替换为 `[REDACTED]`；条目换行折叠为单行。
 - 同一 turn 内记忆整合失败（越限 / 未命中 / 多义 / 漂移）累计超过 3 次后，再失败即返回「停止重试」终局信号（`done=true, success=false`）；工具并未禁用，后续调用仍执行。
 
+[只读检索](tools.md#记忆与检索)可跨天查找旧约定。开启自动记忆且达到复盘周期后，先筛选过去 14 天中至少在两个不同日期出现、持久文件尚未收录的相同短句。最多提供 5 条候选，交给现有复盘模型结合用户原话核实。同一日重复、危险内容和超长记录不会增加候选数。重复本身不触发写入。
+
 ### 加载期复扫与漂移检测
 
 - 手工编辑绕过写入门的内容在加载时再次扫描：危险 bullet 仅在注入视图中替换为 `[BLOCKED: threat scanner: <原因>]`，不改磁盘。
@@ -54,7 +56,7 @@ turn / 子代理任务收尾时，对本轮读取过入口的技能按整轮成�
 
 ### 进化信号
 
-运行期过程事件的确定性记录，落在 `agent/skills/.signals.jsonl`：`circuit_breaker`（工具循环熔断）、`completion_rejected`（完成闸门拒绝）、`team_gate_rejected`（团队任务闸门拒绝）、`iter_limit`（迭代上限）、`user_correction`（用户纠正语气）、`failed`。详情 ≤ 400 字符并脱敏；最多 300 条，溢出裁至最新 150；review 只取最近 20 条。信号 ≠ 结论——review fork 改技能前仍需 `read` 核实。
+运行期过程事件的确定性记录，落在 `agent/skills/.signals.jsonl`：`circuit_breaker`（工具循环熔断）、`completion_rejected`（完成闸门拒绝）、`team_gate_rejected`（团队任务闸门拒绝）、`iter_limit`（迭代上限）、`user_correction`（用户纠正语气）、`failed`。详情 ≤ 400 字符并脱敏；最多 300 条，溢出裁至最新 150；review 只取最近 20 条，排除技能上次修订前的反馈，优先呈现重复问题，最多列出 10 组计数，跨会话不附反馈原文。用户直接纠正时，技能复盘的本轮触发阈值可降至通常间隔的一半（向上取整）。主身份和 Bot 的技能记账隔离。信号 ≠ 结论——review fork 改技能前仍需 `read` 核实。
 
 ### 热经验层 `EXPERIENCE.md`
 

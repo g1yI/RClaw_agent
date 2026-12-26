@@ -169,6 +169,14 @@ pub(crate) struct ToolReceipt {
     pub(crate) pending_work: bool,
 }
 
+impl ToolReceipt {
+    fn usable_for_goal_audit(&self) -> bool {
+        // Private working notes and recalled text must not certify delivery.
+        !(self.tool == "update_plan" || (self.tool == "memory" && !self.effectful)
+            || (self.tool == "shell_poll" && !self.effectful))
+    }
+}
+
 /// 跨 turn 账本条目：成功副作用回执 + 归档时按【完整输入】判定的动作类别集合。
 ///
 /// 类别必须在入账时冻结：账本里的 input 是缩减后的（防内存膨胀），截断可能丢掉
@@ -1737,6 +1745,17 @@ impl AgentStatus {
                 content,
                 &mut self.observed_ledger_events,
             );
+            // A live poll is not evidence of a completed action. Only bounded
+            // waits on a matching, running job reset the repetition circuit.
+            let running_poll = call.name == "shell_poll" && !is_error
+                && shell_lifecycle_metadata(&call.name, &call.input, content)
+                    .is_some_and(|v| v["pending_work"]["payload"]["status"] == "running");
+            if running_poll && serde_json::from_str::<serde_json::Value>(&call.input)
+                .is_ok_and(|args| matches!(args["wait_ms"].as_u64(), Some(1000..=30_000)))
+            {
+                self.fingerprints.remove(&tool_call_fingerprint(call));
+            }
+            let effectful = effectful && !running_poll;
             let receipt_id = format!(
                 "r{}-{}-{}",
                 self.iteration,
@@ -2180,6 +2199,10 @@ impl<A: RunAdapter> Run<A> {
         self.status.set_active_manifest_tools(tools);
     }
 
+    pub(super) fn set_iteration_limit(&mut self, limit: usize) {
+        self.status.max_iterations = limit;
+    }
+
     pub(crate) fn begin_iteration(&mut self, iteration: usize) {
         self.status.begin_iteration(iteration);
     }
@@ -2218,6 +2241,7 @@ impl<A: RunAdapter> Run<A> {
             .status
             .receipts
             .iter()
+            .filter(|receipt| receipt.usable_for_goal_audit())
             .rev()
             .take(12)
             .map(|receipt| {
@@ -2253,7 +2277,7 @@ impl<A: RunAdapter> Run<A> {
             .status
             .receipts
             .iter()
-            .filter(|receipt| receipt.succeeded)
+            .filter(|receipt| receipt.succeeded && receipt.usable_for_goal_audit())
             .rev()
             .take(12)
             .map(|receipt| {

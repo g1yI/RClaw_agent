@@ -223,6 +223,8 @@ pub struct AgentOptions {
     /// 达成则自动清除目标并投系统回执；未达成 / 审计失败保持目标不动（绝不误清）。
     /// 关闭后退回纯模型自评（提醒文案驱动 + 用户 /goal clear 收尾）。
     pub goal_audit_enabled: bool,
+    /// Maximum total iteration windows for a goal. Only verified stage transitions can extend a run.
+    pub goal_max_windows: usize,
     /// `/goal` 阶段审计单次调用的超时（可取消；超时按 blocked 处理、目标保留）。
     pub goal_audit_timeout: Duration,
     /// 是否启用【工具结果落盘 + 引用句柄】（ZCode artifact 策略，第十二轮）。
@@ -302,6 +304,7 @@ impl Default for AgentOptions {
             skill_stale_after_days: 14,
             skill_archive_after_days: 30,
             goal_audit_enabled: true,
+            goal_max_windows: 3,
             goal_audit_timeout: std::time::Duration::from_secs(60),
             tool_result_artifact_enabled: true,
             tool_result_artifact_bytes: 32 * 1024,

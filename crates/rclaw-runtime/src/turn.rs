@@ -93,6 +93,8 @@ pub(crate) use tool_execution::{
 mod compression;
 mod in_turn;
 mod output;
+pub(crate) mod request_budget;
+pub(crate) use in_turn::error_indicates_context_exceeded;
 mod review;
 pub mod rewind;
 
@@ -115,6 +117,7 @@ mod external_action;
 use external_action::*;
 
 mod gate;
+mod goal_checkpoint;
 mod history;
 /// 多端同步与 turn 的接缝：合入登记、`/sync`、带范围的 `/clear`。
 mod sync;
@@ -414,7 +417,7 @@ fn tool_call_brief(name: &str, input: &str) -> String {
             .unwrap_or(0)
     };
     match name {
-        "read" | "list" | "grep" | "delete" => {
+        "read" | "list" | "grep" | "glob" | "delete" => {
             let p = str_field("path");
             if p.is_empty() {
                 name.to_string()
@@ -656,6 +659,8 @@ struct GoalTurnProgress {
     seen_receipt_ids: HashSet<String>,
     /// 本 turn 已落库的阶段进展正文行 id：仅在最终聚合回复成功落库后才隐藏。
     stage_row_ids: Vec<i64>,
+    /// Previous turn only. Never copied into this turn's evidence or authorization.
+    previous_stage: Option<goal_checkpoint::Checkpoint>,
 }
 
 impl GoalTurnProgress {
@@ -8301,7 +8306,7 @@ pub(crate) fn append_workspace_prompt_section(
     let base_q = encode_prompt_path(&layout.base.to_string_lossy());
     system.push_str(&format!(
         "\n\n## 本轮工作目录（项目模式）\n\n\
-- 本轮文件工具（read/write/edit/list/delete/grep）与 shell 的工作根是 {cwd_q}：相对路径相对它解析，shell 未显式传 cwd 时默认也在它。\n\
+- 本轮文件工具（read/write/edit/list/delete/glob/grep）与 shell 的工作根是 {cwd_q}：相对路径相对它解析，shell 未显式传 cwd 时默认也在它。\n\
 - agent 存储根是 {base_q}：记忆、技能、会话状态等内部文件一律用存储区【绝对路径】或专用工具访问；不要把项目文件写进存储区。\n\
 - 技能脚本路径用存储区绝对路径（如 {base_q}/skills/...）；调用文件工具 / shell 时本轮【不要】用相对 `skills/` 前缀——它现在指向项目目录。这条只约束工具调用的路径解析：回复正文里引用交付文件（给用户点的文档卡）仍按工作区相对路径书写，如 `skills/ai-berkshire/reports/报告.md`。\n\
 - 授权：读取 {cwd_q} 与存储根自动放行；写入/编辑/删除仅允许 {cwd_q} 之内——写存储区需要确认（同一落点的同类操作在本轮内可能复用已授予的授权，不会每次重复询问）。\n\
@@ -11468,7 +11473,7 @@ impl TurnManager {
             "【目标】{}\n\n【用户本轮消息】{}\n\n【此前阶段进度】\n{}\n【当前候选回复】\n{}\n\n【工具回执摘要】\n{}",
             snapshot.objective,
             Self::bound_goal_audit_text(user_message, 2000),
-            completed_block,
+            Self::bound_goal_audit_text(&completed_block, 6000),
             Self::bound_goal_audit_text(candidate, 16000),
             receipts,
         );
@@ -11534,15 +11539,11 @@ impl TurnManager {
                 block.push_str("\n[Goal progress] 本目标此前阶段进展（不要重复已完成项）：");
                 if !progress.completed.is_empty() {
                     block.push_str("\n已完成：");
-                    for item in &progress.completed {
-                        block.push_str(&format!("\n- {item}"));
-                    }
+                    block.push_str(&Self::bound_goal_audit_text(&format!("\n- {}",progress.completed.join("\n- ")), 2400));
                 }
                 if !progress.evidence.is_empty() {
                     block.push_str("\n证据：");
-                    for item in &progress.evidence {
-                        block.push_str(&format!("\n- {item}"));
-                    }
+                    block.push_str(&Self::bound_goal_audit_text(&format!("\n- {}",progress.evidence.join("\n- ")), 2400));
                 }
                 if let Some(next) = &progress.next_step {
                     block.push_str(&format!("\n下一步：{next}"));
@@ -11629,6 +11630,7 @@ impl TurnManager {
                         return GoalCommandOutcome::Reply("清除目标失败，请稍后重试。".to_string());
                     }
                 }
+                goal_checkpoint::remove_stale(&journal, channel, chat_id);
                 self.clear_goal_confirmation(channel, chat_id);
                 GoalCommandOutcome::Reply("✅ 会话目标已清除。".to_string())
             }
@@ -11700,6 +11702,7 @@ impl TurnManager {
                 match outcome {
                     rclaw_store::web_store::GoalTicketWrite::Applied => {
                         // 新目标不继承旧目标的“每阶段确认”要求。
+                        goal_checkpoint::remove_stale(&journal, channel, chat_id);
                         self.clear_goal_confirmation(channel, chat_id);
                         // Web 首发：本次消息按目标展开；Web 轮不注入后续目标提醒、也
                         // 不跑自动阶段审计（回执只描述实际支持的轮次，R8 P2-04）。
@@ -13876,6 +13879,7 @@ impl TurnManager {
         // 工具面口径见 `request_tool_schemas`（桌面版禁能开关从下一 turn 生效）。
         let static_schema = self.request_tool_schemas(persona.as_deref());
         let mut state = TurnState::new(&static_schema);
+        state.apply_persona(persona.as_deref());
         // skills 目录扫描每 turn 一次：激活检测与动态上下文共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
 
@@ -14522,12 +14526,17 @@ impl TurnManager {
 
         let turn_started_ms = chrono::Utc::now().timestamp_millis();
         // 延迟到本轮第一次真正执行工具前才拍输出目录快照：普通无工具对话零成本。
+        let mut iteration_limit = self.opts.max_tool_iter;
+        let goal_ceiling = iteration_limit.saturating_mul(self.opts.goal_max_windows.clamp(1, 8));
         let mut output_snapshot_before: Option<HashMap<String, (i64, i64)>> = None;
         if !cancelled {
             // turn 开始：重置工具的 per-turn 状态（如 memory 工具的同 turn 失败熔断计数，
             // 避免计数跨 turn 累积）。
             self.tools.reset_turn_state();
-            'react: for iter in 0..self.opts.max_tool_iter {
+            'react: for iter in 0..goal_ceiling {
+                if iter >= iteration_limit {
+                    break;
+                }
                 react_iters = react_iters.saturating_add(1);
                 run.begin_iteration(iter + 1);
                 // 安全点 A：迭代顶部——处理「上一轮工具执行期间」到达的补充。
@@ -14698,6 +14707,7 @@ impl TurnManager {
                 // 每迭代一次的 reactive compact 预算：超限压缩后若本迭代再次超限，
                 // 不再重复压缩（由普通错误路径收尾），避免「压缩-超限」循环。
                 let mut reactive_done = false;
+                let mut retry_limit = None;
                 // 手动计数而非 `for attempt in 0..=max_retries`：reactive compact 后的原地
                 // 重试不消耗重试预算（它不是「同样的请求再试一次」），否则 max_retries=0
                 // 时压缩成功却因循环耗尽而既无结果也无错误文案地结束本轮。
@@ -14831,6 +14841,8 @@ impl TurnManager {
                             // 才能按当前快照持久化（否则首次观察到的目标下启动的工作永不落账）。
                             if goal_pending_snapshot.as_ref() != goal_snapshot_for_request.as_ref()
                             {
+                                // Never carry a private checklist to a different goal generation.
+                                state.plan = None;
                                 let rebound_from_previous_goal = goal_pending_snapshot.is_some();
                                 goal_pending_snapshot = goal_snapshot_for_request.clone();
                                 ledger_goal_generation =
@@ -14889,7 +14901,14 @@ impl TurnManager {
                         }
                     }
                     if let Some(snapshot) = goal_snapshot_for_request.as_ref() {
+                        let changed = goal_progress.bound_snapshot.as_ref() != Some(snapshot)
+                            || goal_progress.bound_record_id != turn_record_id;
                         goal_progress.bind(snapshot, turn_record_id);
+                        if changed && !is_cron && msg.source() == MessageSource::User {
+                            goal_progress.previous_stage = goal_checkpoint::load(
+                                &self.session.journal(), snapshot, &msg.channel, &msg.chat_id, turn_record_id,
+                            );
+                        }
                         if !is_cron && msg.source() == MessageSource::User {
                             let input = if apply_initial_instruction {
                                 latest_user_instruction.as_str()
@@ -14939,6 +14958,11 @@ impl TurnManager {
                             goal_message_relevant(snapshot, &latest_user_instruction)
                         });
                     if goal_relevant_request {
+                        if goal_progress.stage_row_ids.is_empty() {
+                            if let Some(previous) = &goal_progress.previous_stage {
+                                tail_message.content.push(ContentBlock::text(previous.hint(state.plan.is_none())));
+                            }
+                        }
                         if let Some(block) = Self::goal_reminder_block(
                             goal_snapshot_for_request.as_ref(),
                             Some(&goal_progress),
@@ -14946,6 +14970,9 @@ impl TurnManager {
                         ) {
                             tail_message.content.push(ContentBlock::text(block));
                         }
+                    }
+                    if let Some(plan) = state.plan_hint() {
+                        tail_message.content.push(ContentBlock::text(plan));
                     }
                     if let Some(note) = &cross_device_note {
                         tail_message.content.push(ContentBlock::text(note.clone()));
@@ -14961,7 +14988,7 @@ impl TurnManager {
                         )));
                     }
                     request_messages.push(tail_message);
-                    let req = ChatRequest {
+                    let mut req = ChatRequest {
                         system: Some(system.clone()),
                         messages: request_messages,
                         tools: static_schema
@@ -14972,6 +14999,7 @@ impl TurnManager {
                         max_tokens: turn_provider.max_tokens(),
                         stream: stream_enabled,
                     };
+                    let tighter_limit = request_budget::fit(&mut req, &self.opts, retry_limit);
                     // 克隆 provider Arc 进异步块，避免把整个 self move 进去（后续还要用 self）。
                     // Bot Mode：bot 固定了 provider 时这里就是 bot 的 provider。
                     let provider = turn_provider.clone();
@@ -15078,7 +15106,8 @@ impl TurnManager {
                                         &mut turn_start,
                                     ) => done,
                                 };
-                                if compressed {
+                                retry_limit = tighter_limit;
+                                if compressed || retry_limit.is_some() {
                                     // 预算中性：不计入 attempt。
                                     continue 'retry;
                                 }
@@ -15205,7 +15234,7 @@ impl TurnManager {
                     // 持久化或出站，可以安全丢弃并用最新输入重算；尤其不能让“不要发了”
                     // 到达后，仍把上一轮已暂存但尚未发送的媒体 marker 交给 channel。
                     if !is_cron {
-                        let can_continue = iter + 1 < self.opts.max_tool_iter;
+                        let can_continue = iter + 1 < iteration_limit;
                         let drained = drain_append_interjections(
                             &self.session,
                             &mut messages,
@@ -15388,7 +15417,7 @@ impl TurnManager {
                                 // 所有审计结果（成功/超时/失败/不可解析）都先走同一
                                 // 安全点 C：消费插队、复核取消/会话记录/目标版本/路由。
                                 if !is_cron {
-                                    let can_continue = iter + 1 < self.opts.max_tool_iter;
+                                    let can_continue = iter + 1 < iteration_limit;
                                     let drained = drain_append_interjections(
                                         &self.session,
                                         &mut messages,
@@ -15741,7 +15770,7 @@ impl TurnManager {
                                                         &msg.channel,
                                                         &msg.chat_id,
                                                     );
-                                                let budget_ok = iter + 1 < self.opts.max_tool_iter;
+                                                let budget_ok = iter + 1 < goal_ceiling;
                                                 let has_new = goal_progress.has_new_progress(
                                                     &decision,
                                                     &self.layout,
@@ -15756,8 +15785,6 @@ impl TurnManager {
                                                     pending_receipts.as_deref()
                                                 {
                                                     Some(reason)
-                                                } else if !budget_ok {
-                                                    Some("达到本 turn 迭代预算，不能继续自动推进")
                                                 } else if repeated {
                                                     Some("下一步与证据和之前重复，停止自动推进")
                                                 } else if decision.next_step.as_deref().is_some_and(
@@ -15902,8 +15929,25 @@ impl TurnManager {
                                                         }
                                                     }
                                                 }
-                                                // 中间进度通道（不解除忙碌、不发终态；不把
-                                                // 阶段文本伪装成用户输入）。
+                                                // At the total ceiling, preserve the same validated handoff
+                                                // for an explicit user continuation, without starting new work.
+                                                if let Err(error) = goal_checkpoint::save(
+                                                    &self.session.journal(),
+                                                    &msg.channel,
+                                                    &msg.chat_id,
+                                                    &goal_progress,
+                                                    &decision,
+                                                    state.plan.as_deref(),
+                                                ) {
+                                                    tracing::warn!("阶段检查点未能保存: {error}");
+                                                }
+                                                if !budget_ok {
+                                                    let reason = "已达到本次目标迭代上限，目标保留。请核对进度后再继续";
+                                                    goal_progress.pause_reason = Some(reason.to_string());
+                                                    let note = compose_goal_pause_note(&goal_progress, Some(&decision), reason);
+                                                    final_text = Some(goal_append_stage_bodies(&note, &goal_progress.stage_bodies));
+                                                    break 'react;
+                                                }
                                                 let notice = goal_progress_notice(&decision);
                                                 // 进度通知不是命令终态回执：不带 client_ref，
                                                 // 否则桌面端会把它当提交收口提前解除忙碌态/放行排队。
@@ -15993,6 +16037,12 @@ impl TurnManager {
                                                     }
                                                     break 'react;
                                                 }
+                                                // A verified transition earns a full stage, never a reset of
+                                                // receipts, repeated-call checks, cancellation or the total cap.
+                                                iteration_limit = (iter + 1)
+                                                    .saturating_add(self.opts.max_tool_iter)
+                                                    .min(goal_ceiling);
+                                                run.set_iteration_limit(iteration_limit);
                                                 continuation_witness = Some((
                                                     snapshot.clone(),
                                                     route_revision_for_request,
@@ -16026,7 +16076,7 @@ impl TurnManager {
                         break 'react;
                     }
                     if run.completion_rejections() <= MAX_COMPLETION_GATE_REJECTIONS
-                        && iter + 1 < self.opts.max_tool_iter
+                        && iter + 1 < iteration_limit
                     {
                         tracing::warn!(
                             "完成验证拒绝第 {} 次候选回复：{}",
@@ -16157,7 +16207,7 @@ impl TurnManager {
                 // 这正是文档「tool_calls 返回后、工具执行前发送补充消息 → 不执行旧 tool_calls、
                 // 重新请求 LLM」的要求。
                 if !is_cron {
-                    let can_continue = iter + 1 < self.opts.max_tool_iter;
+                    let can_continue = iter + 1 < iteration_limit;
                     let drained = drain_append_interjections(
                         &self.session,
                         &mut messages,
@@ -16605,7 +16655,7 @@ impl TurnManager {
         if !cancelled && !deferred_takeover && final_text.is_none() && llm_error.is_none() {
             llm_error = Some(format!(
                 "达到 ReAct 迭代上限 {}，任务未通过完成验证。",
-                self.opts.max_tool_iter
+                iteration_limit
             ));
         }
 
@@ -17033,6 +17083,7 @@ impl TurnManager {
                         snapshot.generation,
                     ) {
                         Ok(true) => {
+                            goal_checkpoint::remove_stale(&self.session.journal(), &msg.channel, &msg.chat_id);
                             self.clear_goal_confirmation(&msg.channel, &msg.chat_id);
                             let summary = goal_met_summary.take().unwrap_or_default();
                             let receipt = if summary.is_empty() {
@@ -17158,7 +17209,7 @@ impl TurnManager {
         // 归因口径：本轮读取过入口（read SKILL.md）的顶层技能，按整轮最终成败记一次
         // outcome（供可靠性标注与 Curator 提前归档）；失败轮与用户纠正语气另记信号，
         // 供后台 review fork 优先消费（信号驱动进化，替代按节奏盲扫）。取消轮中性，不记账。
-        {
+        if persona.is_none() {
             let used_skills: Vec<String> = state
                 .announced_skill_paths
                 .iter()

@@ -290,6 +290,43 @@ fn successful_state_changes_do_not_hide_alternating_repeated_writes() {
 }
 
 #[test]
+fn shell_wait_requires_a_running_matching_job_to_reset_repetition() {
+    for (ms, job, keep_waiting) in [(1000,"job-1",true),(0,"job-1",false),(1000,"job-2",false)] {
+        let mut run = Run::new("wait for build", 8);
+        let poll = tool_outcome("shell_poll",json!({"job_id":"job-1","wait_ms":ms}));
+        let mut tripped = false;
+        for i in 1..=5 {
+            run.begin_iteration(i);
+            if !matches!(run.record_tool_calls(&poll.tool_calls),LoopDecision::Continue) {
+                tripped = true;
+                break;
+            }
+            run.record_tool_results(&poll,&tool_result_message("call-1",&format!("status: running\njob_id: {job}\n"),false));
+        }
+        assert_eq!(tripped,!keep_waiting);
+    }
+}
+
+#[test]
+fn planning_and_recall_do_not_count_as_completed_actions() {
+    for (name,args) in [
+        ("update_plan",json!({"plan":[{"step":"保存","status":"completed"}]})),
+        ("glob",json!({"pattern":"*"})),
+        ("memory",json!({"action":"search","query":"偏好"})),
+    ] {
+        let outcome = tool_outcome(name,args);
+        assert!(!tool_call_is_effectful(&outcome.tool_calls[0]));
+        let mut run = Run::new("update memory",8);
+        run.record_tool_results(&outcome,&tool_result_message("call-1","ok",false));
+        if name != "glob" {
+            assert!(!run.successful_receipt_summary().contains(name));
+            assert!(!run.recent_receipt_summary().contains(name));
+        }
+        assert!(!run.evaluate_completion("已更新。").result_ok);
+    }
+}
+
+#[test]
 fn blocking_task_list_wait_does_not_trip_repetition_circuit() {
     let mut status = Run::new("wait for team feedback", 8);
     let wait = tool_outcome(
@@ -9864,6 +9901,10 @@ fn probe_outcome(calls: &[(&str, &str)]) -> ChatOutcome {
 }
 
 async fn run_probe_batch(calls: &[(&str, &str)], tools: ToolRegistry) -> Vec<String> {
+    run_probe_batch_with_denied(calls,tools,&[]).await
+}
+
+async fn run_probe_batch_with_denied(calls: &[(&str, &str)], tools: ToolRegistry, denied: &[&str]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
     let (outbound_tx, _outbound_rx) = mpsc::channel(8);
@@ -9885,6 +9926,7 @@ async fn run_probe_batch(calls: &[(&str, &str)], tools: ToolRegistry) -> Vec<Str
     );
     let msg = BusMessage::new(CHANNEL_CLI, "console", "probe");
     let mut state = TurnState::new(&[]);
+    state.denied_tools.extend(denied.iter().map(|s|s.to_string()));
     let catalog = SkillCatalog::new(&layout);
     let result = mgr
         .execute_tools(&probe_outcome(calls), &msg, &mut state, &catalog)
@@ -9898,6 +9940,20 @@ async fn run_probe_batch(calls: &[(&str, &str)], tools: ToolRegistry) -> Vec<Str
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn disabled_persona_tool_cannot_be_called_inside_parallel_batch() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(GatedProbeTool {
+        name:"probe", parallel:true, inflight:Arc::new(AtomicU32::new(0)),
+        max_inflight:calls.clone(),delay_ms:1,
+    }));
+    let results = run_probe_batch_with_denied(&[("1","probe"),("2","probe")],tools,&["probe"]).await;
+    assert_eq!(results.len(),2);
+    assert!(results.iter().all(|s|s.contains("禁用")));
+    assert_eq!(calls.load(Ordering::SeqCst),0);
 }
 
 #[tokio::test]
@@ -11477,6 +11533,9 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         AgentOptions {
             stream_enabled: false,
             send_working_status: false,
+            // Each stage exactly consumes a window. Continuing requires a fresh audit.
+            max_tool_iter: 2,
+            goal_max_windows: 3,
             goal_audit_enabled: true,
             ..AgentOptions::default()
         },
@@ -11528,6 +11587,8 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         vec!["A".to_string(), "B".to_string(), "C".to_string()]
     );
     // 6 次正常推理（3 阶段 × 工具调用 + 候选）+ 3 次阶段审计。
+    assert!(session.journal().kv_get(&rclaw_store::session::session_goal_checkpoint_key(
+        CHANNEL_CLI,"console")).unwrap().is_none());
     assert_eq!(provider.normal_requests.lock().unwrap().len(), 6);
     assert_eq!(provider.audit_requests.lock().unwrap().len(), 3);
     // 第二次正常请求的尾部已带回阶段进度（模型上下文），避免重复做 A。
@@ -11540,6 +11601,49 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         })
     });
     assert!(progress_seen, "下一阶段请求应带回已完成阶段与下一步");
+}
+
+#[tokio::test]
+async fn goal_budget_stops_and_next_user_continuation_receives_only_a_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let provider = Arc::new(GoalStageProvider::new(
+        vec![
+            stage_tool_call("a1", "A"),
+            stage_text("阶段 A 结果：已整理会议记录。"),
+            stage_text("撰写纪要需要你选择方案。"),
+        ],
+        vec![
+            r#"{"decision":"continue","completed":["整理会议记录"],"remaining":["撰写纪要"],"evidence":["阶段 A 结果：已整理会议记录。"],"next_step":"撰写纪要","reason":"继续"}"#.into(),
+            r#"{"decision":"blocked","completed":[],"remaining":["撰写纪要"],"evidence":[],"next_step":null,"reason":"等待用户选择方案"}"#.into(),
+        ],
+    ));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(StageProbeTool { calls: calls.clone() }));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+    let mgr = Arc::new(TurnManager::new(
+        provider.clone(), None, session.clone(), MemoryStore::new(layout.clone()), layout,
+        Arc::new(tools), AgentOptions {
+            stream_enabled:false, send_working_status:false, max_tool_iter:2,
+            goal_max_windows:1, goal_audit_enabled:true, ..AgentOptions::default()
+        }, outbound_tx, None, RuntimeChannelInfo::default(), empty_bot_registry(), None,
+    ));
+    mgr.route(BusMessage::new(CHANNEL_CLI,"console","/goal 先整理会议记录，再撰写纪要")).await;
+    let reply = next_non_intermediate(&mut outbound_rx,&mut Vec::new()).await;
+    wait_idle(&mgr).await;
+    assert!(reply.content.contains("迭代上限"),"{}",reply.content);
+    assert_eq!(provider.normal_requests.lock().unwrap().len(),2);
+    mgr.route(BusMessage::new(CHANNEL_CLI,"console","继续")).await;
+    let _ = next_non_intermediate(&mut outbound_rx,&mut Vec::new()).await;
+    wait_idle(&mgr).await;
+    let reqs = provider.normal_requests.lock().unwrap();
+    assert_eq!(reqs.len(),3);
+    assert!(reqs[2].messages.last().unwrap().content.iter().any(|b| {
+        b.as_text().is_some_and(|s| s.contains("[Goal checkpoint]") && s.contains("撰写纪要"))
+    }));
+    assert_eq!(*calls.lock().unwrap(),vec!["A".to_string()]);
 }
 
 #[tokio::test]
@@ -12771,4 +12875,42 @@ fn executed_web_search_excludes_loop_circuit_and_aborted_results() {
         ts: 0,
     };
     assert!(slice_executed_web_search(&[assistant, executed]));
+}
+
+#[test]
+fn goal_checkpoint_survives_reopen_without_authorizing_another_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    session.append("cli","c",&Message::plain(Role::User,"整理会议记录")).unwrap();
+    let record = session.session_row_id("cli","c").unwrap().unwrap();
+    let journal = session.journal();
+    let key = TurnManager::goal_key("cli","c");
+    let gen = TurnManager::goal_generation_key("cli","c");
+    let payload = serde_json::json!({"objective":"整理会议记录，撰写纪要","created_at":123});
+    journal.kv_set_and_increment(&key,&payload,&gen).unwrap();
+    let snapshot = TurnManager::goal_snapshot_at(&journal,"cli","c").unwrap();
+    let mut progress = GoalTurnProgress::default();
+    progress.bind(&snapshot,Some(record));
+    let decision = GoalAuditDecision {
+        decision: GoalDecisionKind::Continue,
+        completed: vec!["整理会议记录".into()],
+        remaining: vec!["撰写纪要".into()],
+        next_step: Some("撰写纪要".into()),
+        evidence: vec!["旧回执".into()],
+        reason: "继续".into(),
+    };
+    assert!(goal_checkpoint::save(&journal,"cli","c",&progress,&decision,Some("[>] 撰写纪要")).unwrap());
+    let reopened = SessionStore::new(layout).journal();
+    let loaded = goal_checkpoint::load(&reopened,&snapshot,"cli","c",Some(record)).unwrap();
+    assert!(loaded.hint(true).contains("[>] 撰写纪要"));
+    assert!(!loaded.hint(false).contains("[>]"));
+    assert!(!loaded.hint(true).contains("旧回执"));
+    assert!(goal_checkpoint::load(&journal,&snapshot,"cli","c",Some(record+1)).is_none());
+    journal.kv_set_and_increment(&key,&payload,&gen).unwrap();
+    let replacement = TurnManager::goal_snapshot_at(&journal,"cli","c").unwrap();
+    assert!(goal_checkpoint::load(&journal,&replacement,"cli","c",Some(record)).is_none());
+    assert!(!goal_checkpoint::save(&journal,"cli","c",&progress,&decision,None).unwrap());
+    goal_checkpoint::remove_stale(&journal,"cli","c");
+    assert!(journal.kv_get(&rclaw_store::session::session_goal_checkpoint_key("cli","c")).unwrap().is_none());
 }

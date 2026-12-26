@@ -4,6 +4,8 @@
 
 长任务会撑爆上下文窗口、写坏文件、跑偏目标。RClaw 用一组互相配合的机制处理这些问题：三层压缩、工具结果落盘、文件 checkpoint 回滚、会话分叉、目标提醒、完整导出与跨会话检索。实现位于 `crates/rclaw-runtime/src/turn/{compression,history,in_turn,artifact,rewind}.rs`、`turn.rs`（`/compact` `/rewind` `/fork` `/goal` `/export` 的处理函数）、`session_handoff.rs` 与 `crates/rclaw-store/src/session.rs`。这组能力的参照系是 ZCode，逐轮对照记录见 [`zcode-port-longhorizon.md`](zcode-port-longhorizon.md)。
 
+完整请求还会在发给模型之前核算总量，覆盖系统指令、工具定义、历史和动态尾部。单轮多份工具输出可能各自低于落盘阈值却累计过大。此时优先缩减旧的大输出和过长的工具参数，保留调用配对、用户输入与最新任务状态。具体边界见[长程任务机制](long-running-agent.md)。
+
 ## 三层压缩
 
 ### 配置（`[agent]`）
@@ -57,8 +59,8 @@
 ## `/goal` 目标提醒
 
 - `/goal <文本>` 设定会话级长期目标（上限 2000 字符），存于 `kv` 键 `session-goal/<channel>/<chat_id>`；设定成功后同一条消息展开为「立即开工」的模型指令继续走 turn 路由，不需要用户再补发一条消息（历史 / UI 保留 `/goal <文本>` 原文）。
-- 此后每次推理以非持久化尾部元消息注入目标、证据核对与持续工作提醒（按证据核对、不自行宣告完成）。
-- `/goal` 查看；`/goal clear`（或 `done` / `完成` / `清除`，ASCII 别名大小写不敏感）清除。`goal_audit_enabled = true` 时，成功用户回合后还会运行一次最多 200 token 的无工具完成审计，确认达成即自动清除并回执。
+- 与目标相关的请求会在动态尾部收到目标、进展及证据核对提醒。达到阶段交接条件时，按会话记录和目标代次保存检查点。
+- `/goal` 查看；`/goal clear`（或 `done` / `完成` / `清除`，ASCII 别名大小写不敏感）清除。`goal_audit_enabled = true` 时，相关用户任务每个阶段收尾时执行一次最多 800 token 的无工具审计，决定继续、阻塞或达成。`goal_max_windows` 默认 3，总迭代上限为该值乘以单窗口上限，只有核实新进展且下一步获授权才可延长执行。
 
 ## `/export` 导出
 

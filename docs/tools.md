@@ -10,8 +10,8 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 
 | 分类 | 工具 |
 |---|---|
-| 文件 | `read` `write` `edit` `delete` `list` `grep` `rewind_files` |
-| 执行 | `shell` `shell_poll` |
+| 文件 | `read` `write` `edit` `delete` `list` `glob` `grep` `rewind_files` |
+| 执行 | `update_plan` `shell` `shell_poll` |
 | 记忆与检索 | `memory` `session_search` `session_handoff` |
 | Provider 额度 | `provider_quota`（各 LLM provider 剩余额度） |
 | 微信消息（wxbot） | `wxbot_chat_list` `wxbot_chat_history` `wxbot_message_search` |
@@ -23,7 +23,7 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | 多智能体 | `Agent` `Task` `AgentStatus` `AgentWait` `AgentCancel` `AgentResume` `TeamCreate` `TeamDelete` `TaskCreate` `TaskUpdate` `TaskList` `TaskGet` `SendMessage` `PlanRun` `escalate` `ResolveWorkflowQuestion` `message_agent` 及工作流工具族 |
 | 知识库（Windows 桌面 / Android APK） | 进程内 `gbrain__<name>` 工具族（18 个），见 [gbrain 知识库](gbrain.md) |
 
-标记为 `parallel_safe` 的工具（`read` / `list` / `grep`、`web_search` 族、`session_search`、`provider_quota` 等只读工具）可在同一批次内并发；`shell`、`write` / `edit` / `delete`、`memory`、`browser_*` 等副作用或有状态工具串行。
+标记为 `parallel_safe` 的工具（`read` / `list` / `glob` / `grep`、`web_search` 族、`session_search`、`provider_quota` 等只读工具）可在同一批次内并发；`shell`、`write` / `edit` / `delete`、`memory`、`browser_*` 等副作用或有状态工具串行。
 
 ## 文件工具
 
@@ -36,25 +36,38 @@ agent 每轮可用的工具面由三部分组成：本文的内置工具、技�
 | `edit` | `path`, `old_string`, `new_string`, `expected_sha256` | 精确替换首处；`old_string` 不得为空；文件上限 128 MiB |
 | `delete` | `path` | 真实目录递归删除、符号链接只删链接；禁止删除工作区根、其祖先、文件系统根 / 挂载点 |
 | `list` | `path?`, `prefix?` | 默认工作区根；递归深度 32、最多 4096 项、不跟随链接 |
-| `grep` | `pattern`, `path`, `max_results` | Rust regex；默认 / 硬上限 1000 命中、输出 256 KiB、单行 2048 字节、单文件 64 MiB、深度 32；跳过二进制、链接与运行时数据库 |
+| `glob` | `pattern`, `path?`, `max_results?` | 默认从工作根递归找文件。`*.rs` 匹配各层文件名，`src/**/*.rs` 匹配相对路径。最多 1000 项、256 KiB、32 层。路径按文件名排序遍历，不跟随子链接 |
+| `grep` | `pattern`, `path`, `max_results?`, `glob?`, `literal?`, `ignore_case?` | 可按文件名或相对路径筛选，支持字面量匹配和忽略大小写。默认 Rust regex；默认 / 硬上限 1000 命中、输出 256 KiB、单行 2048 字节、单文件 64 MiB、深度 32；跳过二进制、链接与运行时数据库 |
 | `rewind_files` | `rewind_id` | 回滚该回滚点及之后的文件 checkpoint，hash 校验失败整组拒绝。见 [长程会话](context-management.md#文件回滚rewind) |
 
 `write` / `edit` / `delete` 对 ≤ 2 MiB 的 UTF-8 文本文件的成功写入会记录 checkpoint 供 `/rewind`；非文本 / 超限 / 符号链接 / 目录，以及沙箱外首次获批放行的那次写入或删除不记录。
+
+## 个人计划
+
+`update_plan` 用完整清单替换本次任务的计划。每项包含单行 `step`（最多 160 字）及 `status`，允许 `pending`、`in_progress`、`completed`。最多 20 项，同时最多一项进行中。`{"plan":[]}` 清空清单。
+
+```json
+{"plan":[{"step":"整理会议记录","status":"completed"},{"step":"撰写纪要","status":"in_progress"},{"step":"核实待办负责人","status":"pending"}]}
+```
+
+清单会出现在后续推理的尾部。主任务和各子任务独立维护。[阶段检查点](long-running-agent.md)可在同一目标下交接清单。团队指派仍用 `TaskCreate` 等工具。
 
 ## Shell
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `shell` | `command`, `cwd`, `timeout_ms`, `background` | `cwd` 默认工作区根；命令最长 8192 字节；前台超时默认 30000 ms、最大 1500000 ms；stdout / stderr 各保留 64 KiB 头尾。Windows 用 `cmd /D /S /C`（强制 Python UTF-8，超时 `taskkill /T`）；Unix 用 `sh -lc` 与进程组终止；APK 用 `/system/bin/sh -c` |
-| `shell_poll` | `job_id`, `max_bytes` | 轮询 / 收割后台任务；每侧默认 16384、范围 256–65536 字节；终态轮询后从进程表收割，日志仍可查询 |
+| `shell_poll` | `job_id`, `max_bytes?`, `wait_ms?` | 可等待 0–30000 毫秒，默认立即返回。进程结束就提前返回，等待超时保留进程。 轮询 / 收割后台任务；每侧默认 16384、范围 256–65536 字节；终态轮询后从进程表收割，日志仍可查询 |
 
 后台任务（`background = true`）忽略超时，stdout / stderr 合并写入 `.shell-jobs/`；进程表上限 64（满时只驱逐已结束任务）；单日志 64 MiB，磁盘最多保留 128 个日志。注意 `Sandboxed` 权限只限制 `cwd` 必须在工作区内，**命令正文可以访问任意路径**，见 [安全设计](security.md#文件沙箱)。技能 Manifest 工具激活后，在 shell 里直接运行该技能的脚本会被拒绝并回 `SKILL_ENTRYPOINT_REQUIRED`，必须走 `skill__<skill>__<entrypoint>`。
 
 ## 记忆与检索
 
+`memory({"action":"search","query":"Rust 文档","days":30,"limit":8})` 检索当前身份的持久记录。空格分隔的词需要在同一行全部出现，忽略大小写。省略 `target` 会查询长期记忆、用户档案和最近 0–365 天的每日笔记，默认 30 天。指定 `target` 则只查对应文件。命中按持久文件优先、日记从新到旧排列，去重并标注来源与出现天数，默认最多 8 条，可设 1–20 条。单文件最多读前 256 KiB，总计 4 MiB，最多收集 8192 个不同匹配。结果不能证明已发生写操作。
+
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `memory` | `target = memory \| user`, `action = list \| add \| replace \| remove`, 或 `operations[]` 原子批处理 | 操作 `MEMORY.md` / `USER.md`；默认预算 2200 / 1375 字符，写入脱敏与注入扫描。见 [记忆与自进化](self-evolution.md#记忆) |
+| `memory` | `target = memory \| user`, `action = search \| list \| add \| replace \| remove`, 或 `operations[]` 原子批处理 | 操作 `MEMORY.md` / `USER.md`；默认预算 2200 / 1375 字符，写入脱敏与注入扫描。见 [记忆与自进化](self-evolution.md#记忆) |
 | `session_search` | `query`, `limit=3` | 跨会话（含归档）关键词检索，AND 语义 + 词频计分 |
 | `session_handoff` | `chat_id`, `query`, `channel?`, `max_chars=24000` | 把另一段会话的脉络带进当前会话，4K–48K 字符预算 |
 

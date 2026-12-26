@@ -4809,3 +4809,41 @@ async fn paused_plan_waits_at_wave_boundary_and_resumes() {
     );
     assert!(log.contains("step_started"), "{log}");
 }
+
+#[tokio::test]
+async fn recovered_bot_worker_keeps_memory_and_tool_boundaries() {
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let mut runtime = test_runtime();
+    runtime.provider = Arc::new(CapturingProvider { requests: requests.clone() });
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(rclaw_tools::Glob::new(runtime.layout.base.clone())));
+    assert!(runtime.registry.set(Arc::new(registry)).is_ok());
+    runtime.memory.add_entry(rclaw_store::MemoryTarget::Memory, "private-main-note").unwrap();
+    let store = rclaw_store::bots::BotStore::new(&runtime.layout.base);
+    store.save("beta",rclaw_store::bots::BotDef {
+        title: "Beta".into(), description: String::new(), persona: "研究助手".into(),
+        provider: None, denied_tools: vec!["glob".into()],
+    }).unwrap();
+    let bots = Arc::new(crate::bots::BotRegistry::new(&runtime.layout, Arc::new(|_|None),None,2200,1375));
+    let bot = bots.get("beta").unwrap();
+    bot.memory.add_entry(rclaw_store::MemoryTarget::Memory, "private-beta-note").unwrap();
+    let runtime = runtime.with_bot_registry(bots);
+    let mut spec = test_spec("Summarize the latest observations");
+    spec.source_channel = "desktop".into();
+    spec.origin_chat_id = "bot-beta".into();
+    runtime.run_task(spec.clone(),None,None).await;
+    {
+        let seen = requests.lock().unwrap();
+        let request = seen.first().unwrap();
+        let text = format!("{:?}",request.messages);
+        assert!(text.contains("private-beta-note"));
+        assert!(!text.contains("private-main-note"));
+        assert!(!request.tools.iter().any(|s| s.name=="glob"));
+    }
+    let guard = bot.memory_activity.write().await;
+    assert!(runtime.run_task(spec.clone(),None,None).await.is_error);
+    drop(guard);
+    spec.origin_chat_id = "bot-missing".into();
+    assert!(runtime.run_task(spec,None,None).await.is_error);
+    assert_eq!(requests.lock().unwrap().len(),1);
+}

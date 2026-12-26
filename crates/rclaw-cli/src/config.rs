@@ -158,6 +158,9 @@ pub struct AgentSection {
     /// 汇报证据，确认达成即自动清除目标。缺省开启；关闭后只剩提醒 + 手动 `/goal clear`。
     #[serde(default = "default_true")]
     pub goal_audit_enabled: bool,
+    /// 目标单次执行的总迭代窗口上限（1..=8）。只有通过审计的阶段切换才可续期。
+    #[serde(default = "default_goal_max_windows")]
+    pub goal_max_windows: usize,
     /// 超长工具结果落盘为 artifact（`agent/artifacts/<会话键>/`），模型只看首尾预览 +
     /// 文件路径。缺省开启；关闭后工具结果按原有截断口径进上下文。
     #[serde(default = "default_true")]
@@ -222,6 +225,7 @@ impl Default for AgentSection {
             memory_char_limit: default_memory_char_limit(),
             user_char_limit: default_user_char_limit(),
             goal_audit_enabled: true,
+            goal_max_windows: default_goal_max_windows(),
             tool_result_artifact_enabled: true,
             tool_result_artifact_bytes: default_tool_result_artifact_bytes(),
             workflow_background: true,
@@ -249,6 +253,9 @@ fn default_ask_user_max_per_chat() -> usize {
 }
 fn default_ask_user_max_global() -> usize {
     4
+}
+fn default_goal_max_windows() -> usize {
+    3
 }
 fn default_tool_result_artifact_bytes() -> usize {
     32 * 1024

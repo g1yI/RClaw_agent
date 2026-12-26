@@ -907,12 +907,16 @@ async fn windows_junctions_are_removed_as_entries_only() {
     let b = base();
     fs::write(b.join("state.sqlite"), b"not really a db").unwrap();
     let mklink = |link: &Path, target: &Path| {
-        std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
+        let output = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
-            .is_ok_and(|out| out.status.success())
+            .output();
+        if !output.as_ref().is_ok_and(|out| out.status.success()) {
+            eprintln!("mklink {link:?} => {target:?} failed: {output:?}");
+            return false;
+        }
+        true
     };
     if !mklink(&b.join("selflink"), &b) {
         return;
@@ -950,14 +954,22 @@ async fn windows_junctions_are_removed_as_entries_only() {
     // 指向盘根的 junction：与 unix 的 rootlink 同口径只断言守卫（盘根绝不交给 execute）——
     // 叶子是链接时两道守卫都不按根算；`rootlink\.` 被 Win32 折成 junction 本身，同样是
     // 链接条目（POSIX 上才会穿过链接落到根）。
-    let drive_root = b
-        .canonicalize()
+    // 传给 cmd 的盘根使用普通的盘符路径。
+    let drive_root = std::path::absolute(&b)
         .unwrap()
         .ancestors()
         .last()
         .unwrap()
         .to_path_buf();
-    assert!(mklink(&b.join("rootlink"), &drive_root));
+    assert!(is_filesystem_root(&drive_root));
+    assert!(contains_workspace_root(&b, &drive_root));
+    if !mklink(&b.join("rootlink"), &drive_root) {
+        // 受限的 Windows 环境可能仅拒绝指向盘根的 junction。保留上面的盘根断言，
+        // 用同样包含工作区的临时父目录验证两种拼写都只识别链接条目。
+        let parent = b.parent().unwrap();
+        assert!(contains_workspace_root(&b, parent));
+        assert!(mklink(&b.join("rootlink"), parent));
+    }
     for spelling in [b.join("rootlink"), b.join("rootlink").join(".")] {
         assert!(!is_filesystem_root(&spelling), "{}", spelling.display());
         assert!(
@@ -1454,6 +1466,9 @@ async fn file_tools_refuse_the_protected_sync_dir() {
     fs::write(zone.join("secrets.json"), r#"{"key":"needle-secret"}"#).unwrap();
     fs::write(zone.join("trash").join("old.json"), "needle-trash").unwrap();
     fs::write(home.join("note.txt"), "needle-plain").unwrap();
+    fs::write(b.join("state.sqlite"),"needle-db").unwrap();
+    fs::create_dir_all(b.join("bots/groups")).unwrap();
+    fs::write(b.join("bots/groups/private.json"),"needle-group").unwrap();
     fs::write(b.join("inside.txt"), "needle-inside").unwrap();
 
     for access in [ToolAccess::Sandboxed, ToolAccess::Unrestricted] {
@@ -1488,6 +1503,10 @@ async fn file_tools_refuse_the_protected_sync_dir() {
                 let r = Grep::new(b.clone())
                     .execute(json!({"pattern": "needle", "path": dir}))
                     .await;
+                let paths = Glob::new(b.clone())
+                    .execute(json!({"pattern": "**/*", "path": dir}))
+                    .await;
+                assert!(paths.is_error, "{access:?} glob {dir}: {}",paths.content);
                 assert!(r.is_error, "{access:?} grep {dir}: {}", r.content);
                 let r = DeleteFile::new(b.clone())
                     .execute(json!({"path": dir}))
@@ -1515,9 +1534,16 @@ async fn file_tools_refuse_the_protected_sync_dir() {
         assert!(!listed.is_error, "{}", listed.content);
         assert!(listed.content.contains("note.txt") && listed.content.contains("inside.txt"));
         assert!(!listed.content.contains("secrets.json") && !listed.content.contains("old.json"));
+        assert!(!listed.content.contains("private.json") && !listed.content.contains("state.sqlite"));
+        let paths = Glob::new(b.clone()).execute(json!({"pattern":"**/*","path":slash(&home)})).await;
+        assert!(paths.content.contains("inside.txt"),"{}",paths.content);
+        for hidden in ["private.json","state.sqlite","secrets.json","old.json"] {
+            assert!(!paths.content.contains(hidden), "{}",paths.content);
+        }
         let found = Grep::new(b.clone())
             .execute(json!({"pattern": "needle", "path": slash(&home)}))
             .await;
+        assert!(!found.content.contains("needle-db") && !found.content.contains("needle-group"));
         assert!(!found.is_error, "{}", found.content);
         assert!(found.content.contains("needle-plain") && found.content.contains("needle-inside"));
         assert!(
@@ -1555,4 +1581,33 @@ async fn file_tools_refuse_the_protected_sync_dir() {
         .await;
         assert!(zone.join("secrets.json").exists());
     }
+}
+
+#[tokio::test]
+async fn glob_and_filtered_grep_observe_relative_paths_and_bounds() {
+    let b = base();
+    fs::create_dir_all(b.join("src/sub")).unwrap();
+    for file in ["a.rs", "src/a.txt", "src/sub/b.rs", "state.sqlite", "state.sqlite-wal"] {
+        fs::write(b.join(file), "Ab[c\n").unwrap();
+    }
+    fs::create_dir_all(b.join("bots/groups")).unwrap();
+    fs::write(b.join("bots/groups/room.json"),"private room state").unwrap();
+    let glob = Glob::new(b.clone());
+    let all = glob.execute(json!({"pattern":"**/*"})).await;
+    assert_eq!(all.content, "a.rs\nsrc/a.txt\nsrc/sub/b.rs\n");
+    let capped = glob.execute(json!({"pattern":"*.rs","max_results":1})).await;
+    assert!(capped.content.starts_with("a.rs\n[已达"));
+    let nested = glob.execute(json!({"pattern":"src/**/*.rs"})).await;
+    assert_eq!(nested.content, "src/sub/b.rs\n");
+    for bad in [json!({"pattern":"["}), json!({"pattern":"*","path":true}), json!({"pattern":"*","max_results":0})] {
+        assert!(glob.execute(bad).await.is_error);
+    }
+    let grep = Grep::new(b);
+    let blocked = grep.execute(json!({"path":".","pattern":"private room state"})).await;
+    assert!(blocked.content.starts_with("未找到匹配"));
+    let hits = grep.execute(json!({"path":".","pattern":"ab[","literal":true,"ignore_case":true,"glob":"src/**/*.rs"})).await;
+    assert!(hits.content.contains("src/sub/b.rs:1:"), "{}", hits.content);
+    assert_eq!(hits.content.lines().count(), 1);
+    assert!(grep.execute(json!({"path":".","pattern":"a","glob":"["})).await.is_error);
+    assert!(grep.execute(json!({"path":".","pattern":"a","literal":1})).await.is_error);
 }

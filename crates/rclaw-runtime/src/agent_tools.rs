@@ -428,6 +428,7 @@ pub struct AgentToolRuntime {
     /// 全部子 agent 共享的下一次模型请求起始时间。并发 agent 仍可独立研究和执行工具，
     /// 但模型请求按 `subagent_request_stagger` 错峰，避免同一瞬间形成 429 请求尖峰。
     next_inference_start: Arc<Mutex<tokio::time::Instant>>,
+    bots: Option<Arc<crate::bots::BotRegistry>>,
     collaboration: CollaborationState,
     memory: MemoryStore,
     layout: Layout,
@@ -501,6 +502,7 @@ impl AgentToolRuntime {
             registry,
             next_inference_start: Arc::new(Mutex::new(tokio::time::Instant::now())),
             collaboration,
+            bots: None,
             memory,
             layout,
             background_wake: crate::background_wake::BackgroundWaker::new(
@@ -704,6 +706,28 @@ impl AgentToolRuntime {
             //（设计 §4.5）：先按 Storage 语义运行。
             workspace: rclaw_tools::access::TurnWorkspace::Storage,
         }
+    }
+
+    pub fn with_bot_registry(mut self, bots: Arc<crate::bots::BotRegistry>) -> Self {
+        self.bots = Some(bots);
+        self
+    }
+
+    // A recovered worker has no task-local persona. Use the persisted source
+    // chat in that case, never a model-provided task name or role.
+    fn task_persona(&self, spec: &AgentTaskSpec) -> Result<Option<Arc<crate::bots::BotPersona>>, String> {
+        let chat = crate::turn::rewind::current_chat();
+        let (channel, id) = chat.as_ref().map(|(c,id)| (c.as_str(),id.as_str()))
+            .unwrap_or((&spec.source_channel, &spec.origin_chat_id));
+        let missing = || "来源智能体不存在，子任务已停止".to_string();
+        if let Some(name) = crate::bots::current_bot_ctx().and_then(|ctx| ctx.bot_name) {
+            return self.bots.as_ref().and_then(|bots| bots.get(&name)).map(Some).ok_or_else(missing);
+        }
+        if channel == crate::bots::BOT_CHANNEL && (id.starts_with("bot-") || id.starts_with("grp-")) {
+            return self.bots.as_ref().and_then(|bots| bots.persona_for_chat(channel,id))
+                .map(Some).ok_or_else(missing);
+        }
+        Ok(None)
     }
 
     fn registry(&self) -> Result<Arc<ToolRegistry>, String> {
@@ -1703,17 +1727,38 @@ impl AgentToolRuntime {
         // 注册表与共享 turn 状态提升到 run_task 构造：收尾时需要读取本轮公告过的
         // 技能入口（结果记账 + 自进化信号归因），它们只存在于 TurnState 里。
         let mut turn_state: Option<TurnState> = None;
-        let outcome = match self.registry() {
+        let persona = self.task_persona(&spec);
+        let main_persona = matches!(&persona, Ok(None));
+        let prepared = persona.and_then(|persona| {
+            // Do not wait behind a reset while the parent is holding its read guard.
+            let activity = if let Some(bot) = &persona {
+                let guard = bot.memory_activity.clone().try_read_owned()
+                    .map_err(|_| "来源智能体记忆正在重置，子任务已停止".to_string())?;
+                let latest = self.task_persona(&spec)?;
+                if !latest.as_ref().is_some_and(|p| Arc::ptr_eq(p, bot)) {
+                    return Err("来源智能体配置已变更，子任务已停止".to_string());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            Ok((self.registry()?, persona, activity))
+        });
+        let outcome = match prepared {
             Err(error) => Err(RunTaskFailure::Failed {
                 error,
                 completed_steps: 0,
                 media_publish_attempted: false,
             }),
-            Ok(registry) => {
+            Ok((registry, persona, _activity)) => {
                 let candidate_patch_only = spec.isolation == "candidate_patch";
-                let static_schema =
+                let mut static_schema =
                     filtered_tool_schemas(&registry.request_schemas(), candidate_patch_only);
+                if let Some(bot) = &persona {
+                    static_schema.retain(|schema| !bot.def.denied_tools.contains(&schema.name));
+                }
                 let mut state = TurnState::new(&static_schema);
+                state.apply_persona(persona.as_deref());
                 let plan_context = spec
                     .plan_id
                     .clone()
@@ -1721,7 +1766,8 @@ impl AgentToolRuntime {
                 let result = team::CURRENT_PLAN
                     .scope(
                         plan_context,
-                        rclaw_tools::turn_state::scope(async {
+                        rclaw_tools::turn_state::scope_top_level(
+                            persona.as_ref().map(|bot| bot.memory.clone()), None, async {
                             if let Some(error) = registration_failure {
                                 return Err(RunTaskFailure::Failed {
                                     error: format!("团队成员注册失败: {error}"),
@@ -1738,6 +1784,7 @@ impl AgentToolRuntime {
                                             control.as_ref(),
                                             &registry,
                                             &static_schema,
+                                            persona.as_deref(),
                                             &mut state,
                                         ),
                                     )
@@ -1748,6 +1795,7 @@ impl AgentToolRuntime {
                                     control.as_ref(),
                                     &registry,
                                     &static_schema,
+                                    persona.as_deref(),
                                     &mut state,
                                 )
                                 .await
@@ -1778,7 +1826,7 @@ impl AgentToolRuntime {
         // 取消轮中性：Cancelled 不计入 outcome（用户主动放弃 ≠ 技能导致失败），
         // 也不产生失败信号；只有 Ok / Failed 参与记账。
         let cancelled = matches!(outcome, Err(RunTaskFailure::Cancelled { .. }));
-        if !used_skills.is_empty() && !cancelled {
+        if main_persona && !used_skills.is_empty() && !cancelled {
             let usage = rclaw_tools::SkillUsageStore::new(self.layout.skills_dir.clone());
             let success = outcome.is_ok();
             for skill in &used_skills {
@@ -1787,7 +1835,7 @@ impl AgentToolRuntime {
                 }
             }
         }
-        if let Err(RunTaskFailure::Failed { error, .. }) = &outcome {
+        if let (true, Err(RunTaskFailure::Failed { error, .. })) = (main_persona, &outcome) {
             rclaw_tools::record_signal(
                 &self.layout.skills_dir,
                 rclaw_tools::classify_failure_signal(error),
@@ -1887,6 +1935,7 @@ impl AgentToolRuntime {
         control: Option<&ExecutionControl>,
         registry: &Arc<ToolRegistry>,
         static_schema: &[ToolSchema],
+        persona: Option<&crate::bots::BotPersona>,
         state: &mut TurnState,
     ) -> Result<(String, usize, Vec<String>, bool, String), RunTaskFailure> {
         let candidate_patch_only = spec.isolation == "candidate_patch";
@@ -1901,7 +1950,9 @@ impl AgentToolRuntime {
         };
         // skills 目录扫描每任务一次：动态上下文与激活失效共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
-        let mut system = match self.base_system_prompt() {
+        let memory = persona.map(|bot| &bot.memory).unwrap_or(&self.memory);
+        let mut system = match persona.map(|bot| Ok(bot.base_prompt.as_ref().clone()))
+            .unwrap_or_else(|| self.base_system_prompt()) {
             Ok(prompt) => prompt,
             Err(error) => {
                 // 注册表尚未回填（理论上到不了这里：子代理只在装配完成后执行），
@@ -2037,7 +2088,7 @@ impl AgentToolRuntime {
             }
             let dynamic = context::build_dynamic_context_snapshot(
                 &self.layout,
-                &self.memory,
+                memory,
                 self.opts.recent_days,
                 "agent",
                 control
@@ -2050,8 +2101,12 @@ impl AgentToolRuntime {
             );
             let status = run.render(&dynamic.version);
             let mut request_messages = messages.clone();
-            request_messages.push(Message::plain(Role::User, dynamic.render(&status)));
-            let req = ChatRequest {
+            let mut tail = dynamic.render(&status);
+            if let Some(plan) = state.plan_hint() {
+                tail.push_str(&plan);
+            }
+            request_messages.push(Message::plain(Role::User, tail));
+            let mut req = ChatRequest {
                 system: Some(system.clone()),
                 messages: request_messages,
                 tools: static_schema
@@ -2062,6 +2117,7 @@ impl AgentToolRuntime {
                 max_tokens: provider.max_tokens(),
                 stream: false,
             };
+            let mut tighter_limit = crate::turn::request_budget::fit(&mut req, &self.opts, None);
             let max_retries = self.opts.llm_max_retries;
             // 重试序列硬截止：约束本 iteration 内的每次请求、退避与错峰等待（按轮重置）。
             // 端点挂起时每次尝试要满等 request_timeout（默认 300s）才超时，没有总预算时
@@ -2188,6 +2244,12 @@ impl AgentToolRuntime {
                     }
                     Err(error) => {
                         run.record_llm_error(&error);
+                        if attempt < max_retries && crate::turn::error_indicates_context_exceeded(&error) {
+                            if let Some(limit) = tighter_limit.take() {
+                                crate::turn::request_budget::fit(&mut req, &self.opts, Some(limit));
+                                continue;
+                            }
+                        }
                         if error.is_retryable() && attempt < max_retries {
                             let backoff = std::cmp::min(
                                 self.opts
@@ -2446,7 +2508,7 @@ impl AgentToolRuntime {
                     // validation 声明是否可信）。验证超时/失败不阻塞交付（None = 不附言）。
                     if self.opts.verify_candidate_patches && candidate_patch_only {
                         if let Some(verdict) =
-                            verify_candidate_patch(self, spec, registry, &final_text).await
+                            verify_candidate_patch(self, spec, registry, static_schema, &final_text).await
                         {
                             final_text.push_str("\n\n## Cross-verification (read-only)\n");
                             final_text.push_str(&verdict);
@@ -2631,7 +2693,7 @@ impl AgentToolRuntime {
         let static_schema =
             filtered_tool_schemas(&registry.request_schemas(), candidate_patch_only);
         let mut state = TurnState::new(&static_schema);
-        self.run_task_inner(spec, control, &registry, &static_schema, &mut state)
+        self.run_task_inner(spec, control, &registry, &static_schema, None, &mut state)
             .await
     }
 }

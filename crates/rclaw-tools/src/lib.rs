@@ -20,6 +20,7 @@ pub mod env_guard;
 pub mod files;
 pub mod mcp;
 pub mod memory_tool;
+pub mod plan;
 pub mod provider_quota;
 pub mod session_search;
 pub mod shell;
@@ -36,7 +37,7 @@ pub mod web_search;
 pub mod wxbot_history;
 
 pub use cron_controller::CronController;
-pub use files::{DeleteFile, EditFile, Grep, ListDir, Read, WriteFile};
+pub use files::{DeleteFile, EditFile, Glob, Grep, ListDir, Read, WriteFile};
 pub use mcp::{
     mcp_access_allows, McpClient, McpConfig, McpError, McpManager, McpResolved, McpTool,
     McpToolTarget, McpToolWrapper,
@@ -284,6 +285,8 @@ impl ToolRegistry {
         reg.register(Box::new(EditFile::new(base.clone())));
         reg.register(Box::new(DeleteFile::new(base.clone())));
         reg.register(Box::new(ListDir::new(base.clone())));
+        reg.register(Box::new(plan::UpdatePlan));
+        reg.register(Box::new(Glob::new(base.clone())));
         reg.register(Box::new(Grep::new(base.clone())));
         // 远程媒体下载进 media/ 沙箱（聊天卡片渲染 / open_media / publish_media 的素材入口）。
         reg.register(Box::new(download_media::DownloadMedia::new(base.clone())));

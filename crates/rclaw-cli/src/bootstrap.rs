@@ -1440,6 +1440,17 @@ pub async fn assemble_core_with(
     };
 
     // 多 agent 工具：子 agent 共享同一套普通工具；OnceLock 延迟回填避免自引用构造。
+    // Bot Mode（ADR-0006）：bot 注册表 + message_agent 交接工具。registry 在
+    // web_search_control 之后构建（bot 提示需要搜索工具面状态）；此时 Agent/Task
+    // 等多 agent 工具还没注册，装配完成后由 set_tool_schemas 回填终态注册快照并
+    // 重建 persona；router 由二进制建 inbound 总线后经 bot_router_slot 回填。
+    let bots = Arc::new(BotRegistry::new(
+        layout,
+        provider_factory.clone(),
+        web_search_control.as_deref(),
+        cfg.agent.memory_char_limit,
+        cfg.agent.user_char_limit,
+    ));
     let agent_runtime = AgentToolRuntime::new(
         provider.clone(),
         memory.clone(),
@@ -1449,7 +1460,7 @@ pub async fn assemble_core_with(
         agent_tools_registry.clone(),
         channel_info.clone(),
         web_search_control.clone(),
-    );
+    ).with_bot_registry(bots.clone());
     // Layer 2b（ZCode 移植）：子代理独立模型/推理级别——Agent 工具的 `model` 入参按
     // [[llm.providers]] 名字解析为独立 provider（入参校验期已拒绝未知名字）。
     // 必须在任何 clone 交给工具之前注入（factory 槽位对全部 clone 共享，这里只是
@@ -1543,17 +1554,6 @@ pub async fn assemble_core_with(
             workflow_service.clone(),
         )));
     }
-    // Bot Mode（ADR-0006）：bot 注册表 + message_agent 交接工具。registry 在
-    // web_search_control 之后构建（bot 提示需要搜索工具面状态）；此时 Agent/Task
-    // 等多 agent 工具还没注册，装配完成后由 set_tool_schemas 回填终态注册快照并
-    // 重建 persona；router 由二进制建 inbound 总线后经 bot_router_slot 回填。
-    let bots = Arc::new(BotRegistry::new(
-        layout,
-        provider_factory,
-        web_search_control.as_deref(),
-        cfg.agent.memory_char_limit,
-        cfg.agent.user_char_limit,
-    ));
     let bot_router_slot: Arc<OnceLock<Arc<rclaw_runtime::BotRouter>>> = Arc::new(OnceLock::new());
     tools.register(Box::new(MessageAgentTool::new(
         bots.clone(),
@@ -1737,6 +1737,7 @@ pub async fn assemble_core_with(
         skill_archive_after_days: cfg.agent.skill_archive_after_days,
         verify_candidate_patches: cfg.agent.verify_candidate_patches,
         goal_audit_enabled: cfg.agent.goal_audit_enabled,
+        goal_max_windows: cfg.agent.goal_max_windows.clamp(1, 8),
         tool_result_artifact_enabled: cfg.agent.tool_result_artifact_enabled,
         tool_result_artifact_bytes: cfg.agent.tool_result_artifact_bytes,
         // 工作流启用方式两份 opts 都写：工具描述读 runtime_opts，主循环侧日后若按模式

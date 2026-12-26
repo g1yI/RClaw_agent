@@ -14,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{
     artifact_chat_key, fork_lineage_key, insert_model_meta, insert_tool_call_metas,
     parse_tool_call_meta, remove_artifact_dir, session_goal_confirm_key,
-    session_goal_generation_key, session_goal_key, session_goal_pending_key,
+    session_goal_checkpoint_key, session_goal_generation_key, session_goal_key, session_goal_pending_key,
     session_goal_pending_uncertain_key, session_id, session_model_key, session_pin_key,
     session_pin_pending_key, validate_compaction_anchors, CompactionMeta, ModelMetaRecord,
     SessionStore, SessionSummary, ToolCallMetaRecord,
@@ -1296,11 +1296,12 @@ fn delete_session_tx(
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。
     tx.execute(
-        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             session_goal_key(channel, chat_id),
             session_goal_generation_key(channel, chat_id),
             session_goal_confirm_key(channel, chat_id),
+            session_goal_checkpoint_key(channel, chat_id),
             session_goal_pending_key(channel, chat_id),
             session_goal_pending_uncertain_key(channel, chat_id),
             fork_lineage_key(channel, chat_id),
