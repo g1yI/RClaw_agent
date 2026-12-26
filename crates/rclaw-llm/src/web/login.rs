@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::error::{LlmError, Result};
 
 use super::catalog::account_fingerprint;
-use super::vendors::util;
+use super::vendors::mimo;
 use super::{minimax_login_origin, zai_login_origin, WebCredential, WebVendor, ZAI_GLOBAL_ORIGIN};
 
 /// 一个厂商的登录提取规格。
@@ -317,17 +317,12 @@ pub fn spec(vendor: WebVendor) -> LoginSpec {
             vendor,
             extract_js: r#"(() => ({}))()"#,
             complete_js: r#"(() => {
-  // serviceToken 系 HttpOnly（document.cookie 永不可见）；登录可见的伴生
-  // cookie 是 xiaomichatbot_ph/userId（2026-12-05 官网实测）。HttpOnly 的
-  // xiaomichatbot_serviceToken 由安卓侧 CookieManager 探针判完成。
-  const ph = document.cookie.match(/(?:^|; )xiaomichatbot_ph=([^;]*)/);
-  const uid = document.cookie.match(/(?:^|; )userId=([^;]*)/);
+  // Studio 在 mimo.mi.com 使用 sid=mimo-mi-st，serviceToken 为 HttpOnly。
+  const ph = document.cookie.match(/(?:^|;\s*)mimo-mi-st_ph=([^;]+)/);
+  const uid = document.cookie.match(/(?:^|;\s*)userId=([^;]*)/);
   return !!ph && !!uid && uid[1].length > 3;
 })()"#,
-            // 2026-12-05 官网登录态实测：真实 cookie 名是 xiaomichatbot_serviceToken
-            // （HttpOnly），旧名 serviceToken 不存在。2026-12-09 站点迁到
-            // mimo.mi.com 后 HttpOnly 域随新站（.mi.com/.mimo.mi.com）。
-            cookies: &["xiaomichatbot_serviceToken", "userId", "xiaomichatbot_ph"],
+            cookies: &[MIMO_SERVICE_COOKIE, "userId", MIMO_PH_COOKIE],
             cookies_all: false,
             cookie_urls: &[
                 "https://mimo.mi.com/studio/open-apis/user/mi/get",
@@ -386,6 +381,9 @@ const YUANBAO_LOGIN_COOKIE_URLS: &[&str] = &[
     YUANBAO_MODELS_URLS[0],
     YUANBAO_MODEL_LIST_URLS[0],
 ];
+
+pub(crate) const MIMO_SERVICE_COOKIE: &str = "mimo-mi-st_serviceToken";
+pub(crate) const MIMO_PH_COOKIE: &str = "mimo-mi-st_ph";
 
 /// MiMo 各用途端点（R20-06）。2026-12-09 站点迁到 mimo.mi.com：真 API 在
 /// `/studio/open-apis/*`（旧域 aistudio.xiaomimimo.com 全部 302 过去，跨 host
@@ -604,47 +602,34 @@ pub fn build_credential(vendor: WebVendor, capture: &LoginCapture) -> Result<Web
         }
         WebVendor::Mimo => {
             // 身份 / 配置 / 聊天三份材料各自取自己端点（R20-06）。
-            let identity = strict_purpose_header(capture, MIMO_IDENTITY_URLS)?;
+            let identity = strict_purpose_map(capture, MIMO_IDENTITY_URLS)?;
             let config = strict_purpose_header(capture, MIMO_CONFIG_URLS)?;
-            let chat = strict_purpose_header(capture, MIMO_CHAT_URLS)?;
-            if identity.is_empty() || config.is_empty() || chat.is_empty() {
-                return Err(missing(vendor, "端点 Cookie（身份/配置/聊天）"));
+            let chat = strict_purpose_map(capture, MIMO_CHAT_URLS)?;
+            if config.is_empty() {
+                return Err(missing(vendor, "配置端点 Cookie"));
             }
-            let identity_map = strict_purpose_map(capture, MIMO_IDENTITY_URLS)?;
-            let pick = |name: &str| {
-                identity_map
-                    .get(name)
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            };
-            // 2026-12-05 官网实测：真实登录 cookie 名是 xiaomichatbot_serviceToken；
-            // xiaomichatbot_ph 的存储值带字面双引号（如 "abc…=="，26 位），而
-            // 请求 URL 参数必须用去引号的裸值（24 位），带引号直接 401——只剥
-            // 一对包裹引号（r1-P2），单侧/多重引号原样保留。
-            let service = pick("xiaomichatbot_serviceToken")
-                .or_else(|| pick("serviceToken"))
-                .ok_or_else(|| missing(vendor, "xiaomichatbot_serviceToken"))?;
-            let user_id = pick("userId").ok_or_else(|| missing(vendor, "userId"))?;
-            // ph 必填（r1-P2/r2-P2）：优先取**聊天端点**采样（与聊天 Cookie
-            // 头同源），身份端点兜底；缺失或剥引号后为空都算材料未齐（登录
-            // 轮询继续），绝不能带空 ph 进聊天——URL 省略参数必然 401。
-            let ph_stored = strict_purpose_map(capture, MIMO_CHAT_URLS)?
-                .get("xiaomichatbot_ph")
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .or_else(|| pick("xiaomichatbot_ph"))
-                .ok_or_else(|| missing(vendor, "xiaomichatbot_ph"))?;
-            // 字段保存**原始值**（r2-P2：剥引号只在发送边界做一次，幂等）；
-            // 这里只用剥后结果做非空校验。
-            if util::strip_wrap_quotes(ph_stored.as_str()).is_empty() {
-                return Err(missing(vendor, "xiaomichatbot_ph"));
+            // 身份校验成功也不能代替聊天路径上的登录态。
+            for key in [MIMO_SERVICE_COOKIE, "userId"] {
+                if !identity.contains_key(key) || !chat.contains_key(key) {
+                    return Err(missing(vendor, key));
+                }
             }
-            fields.insert("service_token".into(), service);
-            fields.insert("user_id".into(), user_id);
-            fields.insert("xiaomichatbot_ph".into(), ph_stored);
-            fields.insert("cookie_identity".into(), identity);
+            // ph 与聊天 Cookie 同源，聊天路径未下发时才使用身份路径的值。
+            // 存储保留引号，发送前按官网规则解码。
+            let ph = chat
+                .get(MIMO_PH_COOKIE)
+                .or_else(|| identity.get(MIMO_PH_COOKIE))
+                .filter(|value| mimo::encoded_ph(value).is_some())
+                .ok_or_else(|| missing(vendor, MIMO_PH_COOKIE))?;
+            fields.insert(
+                "service_token".into(),
+                identity[MIMO_SERVICE_COOKIE].clone(),
+            );
+            fields.insert("user_id".into(), identity["userId"].clone());
+            fields.insert(MIMO_PH_COOKIE.into(), ph.clone());
+            fields.insert("cookie_identity".into(), purpose_header(&identity));
             fields.insert("cookie_config".into(), config);
-            fields.insert("cookie_chat".into(), chat);
+            fields.insert("cookie_chat".into(), purpose_header(&chat));
         }
         WebVendor::Minimax => {
             let origin = capture
@@ -739,19 +724,19 @@ mod tests {
     /// URL）会让正向断言失败，而不是靠共有值掩盖。
     fn mimo_capture(user_id: &str) -> LoginCapture {
         let identity = [
-            ("xiaomichatbot_serviceToken", "svc-identity".to_string()),
+            ("mimo-mi-st_serviceToken", "svc-identity".to_string()),
             ("userId", user_id.to_string()),
-            ("xiaomichatbot_ph", "ph-identity".to_string()),
+            ("mimo-mi-st_ph", "ph-identity".to_string()),
         ];
         let config = [
-            ("xiaomichatbot_serviceToken", "svc-config".to_string()),
+            ("mimo-mi-st_serviceToken", "svc-config".to_string()),
             ("userId", format!("user-config-{user_id}")),
-            ("xiaomichatbot_ph", "ph-config".to_string()),
+            ("mimo-mi-st_ph", "ph-config".to_string()),
         ];
         let chat = [
-            ("xiaomichatbot_serviceToken", "svc-chat".to_string()),
+            ("mimo-mi-st_serviceToken", "svc-chat".to_string()),
             ("userId", format!("user-chat-{user_id}")),
-            ("xiaomichatbot_ph", "ph-chat".to_string()),
+            ("mimo-mi-st_ph", "ph-chat".to_string()),
         ];
         let urls: [(&str, &[(&str, String)]); 3] = [
             (MIMO_IDENTITY_URLS[0], &identity[..]),
@@ -947,51 +932,55 @@ mod tests {
 
     #[test]
     fn mimo_requires_service_token_and_user() {
+        let spec = spec(WebVendor::Mimo);
+        assert!(!spec.cookies_all);
+        assert_eq!(
+            spec.cookies,
+            &["mimo-mi-st_serviceToken", "userId", "mimo-mi-st_ph"]
+        );
+        assert!(spec.complete_js.contains("mimo-mi-st_ph"));
         // 缺 userId：逐端点材料齐全但身份端点缺字段（R23-12）。
         assert!(build_credential(WebVendor::Mimo, &mimo_capture("")).is_err());
         let credential = build_credential(WebVendor::Mimo, &mimo_capture("42")).unwrap();
         assert_eq!(credential.get("service_token"), Some("svc-identity"));
         assert_eq!(credential.get("user_id"), Some("42"));
         // ph 取聊天端点采样（r2-P2：与聊天 Cookie 头同源）。
-        assert_eq!(credential.get("xiaomichatbot_ph"), Some("ph-chat"));
+        assert_eq!(credential.get("mimo-mi-st_ph"), Some("ph-chat"));
         // 三份用途头必须**完整等于**各自 URL 的材料（R24-11）：任何一份取错
         // URL（同名共有字段）都会让断言失败。
         // 三份用途头必须**完整等于**各自 URL 的材料（R24-11）：任何一份取错
         // URL（同名共有字段）都会让断言失败。头串按键名排序拼接（BTreeMap）。
         assert_eq!(
             credential.get("cookie_identity"),
-            Some(
-                "userId=42; xiaomichatbot_ph=ph-identity; xiaomichatbot_serviceToken=svc-identity"
-            )
+            Some("mimo-mi-st_ph=ph-identity; mimo-mi-st_serviceToken=svc-identity; userId=42")
         );
         assert_eq!(
             credential.get("cookie_config"),
-            Some("userId=user-config-42; xiaomichatbot_ph=ph-config; xiaomichatbot_serviceToken=svc-config")
+            Some("mimo-mi-st_ph=ph-config; mimo-mi-st_serviceToken=svc-config; userId=user-config-42")
         );
         assert_eq!(
             credential.get("cookie_chat"),
-            Some("userId=user-chat-42; xiaomichatbot_ph=ph-chat; xiaomichatbot_serviceToken=svc-chat")
+            Some("mimo-mi-st_ph=ph-chat; mimo-mi-st_serviceToken=svc-chat; userId=user-chat-42")
         );
     }
 
     #[test]
-    fn mimo_strips_quoted_ph_from_stored_cookie() {
-        // 2026-12-05 官网实测：xiaomichatbot_ph 存储值带字面双引号，请求 URL
-        // 参数必须用去引号裸值，带引号直接 401。只剥一对包裹引号（r1-P2）。
+    fn mimo_preserves_quoted_ph_until_send() {
+        // ph 存储值带字面双引号，请求 URL 参数使用去引号的裸值。
         let mut capture = mimo_capture("42");
         capture
             .cookies_by_url
             .get_mut(MIMO_CHAT_URLS[0])
             .unwrap()
             .insert(
-                "xiaomichatbot_ph".into(),
+                "mimo-mi-st_ph".into(),
                 "\"xMMgi26mQ8Gr5INwbobUBw==\"".into(),
             );
         // r2-P2：字段保存原始值（含引号），剥引号收口在发送边界（mimo.rs），
         // 幂等——存什么发什么前的规范化只发生一次。
         let credential = build_credential(WebVendor::Mimo, &capture).unwrap();
         assert_eq!(
-            credential.get("xiaomichatbot_ph"),
+            credential.get("mimo-mi-st_ph"),
             Some("\"xMMgi26mQ8Gr5INwbobUBw==\"")
         );
         // 单侧引号不是已知形状，原样保留（r1-P2）。
@@ -1000,13 +989,10 @@ mod tests {
             .cookies_by_url
             .get_mut(MIMO_CHAT_URLS[0])
             .unwrap()
-            .insert(
-                "xiaomichatbot_ph".into(),
-                "\"xMMgi26mQ8Gr5INwbobUBw==".into(),
-            );
+            .insert("mimo-mi-st_ph".into(), "\"xMMgi26mQ8Gr5INwbobUBw==".into());
         let credential = build_credential(WebVendor::Mimo, &capture).unwrap();
         assert_eq!(
-            credential.get("xiaomichatbot_ph"),
+            credential.get("mimo-mi-st_ph"),
             Some("\"xMMgi26mQ8Gr5INwbobUBw==")
         );
         // ph 只在聊天端点采样：身份端点缺 ph 而聊天端点有 → 仍可用（r2-P2 同源）。
@@ -1015,9 +1001,9 @@ mod tests {
             .cookies_by_url
             .get_mut(MIMO_IDENTITY_URLS[0])
             .unwrap()
-            .remove("xiaomichatbot_ph");
+            .remove("mimo-mi-st_ph");
         let credential = build_credential(WebVendor::Mimo, &capture).unwrap();
-        assert_eq!(credential.get("xiaomichatbot_ph"), Some("ph-chat"));
+        assert_eq!(credential.get("mimo-mi-st_ph"), Some("ph-chat"));
         // 两处都没有 ph：材料未齐（r1-P2 必填），不是可省略字段。
         let mut capture = mimo_capture("42");
         for url in [MIMO_CHAT_URLS[0], MIMO_IDENTITY_URLS[0]] {
@@ -1025,12 +1011,12 @@ mod tests {
                 .cookies_by_url
                 .get_mut(url)
                 .unwrap()
-                .remove("xiaomichatbot_ph");
+                .remove("mimo-mi-st_ph");
         }
         let error = build_credential(WebVendor::Mimo, &capture).unwrap_err();
         assert!(
-            format!("{error}").contains("xiaomichatbot_ph"),
-            "期望 xiaomichatbot_ph 错误，实际: {error}"
+            format!("{error}").contains("mimo-mi-st_ph"),
+            "期望 mimo-mi-st_ph 错误，实际: {error}"
         );
     }
 
@@ -1048,18 +1034,32 @@ mod tests {
             format!("{error}").contains("userId"),
             "期望 userId 错误，实际: {error}"
         );
-        // 只改身份端点：缺 xiaomichatbot_serviceToken。
+        // 只改身份端点：缺 mimo-mi-st_serviceToken。
         let mut capture = mimo_capture("42");
         capture
             .cookies_by_url
             .get_mut(MIMO_IDENTITY_URLS[0])
             .unwrap()
-            .remove("xiaomichatbot_serviceToken");
+            .remove("mimo-mi-st_serviceToken");
         let error = build_credential(WebVendor::Mimo, &capture).unwrap_err();
         assert!(
-            format!("{error}").contains("xiaomichatbot_serviceToken"),
-            "期望 xiaomichatbot_serviceToken 错误，实际: {error}"
+            format!("{error}").contains("mimo-mi-st_serviceToken"),
+            "期望 mimo-mi-st_serviceToken 错误，实际: {error}"
         );
+    }
+
+    #[test]
+    fn mimo_requires_chat_path_login_cookies() {
+        for key in ["mimo-mi-st_serviceToken", "userId"] {
+            let mut capture = mimo_capture("42");
+            capture
+                .cookies_by_url
+                .get_mut(MIMO_CHAT_URLS[0])
+                .unwrap()
+                .remove(key);
+            let error = build_credential(WebVendor::Mimo, &capture).unwrap_err();
+            assert!(error.to_string().contains(key));
+        }
     }
 
     #[test]
@@ -1070,9 +1070,9 @@ mod tests {
             &capture(
                 json!({}),
                 &[
-                    ("xiaomichatbot_serviceToken", "s"),
+                    ("mimo-mi-st_serviceToken", "s"),
                     ("userId", "42"),
-                    ("xiaomichatbot_ph", "p"),
+                    ("mimo-mi-st_ph", "p"),
                 ],
             ),
         )

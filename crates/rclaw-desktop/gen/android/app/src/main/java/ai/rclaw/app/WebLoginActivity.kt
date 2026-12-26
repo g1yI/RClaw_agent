@@ -1015,7 +1015,7 @@ class WebLoginActivity : ComponentActivity() {
                         url: location.protocol + '//' + location.host + location.pathname,
                         ready: document.readyState,
                         names: names,
-                        ph: /(?:^|; )xiaomichatbot_ph=/.test(document.cookie),
+                        ph: /(?:^|;\s*)mimo-mi-st_ph=/.test(document.cookie),
                         uidLen: uid ? uid[1].length : 0
                     });
                 } catch (e) {
@@ -1118,23 +1118,24 @@ class WebLoginActivity : ComponentActivity() {
                 scheduleNextPoll()
                 return@evaluateJavascript
             }
-            // HttpOnly 登录态（MiMo 的 xiaomichatbot_serviceToken，2026-12-05
-            // 官网实测真名；旧名 serviceToken 不存在 → 完成判定永假 → 窗口永远
-            // 不完成）：document.cookie 看不到，用 CookieManager（HttpOnly 可见、
-            // 与下方逐端点采样同源同路径）在回调里直接判一次完成 cookie 表——
-            // 探针必须落在 API 端点路径上（根路径看不到对应 cookie，P1-07），
-            // 且在回调里取值避免用到等待期间过期的旧快照。
-            var cookieComplete = false
-            if (vendor == "mimo-web") {
+            // MiMo 的 serviceToken 为 HttpOnly。只收到它时仍需走下方的回站逻辑，
+            // 等 Studio 种齐 ph 和 userId。这里只判名字，校验仍按端点分别取值。
+            val complete = if (vendor == "mimo-web") {
                 val jar = CookieManager.getInstance()
-                cookieComplete = cookieUrls.any { endpoint ->
-                    (jar.getCookie(endpoint) ?: "").split(";").any {
-                        val kv = it.trim().split("=", limit = 2)
-                        kv.size == 2 && kv[0].trim() == "xiaomichatbot_serviceToken" && kv[1].length > 10
+                val present = mutableSetOf<String>()
+                for (endpoint in cookieUrls) {
+                    for (pair in jar.getCookie(endpoint).orEmpty().split(";")) {
+                        val kv = pair.split("=", limit = 2)
+                        if (kv.size == 2 && kv[1].trim().removeSurrounding("\"").isNotEmpty()) {
+                            present.add(kv[0].trim())
+                        }
                     }
                 }
+                allowedCookies.isNotEmpty() && present.containsAll(allowedCookies)
+            } else {
+                parsed.optBoolean("complete", false)
             }
-            if (!parsed.optBoolean("complete", false) && !cookieComplete) {
+            if (!complete) {
                 // 回站 reload 兜底（2026-12-09 mimo 实测）：passport 链完成后落
                 // 回厂商域的是**应用外的落点**（API JSON 页或营销落地页）——
                 // SPA 的 ph/userId 完成标记要等登录后的应用页面触发 API 才会

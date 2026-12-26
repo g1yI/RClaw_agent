@@ -261,8 +261,8 @@ const YUANBAO_FIELDS: &[CredentialField] = &[
 const MIMO_FIELDS: &[CredentialField] = &[
     CredentialField::required(
         "service_token",
-        "xiaomichatbot_serviceToken",
-        "登录后自动提取 cookie xiaomichatbot_serviceToken",
+        login::MIMO_SERVICE_COOKIE,
+        "登录后自动提取 cookie mimo-mi-st_serviceToken",
     ),
     CredentialField::required("user_id", "userId", "登录后自动提取 cookie userId"),
     // 端点材料（R20-06）：身份/配置/聊天各一份。
@@ -282,9 +282,9 @@ const MIMO_FIELDS: &[CredentialField] = &[
         "登录后自动提取（/open-apis/react/chat 实际携带）",
     ),
     CredentialField::optional(
-        "xiaomichatbot_ph",
-        "xiaomichatbot_ph（可选）",
-        "自动提取 cookie xiaomichatbot_ph",
+        login::MIMO_PH_COOKIE,
+        "mimo-mi-st_ph（可选）",
+        "自动提取 cookie mimo-mi-st_ph",
     ),
 ];
 
@@ -353,7 +353,7 @@ pub enum WebErrorKind {
     /// （暂时无法核实，先重试）；不触发自动清除。
     RenewalBlocked,
     /// 本地聊天材料不完整（r6-P2）：已确定必须重新登录才能恢复（如 MiMo
-    /// 缺 xiaomichatbot_ph），重试无意义；凭据仍保留不清除。
+    /// 缺 mimo-mi-st_ph），重试无意义；凭据仍保留不清除。
     MaterialIncomplete,
     /// 超时。
     Timeout,

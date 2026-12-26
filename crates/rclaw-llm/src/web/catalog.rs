@@ -273,12 +273,10 @@ pub fn builtin_catalog(vendor: WebVendor) -> Vec<WebModel> {
             // 思考档位一律不发布（2026-12-05 三变体实测：enableThinking:false
             // 被服务端忽略，模型强制开思考，官网 UI 也无关闭开关）——发布
             // 「关闭/低/高」是假承诺，空档位 = 选择器隐藏思考控件。
+            // Studio 已将 v2 Omni 和 v2.5 系列重定向到以下两个模型。
             for (id, label) in [
                 ("mimo-v2.6-pro", "MiMo · v2.6 Pro"),
                 ("mimo-v2.6-flash", "MiMo · v2.6 Flash"),
-                ("mimo-v2.5-pro", "MiMo · v2.5 Pro"),
-                ("mimo-v2.5", "MiMo · v2.5"),
-                ("mimo-v2-omni", "MiMo · v2 Omni"),
             ] {
                 push(BuiltinEntry {
                     vendor_model: id,
@@ -287,7 +285,7 @@ pub fn builtin_catalog(vendor: WebVendor) -> Vec<WebModel> {
                     files: true,
                     thinking_levels: &[],
                     default_thinking: None,
-                    web_search: true,
+                    web_search: false,
                     context_length: 131_072,
                     max_tokens: 8_192,
                 });

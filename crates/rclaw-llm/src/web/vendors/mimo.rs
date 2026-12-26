@@ -1,10 +1,10 @@
 //! 小米 MiMo（mimo.mi.com/studio）适配器。
 //!
 //! 协议依据：`work_tmp/webproto/mimo.md`（2026-11-30）。
-//! - 三个 cookie（xiaomichatbot_serviceToken/userId/xiaomichatbot_ph）即凭据，
-//!   无签名头；URL 参数 xiaomichatbot_ph 用去引号裸值（2026-12-05 官网实测）；
+//! - Studio 使用 mimo-mi-st_serviceToken、userId 和 mimo-mi-st_ph。
+//!   POST 查询参数与 ph Cookie 同名，值去掉包裹引号后编码；
 //! - 聊天 `POST /open-apis/react/chat`，msgId/conversationId 为 32 位 hex；
-//! - 单一 `query` 字段承载 JSON 载荷；
+//! - 单一 `query` 字段承载纯文本；
 //! - SSE：`event: message/finish/error/usage/dialogId`，`[DONE]` 结束；
 //! - 图片：genUploadInfo → PUT → parse → multiMedias。
 //!
@@ -21,6 +21,7 @@ use super::util::SendWithCancel as _;
 use crate::error::{LlmError, Result};
 use crate::provider::{OnReasoning, OnText};
 
+use super::super::login::{MIMO_CHAT_URLS, MIMO_PH_COOKIE};
 use super::super::projection::{WebMedia, WebPrompt};
 use super::super::sse::{self, Control, SseLimits};
 use super::super::{
@@ -40,22 +41,7 @@ pub async fn chat(
 ) -> Result<WebReply> {
     provider.check_active()?;
     let credential = provider.credential();
-    // 2026-12-05 官网实测：URL 参数必须是去引号裸值（登录存储值带字面双引号，
-    // 带引号直接 401；cookie 头按存储原样发没问题）。剥引号**只**在发送边界
-    // 做一次（r2-P2：凭据字段存原始值，幂等）；ph 优先取已存聊天 Cookie 头
-    // 里的值（r3-P2：与请求头同源，旧凭据两处异源不再错配），缺失才用独立
-    // 字段兜底；两处皆无先报错再发，不发省略必要参数的请求。
-    let ph = util::strip_wrap_quotes(&chat_ph(credential)).to_string();
-    if ph.is_empty() {
-        // r5-P2/r6-P2：材料不完整 ≠ 登录失效——AuthExpired 会被自动续期入口
-        // 清凭据（MiMo 无刷新接口，refresh 再报 AuthExpired → 整份凭据被清），
-        // 而身份/配置 Cookie 可能仍有效。MaterialIncomplete：确定要重登、
-        // 重试无意义，但凭据保留不清除。
-        return Err(LlmError::Web {
-            kind: WebErrorKind::MaterialIncomplete,
-            message: "MiMo 登录材料缺少 xiaomichatbot_ph，请重新登录".to_string(),
-        });
-    }
+    let ph = ph_query(credential)?;
 
     let mut multi_medias = Vec::new();
     if !prompt.media.is_empty() {
@@ -92,14 +78,7 @@ pub async fn chat(
 
     let response = provider
         .client()
-        .post(format!(
-            "{BASE}/open-apis/react/chat{}",
-            if ph.is_empty() {
-                String::new()
-            } else {
-                format!("?xiaomichatbot_ph={}", util::form_encode(&ph))
-            }
-        ))
+        .post(format!("{}?{ph}", MIMO_CHAT_URLS[0]))
         .headers(headers(credential, "cookie_chat")?)
         .json(&body)
         .send_with_cancel(provider.cancel_ref())
@@ -144,16 +123,34 @@ fn handle_event(
     on_text: &OnText,
     on_reasoning: &OnReasoning,
 ) -> Result<Control> {
-    if data.is_empty() {
-        return Ok(Control::Continue);
-    }
     if data == "[DONE]" {
         return Ok(Control::Stop);
+    }
+    // dialogId、quota_alert 等只是提示，数据不一定是 JSON。
+    // 额度不足由 error 帧报告，提醒本身不能使完整回答失败。
+    if data.is_empty()
+        || !matches!(
+            event,
+            "message" | "" | "finish" | "error" | "usage" | "sensitive_query" | "sensitive_title"
+        )
+    {
+        return Ok(Control::Continue);
     }
     let Ok(value) = serde_json::from_str::<Value>(data) else {
         state.business_error = true;
         state.error.get_or_insert(WebErrorKind::ProtocolAborted);
         return Ok(Control::Continue);
+    };
+    // Studio 也会在 message 帧内用 messageType 标识错误和提示。
+    let event = match (event, value.get("messageType").and_then(Value::as_str)) {
+        (
+            "message" | "",
+            Some(
+                kind @ ("error" | "sensitive_query" | "sensitive_title" | "quota_alert"
+                | "tip_ratio" | "tip_truncate"),
+            ),
+        ) => kind,
+        _ => event,
     };
     state.apply(event, &value, on_text, on_reasoning);
     Ok(Control::Continue)
@@ -195,10 +192,6 @@ impl StreamState {
                 let content = value.get("content").and_then(Value::as_str).unwrap_or("");
                 self.error = Some(util::classify_code(content).unwrap_or(WebErrorKind::Forbidden));
             }
-            "quota_alert" => {
-                self.business_error = true;
-                self.error = Some(WebErrorKind::QuotaExhausted);
-            }
             "sensitive_query" | "sensitive_title" => {
                 // 截断原因保留最高优先级：已记录的 length 不被过滤事件覆盖。
                 if self.vendor_stop.is_none() {
@@ -220,13 +213,23 @@ impl StreamState {
                     total_tokens: prompt_tokens + completion_tokens,
                 });
             }
-            _ => {
+            "message" | "" if !self.done => {
+                // Studio 每帧只取一种增量，工具和思考帧内的 content 不是正文。
+                if ["toolCalls", "responses"].iter().any(|key| {
+                    value
+                        .get(*key)
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                }) {
+                    return;
+                }
                 if let Some(content) = value.get("reasoningContent").and_then(Value::as_str) {
                     if !content.is_empty() {
                         self.reasoning
                             .get_or_insert_with(String::new)
                             .push_str(content);
                         on_reasoning(content);
+                        return;
                     }
                 }
                 if let Some(content) = value.get("content").and_then(Value::as_str) {
@@ -236,28 +239,42 @@ impl StreamState {
                     }
                 }
             }
+            _ => {}
         }
     }
 }
 
-/// 请求头按**用途**取对应端点的 Cookie 材料（R20-06）：身份/配置/聊天互不混用。
-/// 发送用 ph（r3-P2）：优先从已存聊天 Cookie 头（`cookie_chat`，与实际请求
-/// 头同源）解析 `xiaomichatbot_ph`，缺失才回退独立字段；原始值原样返回，
-/// 剥引号由调用方在发送边界做。
-fn chat_ph(credential: &WebCredential) -> String {
-    // 头里**存在**该键即以其值为准（r4-P2：显式空值也采用，让发送前的空值
-    // 守卫拦下，而不是回退异源字段继续发）；键缺失才回退独立字段。
+/// 对齐 Studio 的 decodeURIComponent → 去引号 → URLSearchParams，保留字面加号。
+pub(crate) fn encoded_ph(raw: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    let ph = util::strip_wrap_quotes(&decoded).trim();
+    (!ph.is_empty()).then(|| util::form_encode(ph))
+}
+
+/// 与 Studio 一样，POST 使用与 Cookie 同名的 ph 参数。旧凭据保留原服务名。
+fn ph_query(credential: &WebCredential) -> Result<String> {
     let header = credential.get("cookie_chat").unwrap_or_default();
-    let found = header
-        .split(';')
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| name.trim() == "xiaomichatbot_ph")
-        .map(|(_, value)| value.trim().to_string());
-    found.unwrap_or_else(|| {
-        credential
-            .get("xiaomichatbot_ph")
-            .unwrap_or_default()
-            .to_string()
+    for key in [MIMO_PH_COOKIE, "xiaomichatbot_ph"] {
+        // 同名时以聊天路径为准，显式空值不能回退到身份路径的旧值。
+        let raw = header
+            .split(';')
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .map(|(_, value)| value.trim())
+            .or_else(|| credential.get(key));
+        if let Some(raw) = raw {
+            if let Some(ph) = encoded_ph(raw) {
+                return Ok(format!("{key}={ph}"));
+            }
+            break;
+        }
+    }
+    // 材料不完整不等于身份失效，保留凭据并提示重登。
+    Err(LlmError::Web {
+        kind: WebErrorKind::MaterialIncomplete,
+        message: "MiMo 登录材料缺少 ph，请重新登录".to_string(),
     })
 }
 
@@ -269,7 +286,7 @@ fn headers(
     Ok(util::header_map(&[
         ("accept", "*/*"),
         ("content-type", "application/json"),
-        ("origin", BASE),
+        ("origin", WebVendor::Mimo.api_origin()),
         ("referer", &format!("{BASE}/")),
         ("user-agent", UA),
         ("x-timezone", "Asia/Shanghai"),
@@ -290,7 +307,7 @@ async fn upload(provider: &WebProvider, media: &WebMedia) -> Result<Value> {
         }
     }
     let credential = provider.credential();
-    let ph = credential.get("xiaomichatbot_ph").unwrap_or("");
+    let ph = ph_query(credential)?;
     let file_name = format!(
         "{}.{}",
         util::uuid_simple(),
@@ -303,10 +320,7 @@ async fn upload(provider: &WebProvider, media: &WebMedia) -> Result<Value> {
     provider.check_active()?;
     let response = provider
         .client()
-        .post(format!(
-            "{BASE}/open-apis/resource/genUploadInfo?xiaomichatbot_ph={}",
-            util::form_encode(ph)
-        ))
+        .post(format!("{BASE}/open-apis/resource/genUploadInfo?{ph}"))
         .headers(headers(credential, "cookie_chat")?)
         .json(&json!({"fileName": file_name}))
         .send_with_cancel(provider.cancel_ref())
@@ -409,13 +423,13 @@ async fn upload(provider: &WebProvider, media: &WebMedia) -> Result<Value> {
     let mut parsed = Value::Null;
     for attempt in 0..5 {
         provider.check_active()?;
-        let response = provider.client()
+        let response = provider
+            .client()
             .post(format!(
-                "{BASE}/open-apis/resource/parse?fileUrl={}&objectName={}&model={}&xiaomichatbot_ph={}",
+                "{BASE}/open-apis/resource/parse?fileUrl={}&objectName={}&model={}&{ph}",
                 util::form_encode(resource_url),
                 util::form_encode(object_name),
-                util::form_encode(&provider.model().vendor_model),
-                util::form_encode(ph)
+                util::form_encode(&provider.model().vendor_model)
             ))
             .headers(headers(credential, "cookie_chat")?)
             .json(&json!({}))
@@ -487,73 +501,69 @@ pub async fn catalog(
         .send_with_cancel(cancel)
         .await?;
     let value = util::read_json(response, "MiMo", 512 * 1024).await?;
-    let mut ids: Vec<(String, String, bool)> = Vec::new();
-    collect_models(&value, &mut ids);
-    if ids.is_empty() {
+    let models = collect_models(&value);
+    if models.is_empty() {
         return Err(LlmError::BadResponse("MiMo 模型列表为空".to_string()));
     }
-    Ok(ids
-        .into_iter()
-        .map(|(id, label, vision)| WebModel {
-            canonical: canonical_id(WebVendor::Mimo, &id),
-            vendor_model: id,
-            label: format!("MiMo · {label}"),
-            vision,
-            files: true,
-            // 2026-12-05 三变体实测（19702 登录态直发）：react/chat 的
-            // enableThinking:false 被服务端忽略（照样返回思考帧），官网配置
-            // thinkingDefaultOn:true / showThinking:false——思考强制开、官网
-            // 也不提供关闭开关。发布任何档位都是假承诺（选「关闭」无效），
-            // 发布空档位 = 思考不可调，选择器隐藏该控件。
-            thinking_levels: Vec::new(),
-            default_thinking: None,
-            web_search: true,
-            context_length: 131_072,
-            max_tokens: 8_192,
-        })
-        .collect())
+    Ok(models)
 }
 
-fn collect_models(value: &Value, out: &mut Vec<(String, String, bool)>) {
-    // 目录形状在 bundle 中不固定：递归收集带 model/modelId/id 的对象。
-    fn walk(value: &Value, out: &mut Vec<(String, String, bool)>) {
-        match value {
-            Value::Array(list) => {
-                for item in list {
-                    walk(item, out);
-                }
-            }
-            Value::Object(map) => {
-                let id = map
-                    .get("model")
-                    .or_else(|| map.get("modelId"))
-                    .or_else(|| map.get("id"))
-                    .and_then(Value::as_str);
-                if let Some(id) = id {
-                    if id.len() > 2 && map.contains_key("name") || map.contains_key("displayName") {
-                        let label = map
-                            .get("name")
-                            .or_else(|| map.get("displayName"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(id);
-                        let vision = map.get("vision").and_then(Value::as_bool).unwrap_or(false);
-                        out.push((id.to_string(), label.to_string(), vision));
-                    }
-                }
-                for child in map.values() {
-                    walk(child, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    walk(value, out);
-    // 真去重（2026-12-05 真机缺陷）：同一 id 在 config 里会出现在多个块（默认
-    // 模型引用 + 列表条目，不相邻），`Vec::dedup_by` 只压相邻重复——跨块重复
-    // 漏进 live 目录，选择器两行同 id 同时命中选中判定（option.model ===
-    // state.model.model）且 React key 重复。按首现保留。
+fn collect_models(value: &Value) -> Vec<WebModel> {
+    // Studio 的新目录同时含语音模型和旧型号跳转。只展示可直连 react/chat
+    // 的聊天模型。旧版配置才读 modelConfigList / models，不递归收集音色 id。
+    let data = value.get("data").unwrap_or(value);
+    let studio = data.get("modelConfigListNg").and_then(Value::as_array);
+    let models = studio
+        .or_else(|| data.get("modelConfigList").and_then(Value::as_array))
+        .or_else(|| data.get("models").and_then(Value::as_array));
+    let default = data.get("defaultModel").filter(|_| studio.is_none());
     let mut seen = std::collections::BTreeSet::new();
-    out.retain(|(id, _, _)| seen.insert(id.clone()));
+    default
+        .into_iter()
+        .chain(models.into_iter().flatten())
+        .filter_map(|row| {
+            if row
+                .get("pageType")
+                .and_then(Value::as_str)
+                .unwrap_or("chat")
+                != "chat"
+                || row
+                    .get("redirectTo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            let id = row
+                .get("model")
+                .or_else(|| row.get("modelId"))
+                .or_else(|| row.get("id"))?
+                .as_str()?
+                .trim();
+            // UltraSpeed 走独立的 fastchat 接口，不能发到 react/chat。
+            if id.is_empty() || id == "mimo-v2.6-pro-ultraspeed-studio" || !seen.insert(id) {
+                return None;
+            }
+            let label = row
+                .get("name")
+                .or_else(|| row.get("displayName"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            Some(WebModel {
+                canonical: canonical_id(WebVendor::Mimo, id),
+                vendor_model: id.to_string(),
+                label: format!("MiMo · {label}"),
+                vision: row.get("vision").and_then(Value::as_bool).unwrap_or(false),
+                files: true,
+                // Studio 由模型自行决定是否思考，不提供关闭开关。
+                thinking_levels: Vec::new(),
+                default_thinking: None,
+                web_search: row.pointer("/features/webSearch").and_then(Value::as_u64) != Some(0),
+                context_length: 131_072,
+                max_tokens: 8_192,
+            })
+        })
+        .collect()
 }
 
 pub async fn verify(
@@ -604,64 +614,58 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn studio_chat_uses_current_sid_and_encodes_ph_once() {
+        let credential = WebCredential::new(
+            WebVendor::Mimo,
+            BTreeMap::from([
+                (
+                    "cookie_chat".into(),
+                    r#"userId=42; mimo-mi-st_ph="a+/==""#.into(),
+                ),
+                ("mimo-mi-st_ph".into(), "from-identity".into()),
+            ]),
+        );
+        assert_eq!(
+            ph_query(&credential).unwrap(),
+            "mimo-mi-st_ph=a%2B%2F%3D%3D"
+        );
+        assert_eq!(
+            encoded_ph("%22a%2B%2F%3D%3D%22").as_deref(),
+            Some("a%2B%2F%3D%3D")
+        );
+        let headers = headers(&credential, "cookie_chat").unwrap();
+        assert_eq!(headers["origin"], "https://mimo.mi.com");
+        assert_eq!(headers["cookie"], r#"userId=42; mimo-mi-st_ph="a+/==""#);
+    }
+
+    #[test]
     fn chat_ph_prefers_the_chat_cookie_header_source() {
-        // r3-P2：发送用 ph 与请求 Cookie 头同源；旧凭据两处异源时以 cookie_chat
-        // 为准，cookie_chat 缺失才回退独立字段，两处皆无为空（发送前报错）。
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cookie_chat".to_string(),
-            "a=1; xiaomichatbot_ph=\"from-chat\"".to_string(),
-        );
-        fields.insert("xiaomichatbot_ph".to_string(), "from-field".to_string());
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "\"from-chat\"");
-
-        let mut fields = BTreeMap::new();
-        fields.insert("cookie_chat".to_string(), "a=1".to_string());
-        fields.insert("xiaomichatbot_ph".to_string(), "from-field".to_string());
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "from-field");
-
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cookie_chat".to_string(),
-            "xiaomichatbot_ph=\"quoted\"".to_string(),
-        );
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "\"quoted\"");
-
-        // r4-P2：头里显式空值也算「找到」，不回退异源字段——空值交给发送前
-        // 的守卫拦下（否则 URL 带字段值、请求头带空值，绕过守卫）。
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cookie_chat".to_string(),
-            "a=1; xiaomichatbot_ph=".to_string(),
-        );
-        fields.insert("xiaomichatbot_ph".to_string(), "from-field".to_string());
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "");
-
-        // 引号内空值同样采用头里的值（剥引号后为空 → 守卫拦截）。
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cookie_chat".to_string(),
-            "xiaomichatbot_ph=\"\"".to_string(),
-        );
-        fields.insert("xiaomichatbot_ph".to_string(), "from-field".to_string());
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "\"\"");
-
-        // 值内含 `=`：split_once 只切第一个等号，值原样保留。
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cookie_chat".to_string(),
-            "xiaomichatbot_ph=\"abc==\"".to_string(),
-        );
-        let credential = WebCredential::new(WebVendor::Mimo, fields);
-        assert_eq!(chat_ph(&credential), "\"abc==\"");
-
-        let credential = WebCredential::new(WebVendor::Mimo, Default::default());
-        assert_eq!(chat_ph(&credential), "");
+        for key in [MIMO_PH_COOKIE, "xiaomichatbot_ph"] {
+            let query = |header: &str| {
+                ph_query(&WebCredential::new(
+                    WebVendor::Mimo,
+                    BTreeMap::from([
+                        ("cookie_chat".into(), header.into()),
+                        (key.into(), "from-field".into()),
+                    ]),
+                ))
+            };
+            assert_eq!(
+                query(&format!("a=1; {key}=\"from-chat\"")).unwrap(),
+                format!("{key}=from-chat")
+            );
+            assert_eq!(query("a=1").unwrap(), format!("{key}=from-field"));
+            for empty in ["", "\"\"", "%22%22"] {
+                assert!(matches!(
+                    query(&format!("a=1; {key}={empty}")),
+                    Err(LlmError::Web {
+                        kind: WebErrorKind::MaterialIncomplete,
+                        ..
+                    })
+                ));
+            }
+        }
+        assert!(ph_query(&WebCredential::new(WebVendor::Mimo, Default::default())).is_err());
     }
 
     fn noops() -> (OnText, OnReasoning) {
@@ -683,16 +687,79 @@ mod tests {
                 ]
             }
         });
-        let mut ids = Vec::new();
-        collect_models(&config, &mut ids);
-        let mut seen = std::collections::BTreeSet::new();
-        for (id, _, _) in &ids {
-            assert!(seen.insert(id.clone()), "重复 id：{id}");
+        let models = collect_models(&config);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].vendor_model, "mimo-v2.6-flash");
+        assert_eq!(models[0].label, "MiMo · 默认");
+        assert_eq!(models[1].vendor_model, "mimo-v2.6-pro");
+    }
+
+    #[test]
+    fn mimo_fallback_matches_studio_chat_models() {
+        let fallback = crate::web::catalog::builtin_catalog(WebVendor::Mimo);
+        let ids: Vec<_> = fallback.iter().map(|m| m.vendor_model.as_str()).collect();
+        assert_eq!(ids, ["mimo-v2.6-pro", "mimo-v2.6-flash"]);
+        assert!(fallback.iter().all(|m| !m.web_search));
+    }
+
+    #[test]
+    fn studio_lists_only_active_chat_models() {
+        let models = collect_models(&json!({"data": {
+            "modelConfigList": [{"model": "old", "name": "Old"}],
+            "modelConfigListNg": [
+                {"model": "old", "pageType": "chat", "redirectTo": "current"},
+                {"model": "current", "pageType": "chat", "features": {"webSearch": 0}},
+                {"model": "voice", "pageType": "tts"},
+                {"model": "mimo-v2.6-pro-ultraspeed-studio", "pageType": "chat"}
+            ],
+            "ttsVoices": [{"id": "voice1", "name": "Voice"}]
+        }}));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].vendor_model, "current");
+        assert!(!models[0].web_search);
+    }
+
+    #[test]
+    fn mimo_metadata_is_not_answer_text() {
+        let mut state = StreamState::default();
+        let (on_text, on_reasoning) = noops();
+        for (event, data) in [
+            ("dialogId", r#"{"content":"1234"}"#),
+            ("message", r#"{"messageType":"tip_ratio","content":"0.5"}"#),
+            ("quota_alert", "low"),
+            ("message", r#"{"toolCalls":[{}],"content":"call"}"#),
+            ("message", r#"{"responses":[{}],"content":"result"}"#),
+            (
+                "message",
+                r#"{"reasoningContent":"think","content":"trace"}"#,
+            ),
+            ("message", r#"{"content":"O"}"#),
+            ("message", r#"{"content":"K"}"#),
+            ("finish", "{}"),
+            ("message", r#"{"content":"K"}"#),
+        ] {
+            handle_event(&mut state, event, data, &on_text, &on_reasoning).unwrap();
         }
-        assert_eq!(ids.len(), 2);
-        assert_eq!(ids[0].0, "mimo-v2.6-flash");
-        assert_eq!(ids[0].1, "默认");
-        assert_eq!(ids[1].0, "mimo-v2.6-pro");
+        assert_eq!(state.text, "OK");
+        assert_eq!(state.reasoning.as_deref(), Some("think"));
+        assert_eq!(end_state(&state), StreamEnd::Completed);
+    }
+
+    #[test]
+    fn message_type_error_is_not_a_successful_answer() {
+        let (on_text, on_reasoning) = noops();
+        for (content, kind) in [
+            ("busy", WebErrorKind::RateLimited),
+            ("quota_exhausted", WebErrorKind::QuotaExhausted),
+        ] {
+            let mut state = StreamState::default();
+            let data = json!({"messageType": "error", "content": content}).to_string();
+            handle_event(&mut state, "message", &data, &on_text, &on_reasoning).unwrap();
+            handle_event(&mut state, "finish", "{}", &on_text, &on_reasoning).unwrap();
+            assert!(state.text.is_empty());
+            assert_eq!(end_state(&state), StreamEnd::BusinessError);
+            assert_eq!(state.error, Some(kind));
+        }
     }
 
     #[test]
