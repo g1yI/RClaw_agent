@@ -14,6 +14,8 @@ use crate::home;
 use crate::state::AppState;
 use crate::wizard::{self, WizardParams};
 
+#[cfg(any(test, all(target_os = "android", feature = "apk-host")))]
+mod apk_update;
 pub mod documents;
 /// 多端同步：设置面板、会话包、配对码与扫码、附件占位（`docs/multi-device-sync.md`）。
 pub mod sync;
@@ -168,6 +170,8 @@ const UPDATE_ASSET_DEST: &str = "RClaw-update.exe";
 /// （`{phase:"download"|"install", received, total}`）。
 #[tauri::command]
 pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
+    #[cfg(all(target_os = "android", feature = "apk-host"))]
+    let _update = apk_update::begin()?;
     let current = app.package_info().version.to_string();
     let client = reqwest::Client::builder()
         .user_agent(concat!("RClaw/", env!("CARGO_PKG_VERSION")))
@@ -226,11 +230,14 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| format!("创建更新目录失败: {e}"))?;
-        // 下载前清掉上次更新残留的安装包（装完即无用；同名文件本会被覆盖，
-        // 这里兜底清历史遗留）。失败不阻断下载。
+        // 仅清理上次的安装包和进程被杀后可能残留的下载临时文件。
         if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.path().is_file() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == UPDATE_ASSET_DEST
+                    || (name.starts_with("RClaw-update-") && name.ends_with(".part"))
+                {
                     let _ = tokio::fs::remove_file(entry.path()).await;
                 }
             }
@@ -288,7 +295,7 @@ pub async fn update_download_install(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 流式下载资产到 `dest` 并推下载进度（每 ≥1% 或收尾各推一次，避免事件刷屏）。
+/// 流式下载资产到 `dest` 并推下载进度。
 async fn download_update_asset(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -296,8 +303,7 @@ async fn download_update_asset(
     total: u64,
     dest: &std::path::Path,
 ) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
@@ -305,6 +311,27 @@ async fn download_update_asset(
     if !response.status().is_success() {
         return Err(format!("下载请求返回 {}", response.status()));
     }
+    let progress = |received: u64, total: u64| {
+        let _ = app.emit(
+            "update_progress",
+            serde_json::json!({ "phase": "download", "received": received, "total": total }),
+        );
+    };
+    #[cfg(all(target_os = "android", feature = "apk-host"))]
+    apk_update::save(response, total, dest, progress).await?;
+    #[cfg(not(all(target_os = "android", feature = "apk-host")))]
+    save_desktop_update(response, total, dest, progress).await?;
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "android", feature = "apk-host")))]
+async fn save_desktop_update(
+    mut response: reqwest::Response,
+    total: u64,
+    dest: &std::path::Path,
+    progress: impl Fn(u64, u64),
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("创建下载文件失败: {e}"))?;
@@ -322,12 +349,7 @@ async fn download_update_asset(
             .map_err(|e| format!("写入下载文件失败: {e}"))?;
         received += chunk.len() as u64;
         if received >= next_emit {
-            let _ = app.emit(
-                "update_progress",
-                serde_json::json!({
-                    "phase": "download", "received": received, "total": total,
-                }),
-            );
+            progress(received, total);
             next_emit = received.saturating_add(step);
         }
     }
