@@ -98,6 +98,10 @@ body,
   overflow: hidden;
 }
 
+.rclaw-logo {
+  background: url("../../icons/rclaw-tree.svg") center / contain no-repeat;
+}
+
 /* 消息流禁用浏览器 scroll anchoring：流式重排（思考块收起/展开等）会让
    anchoring 自行调整 scrollTop 并派发 scroll 事件，被跟随逻辑当成「用户
    滚离底部」误判成脱离跟随（真机上按钮无故出现）。滚动位置只由跟随滚动、

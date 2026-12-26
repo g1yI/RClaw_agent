@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知小图标由系统按透明度着色，树冠和树干之间留出分枝。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="1240"
+    android:viewportHeight="1240">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M358,1103 C483,1048 556,929 513,832 C491,777 441,747 386,749
+            C345,844 213,837 168,761 C72,757 40,640 119,583
+            C84,482 157,399 266,384 C275,303 349,248 430,262
+            C502,117 744,99 831,268 C969,242 1048,371 1013,456
+            C1105,456 1167,530 1167,618 C1167,704 1110,743 1063,748
+            C1036,820 898,844 839,757 C779,743 682,808 682,900
+            C682,1005 769,1073 873,1103 Z
+            M277,606 Q372,592 484,631 Q513,583 463,517
+            Q630,548 540,758 Q416,661 277,606 Z
+            M652,742 Q644,547 831,519 Q762,566 752,626
+            Q854,569 969,606 Q812,626 652,742 Z" />
+</vector>

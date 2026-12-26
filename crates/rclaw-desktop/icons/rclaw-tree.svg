@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1400 1400">
+  <title>RClaw</title>
+  <defs>
+    <linearGradient id="trunk" x1="0.9" y1="0.05" x2="0.6" y2="0.94">
+      <stop stop-color="#008C50"/>
+      <stop offset=".5" stop-color="#006C3E"/>
+      <stop offset="1" stop-color="#005331"/>
+    </linearGradient>
+    <linearGradient id="bough" x1="0.48" y1="0" x2="0.58" y2="0.85">
+      <stop stop-color="#22B337"/>
+      <stop offset="1" stop-color="#006C3E"/>
+    </linearGradient>
+    <linearGradient id="crown" x1="0.2" y1="0" x2="0.75" y2="1">
+      <stop stop-color="#AAF02E"/>
+      <stop offset="1" stop-color="#48CC21"/>
+    </linearGradient>
+    <linearGradient id="leaves" x1="0.12" y1="0.1" x2="0.72" y2="1">
+      <stop stop-color="#50CE20"/>
+      <stop offset="1" stop-color="#05A549"/>
+    </linearGradient>
+    <linearGradient id="shoot" x1="0.05" y1="1" x2="0.9" y2="0">
+      <stop stop-color="#23B949"/>
+      <stop offset="1" stop-color="#9EEF1D"/>
+    </linearGradient>
+  </defs>
+  <path fill="#FFF" d="M452 0H948C1105 0 1185 0 1256 38A254 254 0 0 1 1362 144C1400 215 1400 295 1400 452V948C1400 1105 1400 1185 1362 1256A254 254 0 0 1 1256 1362C1185 1400 1105 1400 948 1400H452C295 1400 215 1400 144 1362A254 254 0 0 1 38 1256C0 1185 0 1105 0 948V452C0 295 0 215 38 144A254 254 0 0 1 144 38C215 0 295 0 452 0Z"/>
+  <g transform="translate(80 72)">
+    <path fill="url(#trunk)" d="M358 1103C474 1063 490 988 509 947C527 908 528 869 513 832C491 777 441 747 386 749L280 632C382 632 444 711 554 756L636 766L734 715C741 658 824 611 923 614C869 591 796 592 739 638C751 559 846 470 1013 456C1105 456 1167 530 1167 618C1167 704 1110 743 1063 748C1036 820 898 844 839 757C779 743 682 808 682 900C682 1005 769 1073 873 1103Z"/>
+    <path fill="url(#bough)" d="M386 451L491 553L524 556C578 554 604 586 604 623C604 662 570 707 554 756L591 809L645 767C617 644 709 548 800 548C894 520 979 540 1013 456L997 354L691 328Z"/>
+    <path fill="url(#crown)" d="M119 583C84 482 157 399 266 384C275 303 349 248 430 262C502 117 744 99 831 268C969 242 1048 371 1013 456C1001 378 840 322 653 456C581 508 511 535 441 504L119 583Z"/>
+    <path fill="url(#leaves)" d="M119 583C162 486 332 415 508 540C598 604 543 697 460 661C405 637 349 622 297 639C485 661 381 849 239 813C208 805 183 786 168 761C72 757 40 640 119 583Z"/>
+    <path fill="url(#shoot)" d="M358 1103C483 1048 498 963 549 859C621 712 796 646 946 676C748 685 658 802 589 922C535 1016 467 1067 358 1103Z"/>
+  </g>
+</svg>

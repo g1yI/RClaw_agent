@@ -1286,9 +1286,7 @@ export default function Sidebar({
       />
       <div className="flex items-center gap-2 px-3 pb-1 pt-3">
         {!compact && (
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
-            R
-          </div>
+          <div className="rclaw-logo h-8 w-8 shrink-0" aria-hidden="true" />
         )}
         <span className="min-w-0 flex-1 truncate font-semibold text-gray-100">RClaw</span>
         <button

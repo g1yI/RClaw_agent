@@ -91,9 +91,7 @@ export default function Wizard({
     <div className="flex h-full items-center justify-center overflow-y-auto p-6 max-md:p-4">
       <div className="w-full max-w-xl rounded-2xl border border-[#2a2f3a] bg-[#141821] p-8 shadow-2xl">
         <div className="mb-1 flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-sm font-bold text-white">
-            R
-          </div>
+          <div className="rclaw-logo h-9 w-9 shrink-0" aria-hidden="true" />
           <h1 className="text-lg font-semibold text-gray-100">欢迎使用 RClaw</h1>
         </div>
         <p className="mb-6 text-sm text-gray-400">

@@ -1075,7 +1075,7 @@ public final class NativeBridge {
                             | android.app.PendingIntent.FLAG_IMMUTABLE);
             android.app.Notification notification =
                     new android.app.Notification.Builder(context, DONE_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_bagua)
+                            .setSmallIcon(R.drawable.ic_stat_rclaw)
                             .setContentTitle(context.getString(R.string.turn_done_title))
                             .setContentText(text)
                             .setStyle(new android.app.Notification.BigTextStyle().bigText(text))
@@ -1118,7 +1118,7 @@ public final class NativeBridge {
                             | android.app.PendingIntent.FLAG_IMMUTABLE);
             android.app.Notification notification =
                     new android.app.Notification.Builder(context, ASK_USER_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_bagua)
+                            .setSmallIcon(R.drawable.ic_stat_rclaw)
                             .setContentTitle(title)
                             .setContentText(body)
                             .setContentIntent(openIntent)

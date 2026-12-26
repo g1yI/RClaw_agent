@@ -659,7 +659,7 @@ public final class RClawService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_bagua)
+                .setSmallIcon(R.drawable.ic_stat_rclaw)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(bigText))
@@ -672,7 +672,7 @@ public final class RClawService extends Service {
                         stopIntent).build());
         if (busy) {
             // 任务执行中：绿色 accent + 不定进度条（下拉通知栏动画；AOD 熄屏
-            // 由系统统一灰度静态渲染八卦图标，动态/着色是平台限制）。
+            // 由系统统一灰度静态渲染图标，动态/着色是平台限制）。
             builder.setColor(0xFF2E9E44);
             builder.setProgress(0, 0, true);
         }
