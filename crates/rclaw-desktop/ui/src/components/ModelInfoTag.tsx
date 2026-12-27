@@ -16,13 +16,13 @@ export default function ModelInfoTag({ info }: { info?: ModelInfo }) {
   const parts = [info.model];
   if (info.effort) parts.push(effortLabel(info.effort));
   return (
-    <span className="model-info-tag mt-1 flex items-center gap-1 px-1 text-[10px] leading-none text-gray-500">
+    <span className="model-info-tag mt-1 flex min-w-0 items-center gap-1 px-1 text-[11px] leading-tight text-gray-400">
       {isFreeWeb && (
         <span className="rounded bg-emerald-500/10 px-1 py-px font-medium text-emerald-300">
           free
         </span>
       )}
-      <span>{parts.join(" · ")}</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{parts.join(" · ")}</span>
       {info.web_search && (
         <span role="img" aria-label="已开启联网搜索" className="inline-flex items-center">
           <GlobeIcon size={11} />

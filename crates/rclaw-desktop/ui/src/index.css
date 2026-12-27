@@ -110,6 +110,10 @@ body,
   overflow-anchor: none;
 }
 
+.chat-composer textarea::placeholder {
+  color: var(--color-gray-400, #9ca3af);
+}
+
 /* 细滚动条（聊天流 / 面板） */
 *::-webkit-scrollbar {
   width: 8px;
@@ -1044,6 +1048,17 @@ html.theme-light.theme-salt button:focus-visible {
     font-size: calc(0.9375rem * var(--chat-font-scale, 1));
     line-height: 1.7;
   }
+}
+
+/* 只裁剪预览，两端留出淡入淡出的空间。展开的原文跟随会话字号。 */
+.thinking-preview {
+  -webkit-mask-image: linear-gradient(to right, transparent, black 8px, black calc(100% - 8px), transparent);
+  mask-image: linear-gradient(to right, transparent, black 8px, black calc(100% - 8px), transparent);
+}
+.thinking-body {
+  font-size: calc(0.8125rem * var(--chat-font-scale, 1));
+  line-height: 1.75;
+  overflow-wrap: anywhere;
 }
 
 /* ---- 轮次 rail 条目进场：从 -6px 滑入（与 zcode 同款 0.18s ease-out） ---- */

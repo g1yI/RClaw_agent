@@ -444,7 +444,7 @@ export default function ModelThinkingPicker({
   };
 
   return (
-    <div ref={rootRef} className="relative">
+    <div ref={rootRef} className="relative min-w-0">
       <button
         type="button"
         onClick={() => {
@@ -459,7 +459,7 @@ export default function ModelThinkingPicker({
         aria-label={`模型 ${fullModelLabel}${effortLabel ? `，思考强度 ${effortLabel}` : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
-        className={`flex ${dense ? "h-8" : "h-10"} items-center gap-1 rounded-lg px-1.5 text-[10px] text-gray-400 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${
+        className={`flex w-full ${dense ? "h-8" : "h-10"} items-center gap-1 rounded-lg px-1.5 text-[10px] text-gray-400 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-70 ${
           compact ? "max-w-[110px]" : "max-w-[260px]"
         }`}
       >

@@ -18,6 +18,7 @@ import {
 } from "../lib/renameLogic";
 import { useCompactLayout } from "../lib/compactLayout";
 import { useBackClose } from "../lib/backNav";
+import { normalizeThinkingText } from "../lib/thinking";
 import MediaPreviews, { mentionsPath, parseMediaItems } from "./MediaPreviews";
 import { AssistantMarkdown as SharedAssistantMarkdown, stripMediaMarkers } from "./Markdown";
 import {
@@ -35,13 +36,15 @@ import WorkflowCard from "./WorkflowCard";
 import MediaGallery, { type GalleryItem, type GallerySeed } from "./MediaGallery";
 import type { DocTarget } from "./DocViewer";
 import ToolBatchRows from "./ToolCallRow";
+import ThinkingBlock from "./ThinkingBlock";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import GlmPhoneLoginDialog from "./GlmPhoneLoginDialog";
 import WebLoginDialog from "./WebLoginDialog";
 import ContextUsageRing from "./ContextUsageRing";
 import ModelInfoTag from "./ModelInfoTag";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
-import { CheckIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
+import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
+import { ClockIcon } from "./NavIcons";
 
 export type Role = "user" | "assistant" | "status" | "thinking";
 export interface Entry {
@@ -273,38 +276,6 @@ const AssistantMarkdown = React.memo(function AssistantMarkdown({
   );
 });
 
-/** 思考块正文的展示文本：剥「💭 思考中...」流式占位前缀（ThinkingBody 渲染与
- *  菜单「选择文字」的空正文判断共用同一口径，避免两处正则漂移）。 */
-function thinkingBodyText(content: string): string {
-  return content.replace(/^💭\s*思考中\.\.\.\n?/, "").trim();
-}
-
-/** 思考块正文（memo 边界）：展开且内容不变时跳过重渲，流式期间只有正在增长的
- *  那一个块真正更新。清洗（剥「💭 思考中...」前缀）在边界内完成。selectable =
- *  文字选择模式选中了本块（安卓）：正文强制显示并恢复原生选择（收起状态的块
- *  被选中时若不强制展开，选区会落在不可见内容上——选了个寂寞）。 */
-const ThinkingBody = React.memo(function ThinkingBody({
-  content,
-  open,
-  selectable,
-}: {
-  content: string;
-  open: boolean;
-  selectable: boolean;
-}) {
-  if (!open && !selectable) return null;
-  const body = thinkingBodyText(content);
-  return (
-    <div
-      className={`md-body border-t border-[#2a2f3a] px-4 py-2 text-xs whitespace-pre-wrap text-gray-400 max-md:px-3 ${
-        selectable ? "text-selectable" : ""
-      }`}
-    >
-      {body}
-    </div>
-  );
-});
-
 /** 「已工作 X 分 X 秒」折叠条（zcode 同款交互，参考 ConversationTurnGroup）：
  *  完成态显示过程耗时（首/末条目时间差，固定不随时钟增长），运行态每秒跳动。
  *  时长是展示跨度（直播到达/落库时间差），不是运行时的权威工时。秒级 tick 只在
@@ -345,14 +316,14 @@ function WorkSegmentBar({
       title={collapsible ? (open ? "收起工作过程" : "展开工作过程") : undefined}
       aria-label={label}
       aria-expanded={collapsible ? open : undefined}
-      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-gray-500 transition ${
-        collapsible ? "hover:bg-[#1a2030] hover:text-gray-300" : "cursor-default"
+      className={`flex w-full items-center gap-2 rounded-lg py-1.5 text-left text-xs tabular-nums text-gray-400 transition-colors ${
+        collapsible ? "hover:text-indigo-300 max-md:py-2.5" : "cursor-default"
       }`}
     >
+      <span aria-hidden="true"><ClockIcon /></span>
       <span>{label}</span>
-      {collapsible && (
-        <span className="text-[10px] text-gray-600">{open ? "▾" : "▸"}</span>
-      )}
+      {collapsible && <ChevronIcon open={open} />}
+      <span className="min-w-0 flex-1 border-t border-[#2a2f3a]" />
     </button>
   );
 }
@@ -372,7 +343,7 @@ function ProcessGroupShell({
     <div className="min-w-0">
       {header}
       {open && (
-        <div className="ml-1 space-y-2.5 border-l-2 border-[#2a2f3a] pl-2.5 max-md:pl-2">
+        <div className="mt-1 space-y-2">
           {children}
         </div>
       )}
@@ -428,7 +399,7 @@ function TimeTag({ ts }: { ts?: number }) {
   return (
     <time
       dateTime={d.toISOString()}
-      className="mt-1 px-1 text-[10px] leading-none text-gray-500"
+      className="mt-1 shrink-0 px-1 text-[11px] leading-none tabular-nums text-gray-400"
     >
       {formatEntryTime(d)}
     </time>
@@ -481,7 +452,7 @@ function QuoteButton({ onQuote }: { onQuote: () => void }) {
       onClick={onQuote}
       title="引用此消息"
       aria-label="引用"
-      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
+      className="mt-1 flex items-center rounded-md px-1 py-1 text-gray-400 transition-colors hover:bg-[#1a2030] hover:text-indigo-300 max-md:px-1.5 max-md:py-1.5"
     >
       <QuoteIcon />
     </button>
@@ -519,7 +490,7 @@ function CopyButton({
       }}
       title={copied ? "已复制" : "复制"}
       aria-label="复制"
-      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
+      className="mt-1 flex items-center rounded-md px-1 py-1 text-gray-400 transition-colors hover:bg-[#1a2030] hover:text-indigo-300 max-md:px-1.5 max-md:py-1.5"
     >
       {copied ? <CheckIcon /> : <CopyIcon />}
     </button>
@@ -537,7 +508,7 @@ function ForkButton({ onFork }: { onFork: () => void }) {
       onClick={onFork}
       title="从这里分叉出新会话（原会话保留，之后的文件改动自动回滚）"
       aria-label="分叉到新会话（原会话保留，文件改动自动回滚）"
-      className="mt-1 flex items-center rounded px-1 py-0.5 text-gray-500 transition hover:text-gray-200 max-md:px-1.5 max-md:py-1"
+      className="mt-1 flex items-center rounded-md px-1 py-1 text-gray-400 transition-colors hover:bg-[#1a2030] hover:text-indigo-300 max-md:px-1.5 max-md:py-1.5"
     >
       <ForkIcon />
     </button>
@@ -628,69 +599,6 @@ function PlanStepsCard({
           ))}
         </ol>
       )}
-    </div>
-  );
-}
-
-/** 可折叠的思考过程块：点击标题行（或右侧箭头）收起 / 展开。
- *  durationSecs = 下一条消息到达与本块到达的时间差（历史恢复无时间戳则不显示）。
- *  defaultOpen 只在本块挂载时生效；手动收起 / 展开经 onToggle 上报，作为之后
- *  新到块的默认状态，不影响任何已在屏上的块。selectable = 文字选择模式选中了
- *  本块（安卓）：正文强制显示、卡片放开裁剪（overflow-hidden 会裁掉选择手柄），
- *  并先把块滚入视口。标题箭头 / aria / 正文可见性统一按 expanded（手动开合 ∨
- *  selectable），避免「正文已显示、箭头还是收起」的状态矛盾；selectable 时标题
- *  仍可点（只改 open，正文因 expanded 保持显示，onToggle 上报语义不变）。 */
-function ThinkingBlock({
-  content,
-  durationSecs,
-  defaultOpen,
-  onToggle,
-  selectable,
-}: {
-  content: string;
-  durationSecs: number | null;
-  defaultOpen: boolean;
-  onToggle?: (collapsed: boolean) => void;
-  selectable: boolean;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  // 进入选择模式后（正文已强制展开）再把块滚入视口：同步回调里正文还没展开，
-  // 位置不准，layout effect 时机正合适。
-  useLayoutEffect(() => {
-    if (selectable) rootRef.current?.scrollIntoView({ block: "nearest" });
-  }, [selectable]);
-  const expanded = open || selectable;
-  return (
-    <div ref={rootRef} className="flex justify-start">
-      <div
-        className={`w-full rounded-2xl rounded-bl-md border border-dashed border-[#3a4150] bg-[#141821] ${
-          selectable ? "overflow-visible" : "overflow-hidden"
-        }`}
-      >
-        <button
-          onClick={(ev) => {
-            // 不冒泡：多选模式下点折叠标题不应切换整行选中。
-            ev.stopPropagation();
-            const nextOpen = !open;
-            setOpen(nextOpen);
-            // 上报操作后的收起状态（与展开状态相反），作为之后新到块的默认值。
-            onToggle?.(!nextOpen);
-          }}
-          className="flex w-full items-center justify-between gap-3 px-4 py-1.5 text-left text-xs text-gray-400 transition hover:text-gray-200"
-        >
-          <span>
-            💭 思考过程
-            {durationSecs !== null && (
-              <span className="ml-2 text-[10px] text-gray-500">
-                持续了 {formatDuration(durationSecs)}
-              </span>
-            )}
-          </span>
-          <span className="text-[10px] text-gray-600">{expanded ? "▾" : "▸"}</span>
-        </button>
-        <ThinkingBody content={content} open={open} selectable={selectable} />
-      </div>
     </div>
   );
 }
@@ -999,7 +907,7 @@ export default function Chat({
   // 附件功能菜单（安卓：上传/拍照/拍视频/录音）。
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   // 思考块批量开合的代次：每次一键展开/折叠 +1，强制所有 ThinkingBlock 按新
-  // 默认态重挂载（defaultOpen 只在挂载时生效，仅改 prop 不影响已挂载的块）。
+  // 默认态重挂载（initialOpen 只在挂载时生效，仅改 prop 不影响已挂载的块）。
   const [thinkingGen, setThinkingGen] = useState(0);
   // 工作过程折叠段的显隐（按段 key = 段首条目 id）：缺省 = 收起（历史段）；运行中
   // 段强制展开不占此表；busy→false 完成时补一次 true（完成瞬间不收缩）。切会话清空。
@@ -1309,7 +1217,9 @@ export default function Chat({
   };
   const [showJumpDown, setShowJumpDown] = useState(false);
   // 流式思考会让最后一条的 content 持续增长：把它加进依赖，流式期间跟随滚动。
-  const lastContentLength = entries[entries.length - 1]?.content.length ?? 0;
+  const lastEntry = entries[entries.length - 1];
+  const lastContentLength = lastEntry?.content.length ?? 0;
+  const liveThinking = busy && lastEntry?.role === "thinking" && lastEntry.msgId === undefined;
   useEffect(() => {
     if (suppressAutoFollowRef.current) {
       suppressAutoFollowRef.current = false;
@@ -1793,6 +1703,16 @@ export default function Chat({
   const toggleAllThinking = () => {
     const collapsed = !futureThinkingCollapsed;
     captureSettle();
+    // 历史工作段默认收起。展开全部时一并打开包含思考的段，纯工具段保持原状。
+    if (!collapsed) {
+      setOpenSegs((prev) => {
+        const next = { ...prev };
+        for (const block of listBlocks) {
+          if (block.collapsible && block.hasThinking) next[block.key] = true;
+        }
+        return next;
+      });
+    }
     onToggleThinking(collapsed);
     setThinkingGen((gen) => gen + 1);
   };
@@ -2764,7 +2684,7 @@ export default function Chat({
                     ✓
                   </button>
                 )}
-                <div className={selectIds ? "min-w-0 flex-1" : "min-w-0 w-full max-w-[92%]"}>
+                <div className={selectIds ? "min-w-0 flex-1" : "min-w-0 w-full"}>
                   <ToolBatchRows
                     chatId={sessionKey}
                     entryId={e.id}
@@ -2840,8 +2760,9 @@ export default function Chat({
                 <ThinkingBlock
                   key={`${e.id}:${thinkingGen}`}
                   content={e.content}
-                  durationSecs={durationSecs}
-                  defaultOpen={!futureThinkingCollapsed}
+                  duration={durationSecs === null ? undefined : formatDuration(durationSecs)}
+                  live={liveThinking && e === lastEntry}
+                  initialOpen={!futureThinkingCollapsed}
                   onToggle={onToggleThinking}
                   selectable={textSelectId === e.id}
                 />
@@ -2885,12 +2806,12 @@ export default function Chat({
                 }`}
                 {...(selectIds ? { onClick: () => toggleSelected(e.id) } : undefined)}
               >
-                {/* zcode 同款角色提示（MessageContent is-user：rounded-lg + 次级底色 +
+                {/* zcode 同款角色提示（MessageContent is-user：圆角 + 次级底色 +
                     内边距，贴右收缩到内容宽）：无气泡全宽布局下用户消息一换行就与
                     助手消息分不开（同色同号、右对齐在满宽时消失），底色随换行块
-                    延伸始终可见；浅色主题由 index.css 对 bg-[#1a1f29] 的定向覆盖接管。 */}
+                    延伸始终可见；浅色主题由 index.css 对 bg-[#1a2030] 的定向覆盖接管。 */}
                 <div
-                  className={`chat-text whitespace-pre-wrap rounded-lg bg-[#1a1f29] px-4 py-2 text-sm text-gray-200 [overflow-wrap:anywhere] max-md:px-3.5 max-md:text-[15px] max-md:leading-relaxed ${
+                  className={`chat-text whitespace-pre-wrap rounded-2xl rounded-br-md bg-[#1a2030] px-4 py-2.5 text-sm text-gray-200 [overflow-wrap:anywhere] max-md:px-3.5 max-md:text-[15px] max-md:leading-relaxed ${
                     selectIds && selected ? "ring-2 ring-indigo-300" : ""
                   } ${textSelectId === e.id ? "text-selectable" : ""}`}
                 >
@@ -2924,7 +2845,7 @@ export default function Chat({
                     窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
                     分叉 → 时间）。上边距各自带，没有有效时间且无按钮的条目整行
                     自然塌成 0 高度，不留空行。 */}
-                <div className="flex items-center gap-1">
+                <div className="flex max-w-full flex-wrap items-center justify-end gap-1">
                   {!selectIds && (
                     <>
                       <CopyButton
@@ -2990,7 +2911,7 @@ export default function Chat({
               </button>
             )}
             <div
-              className={`flex flex-col items-start ${
+              className={`flex min-w-0 flex-col items-start ${
                 selectIds ? "max-w-[80%] cursor-pointer" : "w-full"
               }`}
               {...(selectIds ? { onClick: () => toggleSelected(e.id) } : undefined)}
@@ -3027,7 +2948,7 @@ export default function Chat({
                   引用 → 分叉 → 时间 → 模型信息）。时间及前面按钮的位置因此固定，
                   不随模型名长短 / 思考 / 联网漂移。上边距各自带，没有有效时间且
                   无按钮的条目整行自然塌成 0 高度，不留空行。 */}
-              <div className="flex items-center gap-1">
+              <div className="flex max-w-full flex-wrap items-center gap-1">
                 {!selectIds && (
                   <>
                     {copyBody && (
@@ -3130,6 +3051,7 @@ export default function Chat({
           userEl: seg.user ? renderEntry(seg.user) : null,
           flat,
           flatRowsEls: flat ? seg.rows.map(renderEntry) : [],
+          hasThinking: !flat && processRows.some((row) => row.role === "thinking"),
           processEls: flat ? [] : processRows.map(renderEntry),
           finalEl: flat || !finalRow ? null : renderEntry(finalRow),
           followingEls: flat ? [] : followingRows.map(renderEntry),
@@ -3149,7 +3071,7 @@ export default function Chat({
     // 变化时必须重算否则一键开合不会重挂载。busy 参与运行段判定（最终回复
     // 是否分离）。sessionKey 是工具行懒加载详情的会话键。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [entries, selectIds, isMobile, futureThinkingCollapsed, onError, onFork, textSelectId, thinkingGen, busy, sessionKey, openGallery],
+    [entries, selectIds, isMobile, futureThinkingCollapsed, onToggleThinking, onError, onFork, textSelectId, thinkingGen, busy, liveThinking, lastEntry, sessionKey, openGallery],
   );
 
   // 运行段集合仅在提交阶段（useLayoutEffect）写入，渲染期只读上次提交的集合——
@@ -3882,7 +3804,16 @@ export default function Chat({
     const el = listRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (jumpTargetRef.current === null && !followLockRef.current) return;
+      if (jumpTargetRef.current === null && !followLockRef.current) {
+        // 模型控件异步就绪或排队按钮出现可能让底栏换行。只在原本跟随时
+        // 补拉底，避免挡住最新的思考条；上翻、拖动和加载历史不受影响。
+        const touch = touchStateRef.current;
+        if (stickToBottomRef.current && !touch.active && !touch.zombie && !olderAnchorRef.current) {
+          el.scrollTop = el.scrollHeight;
+          lastScrollTopRef.current = el.scrollTop;
+        }
+        return;
+      }
       const maxScroll = el.scrollHeight - el.clientHeight;
       const noOverflow = maxScroll <= 0;
       // 只有「高度变大把上限压小、上一位置已在新上限（或被它夹住）、当前落在
@@ -3944,7 +3875,7 @@ export default function Chat({
         >
         {/* 正文列（zcode 同款 max-w-6xl 居中）：宽窗里两侧留白，轨道与正文之间
             不会只剩一条缝；窄窗/手机上列宽等于可用宽度，行为不变。 */}
-        <div data-chat-column className="mx-auto w-full max-w-6xl space-y-3 max-md:space-y-2.5">
+        <div data-chat-column className="mx-auto w-full max-w-6xl space-y-4 max-md:space-y-3">
         {hasOlder && (
           <div className="flex flex-col items-center gap-1 py-1 text-center text-xs text-gray-500">
             <div>
@@ -3962,10 +3893,11 @@ export default function Chat({
           </div>
         )}
         {entries.length === 0 && !hasOlder && (
-          <div className="mt-24 text-center text-sm text-gray-600 max-md:mt-36 max-md:px-6">
-            <p className="text-base text-gray-400">向 RClaw 发出第一条消息</p>
-            <p className="mt-2">
-              试试「帮我每天早上 8 点汇总一次待办」或输入 <code className="text-gray-500">/help</code>
+          <div className="pt-[min(18vh,10rem)] text-center">
+            <div className="rclaw-logo mx-auto mb-4 h-12 w-12" aria-hidden="true" />
+            <p className="text-xl font-semibold text-gray-200">今天想让 RClaw 做什么？</p>
+            <p className="mt-3 text-sm leading-7 text-gray-400">
+              试试「每天早上 8 点汇总待办」<span className="inline-block">或输入 <code className="rounded-md bg-[#1a2030] px-1.5 py-0.5 text-xs text-indigo-300">/help</code> 查看命令</span>
             </p>
           </div>
         )}
@@ -4003,11 +3935,11 @@ export default function Chat({
             </Fragment>
           );
         })}
-        {/* turn 进行中：消息流底部转圈齿轮，表示 agent 正在执行 */}
-        {busy && (
+        {/* 思考条已显示实时状态，不重复显示执行提示。 */}
+        {busy && !liveThinking && (
           <div className="flex justify-start">
             <div className="flex items-center gap-2 rounded-full bg-[#1a1f29] px-3 py-1.5 text-xs text-gray-400">
-              <span className="shrink-0 animate-spin text-indigo-400">
+              <span className="shrink-0 text-indigo-400 motion-safe:animate-spin">
                 <GearIcon />
               </span>
               正在执行…
@@ -4056,7 +3988,7 @@ export default function Chat({
       </div>
 
       {/* 输入区（移动端贴底并让出手势条/安全区；桌面 p-4 不变）。 */}
-      <div className="border-t border-[#2a2f3a] p-4 max-md:px-2.5 max-md:pt-2 max-md:pb-[calc(env(safe-area-inset-bottom)+0.5rem)]">
+      <div className="mx-auto w-full max-w-[74rem] p-4 max-md:px-2.5 max-md:pt-2 max-md:pb-[calc(env(safe-area-inset-bottom)+0.5rem)]">
 
         {/* 工作流运行卡片（status/进度/问题/hole/副作用裁决）。 */}
         <WorkflowCard onError={onError} />
@@ -4350,7 +4282,7 @@ export default function Chat({
         )}
         {/* 输入卡片：输入框独占整行；底排左侧为权限/附件工具钮，右侧为圆形
             发送/停止钮（同排右下角，主流 IM 布局，不再悬在卡片外）。 */}
-        <div className="min-w-0 flex-1 rounded-2xl border border-[#2a2f3a] bg-[#161a22] transition focus-within:border-indigo-500/70">
+        <div className="chat-composer min-w-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
           <textarea
             ref={inputRef}
             value={draft}
@@ -4369,19 +4301,19 @@ export default function Chat({
             placeholder={
               busy
                 ? isMobile
-                  ? "RClaw 工作中…输入可排队，点「⏳ 排队」入队"
-                  : "RClaw 工作中…输入将排队（Enter 入队，可选「立即」插队）"
+                  ? "输入消息，点「排队」稍后发送"
+                  : "按 Enter 排队发送，可选「立即」插队"
                 : isMobile
                   ? "输入消息…"
                   : isAndroidDevice()
-                    ? "输入消息…（Enter 换行，↑↓ 历史，/ 开头为命令）"
-                    : "输入消息…（Enter 发送，↑↓ 历史，/ 开头为命令）"
+                    ? "输入消息…  Enter 换行，↑↓ 历史，/ 命令"
+                    : "输入消息…  Enter 发送，↑↓ 历史，/ 命令"
             }
-            className="block w-full resize-none bg-transparent px-4 pb-1 pt-3 text-sm text-gray-200 outline-none placeholder:text-gray-600 max-md:px-3.5 max-md:text-[15px]"
+            className="block w-full resize-none bg-transparent px-4 pb-2 pt-3.5 text-sm text-gray-200 outline-none max-md:px-3.5 max-md:text-[15px]"
           />
           <div
-            className={`flex items-center px-2 ${
-              isMobile ? "gap-0.5 pb-2" : "gap-1 pb-1.5"
+            className={`flex flex-wrap items-center pb-2 ${
+              isMobile ? "gap-y-1 pl-1 pr-1.5" : "gap-1 px-2"
             }`}
           >
             {/* 权限模式选择器：默认权限（工作区外需确认）/ 完全访问（免确认） */}
@@ -4551,8 +4483,9 @@ export default function Chat({
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 >
-                  <path d="m7 15 5 5 5-5" />
-                  <path d="m7 9 5-5 5 5" />
+                  <path d={futureThinkingCollapsed
+                    ? "m7 15 5 5 5-5 M7 9l5-5 5 5"
+                    : "m7 4 5 5 5-5 M7 20l5-5 5 5"} />
                 </svg>
               </button>
             )}
@@ -4583,48 +4516,48 @@ export default function Chat({
               <button
                 onClick={send}
                 title="排队发送（任务结束后自动发出，可点「立即」插队）"
-                className={`flex ${toolH} items-center gap-1 rounded-lg px-2 text-[11px] text-amber-300 transition hover:bg-amber-500/15`}
+                className={`flex ${toolH} shrink-0 items-center whitespace-nowrap rounded-lg px-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/15`}
               >
-                ⏳ 排队
+                排队
               </button>
             )}
-            {/* 底栏右侧（紧挨发送按钮）：环形上下文用量 → 模型+思考强度。 */}
-            <div className="ml-auto flex items-center gap-1">
+            {/* 窄窗放不下时右侧整组换行，避免挤掉发送 / 停止按钮。 */}
+            <div className={`ml-auto flex min-w-0 max-w-full items-center ${isMobile ? "gap-0.5" : "gap-1"}`}>
               <ContextUsageRing usage={usage ?? null} dense={!isMobile} />
               {modelPicker}
+              {/* 卡片内右下角圆形按钮（与工具钮同排）：空闲 = ↑ 发送；工作中 = ■ 停止 */}
+              <button
+                onClick={stopOrSend}
+                disabled={
+                  !busy && (uploading || (!draft.trim() && attachments.length === 0 && !quote))
+                }
+                title={busy ? "停止当前任务" : "发送"}
+                aria-label={busy ? "停止" : "发送"}
+                className={`flex ${isMobile ? "h-10 w-10" : "h-8 w-8"} shrink-0 items-center justify-center rounded-full shadow-sm transition ${
+                  busy
+                    ? "bg-gray-200 text-gray-900 hover:bg-white"
+                    : "bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40"
+                }`}
+              >
+                {busy ? (
+                  // 方块：停止
+                  <svg
+                    width={isMobile ? 14 : 12}
+                    height={isMobile ? 14 : 12}
+                    viewBox="0 0 14 14"
+                    fill="currentColor"
+                  >
+                    <rect x="1" y="1" width="12" height="12" rx="2" />
+                  </svg>
+                ) : (
+                  // 向上箭头：发送
+                  <svg width={toolIcon} height={toolIcon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 19V5" />
+                    <path d="m5 12 7-7 7 7" />
+                  </svg>
+                )}
+              </button>
             </div>
-            {/* 卡片内右下角圆形按钮（与工具钮同排）：空闲 = ↑ 发送；工作中 = ■ 停止 */}
-            <button
-              onClick={stopOrSend}
-              disabled={
-                !busy && (uploading || (!draft.trim() && attachments.length === 0 && !quote))
-              }
-              title={busy ? "停止当前任务" : "发送"}
-              aria-label={busy ? "停止" : "发送"}
-              className={`flex ${isMobile ? "h-10 w-10" : "h-8 w-8"} items-center justify-center rounded-full shadow-sm transition ${
-                busy
-                  ? "bg-gray-200 text-gray-900 hover:bg-white"
-                  : "bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40"
-              }`}
-            >
-              {busy ? (
-                // 方块：停止
-                <svg
-                  width={isMobile ? 14 : 12}
-                  height={isMobile ? 14 : 12}
-                  viewBox="0 0 14 14"
-                  fill="currentColor"
-                >
-                  <rect x="1" y="1" width="12" height="12" rx="2" />
-                </svg>
-              ) : (
-                // 向上箭头：发送
-                <svg width={toolIcon} height={toolIcon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12 19V5" />
-                  <path d="m5 12 7-7 7 7" />
-                </svg>
-              )}
-            </button>
           </div>
         </div>
       </div>
@@ -4762,7 +4695,7 @@ export default function Chat({
               (msgMenu.entry.role === "user" ||
                 msgMenu.entry.role === "assistant" ||
                 (msgMenu.entry.role === "thinking" &&
-                  thinkingBodyText(msgMenu.entry.content) !== "")) && (
+                  normalizeThinkingText(msgMenu.entry.content) !== "")) && (
                 <button
                   className={MENU_ITEM}
                   onClick={closeMenuAnd((m) => {

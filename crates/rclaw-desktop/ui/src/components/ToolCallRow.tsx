@@ -15,7 +15,7 @@ import {
   type DiffRow,
   type ToolCallView,
 } from "../lib/toolCalls";
-import { GearIcon, PencilIcon, SearchIcon, TerminalIcon } from "./icons";
+import { ChevronIcon, GearIcon, PencilIcon, SearchIcon, TerminalIcon } from "./icons";
 
 /**
  * 工具 / Skill 调用行（zcode ToolLayout 同款）：默认折叠成一行「动作 · 目标 · 状态 ›」，
@@ -111,25 +111,6 @@ function StatusGlyph({ status }: { status: ToolCallView["status"] }) {
   );
 }
 
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`}
-      aria-hidden
-    >
-      <path d="m9 6 6 6-6 6" />
-    </svg>
-  );
-}
-
 /** 一批工具调用（一条 status 条目）：逐调用一行。 */
 export default function ToolBatchRows({
   chatId,
@@ -197,35 +178,36 @@ function ToolCallRow({
         }}
         aria-expanded={open}
         title={title}
-        className={`flex max-w-full items-center gap-2 rounded-xl bg-[#161a22] px-3 py-1.5 text-left text-xs text-gray-400 transition hover:bg-[#1a2030] hover:text-gray-200 ${
+        className={`flex min-h-8 max-w-full items-center gap-1.5 rounded-lg bg-[#161a22] px-3 py-1.5 text-left text-xs text-gray-400 transition-colors hover:bg-[#1a2030] hover:text-gray-200 max-md:min-h-10 ${
           open ? "rounded-b-none" : ""
         }`}
       >
         <span className="shrink-0 text-gray-500">{toolIcon(call)}</span>
-        <span className="shrink-0 text-gray-300">{verb}</span>
-        {call.skill && (
-          <span
-            className="shrink-0 rounded-md bg-indigo-500/15 px-1.5 py-px text-[10px] text-indigo-300"
-            title={`Skill: ${call.skill}`}
-          >
-            {call.skill}
-          </span>
-        )}
-        {target.main && (
-          <span className={`min-w-0 truncate ${skillTool ? "font-mono text-gray-300" : "font-medium text-gray-200"}`}>
-            {target.main}
-          </span>
-        )}
-        {target.dir && <span className="min-w-0 truncate text-gray-500">{target.dir}</span>}
+        {/* 摘要整体省略，优先保留动作和文件名；耗时、状态和箭头始终可见。 */}
+        <span className="min-w-0 truncate text-gray-300">
+          {verb}
+          {call.skill && (
+            <span
+              className="ml-1.5 rounded-md bg-indigo-500/15 px-1.5 py-px text-[10px] text-indigo-300"
+              title={`Skill: ${call.skill}`}
+            >
+              {call.skill}
+            </span>
+          )}
+          {target.main && (
+            <span className={`ml-1.5 ${skillTool ? "font-mono" : "font-medium text-gray-200"}`}>
+              {target.main}
+            </span>
+          )}
+          {target.dir && <span className="ml-1.5 text-gray-400">{target.dir}</span>}
+        </span>
         {target.added !== null && <span className="shrink-0 text-emerald-400">+{target.added}</span>}
         {target.removed !== null && <span className="shrink-0 text-red-400">-{target.removed}</span>}
         {call.durationMs !== null && call.status !== "running" && (
-          <span className="shrink-0 text-[10px] text-gray-600">{formatMs(call.durationMs)}</span>
+          <span className="shrink-0 text-[11px] tabular-nums">{formatMs(call.durationMs)}</span>
         )}
         <StatusGlyph status={call.status} />
-        <span className="shrink-0 text-gray-600">
-          <Chevron open={open} />
-        </span>
+        <ChevronIcon open={open} />
       </button>
       {open && (
         <div className="w-full max-w-full rounded-b-xl rounded-tr-xl border border-[#242a36] bg-[#11151d] px-3 py-2 text-xs text-gray-300">

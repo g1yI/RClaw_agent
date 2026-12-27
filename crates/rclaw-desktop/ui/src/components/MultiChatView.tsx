@@ -14,6 +14,7 @@ import { useWebLogin } from "../lib/useWebLogin";
 import { writeClipboard } from "../lib/syncUi";
 import { useFocusTrap } from "../lib/focusTrap";
 import { AssistantMarkdown } from "./Markdown";
+import ThinkingBlock from "./ThinkingBlock";
 import { ClockIcon, PlusIcon, SlidersIcon } from "./NavIcons";
 import { CopyIcon } from "./icons";
 
@@ -2565,9 +2566,13 @@ export default function MultiChatView({
                   {answer ? (
                     <AssistantMarkdown content={answer} className="text-gray-200" />
                   ) : streaming ? (
-                    <p className="whitespace-pre-wrap text-gray-300">
-                      {chunk?.text || (chunk?.reasoning ? "正在思考…" : "正在等待回答…")}
-                    </p>
+                    <div className="space-y-2 text-gray-300">
+                      {chunk?.reasoning && (
+                        <ThinkingBlock content={chunk.reasoning} live={!chunk.text} />
+                      )}
+                      {chunk?.text && <p className="whitespace-pre-wrap">{chunk.text}</p>}
+                      {!chunk?.text && !chunk?.reasoning && "正在等待回答…"}
+                    </div>
                   ) : (
                     <p className={last?.role === "error" ? "text-red-300" : "text-gray-400"}>
                       {attempt?.state === "cancelled" || attempt?.state === "interrupted"
@@ -2803,11 +2808,8 @@ export default function MultiChatView({
               </div>
             ))}
             {activeLive?.reasoning && (
-              <div className="mr-8 rounded-lg bg-[#141821] px-2 py-1.5 text-[11px] leading-relaxed text-gray-500">
-                <div className="mb-0.5 text-[10px] text-gray-600">思考过程</div>
-                <div className="whitespace-pre-wrap break-words">
-                  {activeLive.reasoning}
-                </div>
+              <div className="mr-8">
+                <ThinkingBlock key={activeLatestAttempt?.id} content={activeLive.reasoning} live={!activeLive.text} />
               </div>
             )}
             {activeLive?.text && (
@@ -2817,7 +2819,7 @@ export default function MultiChatView({
                 </div>
               </div>
             )}
-            {activeStreaming && !activeLive?.text && (
+            {activeStreaming && !activeLive?.text && !activeLive?.reasoning && (
               <div className="text-[11px] text-gray-500">等待回复…</div>
             )}
           </div>

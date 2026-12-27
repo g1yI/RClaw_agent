@@ -29,6 +29,7 @@ import { isAndroidDevice } from "../lib/useIsMobile";
 import ToolBatchRows, { transferToolRowOpenState, type ToolDetailLoader } from "./ToolCallRow";
 import { ProgressBar, StateBadge, elapsedText } from "./ExecutionCard";
 import ModelInfoTag from "./ModelInfoTag";
+import ThinkingBlock from "./ThinkingBlock";
 
 /**
  * 子 agent 执行详情页：实时头部（状态 / 阶段进度 / 运行时长 / token）、完整活动记录
@@ -190,34 +191,6 @@ function withoutCommitted(
     return false;
   });
   return next.length === pending.length ? pending : next;
-}
-
-/** 思考块（折叠式）：用户没点过时跟随「是否最后一块」——直播里新块到来，旧块自动收起，
- *  只有最新的展开；用户点过的以用户为准。 */
-function ThinkingBlock({ content, defaultOpen }: { content: string; defaultOpen: boolean }) {
-  const [toggled, setToggled] = useState<boolean | null>(null);
-  const open = toggled ?? defaultOpen;
-  const body = content.replace(/^💭\s*思考中\.\.\.\n?/, "").trim();
-  return (
-    <div className="flex justify-start">
-      <div className="w-full overflow-hidden rounded-2xl rounded-bl-md border border-dashed border-[#3a4150] bg-[#141821]">
-        <button
-          type="button"
-          onClick={() => setToggled(!open)}
-          aria-expanded={open}
-          className="flex w-full items-center justify-between gap-3 px-4 py-1.5 text-left text-xs text-gray-400 transition hover:text-gray-200 max-md:py-2.5"
-        >
-          <span>💭 思考过程</span>
-          <span className="text-[10px] text-gray-600">{open ? "▾" : "▸"}</span>
-        </button>
-        {open && body && (
-          <div className="whitespace-pre-wrap px-4 pb-3 text-xs leading-relaxed text-gray-400 [overflow-wrap:anywhere]">
-            {body}
-          </div>
-        )}
-      </div>
-    </div>
-  );
 }
 
 /** 交接（handoff）卡片。 */
@@ -810,7 +783,7 @@ export default function AgentExecutionDetail({
             if (e.tools && e.tools.length > 0) {
               return (
                 <div key={e.key} className="flex justify-start">
-                  <div className="min-w-0 w-full max-w-[92%]">
+                  <div className="min-w-0 w-full">
                     <ToolBatchRows
                       chatId={transcriptKey}
                       entryId={e.msgId ?? index}
@@ -829,7 +802,7 @@ export default function AgentExecutionDetail({
             );
           }
           if (e.role === "thinking") {
-            return <ThinkingBlock key={e.key} content={e.content} defaultOpen={e.key === lastThinkingKey} />;
+            return <ThinkingBlock key={e.key} content={e.content} autoOpen={e.key === lastThinkingKey} />;
           }
           if (e.role === "user") {
             // 首屏窗口被截断时最早的行不在屏上，首行不一定是任务书。
@@ -867,9 +840,9 @@ export default function AgentExecutionDetail({
               <div className="flex w-full flex-col items-start">
                 <Markdown content={e.content} />
                 {(e.ts > 0 || e.modelInfo) && (
-                  <div className="flex items-center gap-1">
+                  <div className="flex max-w-full flex-wrap items-center gap-1">
                     {e.ts > 0 && (
-                      <span className="mt-1 px-1 text-[10px] leading-none text-gray-500">{formatClock(e.ts)}</span>
+                      <span className="mt-1 px-1 text-[11px] leading-none tabular-nums text-gray-400">{formatClock(e.ts)}</span>
                     )}
                     <ModelInfoTag info={e.modelInfo} />
                   </div>
@@ -880,7 +853,7 @@ export default function AgentExecutionDetail({
         })}
         {visiblePending.map((p) => (
           <div key={p.key} className="flex justify-start">
-            <div className="min-w-0 w-full max-w-[92%]">
+            <div className="min-w-0 w-full">
               <ToolBatchRows chatId={transcriptKey} entryId={-p.iter} calls={p.tools} detailLoader={detailLoader} />
             </div>
           </div>

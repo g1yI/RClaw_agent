@@ -18,6 +18,27 @@ function Svg({ children }: { children: ReactNode }) {
   return <svg {...icon}>{children}</svg>;
 }
 
+export function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      {...icon}
+      aria-hidden="true"
+      className={`shrink-0 motion-safe:transition-transform ${open ? "rotate-90" : ""}`}
+    >
+      <path d="m6 4 4 4-4 4" />
+    </svg>
+  );
+}
+
+export function ThinkingIcon() {
+  return (
+    <Svg>
+      <path d="M6.5 2.5C7.2 6.3 8.2 7.3 12 8c-3.8.7-4.8 1.7-5.5 5.5C5.8 9.7 4.8 8.7 1 8c3.8-.7 4.8-1.7 5.5-5.5Z" />
+      <path d="M12.5 1v4m-2-2h4m-1.5 7.5v3m-1.5-1.5h3" />
+    </Svg>
+  );
+}
+
 /** 对话（气泡）。 */
 export function ChatIcon() {
   return (

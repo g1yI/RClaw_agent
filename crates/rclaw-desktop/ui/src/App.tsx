@@ -11,6 +11,7 @@ import {
 import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { normalizeThinkingText } from "./lib/thinking";
 import {
   api,
   isStatusLine,
@@ -165,12 +166,6 @@ function historyMsgToEntry(m: HistoryMsg): Entry {
     ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
     ...(m.model_info ? { modelInfo: m.model_info } : {}),
   };
-}
-
-/** 思考文本归一化：剥直播快照前缀 + trim。持久化 reasoning 与直播思考块的对位比较
- *  两处共用（快照合并 + 增量盖章）——两边口径不一致就会留下双份思考块。 */
-function normalizeThinkingText(text: string): string {
-  return text.replace(/^💭\s*思考中\.\.\.\n?/, "").trim();
 }
 
 /** user 行对位：直播文案可能带附件展示行（`[附件] name`），库内 user 正文可能
@@ -1953,6 +1948,9 @@ ${event.payload.command}
   // 之后新到的思考块是否默认收起（按会话）：由用户最近一次手动折叠（true）/
   // 展开（false）决定，只作为新块的初始状态，不改动已在屏上的块。
   const [futureThinkingCollapsed, setFutureThinkingCollapsed] = useState<Record<string, boolean>>({});
+  const handleToggleThinking = useCallback((collapsed: boolean) => {
+    setFutureThinkingCollapsed((prev) => ({ ...prev, [activeId]: collapsed }));
+  }, [activeId]);
   // 长会话向前翻页（docs/chat-history-replay.md）：每会话是否还有更早消息、翻页
   // 在途标记、旧页游标（before_id）与快照读到的会话行主键（校验代次）。
   const [hasOlderByChat, setHasOlderByChat] = useState<Map<string, boolean>>(new Map());
@@ -8612,10 +8610,8 @@ ${event.payload.command}
                   void dispatchQueuedItem(activeId, item, true);
                 }}
                 suspended={otherOverlayOpen || docsVisible}
-                futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
-                onToggleThinking={(collapsed) =>
-                  setFutureThinkingCollapsed((prev) => ({ ...prev, [activeId]: collapsed }))
-                }
+                futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? true}
+                onToggleThinking={handleToggleThinking}
               />
             </div>
             )}
