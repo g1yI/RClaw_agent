@@ -201,9 +201,12 @@ jobs:
           cat > dist/pkg/README.txt <<'EOF'
           RClaw Termux 版（aarch64）
 
-          使用：解压后在 Termux 里
-            pkg install python            # 技能脚本依赖
-            cp rclaw.toml.example rclaw.toml   # 填入 api_key
+          解压到 Termux 主目录下，进入包含 rclaw 的目录。
+          按下方文档的「最小配置」创建 rclaw.toml，填写 API Key。
+          https://github.com/sky6776/RClaw_agent/blob/main/docs/getting-started.md#最小配置
+          包内的 rclaw.toml.example 含图形版内嵌 gbrain 配置，请勿直接复制使用。
+
+          运行以下命令启动。使用 Python 技能时，另执行 pkg install python。
             chmod +x rclaw && ./rclaw
           EOF
           command -v zip >/dev/null || sudo apt-get install -y zip

@@ -856,14 +856,14 @@ export default function DocumentBrowser({
         ) : (
           <>
             {/* 桌面表格（md+）。 */}
-            <table className="hidden w-full border-collapse text-left text-xs md:table">
+            <table className="hidden w-full table-fixed border-collapse text-left text-xs md:table">
               <thead>
                 <tr className="border-b border-[#2a2f3a] text-[11px] text-gray-500">
                   <th className="w-10 px-2 py-2 font-normal">收藏</th>
                   <th className="px-2 py-2 font-normal">名称</th>
-                  <th className="px-2 py-2 font-normal">来源会话</th>
-                  <th className="px-2 py-2 font-normal">修改时间</th>
-                  <th className="px-2 py-2 font-normal">最近查看</th>
+                  <th className="w-1/4 px-2 py-2 font-normal">来源会话</th>
+                  <th className="w-28 px-2 py-2 font-normal">修改时间</th>
+                  <th className="w-28 px-2 py-2 font-normal">最近查看</th>
                   <th className="w-12 px-2 py-2 font-normal">更多</th>
                 </tr>
               </thead>
@@ -877,15 +877,15 @@ export default function DocumentBrowser({
                       e.preventDefault();
                       openMenuAt(item, e.clientX, e.clientY);
                     }}
-                    className="cursor-pointer border-b border-[#1c212b] transition hover:bg-[#161a22]"
+                    className="cursor-pointer border-b border-[#2a2f3a] transition hover:bg-[#1a1f29]"
                   >
                     <td className="px-2 py-2">{starButton(item)}</td>
-                    <td className="max-w-0 px-2 py-2">
+                    <td className="px-2 py-2">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="shrink-0 rounded bg-[#1a1f29] px-1.5 py-0.5 text-[10px] text-gray-500">
                           {extBadge(item.ext)}
                         </span>
-                        <span className="truncate text-gray-200" title={item.name}>
+                        <span className="min-w-0 whitespace-pre-wrap text-gray-200 [overflow-wrap:anywhere]" title={item.name}>
                           {item.name}
                         </span>
                         <span className="shrink-0 text-[10px] text-gray-600">
@@ -893,7 +893,7 @@ export default function DocumentBrowser({
                         </span>
                       </div>
                     </td>
-                    <td className="max-w-[16rem] truncate px-2 py-2 text-gray-400" title={sourceText(item)}>
+                    <td className="truncate px-2 py-2 text-gray-400" title={sourceText(item)}>
                       {sourceText(item)}
                     </td>
                     <td className="whitespace-nowrap px-2 py-2 text-gray-500">
@@ -936,7 +936,9 @@ export default function DocumentBrowser({
                         <span className="shrink-0 rounded bg-[#1a1f29] px-1.5 py-0.5 text-[10px] text-gray-500">
                           {extBadge(item.ext)}
                         </span>
-                        <span className="truncate text-sm text-gray-200">{item.name}</span>
+                        <span className="min-w-0 whitespace-pre-wrap text-sm text-gray-200 [overflow-wrap:anywhere] [.android-app_&]:truncate">
+                          {item.name}
+                        </span>
                       </div>
                       <div className="mt-1 truncate text-[11px] text-gray-400" title={sourceText(item)}>
                         {sourceText(item)}

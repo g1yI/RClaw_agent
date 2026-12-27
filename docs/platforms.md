@@ -6,7 +6,7 @@ RClaw 的核心（`rclaw-cli` 以 lib 形式暴露 config / bootstrap / logging�
 
 | 平台 | 形态 | 说明 |
 |---|---|---|
-| Windows / Linux / macOS | CLI 二进制 `rclaw` | 核心 agent 全功能（无图形界面；多端同步只同步文件类数据，不同步会话 / 附件；CDP 浏览器不可用），`cargo build --release -p rclaw-cli` 即得 |
+| Windows / Linux / macOS | CLI 二进制 `rclaw` | 控制台对话与外部通道，仅同步文件类数据，不含图形界面、内嵌 gbrain 和 CDP 浏览器 |
 | Windows | 桌面 GUI（Tauri 2 + React） | 托盘常驻 + 全部图形面板 + 进程内 gbrain |
 | Android | 原生 APK（arm64-v8a，包名 `ai.rclaw.app`） | Tauri Android 壳，内置 Python 3.12 技能运行时、whisper、gbrain |
 | Android | Termux CLI | 手机上直接编译运行 `rclaw`，专用低内存构建档 |
@@ -16,12 +16,10 @@ RClaw 的核心（`rclaw-cli` 以 lib 形式暴露 config / bootstrap / logging�
 ## CLI（全平台）
 
 ```bash
-cargo build --release -p rclaw-cli    # 只编 CLI；无参 cargo build 会连同桌面 crate 编译，需先生成 ui/dist
-cp rclaw.toml.example rclaw.toml      # 填入 api_key
-./target/release/rclaw                # 或 --daemon 后台常驻
+cargo build --release --locked -p rclaw-cli
 ```
 
-配置从当前工作目录读取，数据写到 `./agent/`。控制台通道不显示流式片段与思考过程，不收发媒体——它定位为本机调试与外部通道（QQ / 微信）的宿主进程。详细步骤见 [快速开始与配置](getting-started.md)。
+在仓库根目录按[最小配置](getting-started.md#最小配置)创建 `rclaw.toml`，运行 `./target/release/rclaw`（Windows PowerShell 用 `.\target\release\rclaw.exe`）。CLI 从当前工作目录读取配置，默认将会话等数据写入 `./agent/`。控制台只展示完整回复，不收发媒体。托管 QQ 或微信通道时可加 `--daemon`，详见[快速开始与配置](getting-started.md)。
 
 ## Windows 桌面版
 
@@ -35,7 +33,7 @@ build-windows.cmd
 
 ```bash
 cd crates/rclaw-desktop/ui && npm install && npm run build && cd ../../..
-cargo build --release -p rclaw-desktop
+cargo build --release -p rclaw-desktop --features tauri/custom-protocol
 ```
 
 - 前端产物必须先于 Rust 编译生成：Tauri 在 `generate_context!` 编译期内嵌 `ui/dist`，缺失时编译直接失败。
@@ -72,21 +70,20 @@ build-android-apk-d.bat            :: 另一台机器的工具链路径包装示
 
 ## Termux（手机直接跑 CLI）
 
-在 Android 手机的 Termux 环境里从源码构建运行，无需 APK：
+已下载 Termux 压缩包时，在 Termux 主目录下解压，进入包含 `rclaw` 的目录并执行 `chmod +x ./rclaw`。按[最小配置](getting-started.md#最小配置)创建 `rclaw.toml` 后运行 `./rclaw`。包内的 `rclaw.toml.example` 含图形版的内嵌 gbrain 配置，不能直接用作 Termux 配置。
+
+也可以在 Termux 里从源码构建。
 
 ```bash
 pkg install rust binutils git python   # python 供技能脚本使用
-git clone <本仓库> && cd RClaw_agent
+git clone https://github.com/sky6776/RClaw_agent.git && cd RClaw_agent
 
 # 专用低内存构建档：关 LTO、放宽 codegen-units、build script 降优化，
 # 避免链接期被 OOM 杀掉；-j1 进一步限制并行内存峰值
-cargo build --profile release-termux -j1
-
-cp rclaw.toml.example rclaw.toml      # 填入 api_key
-./target/release-termux/rclaw
+cargo build --profile release-termux --locked -p rclaw-cli -j1
 ```
 
-保持默认 features（纯 Rust）。技能的 Python 依赖建议走 venv 隔离安装（Manifest 可用 `python_venv` 指定）。`rclaw-desktop` 在 `default-members` 内，Android target 上不开 `apk-host` feature 时它被编译为一个只打印提示的桩二进制，不拉入 tauri 运行时依赖。
+在仓库根目录按相同的[最小配置](getting-started.md#最小配置)创建 `rclaw.toml`，执行 `./target/release-termux/rclaw`。技能的 Python 依赖建议走 venv 隔离安装（Manifest 可用 `python_venv` 指定）。`rclaw-desktop` 在 `default-members` 内，Android target 上不开 `apk-host` feature 时它被编译为一个只打印提示的桩二进制，不拉入 tauri 运行时依赖。
 
 ## CI 发布
 
