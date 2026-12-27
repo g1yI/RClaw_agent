@@ -8,7 +8,7 @@ RClaw 的全部运行数据集中在 `[agent] base_dir`（默认 `agent/`，相�
 
 | 路径 | 内容 | 创建时机 |
 |---|---|---|
-| `config/SOUL.md` | 人格（系统提示组成部分） | 启动 |
+| `config/SOUL.md` | 人格文件，默认关闭，启用后加入系统提示 | 启动 |
 | `config/USER.md` | 用户画像记忆 | 启动 |
 | `memory/MEMORY.md` | 长期记忆 | 启动 |
 | `memory/daily/` | 每日笔记 | 启动 |

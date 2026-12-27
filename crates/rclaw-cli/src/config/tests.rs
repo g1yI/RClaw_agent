@@ -1554,18 +1554,18 @@ fn default_deepseek_migration_supports_inline_web_search() {
 }
 
 #[test]
-fn soul_enabled_defaults_true_and_example_round_trips() {
-    // 缺省开启（既有行为不变）。
-    assert!(Config::default().agent.soul_enabled);
-    // 显式关闭可解析。
-    let cfg: Config = toml::from_str("[agent]\nsoul_enabled = false\n").unwrap();
-    assert!(!cfg.agent.soul_enabled);
-    // example 里写了这个键且为 true（配置页据此渲染勾选框）。
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("rclaw.toml.example");
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("soul_enabled = true"));
+fn soul_enabled_defaults_off_and_respects_explicit_settings() {
+    assert!(!Config::default().agent.soul_enabled);
+    for text in ["", "[agent]\nbase_dir = \"agent\"\n"] {
+        assert!(!toml::from_str::<Config>(text).unwrap().agent.soul_enabled);
+    }
+    for enabled in [true, false] {
+        let text = format!("[agent]\nsoul_enabled = {enabled}\n");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.agent.soul_enabled, enabled);
+    }
+    let example = parse_config_text(include_str!("../../../../rclaw.toml.example")).unwrap();
+    assert!(!example.agent.soul_enabled);
 }
 
 // ── [sync] 多端同步 ───────────────────────────────────────────────────

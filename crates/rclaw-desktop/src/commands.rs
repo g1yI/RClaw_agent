@@ -9526,8 +9526,8 @@ mod tests {
         let layout = rclaw_store::Layout::new(dir.path().join("agent"));
         rclaw_store::init_layout(&layout).unwrap();
         std::fs::write(&layout.soul_file, "自定义人格").unwrap();
-        assert!(super::soul_enabled_from_config(dir.path()));
-        for enabled in [false, true] {
+        assert!(!super::soul_enabled_from_config(dir.path()));
+        for enabled in [true, false] {
             let edit = super::ConfigEdit {
                 path: "agent.soul_enabled".into(),
                 kind: "bool".into(),
@@ -9542,6 +9542,7 @@ mod tests {
                 .flat_map(|s| &s.items)
                 .find(|item| item.path == "agent.soul_enabled")
                 .unwrap();
+            assert_eq!(item.default_raw, "false");
             assert_eq!(item.current, Some(enabled.to_string()));
             assert_eq!(super::soul_enabled_from_config(dir.path()), enabled);
             assert_eq!(
@@ -18616,12 +18617,12 @@ fn soul_layout(state: &State<'_, AppState>) -> rclaw_store::Layout {
     rclaw_store::Layout::new(base_dir)
 }
 
-/// 读取 `[agent] soul_enabled`（配置读不到时按默认 true，与 Config 缺省一致）。
+/// 读取 `[agent] soul_enabled`，配置不可读时也保持关闭。
 fn soul_enabled_from_config(home: &std::path::Path) -> bool {
     // 只读入口：查看人格库不触发启动迁移写盘。
     rclaw_cli::config::Config::load_from_dir_readonly(home)
         .map(|cfg| cfg.agent.soul_enabled)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 fn persona_dto(entry: &rclaw_store::PersonaEntry) -> SoulPersonaDto {

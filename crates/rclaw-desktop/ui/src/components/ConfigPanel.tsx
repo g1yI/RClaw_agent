@@ -815,7 +815,7 @@ export default function ConfigPanel({
 
   // 与 [agent] 的同名配置共用草稿，放弃修改、轮询刷新和保存都只走一条路径。
   const soul = state.doc.sections.find((s) => s.path === "agent")?.items.find((i) => i.path === "agent.soul_enabled");
-  const soulEnabled = soul ? (drafts[soul.path] ?? baselineOf(soul)) === "true" : true;
+  const soulEnabled = soul !== undefined && (drafts[soul.path] ?? baselineOf(soul)) === "true";
 
   return (
     <div className="flex h-full flex-col">

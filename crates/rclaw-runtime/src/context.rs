@@ -679,7 +679,7 @@ pub fn build_dynamic_context_snapshot(
 /// 进程级「是否注入 SOUL 人格」开关。
 ///
 /// 范式同 `rclaw-tools` 的 `SKILL_OUTPUT_LIMIT`：bootstrap 从 `[agent] soul_enabled`
-/// 写入；缺省（None）= 开启，保持既有行为（golden 系统提示逐字节比对不受影响）。
+/// 写入。未设置或清除设置后，默认不注入人格。
 static SOUL_ENABLED: std::sync::OnceLock<std::sync::RwLock<Option<bool>>> =
     std::sync::OnceLock::new();
 
@@ -700,7 +700,7 @@ fn soul_enabled() -> bool {
         .get_or_init(|| std::sync::RwLock::new(None))
         .read()
         .unwrap_or_else(|poison| poison.into_inner())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// 把文件内容追加到系统提示（无则静默跳过）。
@@ -1438,7 +1438,7 @@ mod tests {
         assert!(!note.contains("设备6"), "{note}");
     }
 
-    /// `[agent] soul_enabled = false` 时不注入 Personality（文件仍保留）。
+    /// 仅在显式启用 SOUL 时注入 Personality，关闭或恢复默认值都保留文件。
     ///
     /// 进程级开关是全局的：这里用最短窗口 set→build→clear，且本用例只断言
     /// 「有关/无关」两种状态，不改文件内容，和其他并发 prompt 测试互不影响
@@ -1452,13 +1452,17 @@ mod tests {
         let memory = MemoryStore::new(layout.clone());
 
         clear_soul_enabled();
-        let with_soul = build_system_prompt(&layout, &memory, 0, None);
-        assert!(with_soul.contains("## Personality"), "{with_soul}");
-        assert!(with_soul.contains("人格测试标记"));
+        let default_prompt = build_system_prompt(&layout, &memory, 0, None);
+        assert!(!default_prompt.contains("## Personality"));
+        assert!(!default_prompt.contains("人格测试标记"));
 
+        set_soul_enabled(true);
+        let with_soul = build_system_prompt(&layout, &memory, 0, None);
         set_soul_enabled(false);
         let without_soul = build_system_prompt(&layout, &memory, 0, None);
         clear_soul_enabled();
+        assert!(with_soul.contains("## Personality"), "{with_soul}");
+        assert!(with_soul.contains("人格测试标记"));
         assert!(
             !without_soul.contains("## Personality"),
             "关闭后不得注入人格段: {without_soul}"
