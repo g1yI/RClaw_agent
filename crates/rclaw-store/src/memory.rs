@@ -22,6 +22,8 @@ const AUTO_MEMORY_CHAR_LIMIT: usize = 2_200;
 const AUTO_USER_CHAR_LIMIT: usize = 1_375;
 const AUTO_ENTRY_CHAR_LIMIT: usize = 1_200;
 const AUTO_DAILY_CHAR_LIMIT: usize = 12_000;
+// 和运行目录的文本编辑器保持相同的单文件上限。
+const SUMMARY_EDIT_MAX_BYTES: usize = 1024 * 1024;
 
 /// 记忆写入目标。
 ///
@@ -91,6 +93,28 @@ pub struct DailyFile {
     pub mtime_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteKind {
+    Daily,
+    Summary,
+}
+
+/// 清理确认时只把文件标识和版本返回给面板，不传输整批笔记正文。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NoteSnapshot {
+    pub name: String,
+    revision: String,
+}
+
+fn note_revision(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    check_memory_path_kind(path, false)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// 进程内同一个数据目录共用一把锁。同一个目录会有不止一个 `MemoryStore` 实例（bot 的
 /// 记忆在每个 turn 里各建一个，多端同步也有自己的一份），它们的读-改-写必须互斥。
 fn shared_lock(base: &Path) -> Arc<Mutex<()>> {
@@ -104,7 +128,24 @@ fn shared_lock(base: &Path) -> Arc<Mutex<()>> {
 
 /// `YYYY-MM-DD` 形式的合法日期（每日笔记的文件名）。
 fn is_daily_date(date: &str) -> bool {
-    date.len() == 10 && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+    date.len() == 10
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .is_ok_and(|parsed| parsed.to_string() == date)
+}
+
+// 只接受 session_summary_path 生成的文件名，不能把面板传来的值当作路径使用。
+fn is_summary_name(name: &str) -> bool {
+    if !crate::is_portable_file_name(name) {
+        return false;
+    }
+    let Some((channel, id)) = name.strip_suffix(".md").and_then(|s| s.split_once('_')) else {
+        return false;
+    };
+    [channel, id].into_iter().all(|key| {
+        percent_encoding::percent_decode_str(key)
+            .decode_utf8()
+            .is_ok_and(|s| crate::percent_encode_key(&s) == key)
+    })
 }
 
 /// 记忆存储。
@@ -634,6 +675,7 @@ impl MemoryStore {
 
     /// 保存某个会话的最新压缩摘要。
     pub fn write_session_summary(&self, channel: &str, chat_id: &str, summary: &str) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.check_session_summary_path(channel, chat_id)?;
         let path = self.session_summary_path(channel, chat_id);
         let content = format!(
@@ -659,12 +701,72 @@ impl MemoryStore {
 
     /// 仅清理指定会话的压缩副本，不遍历其他会话或群聊。
     pub fn remove_session_summary(&self, channel: &str, chat_id: &str) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.check_session_summary_path(channel, chat_id)?;
         match fs::remove_file(self.session_summary_path(channel, chat_id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StoreError::Io(e)),
         }
+    }
+
+    /// 仅列出摘要副本，最近写入的在前。打开时再读取正文。
+    pub fn summary_files(&self) -> Result<Vec<String>> {
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
+        check_memory_path_kind(&self.layout.session_summary_dir, true)?;
+        let entries = match fs::read_dir(&self.layout.session_summary_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_summary_name(&name) || !entry.file_type()?.is_file() {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => files.push((std::cmp::Reverse(meta.modified().ok()), name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        files.sort_unstable();
+        Ok(files.into_iter().map(|(_, name)| name).collect())
+    }
+
+    pub fn read_summary_copy(&self, name: &str) -> Result<String> {
+        if !is_summary_name(name) {
+            return Err(StoreError::InvalidPath("无效的会话摘要文件名".into()));
+        }
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
+        check_memory_path_kind(&self.layout.session_summary_dir, true)?;
+        let path = self.layout.session_summary_dir.join(name);
+        check_memory_path_kind(&path, false)?;
+        if fs::metadata(&path)?.len() > SUMMARY_EDIT_MAX_BYTES as u64 {
+            return Err(StoreError::Other(
+                "摘要副本超过 1 MB，无法在应用内编辑".into(),
+            ));
+        }
+        Ok(fs::read_to_string(path)?)
+    }
+
+    /// 仅编辑现有 Markdown 副本。与后台压缩、清理共用写锁，不改会话历史。
+    pub fn edit_summary_copy(&self, name: &str, original: &str, text: &str) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.read_summary_copy(name)? != original {
+            return Err(StoreError::Other(
+                "摘要已更新，未覆盖新版本。请复制草稿后重新打开。".into(),
+            ));
+        }
+        let clean = crate::redact_sensitive_text(text);
+        if clean.len() > SUMMARY_EDIT_MAX_BYTES {
+            return Err(StoreError::Other("摘要副本不能超过 1 MB".into()));
+        }
+        crate::fs::atomic_write(self.layout.session_summary_dir.join(name), clean.as_bytes())
     }
 
     /// 向今天的 daily 文件追加一段（无则创建并写日期标题）。
@@ -797,6 +899,7 @@ impl MemoryStore {
 
     /// 有哪些每日笔记文件（按日期升序）。目录不存在返回空。
     pub fn daily_files(&self) -> Result<Vec<DailyFile>> {
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
         check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
         let entries = match fs::read_dir(&self.layout.memory_daily_dir) {
             Ok(entries) => entries,
@@ -839,6 +942,7 @@ impl MemoryStore {
         if !is_daily_date(date) {
             return Err(StoreError::InvalidPath(format!("非法日期: {date}")));
         }
+        check_memory_path_kind(&self.layout.memory_dir, true)?;
         check_memory_path_kind(&self.layout.memory_daily_dir, true)?;
         let path = self.daily_path(date);
         check_memory_path_kind(&path, false)?;
@@ -858,7 +962,9 @@ impl MemoryStore {
     ) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.read_daily(date)?.as_deref() != original {
-            return Err(StoreError::Other("该日期的笔记已变化，请刷新后重试".into()));
+            return Err(StoreError::Other(
+                "该日期的笔记已变化，未覆盖原文。请先复制草稿，取消编辑并重新打开笔记。".into(),
+            ));
         }
         let path = self.daily_path(date);
         check_memory_path_kind(&path, false)?;
@@ -878,6 +984,88 @@ impl MemoryStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StoreError::Io(e)),
             }
+        }
+        Ok(())
+    }
+
+    // 路径只由本机目录枚举得到。前端提交的名称仅用来匹配，不能用于拼接删除路径。
+    fn note_paths(&self, kind: NoteKind) -> Result<Vec<(String, PathBuf)>> {
+        Ok(match kind {
+            NoteKind::Daily => self
+                .daily_files()?
+                .into_iter()
+                .rev()
+                .map(|file| (file.date.clone(), self.daily_path(&file.date)))
+                .collect(),
+            NoteKind::Summary => self
+                .summary_files()?
+                .into_iter()
+                .map(|name| (name.clone(), self.layout.session_summary_dir.join(name)))
+                .collect(),
+        })
+    }
+
+    pub fn note_clear_preview(&self, kind: NoteKind) -> Result<Vec<NoteSnapshot>> {
+        self.note_paths(kind)?
+            .into_iter()
+            .map(|(name, path)| {
+                Ok(NoteSnapshot {
+                    name,
+                    revision: note_revision(&path)?,
+                })
+            })
+            .collect()
+    }
+
+    /// 与自动写入、同步和压缩互斥。先校验所有选中项，再开始删除；新增项不会被顺带删除。
+    pub fn clear_note_files(&self, kind: NoteKind, confirmed: &[NoteSnapshot]) -> Result<()> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut selected: HashMap<_, _> = confirmed
+            .iter()
+            .map(|file| (file.name.as_str(), &file.revision))
+            .collect();
+        if selected.is_empty() || selected.len() != confirmed.len() {
+            return Err(StoreError::Other("请选择要清理的文件，不能重复选择".into()));
+        }
+        let mut paths = Vec::new();
+        for (name, path) in self.note_paths(kind)? {
+            if let Some(revision) = selected.remove(name.as_str()) {
+                if note_revision(&path)? != *revision {
+                    return Err(StoreError::Other(
+                        "所选内容已更新，未清理任何文件。请重新确认。".into(),
+                    ));
+                }
+                // Windows 可读取的文件仍可能被独占或标为只读。先检查整批，避免只删掉前几份。
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Storage::FileSystem::DELETE;
+                    if fs::metadata(&path)?.permissions().readonly()
+                        || fs::OpenOptions::new()
+                            .access_mode(DELETE)
+                            .open(&path)
+                            .is_err()
+                    {
+                        return Err(StoreError::Other(
+                            "所选文件只读、被占用或没有删除权限，未清理任何文件。".into(),
+                        ));
+                    }
+                }
+                paths.push(path);
+            }
+        }
+        if !selected.is_empty() {
+            return Err(StoreError::Other(
+                "文件列表已变化，未清理任何文件。请重新确认。".into(),
+            ));
+        }
+        for (done, path) in paths.iter().enumerate() {
+            fs::remove_file(path).map_err(|e| {
+                StoreError::Other(format!(
+                    "清理中断，已删除 {done} 份，共 {} 份。请刷新后重试。{e}",
+                    paths.len()
+                ))
+            })?;
         }
         Ok(())
     }

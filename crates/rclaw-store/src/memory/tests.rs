@@ -88,6 +88,169 @@ fn panel_daily_checks_date_and_rejects_stale_edits() {
 }
 
 #[test]
+fn summary_editor_lists_and_updates_only_existing_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let copies = &store.layout.session_summary_dir;
+    assert!(store.summary_files().unwrap().is_empty());
+    store
+        .write_session_summary("test", "a_中/b", "概要")
+        .unwrap();
+    let file = "test_a%5F%E4%B8%AD%2Fb.md";
+    fs::write(copies.join("other.md"), "其他文件").unwrap();
+    fs::create_dir(copies.join("test_dir.md")).unwrap();
+    assert_eq!(store.summary_files().unwrap(), [file]);
+    let first = store.read_summary_copy(file).unwrap();
+    assert!(first.contains("概要"));
+    assert!(store
+        .edit_summary_copy(file, &first, &"x".repeat(SUMMARY_EDIT_MAX_BYTES + 1))
+        .is_err());
+    store.edit_summary_copy(file, &first, "修订").unwrap();
+    assert_eq!(
+        store.read_session_summary("test", "a_中/b").unwrap(),
+        "修订"
+    );
+    store
+        .write_session_summary("test", "a_中/b", "再次压缩")
+        .unwrap();
+    assert!(store.edit_summary_copy(file, "修订", "过期").is_err());
+    assert!(store.read_summary_copy(file).unwrap().contains("再次压缩"));
+    store.remove_session_summary("test", "a_中/b").unwrap();
+    assert!(store.edit_summary_copy(file, "", "不能重建").is_err());
+    assert!(!copies.join(file).exists());
+    for bad in [
+        "../test_x.md",
+        "test_../x.md",
+        "test_..\\x.md",
+        "NUL._a.md",
+        "other.md",
+    ] {
+        assert!(!is_summary_name(bad));
+    }
+    assert!(store.read_summary_copy("test_dir.md").is_err());
+    assert!(store
+        .edit_summary_copy("other.md", "其他文件", "正文")
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(copies.join("other.md")).unwrap(),
+        "其他文件"
+    );
+}
+
+#[test]
+fn clearing_notes_requires_the_confirmed_dates_and_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let daily = NoteKind::Daily;
+    for day in ["2026-03-01", "2026-03-02", "2026-03-03"] {
+        store.edit_daily(day, None, Some("旧记录")).unwrap();
+    }
+    let all = store.note_clear_preview(daily).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].name, "2026-03-03");
+    let selected = vec![all[0].clone(), all[2].clone()];
+    assert!(store.clear_note_files(daily, &[]).is_err());
+    assert!(store
+        .clear_note_files(daily, &[all[0].clone(), all[0].clone()])
+        .is_err());
+    assert!(store
+        .clear_note_files(NoteKind::Summary, &selected)
+        .is_err());
+    store
+        .edit_daily("2026-03-01", Some("旧记录\n"), Some("新记录"))
+        .unwrap();
+    assert!(store.clear_note_files(daily, &selected).is_err());
+    assert_eq!(store.daily_files().unwrap().len(), 3);
+    let latest = store.note_clear_preview(daily).unwrap();
+    store
+        .edit_daily("2026-03-04", None, Some("确认后新增"))
+        .unwrap();
+    store
+        .clear_note_files(daily, &[latest[0].clone(), latest[2].clone()])
+        .unwrap();
+    assert_eq!(store.daily_files().unwrap().len(), 2);
+    assert_eq!(store.read_daily("2026-03-02").unwrap().unwrap(), "旧记录\n");
+    assert_eq!(
+        store.read_daily("2026-03-04").unwrap().unwrap(),
+        "确认后新增\n"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn clearing_notes_checks_read_only_and_locked_files_before_deleting_any() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    for day in ["2026-03-01", "2026-03-02"] {
+        store.edit_daily(day, None, Some("保留")).unwrap();
+    }
+    let all = store.note_clear_preview(NoteKind::Daily).unwrap();
+    let path = store.daily_path(&all[1].name);
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    let result = store.clear_note_files(NoteKind::Daily, &all);
+    fs::set_permissions(&path, original).unwrap();
+    assert!(result.is_err());
+    assert_eq!(store.daily_files().unwrap().len(), 2);
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    assert!(store.clear_note_files(NoteKind::Daily, &all).is_err());
+    assert_eq!(store.daily_files().unwrap().len(), 2);
+    drop(guard);
+    store.clear_note_files(NoteKind::Daily, &all).unwrap();
+    assert!(store.daily_files().unwrap().is_empty());
+}
+
+#[test]
+fn clearing_one_category_preserves_other_documents_and_bots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = memory_store_in(dir.path());
+    let bot = memory_store_in(&dir.path().join("bot"));
+    let day = "2026-03-01";
+    for m in [&store, &bot] {
+        m.edit_daily(day, None, Some("进展")).unwrap();
+        m.write_session_summary("test", "one", "摘要").unwrap();
+    }
+    let daily_dir = &store.layout.memory_daily_dir;
+    let other = daily_dir.join("other.md");
+    fs::write(&other, "保留").unwrap();
+    let other_copy = store.layout.session_summary_dir.join("readme.md");
+    fs::write(&other_copy, "保留").unwrap();
+    let lifetime = store.read_document(MemoryTarget::Memory).unwrap();
+    let profile = store.read_document(MemoryTarget::User).unwrap();
+    let daily = store.note_clear_preview(NoteKind::Daily).unwrap();
+    let mut invalid = daily[0].clone();
+    invalid.name = "../MEMORY".into();
+    assert!(store.clear_note_files(NoteKind::Daily, &[invalid]).is_err());
+    store.clear_note_files(NoteKind::Daily, &daily).unwrap();
+    assert!(store.daily_files().unwrap().is_empty());
+    let summaries = store.note_clear_preview(NoteKind::Summary).unwrap();
+    assert_eq!(summaries.len(), 1);
+    store
+        .write_session_summary("test", "one", "新摘要")
+        .unwrap();
+    assert!(store
+        .clear_note_files(NoteKind::Summary, &summaries)
+        .is_err());
+    let latest = store.note_clear_preview(NoteKind::Summary).unwrap();
+    store.clear_note_files(NoteKind::Summary, &latest).unwrap();
+    assert!(store.summary_files().unwrap().is_empty());
+    assert_eq!(store.read_document(MemoryTarget::Memory).unwrap(), lifetime);
+    assert_eq!(store.read_document(MemoryTarget::User).unwrap(), profile);
+    assert_eq!(bot.daily_files().unwrap().len(), 1);
+    assert_eq!(bot.summary_files().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(other).unwrap(), "保留");
+    assert_eq!(fs::read_to_string(other_copy).unwrap(), "保留");
+}
+
+#[test]
 fn reset_notes_is_scoped_to_one_bot_and_preserves_chat_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let main = memory_store_in(dir.path());
@@ -734,6 +897,11 @@ fn auto_write_paths_reject_symlinked_summaries() {
     let outside = tempfile::tempdir().unwrap();
     fs::remove_dir(&store.layout.session_summary_dir).unwrap();
     symlink(outside.path(), &store.layout.session_summary_dir).unwrap();
+    assert!(store.summary_files().is_err());
+    assert!(store.read_summary_copy("desktop_bot-x.md").is_err());
+    assert!(store
+        .edit_summary_copy("desktop_bot-x.md", "", "摘要")
+        .is_err());
     assert!(store
         .write_session_summary("desktop", "bot-x", "摘要")
         .is_err());

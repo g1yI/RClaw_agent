@@ -1445,6 +1445,12 @@ ${event.payload.command}
   drawerOpenRef.current = drawerOpen;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  // 宽窗口总是展示分区。回到窄窗口时也保留这页，避免卸载仍在编辑的草稿。
+  useEffect(() => {
+    if (!compactLayout && settings?.view === "list") {
+      setSettings((prev) => (prev?.view === "list" ? { ...prev, view: "section" } : prev));
+    }
+  }, [compactLayout, settings?.view]);
   const activityRef = useRef(activity);
   activityRef.current = activity;
   const roomIdRef = useRef(roomId);
@@ -1512,7 +1518,7 @@ ${event.payload.command}
   const makeFileLeaveGate = useCallback(
     (dirtyAtEntry: boolean, dirtyVerAtEntry: number) =>
       async (): Promise<boolean> => {
-        if (!(fileDirtyRef.current && settingsRef.current?.section === "files")) {
+        if (!fileDirtyRef.current || !settingsRef.current) {
           return true;
         }
         // 入口脏且此后未保存/再编辑：入口守卫已确认过，不重复弹窗。
@@ -7864,10 +7870,10 @@ ${event.payload.command}
   useBackClose(recording !== null && permQueue.length === 0, () => void cancelRecording());
   const leaveSettings = useCallback(
     (after: () => void, onCancel?: () => void) => {
-      if (settings?.section === "files" && fileDirty) requestLeave(after, onCancel);
+      if (settings && fileDirty) requestLeave(after, onCancel);
       else after();
     },
-    [fileDirty, requestLeave, settings?.section],
+    [fileDirty, requestLeave, settings],
   );
   useBackClose(groupCreateOpen && permQueue.length === 0, () => setGroupCreateOpen(false));
   useBackClose(leaveConfirm !== null && permQueue.length === 0, () => {
@@ -8910,7 +8916,7 @@ ${event.payload.command}
           >
             <h2 className="text-sm font-semibold text-gray-100">放弃未保存的修改？</h2>
             <p className="mt-1 text-[11px] text-gray-500">
-              运行目录里还有未保存的文件编辑，离开会丢失这些修改。
+              还有未保存的修改，离开后会丢失这些内容。
             </p>
             <div className="mt-3 flex justify-end gap-2">
               <button

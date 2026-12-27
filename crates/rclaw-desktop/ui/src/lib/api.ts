@@ -998,6 +998,11 @@ export interface SkillEntry {
   [key: string]: unknown;
 }
 
+export interface NoteSnapshot {
+  name: string;
+  revision: string;
+}
+
 export interface EvolutionInfo {
   auto_memory: boolean;
   auto_evolve: boolean;
@@ -1005,6 +1010,8 @@ export interface EvolutionInfo {
   session_compression: boolean;
   memory_md: string | null;
   user_md: string | null;
+  daily_dates: string[] | null;
+  summary_files: string[] | null;
   skills_dir: string;
 }
 
@@ -2360,6 +2367,14 @@ export const api = {
   evolutionInfo: () => invoke<EvolutionInfo>("evolution_info"),
   evolutionMemorySave: (target: "memory" | "user", original: string, content: string) =>
     invoke<void>("evolution_memory_save", { target, original, content }),
+  evolutionNoteRead: (target: "daily" | "summary", name: string) =>
+    invoke<string>("evolution_note_read", { target, name }),
+  evolutionNoteSave: (target: "daily" | "summary", name: string, original: string | null, content: string) =>
+    invoke<void>("evolution_note_save", { target, name, original, content }),
+  evolutionNoteClearPreview: (target: "daily" | "summary") =>
+    invoke<NoteSnapshot[]>("evolution_note_clear_preview", { target }),
+  evolutionNoteClear: (target: "daily" | "summary", confirmed: NoteSnapshot[]) =>
+    invoke<void>("evolution_note_clear", { target, confirmed }),
 
   configState: () => invoke<ConfigStateDto>("config_state"),
   soulPersonas: () => invoke<SoulStateDto>("soul_personas"),

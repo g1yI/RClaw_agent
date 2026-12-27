@@ -6364,6 +6364,9 @@ pub struct EvolutionInfo {
     pub memory_md: Option<String>,
     /// USER.md 全文（不存在为空串，读取失败为 null）。
     pub user_md: Option<String>,
+    /// 只返回日期和摘要文件名，正文按需读取。目录不可读时不影响其他卡片。
+    pub daily_dates: Option<Vec<String>>,
+    pub summary_files: Option<Vec<String>>,
     /// 技能库路径。
     pub skills_dir: String,
 }
@@ -6376,15 +6379,22 @@ pub async fn evolution_info(state: State<'_, AppState>) -> Result<EvolutionInfo,
         .map_err(|e| format!("加载配置失败: {e}"))?;
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
-    Ok(EvolutionInfo {
+    tauri::async_runtime::spawn_blocking(move || EvolutionInfo {
         auto_memory: cfg.agent.auto_memory,
         auto_evolve: cfg.agent.auto_evolve,
         skill_curator: cfg.agent.skill_curator,
         session_compression: cfg.agent.session_compression,
         memory_md: memory.read_document(rclaw_store::MemoryTarget::Memory).ok(),
         user_md: memory.read_document(rclaw_store::MemoryTarget::User).ok(),
+        daily_dates: memory
+            .daily_files()
+            .ok()
+            .map(|files| files.into_iter().rev().map(|file| file.date).collect()),
+        summary_files: memory.summary_files().ok(),
         skills_dir: layout.skills_dir.to_string_lossy().replace('\\', "/"),
     })
+    .await
+    .map_err(|e| format!("读取记忆失败: {e}"))
 }
 
 #[tauri::command]
@@ -6397,6 +6407,69 @@ pub async fn evolution_memory_save(
     let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
     memory
         .edit_document(target, &original, &content)
+        .map_err(|e| e.to_string())
+}
+
+use rclaw_store::memory::{NoteKind, NoteSnapshot};
+
+#[tauri::command]
+pub async fn evolution_note_read(
+    state: State<'_, AppState>,
+    target: NoteKind,
+    name: String,
+) -> Result<String, String> {
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
+    match target {
+        NoteKind::Daily => memory
+            .read_daily(&name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "这一天的笔记已不存在，请刷新列表".into()),
+        NoteKind::Summary => memory.read_summary_copy(&name).map_err(|e| e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn evolution_note_save(
+    state: State<'_, AppState>,
+    target: NoteKind,
+    name: String,
+    original: Option<String>,
+    content: String,
+) -> Result<(), String> {
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
+    match target {
+        NoteKind::Daily => memory.edit_daily(&name, original.as_deref(), Some(&content)),
+        NoteKind::Summary => memory.edit_summary_copy(
+            &name,
+            original.as_deref().ok_or("请先打开要编辑的摘要副本")?,
+            &content,
+        ),
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn evolution_note_clear_preview(
+    state: State<'_, AppState>,
+    target: NoteKind,
+) -> Result<Vec<NoteSnapshot>, String> {
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
+    tauri::async_runtime::spawn_blocking(move || memory.note_clear_preview(target))
+        .await
+        .map_err(|e| format!("读取清理清单失败: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn evolution_note_clear(
+    state: State<'_, AppState>,
+    target: NoteKind,
+    confirmed: Vec<NoteSnapshot>,
+) -> Result<(), String> {
+    let (memory, ..) = state.usage_inputs().ok_or("agent 尚未启动")?;
+    tauri::async_runtime::spawn_blocking(move || memory.clear_note_files(target, &confirmed))
+        .await
+        .map_err(|e| format!("清理失败: {e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -9445,6 +9518,37 @@ mod tests {
         let llm_model = llm.items.iter().find(|i| i.key == "model").unwrap();
         assert!(llm_model.current.is_none());
         assert_eq!(llm_model.default_raw, "\"glm-5.3\"");
+    }
+
+    #[test]
+    fn config_soul_switch_survives_reload_and_keeps_custom_persona() {
+        let dir = config_home();
+        let layout = rclaw_store::Layout::new(dir.path().join("agent"));
+        rclaw_store::init_layout(&layout).unwrap();
+        std::fs::write(&layout.soul_file, "自定义人格").unwrap();
+        assert!(super::soul_enabled_from_config(dir.path()));
+        for enabled in [false, true] {
+            let edit = super::ConfigEdit {
+                path: "agent.soul_enabled".into(),
+                kind: "bool".into(),
+                value: enabled.to_string(),
+            };
+            super::config_save_edits(dir.path(), &[edit]).unwrap();
+            let state = super::config_state_for(dir.path()).unwrap();
+            let item = state
+                .doc
+                .sections
+                .iter()
+                .flat_map(|s| &s.items)
+                .find(|item| item.path == "agent.soul_enabled")
+                .unwrap();
+            assert_eq!(item.current, Some(enabled.to_string()));
+            assert_eq!(super::soul_enabled_from_config(dir.path()), enabled);
+            assert_eq!(
+                std::fs::read_to_string(&layout.soul_file).unwrap(),
+                "自定义人格"
+            );
+        }
     }
 
     #[test]

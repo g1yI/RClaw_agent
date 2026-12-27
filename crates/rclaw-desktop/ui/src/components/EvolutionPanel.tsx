@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type EvolutionInfo, type Insights } from "../lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type EvolutionInfo, type Insights, type NoteSnapshot } from "../lib/api";
 import { SyncConfirm } from "./SyncBits";
 
 function Flag({ on, label }: { on: boolean; label: string }) {
@@ -43,16 +43,100 @@ function BarRow({
   );
 }
 
-function MemoryDocument({ target, text, refresh }: {
-  target: "memory" | "user";
-  text: string | null;
-  refresh: () => Promise<void>;
+const labels = { memory: "长期记忆", user: "用户画像", daily: "每日工作笔记", summary: "会话摘要副本" };
+type Target = keyof typeof labels;
+type Draft = { name: string; original: string | null; content: string };
+const editButton = "shrink-0 rounded-lg border border-[#363e50] px-3 py-1 text-xs text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50";
+const clearButton = "rounded-lg px-2 py-1 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-50";
+
+function NoteClearDialog({ target, all, busy, onCancel, onConfirm }: {
+  target: "daily" | "summary";
+  all: boolean;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: (selected: NoteSnapshot[]) => void;
 }) {
-  const label = target === "memory" ? "长期记忆" : "用户画像";
-  const [draft, setDraft] = useState<{ original: string; content: string } | null>(null);
+  const [files, setFiles] = useState<NoteSnapshot[]>([]);
+  const [selected, setSelected] = useState(new Set<string>());
+  const [message, setMessage] = useState("正在核对文件…");
+  useEffect(() => {
+    let active = true;
+    api.evolutionNoteClearPreview(target).then((list) => {
+      if (!active) return;
+      setFiles(list);
+      if (all) setSelected(new Set(list.map((f) => f.name)));
+      setMessage(list.length ? "" : "没有可清理的文件，请返回后刷新。");
+    }).catch((e) => { if (active) setMessage(String(e)); });
+    return () => { active = false; };
+  }, [target, all]);
+  const daily = target === "daily";
+  const every = selected.size === files.length;
+  return (
+    <SyncConfirm title={daily ? "清理每日工作笔记" : "清空会话摘要副本？"}
+      danger busy={busy} confirmDisabled={!selected.size}
+      confirmText={`确认清空（${selected.size} 份）`} onCancel={onCancel}
+      onConfirm={() => onConfirm(files.filter((file) => selected.has(file.name)))}>
+      {message ? <p role="status" className="break-words">{message}</p> : daily ? (
+        <>
+          <p>仅删除本机勾选日期的工作笔记。其他设备已同步的笔记会保留。</p>
+          <div className="flex items-center justify-between">
+            <span>已选 {selected.size} / {files.length} 天</span>
+            <button disabled={busy} className="px-2 py-1 text-indigo-300"
+              onClick={() => setSelected(new Set(every ? [] : files.map((f) => f.name)))}>
+              {every ? "取消全选" : "全选"}
+            </button>
+          </div>
+          <div className="max-h-56 overflow-y-auto rounded-lg border border-[#2a2f3a]">
+            {files.map(({ name }) => (
+              <label key={name} className="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-indigo-500/10">
+                <input type="checkbox" className="h-4 w-4 accent-indigo-500" disabled={busy}
+                  checked={selected.has(name)} onChange={(e) => {
+                    const next = new Set(selected);
+                    if (e.target.checked) next.add(name);
+                    else next.delete(name);
+                    setSelected(next);
+                  }} />
+                <span className="font-mono text-gray-200">{name}</span>
+              </label>
+            ))}
+          </div>
+        </>
+      ) : <p>将删除本机的 {files.length} 份会话摘要副本。聊天记录、模型上下文和其他记忆都会保留。</p>}
+      {!message && <p>此操作无法撤销。</p>}
+    </SyncConfirm>
+  );
+}
+
+function MemoryDocument({ target, info, refresh, onDirty }: {
+  target: Target;
+  info: EvolutionInfo;
+  refresh: () => Promise<void>;
+  onDirty: (target: Target, dirty: boolean) => void;
+}) {
+  const label = labels[target];
+  const collection = target === "daily" || target === "summary";
+  const files = target === "daily" ? info.daily_dates : target === "summary" ? info.summary_files : null;
+  const documentKey = target === "memory" ? "memory_md" : "user_md";
+  const text = collection ? null : info[documentKey];
+  const [selected, setSelected] = useState("");
+  const name = files?.includes(selected) ? selected : files?.[0] ?? "";
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearOriginal, setClearOriginal] = useState<string | null>(null);
+  const [clearMode, setClearMode] = useState<"pick" | "all" | null>(null);
   const [error, setError] = useState("");
+  const adding = draft?.original === null;
+  const dateTaken = adding && files?.includes(draft.name);
+  const dirty = draft !== null && draft.content !== (draft.original ?? "");
+
+  useEffect(() => { onDirty(target, dirty); }, [dirty, onDirty, target]);
+
+  function newDaily() {
+    const now = new Date();
+    const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    setError("");
+    setDraft({ name: today, original: null, content: "" });
+  }
 
   async function startEdit() {
     if (busy) return;
@@ -61,10 +145,11 @@ function MemoryDocument({ target, text, refresh }: {
     try {
       // 重新读取最新全文作为 original：自动复盘/同步可能已改过原文，拿旧 text
       // 进入编辑会让保存阶段永远冲突。
-      const latest = await api.evolutionInfo();
-      const value = (target === "memory" ? latest.memory_md : latest.user_md) ?? null;
+      const value = collection
+        ? await api.evolutionNoteRead(target, name)
+        : (await api.evolutionInfo())[documentKey];
       if (value === null) throw new Error("读取失败，请稍后重试");
-      setDraft({ original: value, content: value });
+      setDraft({ name, original: value, content: value });
     } catch (e) {
       setError(String(e));
     } finally {
@@ -72,86 +157,162 @@ function MemoryDocument({ target, text, refresh }: {
     }
   }
 
-  async function save() {
-    if (!draft || busy) return;
+  async function save(confirmed?: NoteSnapshot[]) {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await api.evolutionMemorySave(target, draft.original, draft.content);
+      if (collection && confirmed) {
+        await api.evolutionNoteClear(target, confirmed);
+      } else if (!collection && clearOriginal !== null) {
+        await api.evolutionMemorySave(target, clearOriginal, "");
+      } else if (collection && draft) {
+        await api.evolutionNoteSave(target, draft.name, draft.original, draft.content);
+        setSelected(draft.name);
+      } else if (!collection && draft && draft.original !== null) {
+        await api.evolutionMemorySave(target, draft.original, draft.content);
+      }
       setDraft(null);
       await refresh();
     } catch (e) {
       setError(String(e));
+      if (!draft) await refresh();
     } finally {
-      setConfirmClear(false);
+      setClearOriginal(null);
+      setClearMode(null);
       setBusy(false);
     }
   }
 
   return (
-    <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
+    <section aria-label={label} className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-medium text-gray-200">
-          {target === "memory" ? "MEMORY.md" : "USER.md"}（{label}）
+          {collection ? label : `${target === "memory" ? "MEMORY.md" : "USER.md"}（${label}）`}
+          {collection && files && <span className="ml-2 text-xs text-gray-500">{files.length} 份</span>}
         </h2>
-        {!draft && text !== null && (
-          <button disabled={busy}
-            className="rounded-lg border border-[#363e50] px-3 py-1 text-xs text-indigo-300 hover:bg-indigo-500/10 disabled:opacity-50"
-            onClick={() => void startEdit()}>编辑</button>
+        {!draft && !collection && text !== null && (
+          <div className="ml-auto flex items-center gap-1">
+            <button disabled={busy || !text.trim()} className={clearButton} onClick={() => setClearOriginal(text)}>清空</button>
+            <button disabled={busy} className={editButton} onClick={() => void startEdit()}>编辑</button>
+          </div>
+        )}
+        {!draft && collection && files && (
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+            {target === "daily" && files.length > 0 && (
+              <button disabled={busy} className="px-2 py-1 text-xs text-indigo-300 disabled:opacity-50"
+                onClick={() => setClearMode("pick")}>按日期清理</button>
+            )}
+            {files.length > 0 && (
+              <button disabled={busy} className={clearButton} onClick={() => setClearMode("all")}>清空全部</button>
+            )}
+            {target === "daily" && (
+              <button disabled={busy} className={editButton} onClick={newDaily}>新建笔记</button>
+            )}
+          </div>
         )}
       </div>
+      {collection && (
+        <p className="mb-2 text-xs leading-relaxed text-gray-400">
+          {target === "daily"
+            ? "按日期记录当天的工作。近期笔记会作为对话参考。多端同步只追加笔记，不覆盖其他设备的原文。"
+            : "这里只修改本机的 Markdown 副本，不影响会话历史或模型上下文。下次压缩该会话时会覆盖副本。"}
+        </p>
+      )}
       {draft ? (
         <>
+          {adding ? (
+            <div className="mb-2 text-xs">
+              <input type="date" aria-label="笔记日期" value={draft.name} disabled={busy}
+                className="max-w-full rounded-lg border border-[#363e50] bg-[#10141c] px-2 py-1.5 text-gray-200"
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+              {dateTaken && <p className="mt-1 text-amber-500">当天已有笔记，请选择其他日期或取消后编辑原笔记。</p>}
+            </div>
+          ) : collection && <p className="mb-2 break-all font-mono text-xs text-gray-300">{draft.name}</p>}
           <textarea autoFocus aria-label={label} value={draft.content} disabled={busy}
             onChange={(e) => setDraft({ ...draft, content: e.target.value })}
             className="w-full resize-y rounded-lg border border-[#363e50] bg-[#10141c] p-3 font-mono text-xs leading-relaxed text-gray-200 focus:border-indigo-400 focus:outline-none"
-            rows={9} placeholder="- 每行一条" />
+            rows={9} placeholder={collection ? "在这里编辑 Markdown 正文" : "- 每行一条"} />
           <p className="mt-1 text-xs leading-relaxed text-gray-400">
-            编辑主控的{label}。说明写在列表前，每条记录以「- 」开头。保存时会自动隐藏密钥等敏感信息。
+            {!collection && "说明写在列表前，每条记录以「- 」开头。"}
+            {target === "daily" && "每天一份，最多 12000 字符（含末尾换行）。"}
+            保存时会自动隐藏密钥等敏感信息。
           </p>
-          {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
           <div className="mt-3 flex justify-end gap-2 text-xs">
             <button disabled={busy}
               onClick={() => { setDraft(null); setError(""); void refresh(); }}
               className="rounded-lg border border-[#363e50] px-3 py-1.5 text-gray-300">取消</button>
-            <button disabled={busy || draft.content === draft.original}
-              onClick={() => draft.content.trim() ? void save() : setConfirmClear(true)}
+            <button disabled={busy || !dirty || dateTaken || (collection && (!draft.name || !draft.content.trim()))}
+              onClick={() => draft.content.trim() ? void save() : setClearOriginal(draft.original)}
               className="rounded-lg bg-indigo-600 px-3 py-1.5 text-white disabled:opacity-50">
               {busy ? "保存中…" : "保存"}
             </button>
           </div>
         </>
-      ) : (
+      ) : collection ? (
         <>
-          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-400">
-            {text === null ? "读取失败，请检查文件权限和路径后刷新。" : text || "（空）"}
-          </pre>
-          {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
+          {name ? (
+            <div className="flex items-center gap-2">
+              <select aria-label={target === "daily" ? "选择笔记日期" : "选择会话摘要"}
+                className="min-w-0 flex-1 rounded-lg border border-[#363e50] bg-[#10141c] px-2 py-1.5 text-xs text-gray-200"
+                value={name} disabled={busy} onChange={(e) => { setSelected(e.target.value); setError(""); }}>
+                {files?.map((file) => <option key={file} value={file}>{file}</option>)}
+              </select>
+              <button disabled={busy} className={editButton} onClick={() => void startEdit()}>查看 / 编辑</button>
+            </div>
+          ) : (
+            <p className="text-xs text-gray-500">{files ? `暂无${label}` : "读取失败，请检查目录权限后刷新。"}</p>
+          )}
         </>
+      ) : (
+        <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-400">
+          {text === null ? "读取失败，请检查文件权限和路径后刷新。" : text || "（空）"}
+        </pre>
       )}
-      {confirmClear && (
+      {error && <p role="alert" className="mt-2 break-words text-xs text-red-400">{error}</p>}
+      {clearOriginal !== null && (
         <SyncConfirm title={`清空主控的${label}？`} confirmText="确认清空" danger busy={busy}
-          onCancel={() => setConfirmClear(false)} onConfirm={() => void save()}>
-          保存空白内容会删除主控的全部{label}。启用多端同步时，删除可能同步到其他设备。
+          onCancel={() => setClearOriginal(null)} onConfirm={() => void save()}>
+          此操作将清空主控的全部{label}，其他记忆和聊天记录会保留。启用多端同步时，删除可能同步到其他设备。
         </SyncConfirm>
       )}
-    </div>
+      {collection && clearMode && (
+        <NoteClearDialog target={target} all={clearMode === "all"} busy={busy}
+          onCancel={() => setClearMode(null)} onConfirm={(items) => void save(items)} />
+      )}
+    </section>
   );
 }
 
 /** 自进化信息面板：开关状态 + 学习洞察 + 长期记忆正文 + 技能库位置。 */
-export default function EvolutionPanel({ agentReady }: { agentReady: boolean }) {
+export default function EvolutionPanel({ agentReady, onEditorDirtyChange }: {
+  agentReady: boolean;
+  onEditorDirtyChange: (dirty: boolean) => void;
+}) {
   const [info, setInfo] = useState<EvolutionInfo | null>(null);
   const [insights, setInsights] = useState<Insights | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const modified = useRef(new Set<Target>());
+  const onDirty = useCallback((target: Target, dirty: boolean) => {
+    if (dirty) modified.current.add(target);
+    else modified.current.delete(target);
+    onEditorDirtyChange(modified.current.size > 0);
+  }, [onEditorDirtyChange]);
+  useEffect(() => () => onEditorDirtyChange(false), [onEditorDirtyChange]);
 
+  const refreshId = useRef(0);
   const refresh = useCallback(async () => {
+    const id = ++refreshId.current;
     try {
-      setInfo(await api.evolutionInfo());
-      setInsights(await api.insights());
+      const next = await api.evolutionInfo();
+      if (id !== refreshId.current) return;
+      setInfo(next);
+      const stats = await api.insights();
+      if (id !== refreshId.current) return;
+      setInsights(stats);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (id === refreshId.current) setError(String(e));
     }
   }, []);
 
@@ -301,8 +462,9 @@ export default function EvolutionPanel({ agentReady }: { agentReady: boolean }) 
             </div>
           )}
 
-          <MemoryDocument target="memory" text={info.memory_md} refresh={refresh} />
-          <MemoryDocument target="user" text={info.user_md} refresh={refresh} />
+          {(["memory", "user", "daily", "summary"] as const).map((target) => (
+            <MemoryDocument key={target} target={target} info={info} refresh={refresh} onDirty={onDirty} />
+          ))}
           <div className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
             <h2 className="mb-1 text-sm font-medium text-gray-200">技能库</h2>
             <p className="font-mono text-xs break-all text-gray-500">{info.skills_dir}</p>

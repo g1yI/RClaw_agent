@@ -68,7 +68,7 @@ const SECTION_META: Array<{
   { id: "bots", label: "智能体", desc: "bot 花名册与群聊管理", icon: BotIcon },
   { id: "tools", label: "工具", desc: "工具开关与说明", icon: WrenchIcon },
   { id: "skills", label: "技能", desc: "技能列表与操作", icon: PuzzleIcon },
-  { id: "memory", label: "记忆与自进化", desc: "长期记忆、自进化回顾", icon: BrainIcon },
+  { id: "memory", label: "记忆与自进化", desc: "长期记忆、用户画像、每日笔记与会话摘要", icon: BrainIcon },
   { id: "cron", label: "定时任务", desc: "cron 任务列表与编辑", icon: ClockIcon },
   { id: "sync", label: "多端同步", desc: "设备、空间与回收站", icon: SyncIcon },
   { id: "projects", label: "项目管理", desc: "侧栏项目分组（仅本机），含已删除项目的恢复", icon: FolderIcon },
@@ -191,6 +191,7 @@ export default function SettingsOverlay({
         return (
           <ConfigPanel
             agentReady={ready}
+            onEditorDirtyChange={onEditorDirtyChange}
             repairMode={repairMode}
             slogans={slogans}
             sloganInterval={sloganInterval}
@@ -216,7 +217,7 @@ export default function SettingsOverlay({
       case "skills":
         return ready ? <SkillsPanel agentReady /> : null;
       case "memory":
-        return ready ? <EvolutionPanel agentReady /> : null;
+        return ready ? <EvolutionPanel agentReady onEditorDirtyChange={onEditorDirtyChange} /> : null;
       case "cron":
         return ready ? <CronPanel agentReady /> : null;
       case "sync":
@@ -336,26 +337,17 @@ export default function SettingsOverlay({
     </div>
   );
 
-  if (compact) {
-    if (state.view === "list") return chrome(list, "设置", false);
-    return chrome(
-      <div className="flex h-full min-h-0 flex-col">
-        <div className="min-h-0 flex-1 overflow-hidden">{renderSection()}</div>
-      </div>,
-      meta.label,
-      true,
-    );
-  }
+  if (compact && state.view === "list") return chrome(list, "设置", false);
 
   return chrome(
     <div className="flex h-full min-h-0">
-      <div className="flex w-56 shrink-0 flex-col border-r border-[#2a2f3a] bg-[#12151d]">
+      {!compact && <div className="flex w-56 shrink-0 flex-col border-r border-[#2a2f3a] bg-[#12151d]">
         <div className="px-3 py-2 text-[11px] uppercase tracking-wide text-gray-600">设置</div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
           {SECTION_META.map((item) => (
             <button
               key={item.id}
-              onClick={() => onSection(item.id)}
+              onClick={() => { if (state.section !== item.id) onSection(item.id); }}
               className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
                 state.section === item.id
                   ? "bg-indigo-500/10 text-indigo-200"
@@ -374,10 +366,10 @@ export default function SettingsOverlay({
             </button>
           ))}
         </div>
-      </div>
+      </div>}
       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderSection()}</div>
     </div>,
     meta.label,
-    false,
+    compact,
   );
 }

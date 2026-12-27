@@ -228,7 +228,12 @@ async function fileToBase64(file: File): Promise<string> {
 }
 
 /** 人格（SOUL）：选择启用 / 批量导入。切换后需重启应用才注入新人格。 */
-function SoulCard() {
+function SoulCard({ enabled, pending, saving, onToggle }: {
+  enabled: boolean;
+  pending: boolean;
+  saving: boolean;
+  onToggle: () => void;
+}) {
   const [state, setState] = useState<SoulStateDto | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
@@ -325,7 +330,7 @@ function SoulCard() {
         if (saved === 0 && totalFailed === 0) {
           setMsg({ text: "没有可导入的文件" });
         } else if (totalFailed === 0) {
-          setMsg({ text: `已导入 ${saved} 个文件，可在下方选择使用` });
+          setMsg({ text: `已将 ${saved} 个文件添加到人格库` });
         } else {
           setMsg({
             text: `已导入 ${saved} 个，失败 ${totalFailed} 个：${reasons.join("；")}`,
@@ -344,12 +349,20 @@ function SoulCard() {
 
   return (
     <div className="mb-4 rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
-      <div className="mb-1 flex items-center justify-between">
+      <div className="mb-2 flex flex-wrap items-center gap-3">
         <h2 className="text-sm font-medium text-gray-200">人格（SOUL）</h2>
+        <button type="button" role="switch" aria-label="使用 SOUL 人格" aria-checked={enabled}
+          disabled={busy || saving} onClick={() => { setMsg(null); onToggle(); }}
+          className="flex items-center gap-2 text-xs text-gray-300 disabled:opacity-50">
+          <span className={`flex h-5 w-9 items-center rounded-full p-0.5 transition-colors ${enabled ? "bg-indigo-600" : "bg-gray-500"}`}>
+            <span className={`h-4 w-4 rounded-full bg-white shadow transition-transform ${enabled ? "translate-x-4" : ""}`} />
+          </span>
+          {enabled ? "使用人格" : "不使用人格"}
+        </button>
         <button
           onClick={() => fileRef.current?.click()}
           disabled={busy}
-          className="text-xs text-gray-500 transition hover:text-gray-300 disabled:opacity-50"
+          className="ml-auto text-xs text-gray-400 transition hover:text-gray-300 disabled:opacity-50"
         >
           从文件导入
         </button>
@@ -366,21 +379,13 @@ function SoulCard() {
           }}
         />
       </div>
-      <p className="mb-2 text-[10px] leading-relaxed text-gray-600">
-        人格库在 <span className="font-mono">{state?.souls_dir ?? "config/souls"}</span>；
-        「使用」会把选中文件复制为{" "}
-        <span className="font-mono">{state?.active_path ?? "config/SOUL.md"}</span>
-        。当前人格被编辑过时，覆盖前会先弹确认并自动备份为{" "}
-        <span className="font-mono">SOUL.md.bak.&lt;时间戳&gt;</span>。切换后需重启应用生效；
-        可在「文件」面板直接编辑人格文本。
+      <p className="mb-2 text-xs leading-relaxed text-gray-400">
+        {enabled
+          ? "关闭后将停用所有人格。可在「运行目录」编辑 config/SOUL.md。切换时若有自定义修改，确认后会自动备份。"
+          : "不加载任何 SOUL 人格。当前选择和自定义内容都会保留，重新开启即可恢复。"}
+        {pending ? "请点击下方「保存到 rclaw.toml」，然后重启应用。" : "更改后需重启应用生效。"}
       </p>
-      {state && !state.soul_enabled && (
-        <p className="mb-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-400/90">
-          人格已全局禁用（[agent] soul_enabled = false）：选择/导入仍会写入文件，但重启后不会注入提示词。
-          到上方「Agent」配置把 soul_enabled 打开即可启用。
-        </p>
-      )}
-      {state?.active_empty && (
+      {enabled && state?.active_empty && (
         <p className="mb-2 text-[10px] text-amber-400/90">
           当前没有生效人格（config/SOUL.md 缺失、为空或仍是占位）。
           {(state?.personas.length ?? 0) > 0
@@ -388,15 +393,15 @@ function SoulCard() {
             : '请先「从文件导入」人格，或重启应用让内置人格重新播种。'}
         </p>
       )}
-      {state?.active_ambiguous && (
+      {enabled && state?.active_ambiguous && (
         <p className="mb-2 text-[10px] text-amber-400/90">
           当前人格无法唯一确定：人格库里有内容相同的多份文件，且没有选择标记。
           点任意一份的「使用」即可重新指定。
         </p>
       )}
-      {state?.active_edited && (
+      {enabled && state?.active_edited && (
         <p className="mb-2 text-[10px] text-amber-400/90">
-          当前生效人格已被修改（不等于人格库内任何文件）。
+          已选择自定义内容，和人格库中的各个版本均不同。
         </p>
       )}
       <div className="space-y-1.5">
@@ -409,26 +414,26 @@ function SoulCard() {
               <div className="flex items-center gap-1.5">
                 <span className="truncate text-xs text-gray-200">{persona.label}</span>
                 {persona.builtin && (
-                  <span className="shrink-0 rounded bg-[#232936] px-1 text-[9px] text-gray-500">
+                  <span className="shrink-0 rounded bg-[#232937] px-1 text-[10px] text-gray-300">
                     内置
                   </span>
                 )}
-                {persona.active && (
-                  <span className="shrink-0 rounded bg-indigo-500/20 px-1 text-[9px] text-indigo-300">
+                {enabled && !pending && persona.active && (
+                  <span className="shrink-0 rounded bg-indigo-500/20 px-1 text-[10px] text-indigo-200">
                     当前
                   </span>
                 )}
               </div>
-              <div className="truncate font-mono text-[9px] text-gray-600">
+              <div className="truncate font-mono text-[10px] text-gray-400">
                 {persona.file_name} · {formatSoulBytes(persona.bytes)}
               </div>
             </div>
             <button
               onClick={() => void apply(persona, false)}
-              disabled={busy || persona.active}
-              className="shrink-0 rounded border border-[#2a2f3a] px-2 py-0.5 text-[10px] text-gray-400 transition hover:text-gray-200 disabled:opacity-40"
+              disabled={busy || !enabled || pending || persona.active}
+              className="shrink-0 rounded border border-[#2a2f3a] px-2.5 py-1 text-xs text-gray-300 transition hover:text-gray-200 disabled:opacity-60"
             >
-              {persona.active ? "使用中" : "使用"}
+              {persona.active ? (enabled && !pending ? "使用中" : "已保留") : "使用"}
             </button>
           </div>
         ))}
@@ -527,6 +532,7 @@ function SectionCard({
  * 轮播周期的编辑——标语属界面偏好（desktop_prefs.json），不写入 rclaw.toml。 */
 export default function ConfigPanel({
   agentReady,
+  onEditorDirtyChange,
   repairMode = false,
   slogans,
   sloganInterval,
@@ -534,6 +540,7 @@ export default function ConfigPanel({
   onImportRaw,
 }: {
   agentReady: boolean;
+  onEditorDirtyChange: (dirty: boolean) => void;
   /** 启动失败进入设置：只显示原文/导入修复视图（结构化表单禁用）。 */
   repairMode?: boolean;
   slogans: string[];
@@ -544,7 +551,9 @@ export default function ConfigPanel({
 }) {
   const [state, setState] = useState<ConfigStateDto | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const error = refreshError ?? saveError;
   /** 导入回执提示（重启/启动失败/同步重载）：与读配置的 error 分开，
    *  3 秒自动刷新成功不会把它清掉。 */
   const [receipt, setReceipt] = useState<string | null>(null);
@@ -613,17 +622,20 @@ export default function ConfigPanel({
     }
   }, [sloganDraft, intervalDraft, onSlogansSaved]);
 
+  const refreshId = useRef(0);
   const refresh = useCallback(async (opts?: { keepDrafts?: boolean }) => {
+    const id = ++refreshId.current;
     try {
       const s = await api.configState();
+      if (id !== refreshId.current) return;
       setState(s);
       setRawDraft(s.raw);
       // 轮询刷新保留未保存草稿：展示值 = 草稿 ?? 基线，外部改动刷新基线后，
       // 无草稿的键立即反映文件内容；保存后的刷新仍全量重置草稿。
       if (!opts?.keepDrafts) setDrafts({});
-      setError(null);
+      setRefreshError(null);
     } catch (e) {
-      setError(String(e));
+      if (id === refreshId.current) setRefreshError(String(e));
     }
   }, []);
 
@@ -635,7 +647,7 @@ export default function ConfigPanel({
   // 导入整份配置文件：App 统一调用（importInFlight 抑制 starting），按回执给反馈。
   const runImport = useCallback(
     async (content: string) => {
-      setError(null);
+      setSaveError(null);
       setReceipt(null);
       setImporting(true);
       try {
@@ -652,7 +664,7 @@ export default function ConfigPanel({
         }
         if (notes.length > 0) setReceipt(notes.join(" "));
       } catch (e) {
-        setError(String(e));
+        setSaveError(String(e));
       } finally {
         setImporting(false);
       }
@@ -667,10 +679,10 @@ export default function ConfigPanel({
   // 外部编辑 rclaw.toml 的近实时同步：config_state 每次都从磁盘新读，这里仅在
   // 配置页挂载期间每 3s 拉一次（切页即卸载即停止）。
   useEffect(() => {
-    if (!agentReady) return;
+    if (!agentReady || saving || importing) return;
     const timer = setInterval(() => void refresh({ keepDrafts: true }), 3000);
     return () => clearInterval(timer);
-  }, [agentReady, refresh]);
+  }, [agentReady, saving, importing, refresh]);
 
   const dirtyCount = useMemo(
     () =>
@@ -681,6 +693,8 @@ export default function ConfigPanel({
         : 0,
     [state, drafts],
   );
+  useEffect(() => { onEditorDirtyChange(dirtyCount > 0); }, [dirtyCount, onEditorDirtyChange]);
+  useEffect(() => () => onEditorDirtyChange(false), [onEditorDirtyChange]);
 
   const onDraft = useCallback((path: string, _kind: string, value: string) => {
     setDrafts((prev) => ({ ...prev, [path]: value }));
@@ -697,7 +711,7 @@ export default function ConfigPanel({
   const save = useCallback(async () => {
     if (!state) return;
     if (state.read_error) {
-      setError(`主配置当前不可读（${state.read_error}）；请用「从文件导入」覆盖它。`);
+      setSaveError(`主配置当前不可读（${state.read_error}）；请用「从文件导入」覆盖它。`);
       return;
     }
     const edits: ConfigEdit[] = state.doc.sections
@@ -707,13 +721,13 @@ export default function ConfigPanel({
         return value === null ? [] : [{ path: it.path, kind: it.kind, value }];
       });
     setSaving(true);
-    setError(null);
+    setSaveError(null);
     setReceipt(null);
     try {
       await api.configSave(edits);
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setSaveError(String(e));
     } finally {
       setSaving(false);
     }
@@ -799,6 +813,10 @@ export default function ConfigPanel({
     );
   }
 
+  // 与 [agent] 的同名配置共用草稿，放弃修改、轮询刷新和保存都只走一条路径。
+  const soul = state.doc.sections.find((s) => s.path === "agent")?.items.find((i) => i.path === "agent.soul_enabled");
+  const soulEnabled = soul ? (drafts[soul.path] ?? baselineOf(soul)) === "true" : true;
+
   return (
     <div className="flex h-full flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto p-6 max-md:p-3">
@@ -809,7 +827,7 @@ export default function ConfigPanel({
               <>
                 <button
                   onClick={() => fileRef.current?.click()}
-                  disabled={importing}
+                  disabled={importing || saving}
                   className="text-xs text-gray-500 transition hover:text-gray-300 disabled:opacity-50"
                 >
                   {importing ? "导入中…" : "导入 rclaw.toml"}
@@ -849,7 +867,16 @@ export default function ConfigPanel({
           </p>
         )}
 
-        {agentReady && <SoulCard />}
+        {agentReady && soul && (
+          <SoulCard
+            enabled={soulEnabled}
+            pending={pendingValue(soul, drafts) !== null}
+            saving={saving || importing}
+            onToggle={() => String(!soulEnabled) === baselineOf(soul)
+              ? onResetDraft(soul.path)
+              : onDraft(soul.path, soul.kind, String(!soulEnabled))}
+          />
+        )}
 
         {agentReady && <SkillOpsCard />}
 
@@ -983,7 +1010,7 @@ export default function ConfigPanel({
           </pre>
         )}
 
-        <div className="space-y-3">
+        <fieldset className="min-w-0 space-y-3" disabled={saving || importing}>
           {state.doc.sections.map((sec) => (
             <SectionCard
               key={sec.header + sec.path}
@@ -994,7 +1021,7 @@ export default function ConfigPanel({
               defaultOpen={!sec.example_only}
             />
           ))}
-        </div>
+        </fieldset>
       </div>
 
       {dirtyCount > 0 && (
@@ -1002,13 +1029,14 @@ export default function ConfigPanel({
           <span className="text-xs text-gray-400">{dirtyCount} 项待保存</span>
           <button
             onClick={() => void save()}
-            disabled={saving}
+            disabled={saving || importing}
             className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
           >
             {saving ? "保存中…" : "保存到 rclaw.toml"}
           </button>
           <button
-            onClick={() => setDrafts({})}
+            disabled={saving || importing}
+            onClick={() => { setDrafts({}); setSaveError(null); }}
             className="rounded-lg border border-[#2a2f3a] px-3 py-1.5 text-xs text-gray-400 transition hover:text-gray-200"
           >
             放弃修改
