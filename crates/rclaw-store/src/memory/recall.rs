@@ -80,7 +80,7 @@ impl MemoryStore {
                     continue;
                 }
                 if let Some(i) = index.get(&normalized) {
-                    if daily && hits[*i].days_seen > 0 {
+                    if daily {
                         hits[*i].days_seen += 1;
                     }
                     continue;
@@ -116,7 +116,11 @@ impl MemoryStore {
             }
         }
         if recurring {
-            hits.retain(|hit| hit.days_seen >= 2 && hit.text.chars().count() <= 240);
+            hits.retain(|hit| {
+                hit.source.starts_with("daily/")
+                    && hit.days_seen >= 2
+                    && hit.text.chars().count() <= 240
+            });
             hits.sort_by_key(|hit| std::cmp::Reverse(hit.days_seen));
         }
         hits.truncate(limit);

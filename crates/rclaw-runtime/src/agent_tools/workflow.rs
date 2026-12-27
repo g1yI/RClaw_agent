@@ -1993,6 +1993,8 @@ async fn run_workflow_ask(
 ) -> Result<(String, String), String> {
     let _active_ask = ActiveAskGuard::new(Arc::clone(&shared.progress));
     let run_id = &shared.run_id;
+    // AgentResume 只能从执行快照恢复发起会话及 Bot 身份。
+    let (source_channel, origin_chat_id) = shared.inherited.chat().unwrap_or_default();
     let spec = AgentTaskSpec {
         name: sanitize_agent_name(&format!("{run_id}-{actor}")),
         role: String::new(),
@@ -2001,8 +2003,8 @@ async fn run_workflow_ask(
         team_name: None,
         subagent_type: None,
         split_reason: Some("independent_evidence".to_string()),
-        source_channel: String::new(),
-        origin_chat_id: String::new(),
+        source_channel: source_channel.to_string(),
+        origin_chat_id: origin_chat_id.to_string(),
         model: model.map(str::to_string),
         plan_id: None,
         step_id: None,

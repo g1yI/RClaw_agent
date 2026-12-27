@@ -16447,8 +16447,7 @@ impl TurnManager {
                 for marker in &tool_exec.validated_media_markers {
                     state.accept_validated_marker(marker);
                 }
-                run.record_tool_results(&outcome, &tool_exec.tool_result);
-                run.record_tool_metadata(&tool_exec.tool_metadata);
+                run.record_tool_batch(&outcome, &tool_exec.tool_result, &tool_exec.tool_metadata);
                 // codex R7 #31：持久化只绑定轮开始时捕获的【原始】目标快照——
                 // 目标在慢工具调用期间被替换时，本执行的账本既不挂到新目标上、
                 // 也不清掉新目标自己的账本。

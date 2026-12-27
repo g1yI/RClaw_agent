@@ -362,6 +362,13 @@ fn failure_reason(code: &str) -> &'static str {
     }
 }
 
+fn summary_text(outcome: rclaw_core::ChatOutcome) -> Result<String, String> {
+    if outcome.text.trim().is_empty() {
+        return Err(failure_reason("empty_answer").to_string());
+    }
+    Ok(outcome.text)
+}
+
 fn paid_error_code(error: &rclaw_llm::LlmError) -> &'static str {
     use rclaw_llm::LlmError;
     match error {
@@ -1286,16 +1293,23 @@ impl ParticipantTarget {
 /// 「有凭据但非手机账号才拦」放行），单独返回 "guest"；其余厂商按 login_state；
 /// 模型解析失败仍按 unavailable（模型不可用不因「无凭据」被改成 guest）。
 fn participant_login_state(web: &WebModels, vendor: WebVendor) -> String {
-    if vendor == WebVendor::Glm && web.credential(vendor).is_none() {
-        "guest".to_string()
-    } else {
-        web.login_state(vendor).as_str().to_string()
+    if vendor == WebVendor::Glm {
+        if web.credential(vendor).is_none() {
+            return "guest".to_string();
+        }
+        if !web.has_app_account(vendor) {
+            return "needs_login".to_string();
+        }
     }
+    web.login_state(vendor).as_str().to_string()
 }
 
 fn participant_dto(slash: &SlashRegistry, participant: MultiParticipant) -> ParticipantDto {
     let login_state = if participant.vendor == "paid" {
-        "ready".to_string()
+        match ParticipantTarget::resolve(slash, "paid", &participant.model) {
+            Ok(_) => "ready".to_string(),
+            Err(_) => "unavailable".to_string(),
+        }
     } else {
         slash
             .web_models()
@@ -3921,8 +3935,8 @@ pub async fn multi_chat_summarize(
             }
         };
         result
-            .map(|outcome| outcome.text)
-            .map_err(|error| failure_reason(paid_error_code(&error)).to_string())?
+            .map_err(|error| failure_reason(paid_error_code(&error)).to_string())
+            .and_then(summary_text)?
     } else {
         let web = web.as_ref().ok_or("免费网页模型未启用")?;
         let model = web
@@ -3988,8 +4002,8 @@ pub async fn multi_chat_summarize(
             return Err("登录态已变更，总结未保存".to_string());
         }
         let text = result
-            .map(|outcome| outcome.text)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+            .and_then(summary_text)?;
         drop(lease);
         text
     };

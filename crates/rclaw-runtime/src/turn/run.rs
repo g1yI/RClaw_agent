@@ -1726,7 +1726,12 @@ impl AgentStatus {
         }
     }
 
-    fn record_tool_results(&mut self, outcome: &rclaw_core::ChatOutcome, message: &Message) {
+    fn record_tool_results(
+        &mut self,
+        outcome: &rclaw_core::ChatOutcome,
+        message: &Message,
+        metadata: &[Option<serde_json::Value>],
+    ) {
         let blocks = message.content.iter().filter_map(|block| match block {
             ContentBlock::ToolResult {
                 content, is_error, ..
@@ -1747,17 +1752,27 @@ impl AgentStatus {
             );
             // A live poll is not evidence of a completed action. Only bounded
             // waits on a matching, running job reset the repetition circuit.
-            let running_poll = call.name == "shell_poll"
-                && !is_error
-                && shell_lifecycle_metadata(&call.name, &call.input, content)
-                    .is_some_and(|v| v["pending_work"]["payload"]["status"] == "running");
-            if running_poll
+            // 输出可能已落盘，优先使用落盘前核过 job_id 的结构化头部。
+            let poll = call.name == "shell_poll" && !is_error;
+            let lifecycle = if poll {
+                metadata
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| shell_lifecycle_metadata(&call.name, &call.input, content))
+            } else {
+                None
+            };
+            let status = lifecycle
+                .as_ref()
+                .and_then(|v| v["pending_work"]["payload"]["status"].as_str());
+            if status == Some("running")
                 && serde_json::from_str::<serde_json::Value>(&call.input)
                     .is_ok_and(|args| matches!(args["wait_ms"].as_u64(), Some(1000..=30_000)))
             {
                 self.fingerprints.remove(&tool_call_fingerprint(call));
             }
-            let effectful = effectful && !running_poll;
+            let effectful = effectful && (!poll || status == Some("0"));
             let receipt_id = format!(
                 "r{}-{}-{}",
                 self.iteration,
@@ -2222,7 +2237,17 @@ impl<A: RunAdapter> Run<A> {
         outcome: &rclaw_core::ChatOutcome,
         message: &Message,
     ) {
-        self.status.record_tool_results(outcome, message);
+        self.status.record_tool_results(outcome, message, &[]);
+    }
+
+    pub(crate) fn record_tool_batch(
+        &mut self,
+        outcome: &rclaw_core::ChatOutcome,
+        message: &Message,
+        metadata: &[Option<serde_json::Value>],
+    ) {
+        self.status.record_tool_results(outcome, message, metadata);
+        self.record_tool_metadata(metadata);
     }
 
     /// 注入上一批 turn 归档的成功副作用回执，供完成闸门在本 turn 无对应回执时

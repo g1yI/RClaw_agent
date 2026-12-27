@@ -813,6 +813,7 @@ fn recall_deduplicates_by_day_and_excludes_existing_or_unsafe_candidates() {
     let hits = store.search_notes("RUST", None, 2, 10).unwrap();
     assert_eq!(hits.len(), 4);
     assert_eq!(hits[0].source, "MEMORY.md");
+    assert_eq!(hits[0].days_seen, 2);
     assert_eq!(hits[1].source, "USER.md");
     assert_eq!(hits[2].days_seen, 2);
     assert_eq!(hits[3].days_seen, 1);

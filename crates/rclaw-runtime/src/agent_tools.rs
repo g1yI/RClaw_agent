@@ -1795,30 +1795,19 @@ impl AgentToolRuntime {
                                         media_publish_attempted: false,
                                     });
                                 }
+                                // 不让多层 task-local scope 和工作流执行器在栈上逐层搬运整个子循环。
+                                let task = Box::pin(self.run_task_inner(
+                                    &spec,
+                                    control.as_ref(),
+                                    &registry,
+                                    &static_schema,
+                                    persona.as_deref(),
+                                    &mut state,
+                                ));
                                 if let Some(identity) = identity.clone() {
-                                    CURRENT_AGENT
-                                        .scope(
-                                            identity.clone(),
-                                            self.run_task_inner(
-                                                &spec,
-                                                control.as_ref(),
-                                                &registry,
-                                                &static_schema,
-                                                persona.as_deref(),
-                                                &mut state,
-                                            ),
-                                        )
-                                        .await
+                                    CURRENT_AGENT.scope(identity, task).await
                                 } else {
-                                    self.run_task_inner(
-                                        &spec,
-                                        control.as_ref(),
-                                        &registry,
-                                        &static_schema,
-                                        persona.as_deref(),
-                                        &mut state,
-                                    )
-                                    .await
+                                    task.await
                                 }
                             },
                         ),
@@ -1961,14 +1950,17 @@ impl AgentToolRuntime {
     ) -> Result<(String, usize, Vec<String>, bool, String), RunTaskFailure> {
         let candidate_patch_only = spec.isolation == "candidate_patch";
         // Layer 2b（ZCode 移植）：子代理可指定独立模型/推理级别——spec.model 经
-        // model_factory 解析（bootstrap 从 [[llm.providers]] 构建）；未指定或嵌入方
-        // 未注入 factory 时回落主 provider。名字合法性已在工具入参校验期把关。
-        let provider: Arc<dyn Provider> = match spec.model.as_deref().map(str::trim) {
-            Some(name) if !name.is_empty() => self
-                .resolve_model_provider(name)
-                .unwrap_or_else(|| self.provider.clone()),
-            _ => self.provider.clone(),
-        };
+        // model_factory 解析；未指定时沿用来源 bot 的固定模型，避免把专属记忆发给主模型。
+        let owner_provider = persona
+            .and_then(|bot| bot.provider.as_ref())
+            .unwrap_or(&self.provider);
+        let provider = spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| self.resolve_model_provider(name))
+            .unwrap_or_else(|| owner_provider.clone());
         // skills 目录扫描每任务一次：动态上下文与激活失效共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
         let memory = persona.map(|bot| &bot.memory).unwrap_or(&self.memory);
@@ -2532,9 +2524,15 @@ impl AgentToolRuntime {
                     // 受限只读 mini 循环核实（引用文件是否存在、diff 是否与真实代码对得上、
                     // validation 声明是否可信）。验证超时/失败不阻塞交付（None = 不附言）。
                     if self.opts.verify_candidate_patches && candidate_patch_only {
-                        if let Some(verdict) =
-                            verify_candidate_patch(self, spec, registry, static_schema, &final_text)
-                                .await
+                        if let Some(verdict) = verify_candidate_patch(
+                            self,
+                            owner_provider.as_ref(),
+                            spec,
+                            registry,
+                            static_schema,
+                            &final_text,
+                        )
+                        .await
                         {
                             final_text.push_str("\n\n## Cross-verification (read-only)\n");
                             final_text.push_str(&verdict);
@@ -2678,8 +2676,11 @@ impl AgentToolRuntime {
             for marker in &tool_execution.validated_media_markers {
                 state.accept_validated_marker(marker);
             }
-            run.record_tool_results(&outcome, &tool_execution.tool_result);
-            run.record_tool_metadata(&tool_execution.tool_metadata);
+            run.record_tool_batch(
+                &outcome,
+                &tool_execution.tool_result,
+                &tool_execution.tool_metadata,
+            );
             if let Some(control) = control {
                 self.persist_transcript_tool_chain(
                     &control.agent_id,

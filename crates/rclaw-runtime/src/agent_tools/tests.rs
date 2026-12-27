@@ -4265,6 +4265,21 @@ async fn workflow_resume_replays_answered_asks_at_zero_cost() {
 }
 
 #[tokio::test]
+async fn workflow_ask_preserves_source_chat_in_execution_snapshot() {
+    let (runtime, _layout, _registry) = test_runtime_with_provider(Arc::new(NoopProvider));
+    let tool = workflow_tool(runtime.clone());
+    crate::turn::rewind::CURRENT_CHAT
+        .scope(Some(("cli".into(), "console".into())), async {
+            let outcome = tool.execute(json!({
+                "script": r#"const a = agent("researcher"); result(await a.ask("check one fact"));"#
+            })).await;
+            assert!(!outcome.is_error, "{}", outcome.content);
+            assert_eq!(runtime.execution_list_payload().await["total"], 1);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn workflow_promise_all_parallel_fanout_and_replay() {
     let requests = Arc::new(StdMutex::new(Vec::new()));
     let hung = Arc::new(AtomicBool::new(false));
@@ -4813,9 +4828,10 @@ async fn paused_plan_waits_at_wave_boundary_and_resumes() {
 #[tokio::test]
 async fn recovered_bot_worker_keeps_memory_and_tool_boundaries() {
     let requests = Arc::new(StdMutex::new(Vec::new()));
+    let main_requests = Arc::new(StdMutex::new(Vec::new()));
     let mut runtime = test_runtime();
     runtime.provider = Arc::new(CapturingProvider {
-        requests: requests.clone(),
+        requests: main_requests.clone(),
     });
     let mut registry = ToolRegistry::new();
     registry.register(Box::new(rclaw_tools::Glob::new(
@@ -4834,14 +4850,19 @@ async fn recovered_bot_worker_keeps_memory_and_tool_boundaries() {
                 title: "Beta".into(),
                 description: String::new(),
                 persona: "研究助手".into(),
-                provider: None,
+                provider: Some("beta-provider".into()),
                 denied_tools: vec!["glob".into()],
             },
         )
         .unwrap();
+    let pinned = Arc::new(CapturingProvider {
+        requests: requests.clone(),
+    });
     let bots = Arc::new(crate::bots::BotRegistry::new(
         &runtime.layout,
-        Arc::new(|_| None),
+        Arc::new(move |name| {
+            (name == "beta-provider").then(|| pinned.clone() as Arc<dyn Provider>)
+        }),
         None,
         2200,
         1375,
@@ -4855,6 +4876,7 @@ async fn recovered_bot_worker_keeps_memory_and_tool_boundaries() {
     spec.source_channel = "desktop".into();
     spec.origin_chat_id = "bot-beta".into();
     runtime.run_task(spec.clone(), None, None).await;
+    assert!(main_requests.lock().unwrap().is_empty());
     {
         let seen = requests.lock().unwrap();
         let request = seen.first().unwrap();

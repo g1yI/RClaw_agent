@@ -39,7 +39,10 @@ pub(crate) fn fit(
     if !super::in_turn::in_turn_compression_allowed(opts) {
         return None;
     }
-    let limit = retry_limit.unwrap_or(opts.compression_threshold_tokens);
+    // 复盘总预算为 0 仅表示累计输入不限，单次请求仍受上下文阈值约束。
+    let limit = retry_limit
+        .filter(|&n| n > 0)
+        .unwrap_or(opts.compression_threshold_tokens);
     let last_call = request.messages.iter().rposition(|m| {
         m.role == Role::Assistant
             && m.content
@@ -143,6 +146,19 @@ mod tests {
             max_tokens: 1000,
             stream: false,
         }
+    }
+
+    #[test]
+    fn unlimited_review_budget_keeps_per_request_threshold() {
+        let mut req = request();
+        let opts = AgentOptions {
+            compression_threshold_tokens: 64_000,
+            ..AgentOptions::default()
+        };
+        fit(&mut req, &opts, Some(0));
+        assert!(
+            estimate_request_tokens(req.system.as_deref(), &req.messages, &req.tools) <= 64_000
+        );
     }
 
     #[test]

@@ -923,11 +923,13 @@ fn apply_skill_invocations(
     result: &mut ToolResult,
 ) {
     for skill_path in invocations.iter().map(|invocation| &invocation.path) {
-        if let Some(name) = top_level_skill_name(layout, skill_path) {
-            if let Err(error) =
-                SkillUsageStore::new(layout.skills_dir.clone()).record_view_and_use(&name)
-            {
-                tracing::warn!(skill = name, %error, "failed to record Skill use telemetry");
+        if !state.is_bot {
+            if let Some(name) = top_level_skill_name(layout, skill_path) {
+                if let Err(error) =
+                    SkillUsageStore::new(layout.skills_dir.clone()).record_view_and_use(&name)
+                {
+                    tracing::warn!(skill = name, %error, "failed to record Skill use telemetry");
+                }
             }
         }
         match load_package_skill(layout, skill_path, &mut state.loaded_package_skills) {
@@ -1186,6 +1188,50 @@ pub(crate) fn is_candidate_patch_tool_allowed(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_skill_reads_do_not_change_main_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("agent"));
+        let path = layout.skills_dir.join("demo/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# Demo").unwrap();
+        let bot = crate::bots::BotPersona {
+            name: "beta".into(),
+            def: Arc::new(
+                serde_json::from_value(json!({"title":"Beta","persona":"demo"})).unwrap(),
+            ),
+            memory: MemoryStore::new(layout.clone()),
+            memory_activity: Default::default(),
+            base_prompt: Default::default(),
+            provider: None,
+        };
+        let skill = SkillInvocation {
+            path,
+            name: "demo".into(),
+            package: None,
+        };
+        let mut state = TurnState::new(&[]);
+        let usage = SkillUsageStore::new(layout.skills_dir.clone());
+        for (persona, expected) in [(Some(&bot), 0), (None, 1)] {
+            state.apply_persona(persona);
+            apply_skill_invocations(
+                std::slice::from_ref(&skill),
+                &layout,
+                &mut state,
+                &mut Vec::new(),
+                &mut ToolResult::ok("demo"),
+            );
+            assert_eq!(
+                usage
+                    .records()
+                    .unwrap()
+                    .get("demo")
+                    .map_or(0, |r| r.use_count),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn memory_write_flag_only_for_write_shaped_calls() {

@@ -35,6 +35,19 @@ fn add(store: &FreeMultiStore, vendor: &str, model: &str) {
 }
 
 #[test]
+fn reasoning_only_summary_is_not_a_completed_answer() {
+    let outcome = rclaw_core::ChatOutcome {
+        text: " \n".into(),
+        reasoning: Some("still thinking".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        summary_text(outcome).unwrap_err(),
+        failure_reason("empty_answer")
+    );
+}
+
+#[test]
 fn paid_choices_use_configured_profiles_without_switching_or_duplicates() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = ProviderConfig::deepseek("test-key".to_string().into());
@@ -103,7 +116,13 @@ async fn paid_preview_binds_credentials_route_and_history_without_web() {
         Err("egress_changed")
     ));
     config.base_url = "https://other.example.com".into();
-    assert!(ParticipantTarget::resolve(&registry(&dir, config), "paid", &model).is_err());
+    let switched = registry(&dir, config);
+    assert!(ParticipantTarget::resolve(&switched, "paid", &model).is_err());
+    let participant = store.get_participant("paid").unwrap().unwrap();
+    assert_eq!(
+        participant_dto(&switched, participant).login_state,
+        "unavailable"
+    );
 }
 
 #[test]
@@ -277,6 +296,20 @@ async fn paid_participant_streams_a_text_only_followup_to_the_selected_endpoint(
     .unwrap();
     assert_eq!(result.unwrap().text, "回答");
     assert_eq!(*streamed.lock().unwrap(), "回答");
+}
+
+#[tokio::test]
+async fn glm_legacy_web_account_requires_login_in_multi_chat() {
+    let web = WebModels::new(Arc::new(MemoryWebCredentialStore::with_persistence(
+        CredentialPersistence::Persistent,
+    )));
+    let vendor = WebVendor::Glm;
+    let legacy = rclaw_llm::web::WebCredential::new(
+        vendor,
+        [("refresh_token".into(), "old-web-token".into())].into(),
+    );
+    web.save_credential(&legacy).await.unwrap();
+    assert_eq!(participant_login_state(&web, vendor), "needs_login");
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ const VERIFY_VERDICT_MAX_CHARS: usize = 2000;
 /// 运行一次交叉验证，返回结论文本；`None` = 无法得出结论（不附言）。
 pub(super) async fn verify_candidate_patch(
     runtime: &AgentToolRuntime,
+    provider: &dyn Provider,
     spec: &AgentTaskSpec,
     registry: &ToolRegistry,
     available: &[ToolSchema],
@@ -69,11 +70,10 @@ pub(super) async fn verify_candidate_patch(
             system: Some(system.clone()),
             messages: messages.clone(),
             tools: schemas.clone(),
-            max_tokens: runtime.provider.max_tokens(),
+            max_tokens: provider.max_tokens(),
             stream: false,
         };
         crate::turn::request_budget::fit(&mut req, &runtime.opts, None);
-        let provider = runtime.provider.clone();
         let outcome = match tokio::time::timeout(
             std::time::Duration::from_secs(VERIFY_TIMEOUT_SECS),
             provider.chat(req),

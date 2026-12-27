@@ -21,6 +21,7 @@ use crate::dynamic_tools::DynamicToolSet;
 pub(crate) struct TurnState {
     /// Last accepted checklist. Never shared by concurrent runs or counted as evidence.
     pub(crate) plan: Option<String>,
+    pub(crate) is_bot: bool,
     pub(crate) denied_tools: HashSet<String>,
     /// 动态 Manifest 专用工具集合（C2 收编，见 [`DynamicToolSet`]）。
     pub(crate) dynamic: DynamicToolSet,
@@ -57,6 +58,7 @@ impl TurnState {
         Self {
             dynamic: DynamicToolSet::new(static_schemas),
             plan: None,
+            is_bot: false,
             denied_tools: HashSet::new(),
             loaded_package_skills: HashMap::new(),
             announced_skill_paths: HashSet::new(),
@@ -80,6 +82,7 @@ impl TurnState {
     }
 
     pub(crate) fn apply_persona(&mut self, persona: Option<&crate::bots::BotPersona>) {
+        self.is_bot = persona.is_some();
         self.denied_tools.clear();
         if let Some(bot) = persona {
             self.denied_tools

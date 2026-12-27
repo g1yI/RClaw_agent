@@ -475,6 +475,7 @@ pub(crate) fn read_output_head_tail(
 ) -> std::io::Result<HeadTailOutput> {
     let max_per_side = max_per_side.max(1) as usize;
     let mut file = std::fs::File::open(path)?;
+    // 运行中的任务会继续追加日志，头尾和省略字节数必须来自同一长度快照。
     let len = file.metadata()?.len() as usize;
     if len == 0 {
         return Ok(HeadTailOutput {
@@ -485,7 +486,7 @@ pub(crate) fn read_output_head_tail(
     }
     if len <= max_per_side * 2 {
         let mut buf = Vec::with_capacity(len);
-        file.read_to_end(&mut buf)?;
+        file.take(len as u64).read_to_end(&mut buf)?;
         return Ok(HeadTailOutput {
             text: String::from_utf8_lossy(&buf).into_owned(),
             total_bytes: len,
@@ -500,7 +501,7 @@ pub(crate) fn read_output_head_tail(
     let tail_start = len.saturating_sub(max_per_side);
     file.seek(SeekFrom::Start(tail_start as u64))?;
     let mut tail = Vec::with_capacity(len - tail_start);
-    file.read_to_end(&mut tail)?;
+    file.take(max_per_side as u64).read_to_end(&mut tail)?;
     let tail_begin = advance_to_boundary(&tail);
     let head_text = String::from_utf8_lossy(&head[..head_end]);
     let tail_text = String::from_utf8_lossy(&tail[tail_begin..]);

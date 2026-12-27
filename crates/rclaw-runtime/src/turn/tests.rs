@@ -322,6 +322,39 @@ fn shell_wait_requires_a_running_matching_job_to_reset_repetition() {
 }
 
 #[test]
+fn spilled_shell_wait_keeps_running_status_and_is_not_delivery_evidence() {
+    let mut run = Run::new("wait for build", 8);
+    let poll = tool_outcome("shell_poll", json!({"job_id":"job-1","wait_ms":30000}));
+    let dir = tempfile::tempdir().unwrap();
+    let mut output = format!(
+        "status: running\njob_id: job-1\n\n[output]\n{}",
+        "x".repeat(40000)
+    );
+    let call = &poll.tool_calls[0];
+    let metadata = run::shell_lifecycle_metadata(&call.name, &call.input, &output);
+    artifact::spill_if_over_budget(
+        &artifact::ToolResultSpill::from_options(&AgentOptions::default()),
+        dir.path(),
+        "cli",
+        "wait",
+        &call.name,
+        &call.input,
+        &mut output,
+    )
+    .unwrap();
+    let result = tool_result_message(&call.id, &output, false);
+    for i in 1..=4 {
+        run.begin_iteration(i);
+        assert!(matches!(
+            run.record_tool_calls(&poll.tool_calls),
+            LoopDecision::Continue
+        ));
+        run.record_tool_batch(&poll, &result, std::slice::from_ref(&metadata));
+        assert!(!run.successful_receipt_summary().contains("shell_poll"));
+    }
+}
+
+#[test]
 fn planning_and_recall_do_not_count_as_completed_actions() {
     for (name, args) in [
         (

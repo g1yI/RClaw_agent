@@ -556,6 +556,7 @@ export default function MultiChatView({
 
   const rememberAttempts = (detail: MultiChatDto) => {
     const ids = new Set<string>();
+    activeAttemptsRef.current.clear();
     for (const round of detail.rounds) {
       for (const attempt of round.attempts) {
         ids.add(attempt.id);
@@ -595,8 +596,7 @@ export default function MultiChatView({
       const replay: Record<string, { text: string; reasoning: string }> = {};
       for (const [attemptId, chunk] of Object.entries(buffered)) {
         if (attemptIdsRef.current.has(attemptId)) {
-          replay[attemptId] = chunk;
-          // 只移除已回放的缓存项；未登记（属于后续尝试）继续保留。
+          if (activeAttemptsRef.current.has(attemptId)) replay[attemptId] = chunk;
           delete earlyDeltasRef.current[attemptId];
         }
       }
@@ -717,6 +717,7 @@ export default function MultiChatView({
     viewEpochRef.current += 1;
     requestSeqRef.current += 1;
     chatIdRef.current = id;
+    setChat(null);
     // 选中同步上报（codex r2 P1 App:409）：不等详情回执，App 的侧栏删除
     // 判据立刻跟上实际选中。
     onActiveChatChangedRef.current?.(id);
@@ -735,6 +736,7 @@ export default function MultiChatView({
       summarizingRef.current = false;
       activeAttemptsRef.current.clear();
       attemptIdsRef.current = new Set();
+      earlyDeltasRef.current = {};
       summaryStreamIdRef.current = "";
       // 等待位、暂存回执与预览/忙碌态同样属于旧页面（R19-13/R22-09）。
       awaitingReceiptRef.current = false;
@@ -989,19 +991,16 @@ export default function MultiChatView({
       .onMultiChatDelta((payload) => {
         if (disposed) return;
         if (payload.chat_id !== chatIdRef.current) return;
-        // 只接受当前会话已登记的 attempt（重试旧轮经 participant_state
-        // 的 running 事件登记），其它一律丢弃。
         if (!activeAttemptsRef.current.has(payload.attempt_id)) {
-          // 尝试身份尚未登记（事件先于详情）：先缓存增量，刷新后回放。
-          const entry = earlyDeltasRef.current[payload.attempt_id] ?? {
-            text: "",
-            reasoning: "",
-          };
+          if (attemptIdsRef.current.has(payload.attempt_id)) return;
+          // 只有首个增量触发刷新，否则连续增量会使所有在途详情回执失效。
+          const buffered = earlyDeltasRef.current[payload.attempt_id];
+          const entry = buffered ?? { text: "", reasoning: "" };
           earlyDeltasRef.current[payload.attempt_id] =
             payload.kind === "reasoning"
               ? { ...entry, reasoning: entry.reasoning + payload.delta }
               : { ...entry, text: entry.text + payload.delta };
-          void refresh();
+          if (!buffered) void refresh();
           return;
         }
         setLive((current) => {
@@ -1921,7 +1920,9 @@ export default function MultiChatView({
   const cancelParticipant = async (participantId?: string) => {
     if (!detailReady || !chat) return;
     try {
-      await api.multiChatCancel(chat.id, participantId, true);
+      const cancelled = await api.multiChatCancel(chat.id, participantId, true);
+      // 取消先落库，后台任务可能不再发出该席位的终态事件。
+      if (cancelled && participantId && chatIdRef.current === chat.id) await refresh(chat.id);
     } catch (error) {
       onError?.(String(error));
     }
@@ -2505,7 +2506,7 @@ export default function MultiChatView({
               (paid && paidModels.length > 0 && !paidChoices.some((item) => item.participant_model === participant.model));
             const needsLogin = !paid && !unavailable && (
               !["ready", "guest"].includes(participant.login_state) ||
-              attempt?.error_code === "material_incomplete"
+              attempt?.state === "needs_login" || attempt?.error_code === "material_incomplete"
             );
             const streaming = attempt?.state === "running" || attempt?.state === "queued";
             const chunk = attempt && streaming ? live[attempt.id] : undefined;
