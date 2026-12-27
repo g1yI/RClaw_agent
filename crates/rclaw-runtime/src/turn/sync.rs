@@ -325,7 +325,16 @@ impl Drop for CleanupGuard {
 #[async_trait::async_trait]
 pub trait SyncControl: Send + Sync {
     /// 仅有任务身份的最终回执，不包含中间工具事件、心跳或用户对话。
-    fn cron_result(&self, _id: &str, _name: &str, _text: &str, _success: bool) {}
+    fn cron_result(
+        &self,
+        _channel: &str,
+        _chat: &str,
+        _id: &str,
+        _name: &str,
+        _text: &str,
+        _success: bool,
+    ) {
+    }
 
     /// 这台设备（这个数据目录）是否在一个同步空间里：创建或加入过，还没有退出。同步此刻
     /// 关着、或者由用同一个数据目录的另一个进程在做，也算在——清空本机时同样要问范围。

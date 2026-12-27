@@ -373,6 +373,12 @@ pub fn on_session_delete(
     if !sync_tables_exist(conn)? {
         return Ok(());
     }
+    // 会话删除后遗留的 Markdown 不得以独立摘要的名义重新发布。
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_state(scope,key,hlc)
+         SELECT 'summary-closed',channel||'/'||chat_id,'' FROM session WHERE id=?1",
+        [session_id],
+    )?;
     // 以本机会话行 id 为键的登记（分支标注、落地标注、暂停发布的位置）随会话一起删：
     // 行 id 以后可能被新会话重用，留着就会张冠李戴。
     conn.execute(
@@ -394,10 +400,25 @@ pub fn on_session_delete(
         params![session_id],
     )?;
     // 会话附属记录随分支清理，避免队列取消后仍被快照重发。其他分支仍引用的公共前缀保留。
-    for domain in ["summary", "member"] {
+    for domain in [
+        "summary",
+        "bot-summary",
+        "session-model",
+        "bot-model",
+        "message-edit",
+        "bot-edit",
+        "saved-path",
+        "bot-path",
+        "member",
+    ] {
         conn.execute(
             "DELETE FROM sync_state WHERE scope='record-base' AND key=?1",
             [format!("{domain}/local/{sid}/{session_id}")],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_state WHERE scope='record' AND key=?1 AND NOT EXISTS (
+            SELECT 1 FROM sync_session WHERE sid=?2 AND session_id<>?3)",
+            params![format!("{domain}/{sid}/root"), sid, session_id],
         )?;
         conn.execute(
             "DELETE FROM sync_state WHERE scope='record' AND key IN (

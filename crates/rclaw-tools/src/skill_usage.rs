@@ -210,6 +210,51 @@ struct BundledManifest {
     skills: BTreeSet<String>,
 }
 
+// 只在展示和读取时合计，写入路径仍读本机账本，避免 A → B → A 重复累计。
+pub(crate) fn synced_reports(dir: &Path) -> Vec<serde_json::Value> {
+    let base = dir.join(".reports");
+    if crate::skill_manage::skill_path_is_redirect(&base)
+        || !rclaw_store::resolve_within_base(dir, &base)
+    {
+        return vec![];
+    }
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file()
+                || entry.metadata().ok()?.len() > 8 * 1024 * 1024
+                || !entry.file_name().to_str()?.ends_with(".json")
+            {
+                return None;
+            }
+            serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()
+        })
+        .collect()
+}
+
+fn add_synced_counts(name: &str, record: &mut SkillLifecycleRecord, reports: &[serde_json::Value]) {
+    for report in reports {
+        let Some(counts) = report["counts"][name].as_array() else {
+            continue;
+        };
+        for (field, value) in [
+            &mut record.use_count,
+            &mut record.view_count,
+            &mut record.patch_count,
+            &mut record.success_count,
+            &mut record.failure_count,
+        ]
+        .into_iter()
+        .zip(counts)
+        {
+            *field = field.saturating_add(value.as_u64().unwrap_or_default());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SkillUsageStore {
     skills_dir: PathBuf,
@@ -441,6 +486,7 @@ impl SkillUsageStore {
             let mut record = db.skills.get(name).cloned().unwrap_or_default();
             record.owner = Some(Self::effective_owner(name, Some(&record), bundled));
             record.pinned |= self.has_legacy_pin_marker(name);
+            add_synced_counts(name, &mut record, &synced_reports(&self.skills_dir));
             Ok(record)
         })
     }
@@ -465,7 +511,9 @@ impl SkillUsageStore {
                     }
                 }
             }
+            let reports = synced_reports(&self.skills_dir);
             for (name, record) in &mut records {
+                add_synced_counts(name, record, &reports);
                 record.owner = Some(Self::effective_owner(name, Some(record), bundled));
                 record.pinned |= self.has_legacy_pin_marker(name);
             }

@@ -28,17 +28,23 @@ use crate::publish::Settings;
 use crate::status::{self, PendingItem};
 use crate::{Ctx, Reload};
 
+mod activity;
 pub mod bots;
+pub mod channels;
 mod comparisons;
 pub mod cron;
 pub mod daily;
 mod documents;
+pub mod edits;
 mod groups;
 pub mod history;
 pub mod memory;
 pub mod persona;
+pub mod portable;
+pub mod preferences;
 mod projects;
 pub(crate) mod records;
+pub(crate) mod recovery;
 pub mod skills;
 
 pub(crate) const HANDLED: &str = "1";
@@ -106,8 +112,7 @@ impl Dirty {
 }
 
 /// 把一条文件类 op 记进寄存器。在合入事务里执行，不碰文件。内容不合规返回
-/// [`SyncError::Invalid`]，调用方丢弃这条 op。本机的范围设置不影响记录：以后打开某个
-/// 范围时，之前收到的内容还在。
+/// [`SyncError::Invalid`]，调用方丢弃这条 op。未开启的范围在入箱前过滤，扩大范围时重读日志。
 ///
 /// `stored` 是这条 op 写进寄存器的值（[`stored_text`]），调用方在库锁之外备好：技能的
 /// 清单可能有几兆字节，事务里只是把文本写进去。
@@ -120,6 +125,14 @@ pub fn record_op(
 ) -> Result<Dirty> {
     let mut dirty = Dirty::default();
     match op {
+        Op::RecordSet { domain, key, .. }
+            if domain == "workflow-file"
+                && key
+                    .split_once('/')
+                    .is_none_or(|(device, _)| device != origin) =>
+        {
+            return Err(crate::SyncError::invalid("工作流文件来源不匹配"))
+        }
         Op::RecordSet { .. } => dirty.records = records::record(conn, hlc, op, stored)?,
         Op::MemAdd { .. } | Op::MemDel { .. } => {
             dirty.memory = memory::record(conn, hlc, op, stored)?;
@@ -504,21 +517,28 @@ pub fn reconcile(
     if s.scopes.workflows || (s.scopes.cron && s.scopes.cron_results) {
         failed("执行历史", history::reconcile(ctx, s, &mut report));
     }
+    if records::enabled(&db::Range::of(s), "wxbot") {
+        failed("通道记录", channels::reconcile(ctx, s, &mut report));
+    }
+    failed("可移植文件", portable::reconcile(ctx, s, keys, &mut report));
     if s.scopes.documents {
         failed("文档状态", documents::reconcile(ctx, s, keys, &mut report));
     }
     if s.scopes.comparisons {
         failed("多模型对比", comparisons::reconcile(ctx, s, &mut report));
     }
+    if s.scopes.bots {
+        // bot 定义先于 bot 记忆：新来的 bot 落地之后，它的记忆才有地方放。
+        failed("bot 定义", bots::reconcile(ctx, s, cache, &mut report));
+    }
+    if s.scopes.preferences {
+        failed("个人偏好", preferences::reconcile(ctx, s, &mut report));
+    }
     if s.scopes.summaries && s.scopes.sessions {
         failed("会话摘要副本", records::summaries(ctx, s, &mut report));
     }
     if s.scopes.projects && s.scopes.sessions {
         failed("项目", projects::reconcile(ctx, s, &mut report));
-    }
-    if s.scopes.bots {
-        // bot 定义先于 bot 记忆：新来的 bot 落地之后，它的记忆才有地方放。
-        failed("bot 定义", bots::reconcile(ctx, s, cache, &mut report));
     }
     if s.scopes.bot_chats && s.scopes.sessions && s.scopes.bots {
         failed("群聊", groups::reconcile(ctx, s, &mut report));
@@ -533,6 +553,9 @@ pub fn reconcile(
     if s.scopes.skills {
         failed("技能", skills::reconcile(ctx, s, keys, cache, &mut report));
         failed("技能状态", skills::lifecycle(ctx, s, &mut report));
+        if s.scopes.archives {
+            failed("技能使用记录", activity::reconcile(ctx, s, &mut report));
+        }
     }
     if s.scopes.cron {
         failed("定时任务", cron::reconcile(ctx, s, &mut report));

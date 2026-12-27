@@ -98,15 +98,22 @@ pub fn record_signal(skills_dir: &Path, kind: &str, skills: &[String], detail: &
 /// 读取最近 `limit` 条信号（旧的在前）。
 pub fn recent_signals(skills_dir: &Path, limit: usize) -> Vec<SkillSignal> {
     let _guard = lock_signals();
-    let text = match std::fs::read_to_string(skills_dir.join(SIGNALS_FILE)) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    let parsed: Vec<SkillSignal> = text
+    let text = std::fs::read_to_string(skills_dir.join(SIGNALS_FILE)).unwrap_or_default();
+    let mut parsed: Vec<SkillSignal> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
+    for report in crate::skill_usage::synced_reports(skills_dir) {
+        if let Some(signals) = report["signals"].as_array() {
+            parsed.extend(
+                signals
+                    .iter()
+                    .filter_map(|v| serde_json::from_value::<SkillSignal>(v.clone()).ok()),
+            );
+        }
+    }
+    parsed.sort_by(|a, b| a.ts.cmp(&b.ts));
     if parsed.len() <= limit {
         parsed
     } else {

@@ -164,6 +164,11 @@ pub(super) fn scan(
                 key.clone()
             } else if let Some(lib) = row["library_id"].as_str() {
                 lib.to_owned()
+            } else if table == "kb_search_feedback" {
+                let Some(library) = owners.get(field(&row, "document_id")) else {
+                    continue;
+                };
+                library.clone()
             } else if let Some(lib) = owners
                 .get(&root)
                 .or_else(|| owners.get(field(&row, "source_id")))
@@ -289,6 +294,7 @@ pub(super) fn scan(
             rows.sort_by(|a, b| field(a, "uid").cmp(field(b, "uid")));
         }
     }
+    auxiliary::scan(conn, store, parts, libraries, &mut items)?;
     if parts.iter().any(|p| p == "vectors") {
         vectors::export(conn, store, &mut items)?;
     }

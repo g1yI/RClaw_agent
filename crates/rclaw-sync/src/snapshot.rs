@@ -860,6 +860,10 @@ fn small_lines(plan: &Plan, s: &Settings) -> Result<VecDeque<(String, String)>> 
             s.device.clone()
         };
         let op = Op::SessionOpen {
+            empty: plan
+                .sessions
+                .iter()
+                .any(|m| m.sid == *sid && m.tip.is_none() && m.sealed != SEAL_LOCAL),
             sid: sid.clone(),
             channel: info.channel,
             chat_id: info.chat_id,
@@ -890,7 +894,12 @@ fn small_lines(plan: &Plan, s: &Settings) -> Result<VecDeque<(String, String)>> 
             field: field.to_string(),
             value,
         };
-        out.push_back((s.device.clone(), op.to_line(&row.hlc)?));
+        let route = plan
+            .sessions
+            .iter()
+            .find(|m| m.sid == sid)
+            .map(|m| (m.channel.as_str(), m.chat_id.as_str()));
+        out.push_back((s.device.clone(), op.to_line_for(&row.hlc, route)?));
     }
     Ok(out)
 }
@@ -989,11 +998,32 @@ impl Producer {
                 )));
             }
             self.blobs.extend(crate::knowledge::refs(&op));
+            self.blobs.extend(files::portable::blob(&op));
             if let Op::SkillPut { files, .. } = &op {
                 self.blobs
                     .extend(files.iter().filter_map(|file| file.blob.clone()));
             }
-            push(&mut plain, &origin, &op.to_line(&hlc)?);
+            let route = if let Op::RecordSet { domain, key, .. } = &op {
+                if crate::op::session_record(domain) {
+                    db::read(self.ctx.db(), |c| {
+                        map::open_info(c, key.split('/').next().unwrap_or_default())
+                    })?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            push(
+                &mut plain,
+                &origin,
+                &op.to_line_for(
+                    &hlc,
+                    route
+                        .as_ref()
+                        .map(|m| (m.channel.as_str(), m.chat_id.as_str())),
+                )?,
+            );
             lines += 1;
         }
         Ok((lines > 0).then(|| (plain.into_bytes(), lines)))
@@ -1720,13 +1750,13 @@ pub struct BootReport {
 /// 分片里的一行。
 struct PartLine<'a> {
     origin: &'a str,
-    raw: &'a str,
+    raw: std::borrow::Cow<'a, str>,
     kind: String,
     hlc: String,
     sid: Option<String>,
 }
 
-fn parse_part(text: &str, expect: u64) -> Result<Vec<PartLine<'_>>> {
+fn parse_part<'a>(text: &'a str, expect: u64, range: &db::Range) -> Result<Vec<PartLine<'a>>> {
     let mut out = Vec::new();
     for line in text.split('\n').filter(|line| !line.is_empty()) {
         let (origin, raw) = line
@@ -1736,7 +1766,9 @@ fn parse_part(text: &str, expect: u64) -> Result<Vec<PartLine<'_>>> {
         let parsed = OpLine::parse(raw)?;
         out.push(PartLine {
             origin,
-            raw,
+            raw: parsed
+                .filtered(range)
+                .map_or(std::borrow::Cow::Borrowed(raw), std::borrow::Cow::Owned),
             kind: parsed.kind,
             hlc: parsed.hlc,
             sid: parsed.sid,
@@ -1919,12 +1951,12 @@ async fn apply(
         let path = codec::snapshot_part_path(dev, &snap.name, &part.name);
         let object = transport.get(&path, codec::SEGMENT_OBJECT_MAX).await?;
         let seg = format!("{prefix}{}", part.name);
-        let (ctx, keys, digest, lines, sessions_on) = (
+        let (ctx, keys, digest, lines, range) = (
             ctx.clone(),
             keys.clone(),
             part.digest.clone(),
             part.lines,
-            s.scopes.sessions,
+            db::Range::of(s),
         );
         inserted += blocking(move || {
             let plain = codec::open_log_object(&keys, &path, &object, codec::SEGMENT_PLAIN_MAX)?;
@@ -1934,7 +1966,12 @@ async fn apply(
             }
             let text = std::str::from_utf8(&plain)
                 .map_err(|_| SyncError::corrupt("快照分片不是合法的 UTF-8"))?;
-            insert_part(&ctx, &seg, &parse_part(text, lines)?, sessions_on)
+            insert_part(
+                &ctx,
+                &seg,
+                &parse_part(text, lines, &range)?,
+                range.sessions,
+            )
         })
         .await?;
     }
@@ -3454,6 +3491,18 @@ fn local_blob_refs(ctx: &Ctx) -> Result<HashSet<String>> {
         }
     }
     db::read(ctx.db(), |conn| {
+        for key in db::state_keys(conn, scope::SKIP, "blob/")? {
+            if let Some(id) = key.strip_prefix("blob/") {
+                out.insert(id.to_owned());
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(value,'$.op.value.blob') FROM sync_state
+            WHERE scope=?1 AND json_type(value,'$.op.value.blob')='text'",
+        )?;
+        for blob in stmt.query_map([files::records::REGISTER], |r| r.get::<_, String>(0))? {
+            out.insert(blob?);
+        }
         for (_, row) in db::state_scan(conn, files::records::REGISTER, "gbrain/")? {
             if let Some((_, op)) = row.value.as_deref().and_then(files::parse_register) {
                 out.extend(crate::knowledge::refs(&op));
@@ -3875,6 +3924,7 @@ mod tests {
             "file":{"id":file,"size":120},"payload":{"id":payload,"size":60}
         });
         let op = Op::RecordSet {
+            seen: vec![],
             domain: "gbrain".into(),
             key: key.clone(),
             value,
@@ -3913,6 +3963,13 @@ mod tests {
         b.device.merge_full();
         let refs = local_blob_refs(b.ctx()).unwrap();
         assert!(refs.contains(&file) && refs.contains(&payload));
+        db::read(b.ctx().db(), |conn| {
+            assert!(
+                db::state_get(conn, files::records::REGISTER, &format!("gbrain/{key}"))?.is_none()
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -4434,13 +4491,13 @@ mod tests {
         .to_line("1763438400000-0000-0123456789abcdef")
         .unwrap();
         let text = format!("{dev}\t{line}\n");
-        let parsed = parse_part(&text, 1).unwrap();
+        let parsed = parse_part(&text, 1, &db::Range::default()).unwrap();
         assert_eq!(
             (parsed[0].origin, parsed[0].kind.as_str()),
             (dev, "blob.want")
         );
-        assert!(parse_part(&text, 2).is_err());
-        assert!(parse_part(&format!("nobody\t{line}\n"), 1).is_err());
-        assert!(parse_part(&format!("{line}\n"), 1).is_err());
+        assert!(parse_part(&text, 2, &db::Range::default()).is_err());
+        assert!(parse_part(&format!("nobody\t{line}\n"), 1, &db::Range::default()).is_err());
+        assert!(parse_part(&format!("{line}\n"), 1, &db::Range::default()).is_err());
     }
 }

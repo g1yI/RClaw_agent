@@ -66,6 +66,12 @@ export const SYNC_SCOPES: Array<{ name: string; label: string; hint: string }> =
   { name: "summaries", label: "会话摘要副本", hint: "同步会话对应的 Markdown 摘要及删除。" },
   { name: "cron_results", label: "定时任务执行结果", hint: "查看其他设备上的执行结果，任务仍由原设备执行。" },
   { name: "workflows", label: "工作流历史", hint: "查看已结束的工作流、执行步骤和结果。仅供查阅。" },
+  { name: "workspace", label: "工作区文件", hint: "共享工作区的普通文档、上传、媒体和输出文件。改名、覆盖和删除会影响各端。请先检查文件中的私密信息。" },
+  { name: "workflow_files", label: "工作流文件", hint: "共享脚本、草稿、运行快照和制品。收到的文件先保存到同步目录，不自动执行。" },
+  { name: "preferences", label: "个人偏好", hint: "同步桌面外观、视图和会话模型选择。账号、密钥与权限保留在本机。" },
+  { name: "archives", label: "备份和使用记录", hint: "按已开启范围同步记忆排版、人格备份、技能归档、学习记录和群聊阅读进度。" },
+  { name: "recycle_bin", label: "共享回收站", hint: "已启用范围中的可恢复副本和保留天数也会同步，彻底清除会传到其他设备。" },
+  { name: "channel_data", label: "通道资料", hint: "共享另行选中的外部通道联系人和历史。不会复制登录状态或自动投递。" },
   { name: "gbrain", label: "gbrain 知识库", hint: "同步内嵌知识库，原件默认按需下载。" },
 ];
 

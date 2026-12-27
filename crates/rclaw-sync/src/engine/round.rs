@@ -124,13 +124,34 @@ impl Outcome {
 /// 会话同步的范围（kv `sync/range`，结构见 [`db::Range`]）。范围变宽时，之前因为不在
 /// 范围内而跳过的会话 op 要重新过一遍。
 impl Range {
-    /// 比 `old` 多出了要同步的会话（会话同步从关到开，或多了通道）。
+    /// 关闭期间跳过的记录没有保存正文，需要从日志或全量快照补齐。
     fn widens(&self, old: &Range) -> bool {
-        (self.bot_chats && !old.bot_chats)
-            || self
-                .channels
-                .iter()
-                .any(|channel| !old.channels.contains(channel))
+        let added =
+            |now: &[String], before: &[String]| now.iter().any(|item| !before.contains(item));
+        (self.sessions && !old.sessions)
+            || added(&self.channels, &old.channels)
+            || (self.memory && !old.memory)
+            || (self.bots && !old.bots)
+            || (self.persona && !old.persona)
+            || (self.skills && !old.skills)
+            || (self.cron && !old.cron)
+            || (self.bot_chats && !old.bot_chats)
+            || (self.projects && !old.projects)
+            || (self.comparisons && !old.comparisons)
+            || (self.documents && !old.documents)
+            || (self.summaries && !old.summaries)
+            || (self.cron_results && !old.cron_results)
+            || (self.workflows && !old.workflows)
+            || (self.workspace && !old.workspace)
+            || (self.workflow_files && !old.workflow_files)
+            || (self.preferences && !old.preferences)
+            || (self.archives && !old.archives)
+            || (self.recycle_bin && !old.recycle_bin)
+            || (self.channel_data && !old.channel_data)
+            || (self.gbrain
+                && (!old.gbrain
+                    || added(&self.gbrain_parts, &old.gbrain_parts)
+                    || added(&self.gbrain_libraries, &old.gbrain_libraries)))
     }
 }
 
@@ -629,7 +650,11 @@ impl Session {
         // 失败。
         if self.trash_swept.elapsed() >= TRASH_SWEEP_EVERY {
             self.trash_swept = Instant::now();
-            let keep_days = s.trash_days;
+            let keep_days = if s.scopes.recycle_bin {
+                files::portable::retention(ctx, s.trash_days)
+            } else {
+                s.trash_days
+            };
             match on_pool(ctx, move |ctx| Ok(trash::sweep(&ctx.paths, keep_days))).await {
                 Ok(0) => {}
                 Ok(removed) => {
@@ -739,6 +764,7 @@ impl Session {
             db::write(ctx.db(), |tx| {
                 if widened {
                     reread_logs(tx)?;
+                    db::kv_put_json(tx, db::KV_PRIMED, &false)?;
                 }
                 if attachments_on {
                     sync_db::kv_del(tx, db::KV_BACKLOG)?;
@@ -748,6 +774,8 @@ impl Session {
         })
         .await?;
         if widened {
+            flags.primed = false;
+            self.prime_wait = None;
             self.full = true;
         }
         if attachments_on {

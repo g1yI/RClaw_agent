@@ -171,3 +171,10 @@ pub fn resolve_question(question_id: &str, answer: &str) -> Result<Value, String
         )
         .map_err(error_to_string)
 }
+
+pub async fn import_stopped(
+    script: String,
+    point: Option<rclaw_store::workflow_copy::Checkpoint>,
+) -> Result<String, String> {
+    service()?.import_stopped(script, point).await
+}

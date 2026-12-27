@@ -195,6 +195,12 @@ pub struct Scopes {
     pub summaries: bool,
     pub cron_results: bool,
     pub workflows: bool,
+    pub workspace: bool,
+    pub workflow_files: bool,
+    pub preferences: bool,
+    pub archives: bool,
+    pub recycle_bin: bool,
+    pub channel_data: bool,
     pub gbrain: bool,
 }
 
@@ -213,6 +219,12 @@ pub const SCOPE_NAMES: &[&str] = &[
     "summaries",
     "cron_results",
     "workflows",
+    "workspace",
+    "workflow_files",
+    "preferences",
+    "archives",
+    "recycle_bin",
+    "channel_data",
     "gbrain",
 ];
 
@@ -235,6 +247,12 @@ impl Scopes {
                 "summaries" => scopes.summaries = true,
                 "cron_results" => scopes.cron_results = true,
                 "workflows" => scopes.workflows = true,
+                "workspace" => scopes.workspace = true,
+                "workflow_files" => scopes.workflow_files = true,
+                "preferences" => scopes.preferences = true,
+                "archives" => scopes.archives = true,
+                "recycle_bin" => scopes.recycle_bin = true,
+                "channel_data" => scopes.channel_data = true,
                 "gbrain" => scopes.gbrain = true,
                 other => {
                     return Err(SyncError::other(format!(
@@ -250,6 +268,8 @@ impl Scopes {
         scopes.summaries &= scopes.sessions;
         scopes.bot_chats &= scopes.sessions && scopes.bots;
         scopes.cron_results &= scopes.cron;
+        scopes.workflow_files &= scopes.workflows;
+        scopes.channel_data &= scopes.sessions;
         Ok(scopes)
     }
 
@@ -263,6 +283,7 @@ impl Scopes {
         self.bot_chats = false;
         self.documents = false;
         self.gbrain = false;
+        self.channel_data = false;
         self.summaries = false;
         self
     }
@@ -282,6 +303,12 @@ impl Scopes {
             || self.summaries
             || self.cron_results
             || self.workflows
+            || self.workspace
+            || self.workflow_files
+            || self.preferences
+            || self.archives
+            || self.recycle_bin
+            || self.channel_data
             || self.gbrain
     }
 }
@@ -308,7 +335,15 @@ impl SyncConfig {
         if self.gbrain_parts.iter().any(|name| {
             !matches!(
                 name.as_str(),
-                "pages" | "documents" | "parsed" | "ocr" | "vectors" | "deletions" | "download"
+                "pages"
+                    | "documents"
+                    | "parsed"
+                    | "ocr"
+                    | "vectors"
+                    | "deletions"
+                    | "download"
+                    | "media"
+                    | "research"
             )
         }) || self
             .gbrain_libraries

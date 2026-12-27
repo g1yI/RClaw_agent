@@ -7880,6 +7880,41 @@ pub async fn document_copy(
     .map_err(|e| format!("创建副本任务失败: {e}"))?
 }
 
+/// 只恢复文档索引的可见性，不修改源文件或编辑授权。
+#[tauri::command]
+pub async fn document_hidden(
+    state: State<'_, AppState>,
+    restore: Option<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let docs = state.session().ok_or("agent 尚未启动")?.documents();
+    let roots = authorized_roots(&state);
+    run_blocking("读取已隐藏文档", move || {
+        let records = docs.list_records(true, false).map_err(|e| e.to_string())?;
+        let mut remaining = Vec::new();
+        let mut found = false;
+        for doc in records {
+            if !doc.hidden
+                || record_is_sensitive(&doc)
+                || (doc.kind != "sync_ref" && !root_is_authorized(&roots, &doc.root_key))
+            {
+                continue;
+            }
+            if restore.as_ref() == Some(&doc.doc_id) {
+                found = docs
+                    .set_hidden(&doc.doc_id, false)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                remaining.push((doc.doc_id, doc.name));
+            }
+        }
+        if restore.is_some() && !found {
+            return Err("文档已变化，请重新打开隐藏列表".to_string());
+        }
+        Ok(remaining)
+    })
+    .await
+}
+
 /// 设置收藏状态（重复请求幂等；不改源文件）。
 #[tauri::command]
 pub async fn document_favorite(

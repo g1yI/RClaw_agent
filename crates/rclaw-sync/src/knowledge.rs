@@ -1,5 +1,4 @@
-//! gbrain 的日志只放可移植对象或加密对象引用。没有内嵌引擎的宿主仍能
-//! 保留寄存器、重放快照、保护被引用的原件，不启动知识库。
+//! gbrain 的日志只放可移植对象或加密对象引用。未选中的库只保留选库所需的目录。
 use crate::{db, files, ids, op::Op, Ctx, Result, SyncError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -144,7 +143,7 @@ pub struct Original {
 }
 
 #[cfg(feature = "gbrain")]
-fn store(ctx: &Ctx) -> Option<std::sync::Arc<rclaw_gbrain::replica::Store>> {
+pub(crate) fn store(ctx: &Ctx) -> Option<std::sync::Arc<rclaw_gbrain::replica::Store>> {
     rclaw_gbrain::replica::Store::lookup(ctx.paths.root.parent()?)
 }
 
@@ -164,6 +163,11 @@ pub(crate) fn overview(ctx: &Ctx, range: &db::Range) -> Result<Overview> {
             return Ok(());
         }
         view.problem = db::state_get(conn, INFO, "error")?.and_then(|r| r.value);
+        for (lib, row) in db::state_scan(conn, "gbrain-catalog", "")? {
+            if let Some(name) = row.value {
+                view.libraries.entry(lib).or_insert(name);
+            }
+        }
         let mut originals = BTreeMap::new();
         for row in files::rows(conn, files::records::REGISTER, PREFIX)? {
             if let Op::RecordSet { key, value, .. } = row.op {

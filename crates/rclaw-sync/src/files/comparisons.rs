@@ -122,6 +122,25 @@ pub(super) fn validate(key: &str, value: &Value) -> Result<()> {
 }
 
 impl Rows {
+    fn read(&self, tx: &Connection, chat: &str) -> Result<Vec<(String, String)>> {
+        let predicate = match self.name {
+            "attempts" => "round_id IN (SELECT id FROM free_multi_rounds WHERE chat_id=?1)",
+            "chats" => "id=?1",
+            _ => "chat_id=?1",
+        };
+        let sql = format!(
+            "SELECT id,json_array({}) FROM free_multi_{} WHERE {predicate} ORDER BY rowid",
+            self.fields, self.name
+        );
+        let mut stmt = tx.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map([chat], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     fn owner(&self) -> &'static str {
         match self.name {
             "chats" => "id",
@@ -265,6 +284,82 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
     Ok(())
 }
 
+fn clean(spec: &Rows, value: &mut Value) {
+    // 仅处理用户可见的文本，保留模型标识与父子行引用。
+    let content: Option<usize> = match spec.name {
+        "chats" => Some(1),
+        "rounds" => Some(2),
+        "messages" => Some(6),
+        "summaries" => Some(5),
+        _ => None,
+    };
+    if let Some(col) = content {
+        if let Some(text) = value[col].as_str() {
+            value[col] = Value::String(records::clean_text(text));
+        }
+    }
+}
+
+// 先在同一事务里重建完整的离线分支。新行只携带可移植字段，不复制发送授权。
+fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
+    let mut rows = Vec::new();
+    let mut changed = records::unseen_local(tx,s,"comparison",&format!("chats/{chat}/{chat}"))? || tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE json_extract(op,'$.domain')='comparison' AND json_extract(op,'$.key') GLOB ?1)",
+        [format!("*/{chat}/*")],|r|r.get::<_,bool>(0))?;
+    for spec in &TABLES {
+        for (id, text) in spec.read(tx, chat)? {
+            let mut v: Value = serde_json::from_str(&text)?;
+            clean(spec, &mut v);
+            let key = format!("comparison/{}/{chat}/{id}", spec.name);
+            if !changed {
+                let hash = crate::crypto::sha256_hex(v.to_string().as_bytes());
+                changed = db::state_get(tx, records::BASE, &key)?.and_then(|base| base.hash)
+                    != Some(hash);
+            }
+            rows.push((spec, v));
+        }
+    }
+    if !changed || rows.is_empty() {
+        return Ok(());
+    }
+    let seed = crate::ids::random_hex::<16>();
+    let remap = |kind: &str, id: &str| {
+        format!(
+            "{kind}-{}",
+            &crate::crypto::sha256_hex(format!("{seed}/{kind}/{id}").as_bytes())[..32]
+        )
+    };
+    let new_chat = remap("mc", chat);
+    for (spec, mut value) in rows {
+        let fields: &[&str] = match spec.name {
+            "chats" => &["mc"],
+            "participants" => &["mp", "mc"],
+            "rounds" => &["mr", "mc"],
+            "attempts" => &["ma", "mr", "mp"],
+            "messages" => &["mm", "mc", "mp", "mr", "ma"],
+            _ => &["ms", "mc", "mr"],
+        };
+        for (index, kind) in fields.iter().enumerate() {
+            if let Some(id) = value[index].as_str().filter(|id| !id.is_empty()) {
+                value[index] = Value::String(remap(kind, id));
+            }
+        }
+        if spec.name == "chats" {
+            value[1] = Value::String(format!(
+                "【离线副本】{}",
+                value[1].as_str().unwrap_or("多模型对比")
+            ));
+        }
+        let id = value[0]
+            .as_str()
+            .ok_or_else(|| SyncError::invalid("对比行缺少标识"))?;
+        if !spec.apply(tx, &new_chat, id, &value)? {
+            return Err(SyncError::other("对比副本依赖缺失，保留原会话"));
+        }
+    }
+    Ok(())
+}
+
 fn sync_chat(
     tx: &Connection,
     s: &Settings,
@@ -282,6 +377,20 @@ fn sync_chat(
     if busy {
         return Ok(());
     }
+    if matches!(
+        super::row(
+            tx,
+            records::REGISTER,
+            &format!("comparison/chats/{chat}/{chat}")
+        )?
+        .map(|r| r.op),
+        Some(crate::op::Op::RecordSet {
+            value: Value::Null,
+            ..
+        })
+    ) {
+        keep_followup(tx, s, chat)?;
+    }
     let mut table = Table {
         conn: tx,
         settings: s,
@@ -291,40 +400,14 @@ fn sync_chat(
     };
     for spec in &TABLES {
         let prefix = format!("{}/{chat}/", spec.name);
-        let predicate = match spec.name {
-            "attempts" => "round_id IN (SELECT id FROM free_multi_rounds WHERE chat_id=?1)",
-            "chats" => "id=?1",
-            _ => "chat_id=?1",
-        };
-        let sql = format!(
-            "SELECT id,json_array({}) FROM free_multi_{} WHERE {predicate} ORDER BY rowid",
-            spec.fields, spec.name
-        );
-        let mut stmt = tx.prepare_cached(&sql)?;
-        let rows = stmt
-            .query_map([chat], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = spec.read(tx, chat)?;
         let mut present = BTreeSet::new();
         // 相同时间戳的轮次依赖 rowid 排序。按原顺序发布，接收端按 HLC 顺序插入。
         for (id, text) in rows {
             let key = format!("{prefix}{id}");
             present.insert(key.clone());
             let mut value: Value = serde_json::from_str(&text)?;
-            // 仅处理用户可见的文本，保留模型标识与父子行引用。
-            let content: Option<usize> = match spec.name {
-                "chats" => Some(1),
-                "rounds" => Some(2),
-                "messages" => Some(6),
-                "summaries" => Some(5),
-                _ => None,
-            };
-            if let Some(col) = content {
-                if let Some(text) = value[col].as_str() {
-                    value[col] = Value::String(records::clean_text(text));
-                }
-            }
+            clean(spec, &mut value);
             if valid(&key, &value) {
                 table.sync(&key, value, |v| spec.apply(tx, chat, &id, v))?;
             }
@@ -409,5 +492,32 @@ mod tests {
         exchange(&a, &b);
         assert_eq!(count(&b, "chats"), 0);
         assert_eq!(count(&b, "messages"), 0);
+        db::write(a.ctx.db(), |c| {
+            Ok(c.execute_batch(
+                "INSERT INTO free_multi_chats VALUES('mc-2','并发',1,1);
+            INSERT INTO free_multi_rounds VALUES('mr-3','mc-2','第一问',1,'done');",
+            )?)
+        })
+        .unwrap();
+        exchange(&a, &b);
+        db::write(a.ctx.db(), |c| {
+            Ok(c.execute("DELETE FROM free_multi_chats", [])?)
+        })
+        .unwrap();
+        db::write(b.ctx.db(), |c| {
+            Ok(c.execute_batch(
+                "UPDATE free_multi_chats SET updated_ts=9;
+            INSERT INTO free_multi_rounds VALUES('mr-4','mc-2','离线追问',9,'done');",
+            )?)
+        })
+        .unwrap();
+        exchange(&b, &Device::new());
+        exchange(&a, &b);
+        exchange(&b, &a);
+        for d in [&a, &b] {
+            assert_eq!(count(d, "chats WHERE id='mc-2'"), 0);
+            assert_eq!(count(d, "chats WHERE title='【离线副本】并发'"), 1);
+            assert_eq!(count(d, "rounds"), 2);
+        }
     }
 }

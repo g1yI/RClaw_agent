@@ -35,6 +35,7 @@ function ScopesCard({ config, status, onError, onChanged }: CardProps) {
     const requires: Record<string, string[]> = {
       attachments: ["sessions"], projects: ["sessions"], summaries: ["sessions"],
       bot_chats: ["sessions", "bots"], cron_results: ["cron"],
+      workflow_files: ["workflows"], channel_data: ["sessions"],
     };
     if (on) wanted.push(...(requires[name] ?? []));
     const scopes = SYNC_SCOPES.map((scope) => scope.name).filter(
@@ -69,6 +70,25 @@ function ScopesCard({ config, status, onError, onChanged }: CardProps) {
             hint={scope.hint}
           />
         ))}
+        {config.scopes.includes("sessions") && (
+          <label className={SYNC_LABEL}>
+            参与同步的会话通道（英文逗号分隔）
+            <input className={SYNC_INPUT} key={config.channels.join(",")}
+              defaultValue={config.channels.join(",")} disabled={busy}
+              onBlur={(event) => {
+                const channels = [...new Set(event.target.value.split(/[,，\s]+/).filter(Boolean))];
+                if (!channels.length || channels.some((name) => !/^[a-z0-9_-]{1,32}$/.test(name))) {
+                  onError("请填写通道标识，例如 desktop。");
+                  event.target.value = config.channels.join(",");
+                } else if (channels.join(",") !== config.channels.join(",")) {
+                  void save({ ...config, channels });
+                }
+              }}
+            />
+          </label>
+        )}
+        {config.scopes.includes("channel_data") && (config.channels.includes("wxbot")
+          ? <ChannelHistory /> : <p className={SYNC_HINT}>在通道中加入 wxbot 后可共享通讯录和原生消息记录。</p>)}
         <KnowledgeSync
           config={config}
           busy={busy}
@@ -339,4 +359,40 @@ export default function SyncSettings(props: CardProps) {
       <AdvancedCard {...props} />
     </>
   );
+}
+
+function ChannelHistory() {
+  const [rows, setRows] = useState<Awaited<ReturnType<typeof api.syncChannelHistory>>>([]);
+  const [contacts, setContacts] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const load = async (addressBook: boolean, start: number) => {
+    setBusy(true);
+    try {
+      setRows(await api.syncChannelHistory(start, addressBook));
+      setOffset(start);
+      setContacts(addressBook);
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <details className={SYNC_HINT}>
+    <summary className="cursor-pointer">微信通道副本</summary>
+    <p>选择器成功读取的通讯录、通道收到的消息和会话标识。仅供查看，不会再次投递。</p>
+    <button className={SYNC_BTN_SMALL} disabled={busy} onClick={() => void load(true, 0)}>读取联系人</button>
+    <button className={SYNC_BTN_SMALL} disabled={busy} onClick={() => void load(false, 0)}>读取消息</button>
+    {error && <p className={SYNC_ERROR_BOX}>{error}</p>}
+    <div className="max-h-64 overflow-auto break-all">
+      {rows.map((row, i) => <p className="my-2" key={i}>
+        {row.sender} · {row.chat} {row.sid && <span> · 线程 {row.sid}</span>}
+        <br />{row.text}
+      </p>)}
+    </div>
+    {offset > 0 && <button className={SYNC_BTN_SMALL} disabled={busy} onClick={() => void load(contacts, offset - 50)}>上一页</button>}
+    {rows.length === 50 && <button className={SYNC_BTN_SMALL} disabled={busy} onClick={() => void load(contacts, offset + 50)}>下一页</button>}
+  </details>;
 }

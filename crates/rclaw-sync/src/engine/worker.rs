@@ -1682,6 +1682,10 @@ impl Worker {
         if self.paused {
             return Err(SyncError::other("同步已经暂停，恢复之后才会同步"));
         }
+        #[cfg(feature = "gbrain")]
+        if let Some(store) = crate::knowledge::store(&self.shared.ctx) {
+            store.invalidate_scan();
+        }
         session.force_head = true;
         self.hold_until = None;
         self.run_round(Kind::Full).await.map_err(SyncError::other)

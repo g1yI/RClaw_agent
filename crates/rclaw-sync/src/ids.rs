@@ -188,6 +188,17 @@ pub fn is_valid_chat_id(chat_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// 外部通道带有账号、群组或用户前缀，路径分隔符仍不允许。桌面保持原有键规则。
+pub fn valid_session_key(channel: &str, chat: &str) -> bool {
+    is_valid_chat_id(chat)
+        || (channel != "desktop"
+            && (1..=192).contains(&chat.len())
+            && !chat.starts_with('.')
+            && chat
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.:@+".contains(&c)))
+}
+
 /// 通道名：小写字母、数字、`_`、`-`，1–32 位。
 pub fn is_valid_channel(channel: &str) -> bool {
     (1..=32).contains(&channel.len())

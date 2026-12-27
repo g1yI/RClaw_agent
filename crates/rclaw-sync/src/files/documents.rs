@@ -31,8 +31,18 @@ pub(super) fn reconcile(
         // 本地列表的任何更改都会推进修订号。新到的远端状态也会使这个缓存失效。
         let revision = db::kv_json::<i64>(tx, rclaw_store::document::DOCUMENT_LIST_REVISION_KV)?
             .unwrap_or_default();
-        if db::state_get(tx, "document-index", "revision")?.and_then(|r| r.json::<i64>())
-            == Some(revision)
+        let sessions = if s.scopes.sessions {
+            tx.query_row(
+                "SELECT count(*),coalesce(max(session_id),0) FROM sync_session",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?
+        } else {
+            (-1, -1)
+        };
+        if db::state_get(tx, "document-index", "revision")?
+            .and_then(|r| r.json::<(i64, (i64, i64))>())
+            == Some((revision, sessions))
         {
             return Ok(());
         }
@@ -82,7 +92,7 @@ pub(super) fn reconcile(
                     .filter(|(id, bits)| known.contains(id) && previous != Some(*bits))
                     .map(|(_, bits)| *bits)
                     .max()
-                    .or(previous)
+                    .or(previous.filter(|_| !known.is_empty()))
                     .unwrap_or_else(|| copies.iter().fold(0, |flags, (_, bits)| flags | bits))
             };
             let mut selected = local;
@@ -106,6 +116,9 @@ pub(super) fn reconcile(
                     ],
                 )?;
             }
+            if !copies.is_empty() {
+                updated |= metadata(tx, s, &key, &copies, table.report)?;
+            }
             for (id, bits) in copies {
                 if selected != bits {
                     tx.execute(
@@ -122,8 +135,117 @@ pub(super) fn reconcile(
         }
         let revision = db::kv_json::<i64>(tx, rclaw_store::document::DOCUMENT_LIST_REVISION_KV)?
             .unwrap_or_default();
-        db::state_put_json(tx, "document-index", "revision", db::HLC_ZERO, &revision)
+        db::state_put_json(
+            tx,
+            "document-index",
+            "revision",
+            db::HLC_ZERO,
+            &(revision, sessions),
+        )
     })
+}
+
+// 时间取最大值。来源仅作为展示信息，不能赋予 document_origin 的编辑信任。
+fn metadata(
+    tx: &rusqlite::Connection,
+    s: &Settings,
+    key: &str,
+    copies: &[(String, u8)],
+    report: &mut FilesReport,
+) -> Result<bool> {
+    let mut viewed = 0i64;
+    let mut sources = std::collections::BTreeSet::new();
+    let mut display = Vec::new();
+    let mut lookup=tx.prepare_cached("SELECT COALESCE(last_viewed_at,0),
+        'document-source/'||doc_id||'/'||file_identity||'/'||version||'/'||modified_at FROM document WHERE doc_id=?1")?;
+    for (id, _) in copies {
+        let (at, k): (i64, String) = lookup.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        viewed = viewed.max(at);
+        if !s.scopes.sessions {
+            continue;
+        }
+        let mut stmt = tx.prepare_cached(
+            "SELECT s.id FROM document_origin o JOIN session s
+          ON o.channel=s.channel AND o.chat_id=s.chat_id AND o.record_id=s.id WHERE o.doc_id=?1
+          UNION SELECT s.id FROM kv JOIN session s ON s.id=kv.value WHERE kv.key=?2",
+        )?;
+        for row in stmt.query_map([id, &k], |r| r.get::<_, i64>(0))? {
+            if let Some(m) = crate::map::session_map(tx, row?)? {
+                if crate::publish::eligible(tx, s, &m.channel, &m.chat_id)? {
+                    sources.insert(m.sid);
+                }
+            }
+        }
+        display.push(k);
+    }
+    let mut changed = false;
+    let mut table = records::Table {
+        conn: tx,
+        settings: s,
+        domain: "document-view",
+        reload: Reload::Documents,
+        report,
+    };
+    let path = format!("document-view/{key}");
+    if let Some(crate::op::Op::RecordSet { value, .. }) =
+        super::row(tx, records::REGISTER, &path)?.map(|v| v.op)
+    {
+        viewed = viewed.max(value.as_i64().unwrap_or_default());
+    }
+    if viewed > 0 {
+        table.sync(key, viewed.into(), |_| Ok(false))?;
+        for (id, _) in copies {
+            changed|=tx.execute("UPDATE document SET last_viewed_at=?2 WHERE doc_id=?1 AND COALESCE(last_viewed_at,0)<?2",rusqlite::params![id,viewed])?!=0;
+        }
+    }
+    if s.scopes.sessions {
+        table.domain = "document-origin";
+        let local = if sources.len() == 1 {
+            serde_json::to_value(sources.first())?
+        } else {
+            Value::Null
+        };
+        let mut selected = local.clone();
+        let mut pending = false;
+        table.sync(key, local, |v| {
+            selected = v.clone();
+            if let Some(sid) = v.as_str() {
+                if crate::map::thread_sessions(tx, sid)?.len() != 1 {
+                    pending = true;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if pending {
+            return Ok(changed);
+        }
+        let mut remote = None;
+        if let Some(sid) = selected.as_str() {
+            let threads = crate::map::thread_sessions(tx, sid)?;
+            if threads.len() == 1
+                && crate::publish::eligible(tx, s, &threads[0].channel, &threads[0].chat_id)?
+            {
+                remote = Some(threads[0].session_id.to_string());
+            }
+        }
+        for k in display {
+            let owned = format!("synced-{k}");
+            let current = rclaw_store::sync_db::kv_get(tx, &k)?;
+            let previous = rclaw_store::sync_db::kv_get(tx, &owned)?;
+            if previous == current && current != remote {
+                if let Some(value) = &remote {
+                    rclaw_store::sync_db::kv_put(tx, &k, value)?;
+                    rclaw_store::sync_db::kv_put(tx, &owned, value)?;
+                } else {
+                    rclaw_store::sync_db::kv_del(tx, &k)?;
+                    rclaw_store::sync_db::kv_del(tx, &owned)?;
+                }
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -143,6 +265,7 @@ mod tests {
             .upsert_file("root", "one.md", "one.md", "md", 6, &version, 1, None, true)
             .unwrap();
         x.set_favorite(&doc.doc_id, true).unwrap();
+        x.record_view(&doc.doc_id, "open", 1904).unwrap();
         records::exchange(&a, &b);
         let blob = a.keys.blob_id(&ids::unhex(&version).unwrap());
         let remote = y
@@ -165,6 +288,7 @@ mod tests {
             .doc_id;
         records::exchange(&a, &b);
         assert!(y.get(&remote).unwrap().unwrap().favorite);
+        assert_eq!(y.get(&remote).unwrap().unwrap().last_viewed_at, Some(1904));
         let copy = y
             .upsert_file(
                 "cache", "one.md", "one.md", "md", 6, &version, 1, None, true,
@@ -186,5 +310,11 @@ mod tests {
         let deleted = y.get(&remote).unwrap().unwrap();
         assert!(deleted.hidden && !deleted.favorite);
         assert!(!y.get(&other).unwrap().unwrap().hidden);
+        let restored = x
+            .upsert_file("root", "one.md", "one.md", "md", 6, &version, 1, None, true)
+            .unwrap();
+        records::exchange(&a, &b);
+        assert!(!x.get(&restored.doc_id).unwrap().unwrap().hidden);
+        assert!(!y.get(&remote).unwrap().unwrap().hidden);
     }
 }

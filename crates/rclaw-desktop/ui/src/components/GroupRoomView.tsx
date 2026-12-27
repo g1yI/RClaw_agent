@@ -1,3 +1,4 @@
+import { HistoryChange, displayedText, useHistoryChanges } from "./HistoryChanges";
 /** 群聊房间视图：转录 + 活动流 + 输入框（@mention 芯片插入）。
  *
  * 从 BotsPanel 抽出：设置里的「智能体」管理与 App 级群聊前景共用同一个房间视图。
@@ -235,6 +236,7 @@ export default function GroupRoomView({
     prevRoomLinesRef.current = room.lines;
   }, [room]);
 
+  const history = useHistoryChanges(room?.id ?? "", room?.instance_id ?? "");
   const displayLines = useMemo(() => {
     if (!room) return [] as GroupLine[];
     if (instanceIdRef.current !== (room.instance_id ?? "")) return room.lines;
@@ -866,7 +868,8 @@ export default function GroupRoomView({
             return (
               <div key={line.seq} className="flex justify-end">
                 <div className="max-w-[80%] rounded-xl rounded-br-sm bg-indigo-500/20 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-indigo-100">
-                  {line.text}
+                  {displayedText(line.text, history.changes[line.seq])}
+                  <HistoryChange history={history} id={line.seq} text={line.text} />
                 </div>
               </div>
             );
@@ -886,7 +889,8 @@ export default function GroupRoomView({
                     : `🤖 ${titleOf(bot)} @${bot}`}
                 </div>
                 <div className="max-w-[80%] rounded-xl rounded-bl-sm border border-[#2a2f3a] bg-[#1a1f29] px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap text-gray-200">
-                  {line.text}
+                  {displayedText(line.text, history.changes[line.seq])}
+                  <HistoryChange history={history} id={line.seq} text={line.text} />
                 </div>
               </div>
             </div>

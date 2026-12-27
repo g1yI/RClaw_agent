@@ -175,11 +175,20 @@ fn rewind(
 
 /// 一个段里各行 op 的 `(hlc, 所属线程)`，[`ingest`] 写收件箱时要用。段可能有几兆字节，
 /// 逐行解析要一阵：在库锁之外调。有一行不是合规的 op 就是段损坏。
-pub(crate) fn outline(segment: &Segment) -> Result<Vec<(String, Option<String>)>> {
+pub(crate) fn outline(
+    segment: &mut Segment,
+    range: Option<&db::Range>,
+) -> Result<Vec<(String, Option<String>)>> {
     segment
         .lines
-        .iter()
-        .map(|line| OpLine::parse(line).map(|line| (line.hlc, line.sid)))
+        .iter_mut()
+        .map(|raw| {
+            let line = OpLine::parse(raw)?;
+            if let Some(placeholder) = range.and_then(|r| line.filtered(r)) {
+                *raw = placeholder;
+            }
+            Ok((line.hlc, line.sid))
+        })
         .collect()
 }
 
@@ -482,7 +491,10 @@ impl DevicePull<'_> {
         let (state, inserted) =
             tokio::task::spawn_blocking(move || -> Result<(PeerState, usize)> {
                 // 逐行解析在事务之外做：事务里只剩写库。
-                let outline = outline(&segment)?;
+                let range: Option<db::Range> =
+                    db::read(ctx.db(), |conn| db::kv_json(conn, db::KV_RANGE))?;
+                let mut segment = segment;
+                let outline = outline(&mut segment, range.as_ref())?;
                 let inserted = db::write(ctx.db(), |tx| {
                     ingest(tx, &device, &mut state, &name, &digest, &segment, &outline)
                 })?;

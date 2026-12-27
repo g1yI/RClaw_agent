@@ -805,6 +805,15 @@ impl BotStore {
     /// 再删数据目录；数据目录清理失败时把定义挪回原位并报错，避免“数据已删、定义仍在”
     /// 的半删除状态。清理历史遗留 trash 在下次对同名调用 delete 时进行。
     pub fn delete(&self, name: &str) -> Result<bool> {
+        self.delete_inner(name, true, None)
+    }
+
+    /// 远端删除只能保留或归档数据目录，不可递归删除本机文件。
+    pub fn delete_synced(&self, name: &str, archive: Option<&Path>) -> Result<bool> {
+        self.delete_inner(name, archive.is_some(), archive)
+    }
+
+    fn delete_inner(&self, name: &str, remove_data: bool, archive: Option<&Path>) -> Result<bool> {
         crate::memory::check_memory_path_kind(&self.bots_dir, true)?;
         let path = self.def_path(name)?;
         let def_exists = match std::fs::symlink_metadata(&path) {
@@ -879,8 +888,13 @@ impl BotStore {
         } else {
             None
         };
-        if data_exists {
-            if let Err(error) = std::fs::remove_dir_all(&data_dir) {
+        if data_exists && remove_data {
+            let removed = if let Some(dest) = archive {
+                std::fs::rename(&data_dir, dest)
+            } else {
+                std::fs::remove_dir_all(&data_dir)
+            };
+            if let Err(error) = removed {
                 if let Some(trash) = &trash {
                     if let Err(restore) = std::fs::rename(trash, &path) {
                         // 恢复失败：把唯一定义备份挪到不自动清理的 recover 名，避免后续清理误删。

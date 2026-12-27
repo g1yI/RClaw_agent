@@ -181,6 +181,28 @@ async fn two_devices_exchange_and_continue_a_session() {
         texts(&b, "c1") == ["一", "二"]
     })
     .await;
+    let id = *a
+        .engine
+        .message_edits("c1", None, None)
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    for value in [Some("已更正".to_owned()), Some(String::new()), None] {
+        a.engine
+            .message_edits("c1", None, Some((id, value.clone())))
+            .unwrap();
+        sync_until("更正、撤回、恢复", &[&a.engine, &b.engine], || {
+            b.engine
+                .message_edits("c1", None, None)
+                .unwrap()
+                .values()
+                .next()
+                == Some(&value)
+        })
+        .await;
+        assert_eq!(texts(&b, "c1"), ["一", "二"]);
+    }
     // 乙续写，甲看到。
     say(&b, "c1", Role::User, "三");
     sync_until("甲看到乙的续写", &[&b.engine, &a.engine], || {
@@ -250,7 +272,9 @@ async fn new_scopes_catch_up_after_opt_in_and_daily_deletion_reaches_a_late_join
     ma.write_session_summary("desktop", "c1", "摘要").unwrap();
     let day = "2024-03-01";
     ma.edit_daily(day, None, Some("初稿")).unwrap();
-    a.engine.cron_result("job", "检查", "已完成", true).unwrap();
+    a.engine
+        .cron_result("desktop", "cron", "job", "检查", "已完成", true)
+        .unwrap();
     sync_until(
         "默认范围只收到普通会话和笔记",
         &[&a.engine, &b.engine],
@@ -266,6 +290,14 @@ async fn new_scopes_catch_up_after_opt_in_and_daily_deletion_reaches_a_late_join
         .execution_history("cron-result", 0)
         .unwrap()
         .is_empty());
+
+    b.sessions.db().with(|c| {
+        for needle in ["摘要", "分组", "已完成", "对比", "私聊"] {
+            let found:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sync_state WHERE scope='record' AND instr(value,?1)>0 UNION ALL SELECT 1 FROM sync_inbox WHERE instr(op,?1)>0)", [needle], |r|r.get(0))?;
+            assert!(!found, "未开启范围留有明文 {needle}");
+        }
+        Ok(())
+    }).unwrap();
 
     b.engine.apply_config(all("乙")).unwrap();
     sync_until(
@@ -321,10 +353,38 @@ async fn new_scopes_catch_up_after_opt_in_and_daily_deletion_reaches_a_late_join
 async fn deleting_a_session_reaches_the_other_device_and_its_trash() {
     let storage = tempfile::tempdir().unwrap();
     let (a, b) = paired(storage.path()).await;
+    for device in [&a, &b] {
+        let mut config = device.engine.config();
+        config
+            .scopes
+            .extend(["summaries".into(), "projects".into(), "recycle_bin".into()]);
+        device.engine.apply_config(config).unwrap();
+    }
     say(&a, "c1", Role::User, "要删的");
+    let pa = rclaw_store::project::ProjectStore::new(a.sessions.db().clone());
+    let pb = rclaw_store::project::ProjectStore::new(b.sessions.db().clone());
+    let ma = MemoryStore::new(a.sessions.layout().clone());
+    let mb = MemoryStore::new(b.sessions.layout().clone());
+    let p = pa.create("资料", None).unwrap();
+    pa.set_member(
+        Some(p.id),
+        "desktop",
+        "c1",
+        a.sessions.session_row_id("desktop", "c1").unwrap().unwrap(),
+        None,
+    )
+    .unwrap();
+    ma.write_session_summary("desktop", "c1", "删除前摘要")
+        .unwrap();
     say(&a, "keep", Role::User, "留着的");
     sync_until("乙收到两个会话", &[&a.engine, &b.engine], || {
-        texts(&b, "c1").len() == 1 && texts(&b, "keep").len() == 1
+        texts(&b, "c1").len() == 1
+            && texts(&b, "keep").len() == 1
+            && mb
+                .read_session_summary("desktop", "c1")
+                .unwrap()
+                .contains("删除前摘要")
+            && pb.list(false).unwrap().iter().any(|p| p.members.len() == 1)
     })
     .await;
 
@@ -338,8 +398,78 @@ async fn deleting_a_session_reaches_the_other_device_and_its_trash() {
     assert_eq!(a.engine.trash_list().len(), 1);
     let kept = b.engine.trash_list();
     assert_eq!(kept.len(), 1);
-    let restored = b.engine.trash_restore(&kept[0].id).unwrap();
+    assert!(ma.read_session_summary("desktop", "c1").unwrap().is_empty());
+    assert!(mb.read_session_summary("desktop", "c1").unwrap().is_empty());
+    let c = rig(storage.path(), "丙");
+    let mut config = c.engine.config();
+    config
+        .scopes
+        .extend(["projects".into(), "recycle_bin".into()]);
+    c.engine.apply_config(config.clone()).unwrap();
+    let code = a.engine.pairing_code(false).await.unwrap();
+    c.engine.join_space(&code).await.unwrap();
+    sync_until(
+        "新加入的设备也能取回回收站",
+        &[&a.engine, &b.engine, &c.engine],
+        || !c.engine.trash_list().is_empty(),
+    )
+    .await;
+    assert_eq!(c.engine.trash_list().len(), 1);
+    assert_eq!(b.engine.trash_list().len(), 1);
+    assert!(db::read(c.sessions.db(), |tx| db::state_keys(
+        tx,
+        "record",
+        "trash-summary/"
+    ))
+    .unwrap()
+    .is_empty());
+    config.scopes.push("summaries".into());
+    c.engine.apply_config(config).unwrap();
+    sync_until(
+        "补发回收站的可选摘要",
+        &[&a.engine, &c.engine],
+        || {
+            !db::read(c.sessions.db(), |tx| {
+                db::state_keys(tx, "record", "trash-summary/")
+            })
+            .unwrap()
+            .is_empty()
+        },
+    )
+    .await;
+    assert_eq!(
+        c.engine.trash_list().len(),
+        1,
+        "补发摘要不应重复生成回收站包"
+    );
+    let restored = c
+        .engine
+        .trash_restore(&c.engine.trash_list()[0].id)
+        .unwrap();
     assert_eq!(restored.messages, 1);
+    assert_eq!(
+        rclaw_store::project::ProjectStore::new(c.sessions.db().clone())
+            .list(false)
+            .unwrap()[0]
+            .members
+            .len(),
+        1
+    );
+    assert!(c.engine.trash_list().is_empty());
+    sync_until(
+        "恢复会话关联的项目和摘要",
+        &[&c.engine, &b.engine, &a.engine],
+        || {
+            a.engine.trash_list().is_empty()
+                && b.engine.trash_list().is_empty()
+                && ma
+                    .read_session_summary("desktop", "c1")
+                    .unwrap()
+                    .contains("删除前摘要")
+                && pa.get(p.id).unwrap().members.len() == 1
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -621,7 +751,9 @@ async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
     ca.execute_batch(
         "INSERT INTO kb_libraries(id,name) VALUES(17,'share'),(18,'private');
         INSERT INTO pages(slug,compiled_truth) VALUES('notes/first','remote page');
-        INSERT INTO kb_folders(id,library_id,name) VALUES(21,17,'work');",
+        INSERT INTO tags(page_id,tag) SELECT id,'first' FROM pages;
+         UPDATE kb_libraries SET chunk_size=992,chunk_overlap=12,rerank_enabled=0 WHERE id=17;
+         INSERT INTO kb_folders(id,library_id,name) VALUES(21,17,'work');",
     )
     .unwrap();
     ca.execute("INSERT INTO kb_documents(library_id,folder_id,original_name,storage_path,content_hash,extension,mime_type,current_version_id,summary) VALUES(17,21,'paper.txt',?1,?2,'txt','text/plain',99,?3)",
@@ -660,6 +792,16 @@ async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
     }
     assert_eq!(count(cb, "SELECT count(*) FROM kb_documents"), 0);
     assert!(b.engine.knowledge_overview().unwrap().originals.is_empty());
+    assert_eq!(
+        b.sessions
+            .db()
+            .with(|c| Ok(count(
+                c,
+                "SELECT count(*) FROM sync_state WHERE value LIKE '%remote page%'"
+            )))
+            .unwrap(),
+        0
+    );
     enable(&b);
     sync_until("补齐知识库、解析结果和脑页",&pair,||{
         count(cb,"SELECT count(*) FROM kb_documents d JOIN kb_folders f ON d.folder_id=f.id WHERE length(d.summary)=70000 AND f.name='work'")==1
@@ -692,6 +834,21 @@ async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
         0
     );
     assert_eq!(count(cb,"SELECT count(*) FROM source_artifacts a JOIN kb_documents d ON d.storage_path=a.storage_path AND d.content_hash=a.sha256"),1);
+    assert_eq!(count(cb,"SELECT count(*) FROM kb_libraries WHERE chunk_size=992 AND chunk_overlap=12 AND rerank_enabled=0"),1);
+    let installed_path = file();
+    std::fs::write(&installed_path, vec![0; original.len()]).unwrap();
+    sync_until("原件损坏重新列为待下载", &pair, || {
+        !b.engine.knowledge_overview().unwrap().originals.is_empty()
+    })
+    .await;
+    let key = b.engine.knowledge_overview().unwrap().originals[0]
+        .key
+        .clone();
+    b.engine.request_original(&key).unwrap();
+    sync_until("取回受管原件", &pair, || {
+        std::fs::read(&installed_path).is_ok_and(|bytes| bytes == original)
+    })
+    .await;
     // 乙离线期间甲多次连续发布，乙看到的是最终版本，不应误报并发冲突。
     for text in ["second", "third"] {
         ca.execute(
@@ -718,6 +875,19 @@ async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
     let before = b.engine.config();
     let mut no_delete = before.clone();
     no_delete.gbrain_parts.retain(|p| p != "deletions");
+    b.engine.apply_config(no_delete.clone()).unwrap();
+    ca.execute("DELETE FROM tags", []).unwrap();
+    for _ in 0..2 {
+        for e in pair {
+            e.sync_now().await.unwrap();
+        }
+    }
+    assert_eq!(count(cb, "SELECT count(*) FROM tags"), 1);
+    b.engine.apply_config(before.clone()).unwrap();
+    sync_until("补齐标签移除", &pair, || {
+        count(cb, "SELECT count(*) FROM tags") == 0
+    })
+    .await;
     b.engine.apply_config(no_delete).unwrap();
     ca.execute_batch(
         "UPDATE kb_documents SET deleted_at='2025-01-01'; UPDATE pages SET deleted_at='2025-01-01'",
@@ -777,4 +947,95 @@ async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
         1
     );
     assert_eq!(count(ca, "SELECT count(*) FROM kb_documents"), 1);
+    enable(&b);
+    ca.execute("UPDATE kb_documents SET purged_at='2025-02-15'", [])
+        .unwrap();
+    sync_until("清空已清除文档的路径", &pair, || {
+        file().is_empty()
+    })
+    .await;
+    assert!(Path::new(&installed_path).exists(), "尚有引用");
+    ca.execute("UPDATE source_artifacts SET purged_at='2025-02-15'", [])
+        .unwrap();
+    sync_until("清理最后一份引用", &pair, || {
+        !Path::new(&installed_path).exists()
+    })
+    .await;
+    assert!(path.exists());
+}
+
+#[cfg(feature = "gbrain")]
+#[tokio::test]
+async fn sync_guard_new_knowledge_database_cannot_delete_an_existing_space() {
+    use rclaw_gbrain::{replica::Store, BrainEngine, GBrainConfig, SqliteEngine};
+    let storage = tempfile::tempdir().unwrap();
+    let (a, b) = paired(storage.path()).await;
+    let mount = |r: &Rig, name: &str| {
+        let db = r.root().join(name);
+        let mut brain = SqliteEngine::with_config(&db, GBrainConfig::default());
+        brain.connect().unwrap();
+        brain.init_schema().unwrap();
+        let store = Arc::new(Store::new(&db, r.root(), &GBrainConfig::default()));
+        store.register(r.root());
+        (brain, store)
+    };
+    let (source, _s) = mount(&a, "source.db");
+    let (before, _b) = mount(&b, "before.db");
+    let count = |brain: &SqliteEngine| {
+        brain.connection().unwrap().query_row(
+        "SELECT (SELECT count(*) FROM pages)+(SELECT count(*) FROM kb_documents)+(SELECT count(*) FROM kb_libraries)",[], |r| r.get::<_,i64>(0)).unwrap()
+    };
+    source.connection().unwrap().execute_batch(
+        "INSERT INTO pages(slug,compiled_truth) VALUES('notes/test','existing');
+        INSERT INTO kb_libraries(id,name) VALUES(9,'library');
+        INSERT INTO kb_documents(library_id,original_name,content_hash,extension,mime_type) VALUES(9,'paper.txt','test','txt','text/plain')"
+    ).unwrap();
+    for r in [&a, &b] {
+        let mut cfg = r.engine.config();
+        cfg.scopes.push("gbrain".into());
+        r.engine.apply_config(cfg).unwrap();
+    }
+    let pair = [&a.engine, &b.engine];
+    sync_until("首次同步", &pair, || count(&before) == 3).await;
+    let (fresh, _f) = mount(&b, "fresh.db");
+    for _ in 0..3 {
+        for e in [&b.engine, &a.engine] {
+            e.sync_now().await.unwrap();
+        }
+    }
+    assert_eq!(count(&source), 3);
+    assert_eq!(count(&fresh), 3);
+}
+
+#[tokio::test]
+async fn workspace_blob_without_message_attachments_roundtrips() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, b) = paired(storage.path()).await;
+    for rig in [&a, &b] {
+        let mut cfg = rig.engine.config();
+        cfg.scopes = vec!["workspace".to_owned()];
+        rig.engine.apply_config(cfg).unwrap();
+    }
+    let original = vec![b'X'; 104857];
+    let rel = "documents/text/large.txt";
+    rclaw_store::atomic_write(a.agent().join(rel), &original).unwrap();
+    let pair = [&a.engine, &b.engine];
+    sync_until("大文件下载", &pair, || {
+        std::fs::read(b.agent().join(rel)).ok().as_ref() == Some(&original)
+    })
+    .await;
+    std::fs::remove_file(b.agent().join(rel)).unwrap();
+    sync_until("大文件删除", &pair, || !a.agent().join(rel).exists()).await;
+    assert!(a
+        .engine
+        .file_versions()
+        .unwrap()
+        .iter()
+        .any(|e| e.path == rel));
+    assert!(b
+        .engine
+        .file_versions()
+        .unwrap()
+        .iter()
+        .any(|e| e.path == rel));
 }

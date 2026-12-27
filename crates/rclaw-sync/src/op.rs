@@ -125,6 +125,8 @@ pub enum Op {
     },
     #[serde(rename = "session.open")]
     SessionOpen {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        empty: bool,
         sid: String,
         channel: String,
         chat_id: String,
@@ -205,6 +207,9 @@ pub enum Op {
     /// 独立的可移植记录，空值为删除。每个 domain 有独立的键空间及应用规则。
     #[serde(rename = "record.set")]
     RecordSet {
+        /// 删除群或对比时各设备已落地的最后一次写入。旧版本没有此字段。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seen: Vec<String>,
         domain: String,
         key: String,
         value: serde_json::Value,
@@ -328,12 +333,67 @@ impl Op {
 
     /// 序列化成段里的一行（带 `hlc`）。
     pub fn to_line(&self, hlc: &str) -> Result<String> {
+        self.to_line_for(hlc, None)
+    }
+
+    pub(crate) fn to_line_for(&self, hlc: &str, route: Option<(&str, &str)>) -> Result<String> {
         let mut value = serde_json::to_value(self)?;
         value
             .as_object_mut()
             .ok_or_else(|| SyncError::other("op 不是 JSON 对象"))?
             .insert("hlc".into(), serde_json::Value::String(hlc.to_string()));
+        if let Some((channel, chat)) = route {
+            mark_route(&mut value, channel, chat);
+        }
         Ok(value.to_string())
+    }
+}
+
+// 在外层标注通道和是否为私聊。接收时可能还没有拿到 session.open，不能先存消息再过滤。
+pub(crate) fn mark_route(value: &mut serde_json::Value, channel: &str, chat: &str) {
+    value["_channel"] = channel.into();
+    if chat.starts_with("bot-") {
+        value["_bot"] = true.into();
+    }
+}
+
+pub(crate) fn session_record(domain: &str) -> bool {
+    matches!(
+        domain,
+        "summary"
+            | "bot-summary"
+            | "session-model"
+            | "bot-model"
+            | "message-edit"
+            | "bot-edit"
+            | "saved-path"
+            | "bot-path"
+            | "member"
+    )
+}
+
+/// 独立摘要、会话回收站及其关联记录的键带原通道；收发共用同一范围判断。
+pub(crate) fn key_enabled(range: &crate::db::Range, domain: &str, key: &str) -> bool {
+    if domain == "preference" {
+        return preference_enabled(range, key);
+    }
+    if domain == "detached-summary" || (domain.starts_with("trash-") && !domain.ends_with("memory"))
+    {
+        return key.split_once('/').is_some_and(|(channel, chat)| {
+            range.channels.iter().any(|c| c == channel)
+                && (domain != "detached-summary"
+                    || !chat.starts_with("bot-")
+                    || range.bot_chats && range.bots)
+        });
+    }
+    true
+}
+
+fn preference_enabled(range: &crate::db::Range, key: &str) -> bool {
+    match key {
+        "rclaw_workflow_dismissed" => range.workflows,
+        "rclaw_sidebar_projects" => range.projects,
+        _ => true,
     }
 }
 
@@ -346,6 +406,10 @@ pub struct OpLine {
     pub sid: Option<String>,
     pub value: serde_json::Value,
 }
+
+/// 收件箱本地占位，保留选库目录及防止误回收的对象名，不含正文。
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Filtered(pub Option<(String, String, bool)>, pub Vec<String>);
 
 impl OpLine {
     /// 解析外层。行本身不是 JSON 对象、缺 `t` / `hlc`、HLC 格式不对都是段损坏。
@@ -372,6 +436,93 @@ impl OpLine {
             hlc,
             sid,
             value,
+        })
+    }
+
+    /// 不把未选择的正文写进收件箱或寄存器。只留顺序占位和选库必需的目录信息。
+    /// 线上 op 必须是对象，以下本地占位（null 或数组）不会与合法 op 混淆。
+    pub(crate) fn filtered(&self, range: &crate::db::Range) -> Option<String> {
+        let v = &self.value;
+        let mut skipped = Filtered::default();
+        let allowed = |channel: &str, bot: bool| {
+            range.sessions
+                && range.channels.iter().any(|c| c == channel)
+                && (!bot || range.bots && range.bot_chats)
+        };
+        if v["_channel"]
+            .as_str()
+            .is_some_and(|channel| !allowed(channel, v["_bot"] == true))
+        {
+            return Some("null".into());
+        }
+        if self.kind == "session.bundle" {
+            if let Some(header) = v["bundle"]
+                .as_str()
+                .and_then(|b| b.lines().next())
+                .and_then(|l| serde_json::from_str::<crate::bundle::BundleHeader>(l).ok())
+            {
+                if !allowed(&header.channel, header.chat_id.starts_with("bot-")) {
+                    return Some("null".into());
+                }
+            }
+        }
+        let enabled = match self.kind.as_str() {
+            "mem.add" | "mem.del" | "daily.append" | "daily.replace" => {
+                let bot = v
+                    .get("date")
+                    .or_else(|| v.get("target"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.starts_with("bot:"));
+                range.memory && (!bot || range.bots)
+            }
+            "file.put" | "file.del" => range.persona,
+            "bot.put" | "bot.del" => range.bots,
+            "skill.put" | "skill.del" => range.skills,
+            "cron.put" => range.cron,
+            "record.set" => {
+                let domain = v["domain"].as_str().unwrap_or_default();
+                if domain == "gbrain" {
+                    if crate::knowledge::sendable(range, v) {
+                        return None;
+                    }
+                    let value = &v["value"];
+                    let lib = value["library"].as_str().unwrap_or_default();
+                    if crate::ids::is_lower_hex(lib, 32)
+                        && v["key"] == format!("kb_libraries/{lib}")
+                        && value["label"].as_str().is_some_and(|s| s.len() <= 2048)
+                    {
+                        skipped.0 = Some((
+                            lib.to_owned(),
+                            value["label"].as_str().unwrap_or_default().to_owned(),
+                            value["deleted"].as_bool().unwrap_or(false),
+                        ));
+                    }
+                    false
+                } else {
+                    crate::files::records::enabled(range, domain)
+                        && key_enabled(range, domain, v["key"].as_str().unwrap_or_default())
+                }
+            }
+            kind if crate::merge::SESSION_OPS.contains(&kind) => range.sessions,
+            _ => true,
+        };
+        if enabled {
+            return None;
+        }
+        if let Ok(op) = self.decode() {
+            skipped.1 = match op {
+                Op::SkillPut { files, .. } => files.into_iter().filter_map(|f| f.blob).collect(),
+                _ => crate::knowledge::refs(&op)
+                    .into_iter()
+                    .chain(crate::files::portable::blob(&op))
+                    .collect(),
+            };
+            skipped.1.retain(|id| crate::ids::is_digest(id));
+        }
+        Some(if skipped.0.is_none() && skipped.1.is_empty() {
+            "null".to_string()
+        } else {
+            serde_json::to_string(&skipped).expect("目录与引用可以序列化")
         })
     }
 
@@ -412,6 +563,38 @@ mod tests {
                 artifacts: Vec::new(),
             },
         }))
+    }
+
+    #[test]
+    fn route_filters_before_session_open() {
+        let op = sample_msg();
+        let line = |channel, chat| {
+            OpLine::parse(&op.to_line_for(HLC, Some((channel, chat))).unwrap()).unwrap()
+        };
+        let mut range = crate::db::Range {
+            sessions: true,
+            channels: vec!["desktop".into()],
+            ..Default::default()
+        };
+        assert!(line("desktop", "chat").filtered(&range).is_none());
+        assert_eq!(
+            line("wxbot", "friend:x").filtered(&range).as_deref(),
+            Some("null")
+        );
+        assert!(!key_enabled(&range, "trash-summary", "wxbot/key"));
+        assert!(key_enabled(&range, "trash-chat", "desktop/key"));
+        assert!(!key_enabled(
+            &range,
+            "detached-summary",
+            "desktop/bot-writer"
+        ));
+        assert!(!key_enabled(&range, "preference", "rclaw_sidebar_projects"));
+        let bot = line("desktop", "bot-writer");
+        assert_eq!(bot.filtered(&range).as_deref(), Some("null"));
+        range.bots = true;
+        range.bot_chats = true;
+        assert!(bot.filtered(&range).is_none());
+        assert_eq!(bot.decode().unwrap(), op);
     }
 
     #[test]

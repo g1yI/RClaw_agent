@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type SyncTrashItem, type SyncTrashMemory } from "../lib/api";
+import { api, type SyncFileVersion, type SyncTrashItem, type SyncTrashMemory } from "../lib/api";
 import {
   SYNC_BTN_SMALL,
   SYNC_CARD,
@@ -17,6 +17,7 @@ const ROW = "rounded-lg border border-[#2a2f3a] px-3 py-2";
 const REJECTED_SHOWN = 3;
 
 type Removing =
+  | { kind: "file"; item: SyncFileVersion }
   | { kind: "session"; item: SyncTrashItem }
   | { kind: "memory"; item: SyncTrashMemory };
 
@@ -51,6 +52,7 @@ export default function SyncTrash({
    *  onOpenChat，App 三段共用一个代次）。 */
   onRestoreIntent?: () => number;
 }) {
+  const [files, setFiles] = useState<SyncFileVersion[]>([]);
   const [sessions, setSessions] = useState<SyncTrashItem[]>([]);
   const [memory, setMemory] = useState<SyncTrashMemory[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
@@ -63,6 +65,7 @@ export default function SyncTrash({
     try {
       const next = await api.syncTrashList();
       if (mine !== seq.current) return;
+      setFiles(next.files ?? []);
       setSessions(next.sessions);
       setMemory(next.memory);
     } catch {
@@ -130,6 +133,7 @@ export default function SyncTrash({
     setBusy(target.item.id);
     try {
       if (target.kind === "session") await api.syncTrashRemove(target.item.id);
+      else if (target.kind === "file") await api.syncFileVersion(target.item.id, false);
       else await api.syncTrashMemoryRemove(target.item.id);
     } catch (e) {
       onError(String(e));
@@ -140,7 +144,7 @@ export default function SyncTrash({
     }
   };
 
-  const total = sessions.length + memory.length;
+  const total = sessions.length + memory.length + files.length;
   if (quiet && total === 0) return null;
 
   return (
@@ -155,6 +159,28 @@ export default function SyncTrash({
       </p>
       {total === 0 && <div className={SYNC_HINT}>现在是空的。</div>}
       <div className="space-y-2">
+        {files.map((item) => (
+          <div key={item.id} className={ROW}>
+            <div className="break-all text-xs text-gray-200">{item.path}</div>
+            <div className="my-1 text-[10px] text-gray-500">
+              {formatAgo(item.deleted_at_ms)}的本机版本 · {formatBytes(item.size)}
+            </div>
+            <button className={SYNC_BTN_SMALL} disabled={busy !== null} onClick={async () => {
+              setBusy(item.id);
+              try {
+                await api.syncFileVersion(item.id, true);
+                onNotice("已恢复文件。如有同名文件，原内容已另存为版本。");
+              } catch (e) {
+                onError(String(e));
+              } finally {
+                setBusy(null);
+                void load();
+              }
+            }}>恢复文件</button>
+            <button className={REMOVE_BTN} disabled={busy !== null}
+              onClick={() => setRemoving({ kind: "file", item })}>清除</button>
+          </div>
+        ))}
         {sessions.map((item) => (
           <div key={item.id} className={`flex items-center justify-between gap-3 ${ROW}`}>
             <div className="min-w-0">
@@ -246,7 +272,9 @@ export default function SyncTrash({
           onConfirm={() => void remove(removing)}
           onCancel={() => setRemoving(null)}
         >
-          {removing.kind === "session" ? (
+          {removing.kind === "file" ? (
+            <>将永久清除「{removing.item.path}」的这个版本。</>
+          ) : removing.kind === "session" ? (
             <p>
               「{removing.item.title || removing.item.chat_id}」在这台设备上留的这一份会被清除，之后不能再恢复。
             </p>

@@ -914,6 +914,9 @@ mod tests {
         assert!(store(&b).read_daily(date).unwrap().is_none());
         assert!(read(&b, date).is_none());
         b.settings.scopes.bots = true;
+        // 关闭时未保留正文，扩大范围由引擎重读日志。
+        crate::testing::replay(&a, &b);
+        b.merge();
         sync_files(&b);
         let old = store(&b).read_daily(date).unwrap().unwrap();
         assert!(old.contains("独立笔记"));

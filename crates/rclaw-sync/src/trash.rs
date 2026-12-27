@@ -1,6 +1,6 @@
 //! 本机回收站（§7.5）：会话因为同步被删除之前（合入别的设备的删除，或在本机删除一个
 //! 会传播出去的会话），先把它导出成会话包放进 `<数据根>/sync/trash/`，保留若干天。
-//! 明文、只在本机，不上传；恢复出来的是一个新线程。
+//! 本机保留完整包，选择共享时只传可移植字段。恢复出来的是一个新线程。
 //!
 //! 因为同步而从记忆文件里删掉的条目也在这里留一份（`memory-*.md`）：给人看的一个小
 //! Markdown 文件，外加一行注释记着条目原来在哪份记忆里，界面凭它把条目放回去。
@@ -10,7 +10,9 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use rclaw_store::session::raw;
+use rclaw_store::session::{raw, session_goal_key, session_model_key};
+use rclaw_store::sync_db;
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::attach::now_ms;
@@ -39,7 +41,7 @@ pub struct TrashItem {
 
 /// 文件名：`<进回收站的时刻，13 位毫秒>-<消息条数>-<4 位随机>.jsonl`。列表时不必读完
 /// 整个文件。
-fn parse_id(id: &str) -> Option<(i64, u64)> {
+pub(crate) fn parse_id(id: &str) -> Option<(i64, u64)> {
     let mut parts = id.split('-');
     let (at, count, tail) = (parts.next()?, parts.next()?, parts.next()?);
     let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
@@ -63,7 +65,30 @@ fn item_path(paths: &SyncPaths, id: &str) -> Result<PathBuf> {
     Ok(paths.trash.join(format!("{id}.jsonl")))
 }
 
-/// 把一个会话导出到回收站。会话不存在或是空的返回 `None`。在库锁之外读写文件。
+/// 只在本地回收站的包头中保存。普通包导入及分支重发都不信任这些本机关联。
+#[derive(Default, serde::Deserialize, Serialize)]
+struct RestoreInfo {
+    project: Option<(i64, i64)>,
+    project_uid: Option<String>,
+    summary: String,
+    model: Option<String>,
+    goal: Option<String>,
+}
+
+pub(crate) fn remove_summary(ctx: &Ctx, channel: &str, chat: &str) {
+    let cleanup = || -> Result<()> {
+        if !ctx.env.sessions.session_exists(channel, chat)? {
+            crate::files::records::summary_store(ctx, channel, chat)?
+                .remove_session_summary(channel, chat)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = cleanup() {
+        tracing::warn!("删除摘要副本失败: {error}");
+    }
+}
+
+/// 把会话和关联信息导出到回收站。空会话也可能有标题、项目或摘要。
 pub fn stash(ctx: &Ctx, channel: &str, chat_id: &str) -> Result<Option<String>> {
     stash_checked(ctx, channel, chat_id, None)
 }
@@ -100,15 +125,63 @@ pub fn stash_checked(
         .filter(|line| !line.trim().is_empty())
         .count()
         .saturating_sub(1);
-    if messages == 0 {
-        return Ok(None);
-    }
     let id = format!(
         "{:013}-{messages}-{}",
         now_ms().max(0),
         ids::random_hex::<2>()
     );
-    rclaw_store::atomic_write(item_path(&ctx.paths, &id)?, text.as_bytes())?;
+    let mut info = db::read(ctx.db(), |conn| {
+        let project = conn
+            .query_row(
+                "SELECT p.id,p.created_at FROM project_member m JOIN project p ON p.id=m.project_id
+            WHERE m.channel=?1 AND m.chat_id=?2 AND m.record_id=?3",
+                rusqlite::params![channel, chat_id, current],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(RestoreInfo {
+            project,
+            model: sync_db::kv_get(conn, &session_model_key(channel, chat_id))?,
+            goal: sync_db::kv_get(conn, &session_goal_key(channel, chat_id))?,
+            ..RestoreInfo::default()
+        })
+    })?;
+    info.summary = crate::files::records::summary_store(ctx, channel, chat_id)?
+        .read_session_summary(channel, chat_id)?;
+    let (header, body) = text
+        .split_once('\n')
+        .ok_or_else(|| SyncError::invalid("会话包为空"))?;
+    let mut header: serde_json::Value = serde_json::from_str(header)?;
+    let key = chat_key(&serde_json::from_value(header.clone())?)?;
+    // 补收历史可能再次经过同一墓碑，不能生成第二个本机包。
+    if let Some(existing) =
+        db::read(ctx.db(), |tx| db::state_get(tx, "trash-local", &key))?.and_then(|r| r.value)
+    {
+        let path = item_path(&ctx.paths, &existing)?;
+        if path.try_exists()? {
+            let path = ctx
+                .env
+                .checked_path(&format!("sync/trash/{existing}.jsonl"))?;
+            let copy = std::fs::read_to_string(path)?;
+            if let Ok((prior, messages)) =
+                bundle::parse_bundle(&copy, crate::wire::BUNDLE_ARTIFACT_MAX)
+            {
+                if chat_key(&prior)? == key
+                    && prior.tip.as_deref() == messages.last().map(|msg| msg.gid.as_str())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    header["local_restore"] = serde_json::to_value(info)?;
+    rclaw_store::atomic_write(
+        item_path(&ctx.paths, &id)?,
+        format!("{header}\n{body}").as_bytes(),
+    )?;
+    db::write(ctx.db(), |tx| {
+        db::state_put(tx, "trash-local", &key, db::HLC_ZERO, None, Some(&id))
+    })?;
     Ok(Some(id))
 }
 
@@ -156,13 +229,339 @@ pub fn list(paths: &SyncPaths) -> Vec<TrashItem> {
     items
 }
 
+pub(crate) fn chat_key(header: &BundleHeader) -> Result<String> {
+    let digest = crate::crypto::sha256_hex(&serde_json::to_vec(&(&header.sid, &header.tip))?);
+    Ok(format!("{}/{digest}", header.channel))
+}
+
+pub(crate) fn valid_chat_key(key: &str) -> bool {
+    key.split_once('/')
+        .is_some_and(|(channel, digest)| ids::is_valid_channel(channel) && ids::is_digest(digest))
+}
+
+fn memory_key(item: &MemoryTrashItem) -> Result<String> {
+    Ok(crate::crypto::sha256_hex(&serde_json::to_vec(&(
+        &item.target,
+        &item.entries,
+    ))?))
+}
+
+// 本机进回收站的时间和随机尾缀不同。同一分支或同一组记忆在空间里只有一份。
+pub(crate) fn shared_keys(
+    ctx: &Ctx,
+    s: &crate::publish::Settings,
+    domain: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut names = std::collections::BTreeMap::new();
+    if domain.ends_with("memory") {
+        for item in list_memory(&ctx.paths) {
+            if item
+                .target
+                .as_ref()
+                .is_some_and(|t| t.starts_with("bot:") == (domain == "trash-bot-memory"))
+            {
+                names.insert(memory_key(&item)?, format!("{}.md", item.id));
+            }
+        }
+    } else {
+        for item in list(&ctx.paths) {
+            if item.chat_id.starts_with("bot-") != (domain == "trash-bot")
+                || !db::read(ctx.db(), |c| {
+                    crate::publish::eligible(c, s, &item.channel, &item.chat_id)
+                })?
+            {
+                continue;
+            }
+            let name = format!("{}.jsonl", item.id);
+            let mut line = String::new();
+            let path = ctx.env.checked_path(&format!("sync/trash/{name}"))?;
+            BufReader::new(std::fs::File::open(path)?).read_line(&mut line)?;
+            names.insert(chat_key(&serde_json::from_str(&line)?)?, name);
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn received_name(domain: &str, key: &str, data: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(data).map_err(|_| SyncError::invalid("回收站内容编码无效"))?;
+    if domain.ends_with("memory") {
+        if memory_key(&parse_memory_copy("", 0, text))? == key {
+            return Ok(format!("memory-{:013}-{key}.md", now_ms()));
+        }
+    } else {
+        let header: BundleHeader = serde_json::from_str(text.lines().next().unwrap_or_default())?;
+        if chat_key(&header)? == key {
+            let count = text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+                .saturating_sub(1);
+            return Ok(format!(
+                "{:013}-{count}-{}.jsonl",
+                header.exported_at.clamp(0, now_ms()),
+                ids::random_hex::<2>()
+            ));
+        }
+    }
+    Err(SyncError::invalid("回收站标识与内容不匹配"))
+}
+
+pub(crate) fn sync_info(
+    tx: &rusqlite::Connection,
+    s: &crate::publish::Settings,
+    domain: &str,
+    key: &str,
+    raw: Option<&[u8]>,
+) -> Result<()> {
+    use crate::files::records;
+    use crate::op::Op;
+    let bot = domain == "trash-bot";
+    let mut info = RestoreInfo::default();
+    if let Some(data) = raw {
+        let head: serde_json::Value =
+            serde_json::from_slice(data.split(|c| *c == b'\n').next().unwrap_or_default())?;
+        if let Some(v) = head.get("local_restore") {
+            info = serde_json::from_value(v.clone())?
+        }
+        if let Some((project, _)) = info.project {
+            info.project_uid = db::kv_json(tx, &format!("project-uid/{project}"))?;
+        }
+    }
+    for (domain, value) in [
+        (
+            if bot {
+                "trash-bot-summary"
+            } else {
+                "trash-summary"
+            },
+            (!info.summary.is_empty()).then_some(info.summary),
+        ),
+        (
+            if bot {
+                "trash-bot-project"
+            } else {
+                "trash-project"
+            },
+            info.project_uid,
+        ),
+    ] {
+        let name = format!("{domain}/{key}");
+        let current = crate::files::row(tx, records::REGISTER, &name)?;
+        let exists = matches!(
+            current.as_ref().map(|r| &r.op),
+            Some(Op::RecordSet {
+                value: serde_json::Value::String(_),
+                ..
+            })
+        );
+        if raw.is_some()
+            && (value.is_none() || exists || !records::enabled(&db::Range::of(s), domain))
+        {
+            continue;
+        }
+        if raw.is_none() && !exists {
+            continue;
+        }
+        let op = Op::RecordSet {
+            seen: vec![],
+            domain: domain.into(),
+            key: key.into(),
+            value: value.into(),
+        };
+        crate::files::publish(tx, s, records::REGISTER, &name, &op)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_copy(s: &crate::publish::Settings, domain: &str, data: &[u8]) -> Result<()> {
+    let invalid = || SyncError::invalid("回收站内容与共享范围不符");
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    if domain.ends_with("memory") {
+        let item = parse_memory_copy("", 0, text);
+        if item
+            .target
+            .is_none_or(|v| v.starts_with("bot:") != (domain == "trash-bot-memory"))
+            || item.entries.is_empty()
+        {
+            return Err(invalid());
+        }
+    } else {
+        let line = text.lines().next().unwrap_or_default();
+        let header: BundleHeader = serde_json::from_str(line)?;
+        let meta: serde_json::Value = serde_json::from_str(line)?;
+        if header.chat_id.starts_with("bot-") != (domain == "trash-bot")
+            || !s.channels.contains(&header.channel)
+            || crate::merge::is_internal_chat(&header.channel, &header.chat_id)
+            || !meta["local_restore"].is_null()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn portable_copy(
+    ctx: &Ctx,
+    s: &crate::publish::Settings,
+    domain: &str,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    if domain.ends_with("memory") {
+        verify_copy(s, domain, data)?;
+        return Ok(data.to_vec());
+    }
+    let (line, body) = std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| text.split_once('\n'))
+        .ok_or_else(|| SyncError::invalid("回收站包头不完整"))?;
+    let header: BundleHeader = serde_json::from_str(line)?;
+    db::read(ctx.db(), |conn| {
+        if !crate::publish::eligible(conn, s, &header.channel, &header.chat_id)? {
+            return Err(SyncError::invalid("会话不参与同步"));
+        }
+        Ok(())
+    })?;
+    let package = format!("{}\n{body}", serde_json::to_string(&header)?).into_bytes();
+    verify_copy(s, domain, &package)?;
+    Ok(package)
+}
+
 /// 从回收站恢复：作为一个新线程导入（导入的总是新线程；原来的线程在各设备上都已经
 /// 删除），然后移出回收站。调用方随后要做一次全量扫描，把它发布出去。
 pub fn restore(ctx: &Ctx, id: &str) -> Result<Imported> {
+    restore_with(ctx, id, &Default::default())
+}
+
+pub(crate) fn restore_with(
+    ctx: &Ctx,
+    id: &str,
+    scopes: &crate::config::Scopes,
+) -> Result<Imported> {
     let path = item_path(&ctx.paths, id)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|_| SyncError::other("回收站里没有这个会话（可能已经过期清理）"))?;
-    let imported = bundle::import_session(&ctx.env, &text, &ImportOptions::default())?;
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap_or_default())?;
+    let mut info: RestoreInfo = header
+        .get("local_restore")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if scopes.recycle_bin && scopes.sessions {
+        let h: BundleHeader = serde_json::from_value(header.clone())?;
+        let bot = h.chat_id.starts_with("bot-");
+        if !bot || scopes.bots && scopes.bot_chats {
+            let prefix = if bot { "trash-bot" } else { "trash" };
+            let key = chat_key(&h)?;
+            let extra = |kind: &str| -> Result<Option<String>> {
+                db::read(ctx.db(), |tx| {
+                    let row = crate::files::row(
+                        tx,
+                        crate::files::records::REGISTER,
+                        &format!("{prefix}-{kind}/{key}"),
+                    )?;
+                    Ok(row.and_then(|row| match row.op {
+                        crate::op::Op::RecordSet {
+                            value: serde_json::Value::String(text),
+                            ..
+                        } => Some(text),
+                        _ => None,
+                    }))
+                })
+            };
+            if scopes.summaries && info.summary.is_empty() {
+                info.summary = extra("summary")?.unwrap_or_default();
+            }
+            if scopes.projects && info.project.is_none() {
+                info.project_uid = extra("project")?;
+            }
+        }
+    }
+    let imported = bundle::import_with(
+        &ctx.env,
+        &text,
+        &ImportOptions::default(),
+        |tx, imported| {
+            let (channel, chat) = (&imported.channel, &imported.chat_id);
+            let mut project = info.project;
+            if let Some(uid) = &info.project_uid {
+                let mut stmt =
+                    tx.prepare("SELECT id,created_at FROM project WHERE deleted_at IS NULL")?;
+                for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+                    let row = row?;
+                    if db::kv_json::<String>(tx, &format!("project-uid/{}", row.0))?.as_ref()
+                        == Some(uid)
+                    {
+                        project = Some(row);
+                        break;
+                    }
+                }
+            }
+            if let Some((project, created)) = project {
+                let inserted = tx.execute(
+                    "INSERT INTO project_member(project_id,channel,chat_id,record_id,added_at)
+                SELECT id,?3,?4,?5,?6 FROM project WHERE id=?1 AND created_at=?2",
+                    rusqlite::params![
+                        project,
+                        created,
+                        channel,
+                        chat,
+                        imported.session_id,
+                        now_ms()
+                    ],
+                )?;
+                if inserted > 0 {
+                    rclaw_store::project::bump_membership_version_tx(tx, channel, chat)?;
+                }
+            }
+            if header["archived"] == true {
+                tx.execute(
+                    "UPDATE session SET archived_at=?1 WHERE id=?2",
+                    [now_ms(), imported.session_id],
+                )?;
+            }
+            for (key, value) in [
+                (session_model_key(channel, chat), &info.model),
+                (session_goal_key(channel, chat), &info.goal),
+            ] {
+                if let Some(value) = value {
+                    sync_db::kv_put(tx, &key, value)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !info.summary.is_empty() {
+        let (channel, chat) = (&imported.channel, &imported.chat_id);
+        let restored =
+            crate::files::records::summary_store(ctx, channel, chat).and_then(|memory| {
+                Ok(memory.sync_summary_copy(channel, chat, "", Some(&info.summary))?)
+            });
+        if !matches!(restored, Ok(true)) {
+            let backup = ctx
+                .paths
+                .conflicts
+                .join("summaries")
+                .join(format!("{id}.md"));
+            if rclaw_store::atomic_write(&backup, info.summary.as_bytes()).is_err() {
+                status::notice(
+                    &ctx.paths,
+                    "restore-summary",
+                    id,
+                    "已恢复会话，摘要未覆盖",
+                    "回收站保留原始会话包。",
+                );
+                return Ok(imported);
+            }
+            status::notice(
+                &ctx.paths,
+                "restore-summary",
+                id,
+                "已恢复会话，摘要未覆盖",
+                "摘要已保存在 sync/conflicts/summaries 目录。",
+            );
+        }
+    }
     let _ = std::fs::remove_file(&path);
     Ok(imported)
 }
@@ -176,7 +575,7 @@ pub fn remove(paths: &SyncPaths, id: &str) -> Result<()> {
 }
 
 /// 记忆条目副本的文件名带有 13 位毫秒和内容摘要。四位尾缀用于读回已有副本。
-fn parse_memory_name(name: &str) -> Option<i64> {
+pub(crate) fn parse_memory_name(name: &str) -> Option<i64> {
     let (at, tail) = name
         .strip_prefix("memory-")?
         .strip_suffix(".md")?
@@ -385,12 +784,39 @@ pub fn remove_memory(paths: &SyncPaths, id: &str) -> Result<()> {
 /// 回收站时）。同步关着、或者已经退出同步空间的时候没有后台线程，过期的条目就留到下一次
 /// 打开回收站、或者同步再开起来的时候清——它们在界面上不会多显示一天。
 pub fn sweep(paths: &SyncPaths, keep_days: u64) -> usize {
-    let Ok(entries) = std::fs::read_dir(&paths.trash) else {
-        return 0;
-    };
-    let keep_ms = (keep_days.min(3650) as i64) * 24 * 3600 * 1000;
+    let keep_ms = (keep_days.min(36500) as i64) * 24 * 3600 * 1000;
     let now = now_ms();
     let mut removed = 0;
+    let versions = paths.root.join("versions");
+    if crate::wire::check_no_links(&paths.root, &versions).is_ok() {
+        if let Ok(entries) = std::fs::read_dir(versions) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some((time, suffix)) = name.to_str().and_then(|n| n.split_once('-')) else {
+                    continue;
+                };
+                let Some(hex) = suffix
+                    .strip_suffix(".data")
+                    .or_else(|| suffix.strip_suffix(".name"))
+                else {
+                    continue;
+                };
+                if crate::ids::is_lower_hex(hex, 16)
+                    && time.len() == 13
+                    && time
+                        .parse::<i64>()
+                        .is_ok_and(|at| now.saturating_sub(at) > keep_ms)
+                    && std::fs::remove_file(entry.path()).is_ok()
+                    && suffix.ends_with(".name")
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&paths.trash) else {
+        return removed;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let memory_copy = parse_memory_name(&name);
@@ -458,6 +884,29 @@ mod tests {
         assert_eq!(restored.messages, 2);
         assert!(list(&ctx.paths).is_empty());
         assert!(restore(&ctx, &id).is_err());
+    }
+
+    #[test]
+    fn empty_chat_can_restore_its_summary() {
+        let (_g, ctx) = crate::testing::ctx();
+        let _ = crate::testing::settings(&ctx);
+        db::write(ctx.db(), |tx| {
+            Ok(raw::create_session(tx, "desktop", "empty", 123)?)
+        })
+        .unwrap();
+        ctx.memory
+            .write_session_summary("desktop", "empty", "保留空会话摘要")
+            .unwrap();
+        let id = stash(&ctx, "desktop", "empty").unwrap().unwrap();
+        ctx.env.sessions.delete_session("desktop", "empty").unwrap();
+        remove_summary(&ctx, "desktop", "empty");
+        let imported = restore(&ctx, &id).unwrap();
+        assert_eq!(imported.messages, 0);
+        assert!(ctx
+            .memory
+            .read_session_summary("desktop", &imported.chat_id)
+            .unwrap()
+            .contains("保留空会话摘要"));
     }
 
     #[test]

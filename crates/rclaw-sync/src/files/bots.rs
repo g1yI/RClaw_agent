@@ -255,6 +255,7 @@ fn apply(
     name: &str,
     local: Option<&BotDef>,
     remote: &Option<RemoteBot>,
+    sync_memory: bool,
 ) -> std::result::Result<(), ApplyError> {
     let store = BotStore::new(&ctx.layout.base);
     match remote {
@@ -270,20 +271,24 @@ fn apply(
             Ok(())
         }
         None => {
-            // 别的设备删了这个 bot：数据目录（记忆）挪进冲突副本，后悔了还能取回。
-            // 挪不动（不在同一个盘上等）就随定义一起删。
-            let data = bots_dir(ctx).join(name);
-            if data.is_dir() {
+            let backup = if sync_memory
+                && bots_dir(ctx)
+                    .join(name)
+                    .try_exists()
+                    .map_err(|e| ApplyError::Retryable(e.to_string()))?
+            {
                 let kept = ctx.paths.conflicts.join("bots");
-                let moved = std::fs::create_dir_all(&kept).and_then(|()| {
-                    std::fs::rename(&data, kept.join(format!("{name}.{}", stamp_now())))
-                });
-                if let Err(error) = moved {
-                    tracing::warn!("保留 bot「{name}」的数据目录失败: {error}");
-                }
-            }
+                std::fs::create_dir_all(&kept).map_err(|e| ApplyError::Retryable(e.to_string()))?;
+                Some(kept.join(format!(
+                    "{name}.{}.{}",
+                    stamp_now(),
+                    crate::ids::random_hex::<4>()
+                )))
+            } else {
+                None
+            };
             store
-                .delete(name)
+                .delete_synced(name, backup.as_deref())
                 .map(|_| ())
                 .map_err(|e| ApplyError::Retryable(e.to_string()))?;
             // 定义副本在删除成功后写：删除失败重试不会每轮堆积副本。
@@ -504,7 +509,7 @@ pub(crate) fn reconcile(
             Step::Apply { remote, .. } => {
                 let def = local.get(name).and_then(Option::as_ref);
                 touched = true;
-                apply(ctx, name, def, remote).err()
+                apply(ctx, name, def, remote, s.scopes.memory).err()
             }
             Step::Reject { reason, .. } => Some(ApplyError::Rejected(reason.clone())),
             _ => None,
@@ -533,7 +538,7 @@ pub(crate) fn reconcile(
                     publish(tx, s, scope::BOT, name, op)?;
                     set_base(tx, name, base)?;
                     set_base_source(tx, name, base.as_ref().map(|_| builtin_of(name)))?;
-                    if matches!(op, Op::BotDel { .. }) {
+                    if s.scopes.memory && matches!(op, Op::BotDel { .. }) {
                         memory::retire_bot(tx, s, name)?;
                         super::daily::retire(tx, name, Some(s))?;
                     }
@@ -552,8 +557,10 @@ pub(crate) fn reconcile(
                         // 这个名字在本机又有定义了。
                         Some(_) => db::state_del(tx, SCOPE_GONE, name)?,
                         None => {
-                            memory::forget_bot(tx, name)?;
-                            super::daily::retire(tx, name, None)?;
+                            if s.scopes.memory {
+                                memory::forget_bot(tx, name)?;
+                                super::daily::retire(tx, name, None)?;
+                            }
                             // 记下被删掉的这份禁用了哪些工具：之后同名的定义再来，不能
                             // 因为「本机没有它」就不问。本机本来就没有它的（已经删过一
                             // 次），上次记下的留着。
@@ -747,6 +754,7 @@ pub(crate) fn decide(
             &name,
             local.as_ref(),
             &Some((remote, hash.clone(), builtin)),
+            _s.scopes.memory,
         )
         .map_err(|error| match error {
             ApplyError::Rejected(message) => SyncError::invalid(message),
@@ -1116,6 +1124,32 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(again.is_new());
+    }
+
+    #[test]
+    fn sync_guard_bot_delete_preserves_private_notes_and_requires_a_backup() {
+        for memory in [true, false] {
+            let a = Device::new();
+            let mut b = Device::new();
+            b.settings.scopes.memory = memory;
+            store(&a).save("writer", bot("写作", &[])).unwrap();
+            exchange(&a, &b);
+            let dir = b.ctx.layout.base.join("bots/writer");
+            let notes = rclaw_store::MemoryStore::new(rclaw_store::Layout::new(dir.clone()));
+            notes
+                .edit_daily("2026-01-01", None, Some("独有日记"))
+                .unwrap();
+            let backup = b.ctx.paths.conflicts.join("bots");
+            std::fs::write(&backup, "不可写目录").unwrap();
+            store(&a).delete("writer").unwrap();
+            exchange(&a, &b);
+            assert!(notes.read_daily("2026-01-01").unwrap().is_some());
+            assert_eq!(store(&b).get("writer").is_ok(), memory);
+            std::fs::remove_file(&backup).unwrap();
+            sync_files(&b);
+            assert!(store(&b).get("writer").is_err());
+            assert_eq!(dir.exists(), !memory);
+        }
     }
 
     #[test]

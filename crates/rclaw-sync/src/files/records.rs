@@ -33,43 +33,195 @@ pub(crate) fn enabled(range: &Range, domain: &str) -> bool {
     match domain {
         "project" | "member" => range.projects && range.sessions,
         "comparison" => range.comparisons,
-        "group" | "group-line" => range.bot_chats && range.sessions && range.bots,
-        "document" => range.documents,
-        "summary" => range.summaries && range.sessions,
+        "message-edit" => range.sessions,
+        "group-edit" | "bot-edit" | "group" | "group-line" => {
+            range.bot_chats && range.sessions && range.bots
+        }
+        "document" | "document-view" => range.documents,
+        "document-origin" => range.documents && range.sessions,
+        "summary" | "detached-summary" => range.summaries && range.sessions,
+        "bot-summary" => range.summaries && range.sessions && range.bot_chats && range.bots,
+        "saved-path" => range.preferences && range.sessions && range.attachments,
+        "bot-path" => {
+            range.preferences
+                && range.sessions
+                && range.attachments
+                && range.bot_chats
+                && range.bots
+        }
+        "session-model" => range.preferences && range.sessions,
+        "bot-model" => range.preferences && range.sessions && range.bots && range.bot_chats,
         "skill-state" => range.skills,
         "cron-result" => range.cron_results && range.cron,
         "workflow" => range.workflows,
         "gbrain" => range.gbrain,
+        "memory-layout" => range.archives && range.memory,
+        "bot-layout" => range.archives && range.memory && range.bots,
+        "skill-activity" => range.skills && range.archives,
+        "group-watermarks" => range.archives && range.bot_chats && range.bots && range.sessions,
+        "retention" => range.recycle_bin,
+        "preference" => range.preferences,
+        "wxbot" => {
+            range.channel_data && range.sessions && range.channels.iter().any(|c| c == "wxbot")
+        }
+        "workspace" => range.workspace,
+        "workflow-file" => range.workflows && range.workflow_files,
+        "persona-backup" => range.archives && range.persona,
+        "skill-archive" => range.archives && range.skills,
+        "trash-summary" | "trash-bot-summary" => {
+            range.summaries
+                && range.recycle_bin
+                && range.sessions
+                && (domain == "trash-summary" || range.bot_chats && range.bots)
+        }
+        "trash-project" | "trash-bot-project" => {
+            range.projects
+                && range.recycle_bin
+                && range.sessions
+                && (domain == "trash-project" || range.bot_chats && range.bots)
+        }
+        "trash-chat" => range.recycle_bin && range.sessions,
+        "trash-bot" => range.recycle_bin && range.sessions && range.bot_chats && range.bots,
+        "trash-memory" => range.recycle_bin && range.memory,
+        "trash-bot-memory" => range.recycle_bin && range.memory && range.bots,
         _ => false,
     }
 }
 
+// 房间实例和多模型对比的原标识不可复用。恢复必须有新标识，迟到的写入不能复活旧实例。
+fn final_delete(domain: &str, key: &str) -> bool {
+    domain == "group" || (domain == "comparison" && key.starts_with("chats/"))
+}
+
+// 只以本机确实落地的变更作为删除依据，收件箱及尚未写入群文件的发言不算。
+fn observed(conn: &Connection, domain: &str, key: &str) -> Result<Vec<String>> {
+    let (sql, pattern) = if domain == "group" {
+        (
+            "SELECT max(hlc) FROM (
+            SELECT hlc FROM sync_state WHERE scope='record' AND key GLOB ?1 AND hash IS NOT NULL
+            UNION ALL SELECT hlc FROM sync_state WHERE scope='record-base' AND key=?2
+         ) GROUP BY substr(hlc,-16)",
+            format!("group-line/{key}/*"),
+        )
+    } else {
+        (
+            "SELECT max(hlc) FROM sync_state WHERE scope='record-base' AND key GLOB ?1
+         GROUP BY substr(hlc,-16)",
+            format!(
+                "comparison/*/{}/*",
+                key.rsplit('/').next().unwrap_or_default()
+            ),
+        )
+    };
+    let mut stmt = conn.prepare(sql)?;
+    stmt.raw_bind_parameter(1, pattern)?;
+    if domain == "group" {
+        stmt.raw_bind_parameter(2, format!("group/{key}"))?;
+    }
+    let rows = stmt
+        .raw_query()
+        .mapped(|r| r.get(0))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+// 已封段的本机发言或追问不再留在发件箱；删除端未看到的版本仍须保留一份。
+pub(super) fn unseen_local(
+    conn: &Connection,
+    s: &Settings,
+    domain: &str,
+    key: &str,
+) -> Result<bool> {
+    let Some(Op::RecordSet {
+        seen,
+        value: Value::Null,
+        ..
+    }) = super::row(conn, REGISTER, &format!("{domain}/{key}"))?.map(|r| r.op)
+    else {
+        return Ok(false);
+    };
+    if seen.is_empty() {
+        return Ok(false);
+    }
+    Ok(observed(conn, domain, key)?.iter().any(|clock| {
+        clock.rsplit_once('-').is_some_and(|(_, id)| {
+            s.is_me(id)
+                && !seen
+                    .iter()
+                    .any(|known| known.ends_with(id) && known >= clock)
+        })
+    }))
+}
+
 pub(super) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Result<bool> {
-    let Op::RecordSet { domain, key, value } = op else {
+    let Op::RecordSet {
+        domain, key, value, ..
+    } = op
+    else {
         return Ok(false);
     };
     if key.is_empty()
         || key.len() > 1024
         || key.chars().any(char::is_control)
         || stored.len() > MAX_BYTES
-        || !matches!(
-            domain.as_str(),
-            "project"
-                | "member"
-                | "comparison"
-                | "group"
-                | "group-line"
-                | "document"
-                | "summary"
-                | "skill-state"
-                | "cron-result"
-                | "workflow"
-                | "gbrain"
-        )
+        || !(super::portable::DOMAINS.contains(&domain.as_str())
+            || matches!(
+                domain.as_str(),
+                "project"
+                    | "member"
+                    | "comparison"
+                    | "group"
+                    | "group-line"
+                    | "message-edit"
+                    | "bot-edit"
+                    | "group-edit"
+                    | "document"
+                    | "document-view"
+                    | "document-origin"
+                    | "trash-summary"
+                    | "trash-bot-summary"
+                    | "trash-project"
+                    | "trash-bot-project"
+                    | "detached-summary"
+                    | "summary"
+                    | "bot-summary"
+                    | "session-model"
+                    | "bot-model"
+                    | "saved-path"
+                    | "bot-path"
+                    | "skill-state"
+                    | "cron-result"
+                    | "workflow"
+                    | "gbrain"
+                    | "preference"
+                    | "retention"
+                    | "wxbot"
+                    | "skill-activity"
+                    | "group-watermarks"
+                    | "memory-layout"
+                    | "bot-layout"
+            ))
     {
         return Err(SyncError::invalid("同步记录的类型、长度或键不合规"));
     }
     match domain.as_str() {
+        name if super::portable::DOMAINS.contains(&name) => {
+            super::portable::validate(name, key, value)?
+        }
+        "message-edit" | "bot-edit" | "group-edit" => super::edits::validate(domain, key, value)?,
+        "skill-activity" => super::activity::validate(key, value)?,
+        "memory-layout" | "bot-layout" => super::memory::validate_layout(domain, key, value)?,
+        "group-watermarks" => super::groups::validate(domain, key, value)?,
+        "wxbot" => super::channels::validate(key, value)?,
+        "retention"
+            if key != "days"
+                || value
+                    .as_u64()
+                    .is_none_or(|days| !(1..=36500).contains(&days)) =>
+        {
+            return Err(SyncError::invalid("回收站保留天数不合规"))
+        }
+        "preference" => super::preferences::validate(key, value)?,
         "gbrain" => crate::knowledge::validate(key, value)?,
         "project" | "member" => super::projects::validate(domain, key, value)?,
         "workflow" | "cron-result" => super::history::validate(domain, key, value)?,
@@ -78,6 +230,28 @@ pub(super) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
                 || serde_json::from_value::<(bool, bool)>(value.clone()).is_err() =>
         {
             return Err(SyncError::invalid("技能状态不合规"))
+        }
+        "trash-summary" | "trash-bot-summary" | "trash-project" | "trash-bot-project"
+            if !crate::trash::valid_chat_key(key)
+                || !value.is_null()
+                    && !value.as_str().is_some_and(|v| {
+                        if domain.ends_with("summary") {
+                            v.len() <= 1024 * 1024
+                        } else {
+                            crate::ids::is_sid(v)
+                        }
+                    }) =>
+        {
+            return Err(SyncError::invalid("回收站关联信息不合规"))
+        }
+        "document-view" if !crate::ids::is_digest(key) || value.as_i64().is_none_or(|n| n <= 0) => {
+            return Err(SyncError::invalid("文档打开时间无效"));
+        }
+        "document-origin"
+            if !crate::ids::is_digest(key)
+                || !(value.is_null() || value.as_str().is_some_and(crate::ids::is_sid)) =>
+        {
+            return Err(SyncError::invalid("文档来源无效"));
         }
         "document"
             if !crate::ids::is_digest(key)
@@ -88,28 +262,81 @@ pub(super) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
         "comparison" => super::comparisons::validate(key, value)?,
         "group" | "group-line" => super::groups::validate(domain, key, value)?,
 
-        "summary"
+        "saved-path" | "bot-path"
             if !key
                 .split_once('/')
                 .is_some_and(|(sid, gid)| crate::ids::is_sid(sid) && crate::ids::is_gid(gid))
-                || !(value.is_null()
-                    || value
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && s.len() <= 1024 * 1024)) =>
+                || !super::preferences::valid_paths(value) =>
+        {
+            return Err(SyncError::invalid("附件另存路径无效"))
+        }
+        "session-model" | "bot-model"
+            if !key.split_once('/').is_some_and(|(sid, gid)| {
+                crate::ids::is_sid(sid) && (gid == "root" || crate::ids::is_gid(gid))
+            }) || (!value.is_null()
+                && super::preferences::selection(value).as_ref() != Some(value)) =>
+        {
+            return Err(SyncError::invalid("会话模型设置无效"));
+        }
+        "detached-summary"
+            if !key.split_once('/').is_some_and(|(channel, chat)| {
+                crate::ids::is_valid_channel(channel)
+                    && crate::ids::valid_session_key(channel, chat)
+                    && !crate::merge::is_internal_chat(channel, chat)
+            }) || !(value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && v.len() <= 1024 * 1024)) =>
+        {
+            return Err(SyncError::invalid("独立摘要副本不合规"))
+        }
+        "summary" | "bot-summary"
+            if !key.split_once('/').is_some_and(|(sid, gid)| {
+                crate::ids::is_sid(sid) && (gid == "root" || crate::ids::is_gid(gid))
+            }) || !(value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 1024 * 1024)) =>
         {
             return Err(SyncError::invalid("摘要副本不合规"))
         }
         _ => {}
     }
     let path = format!("{domain}/{key}");
-    // 发言与任务回执为不可变事件。两个设备都已持有同一发言时，较新的时间戳不能再追加一次。
-    if matches!(domain.as_str(), "group-line" | "cron-result")
-        && db::state_get(conn, REGISTER, &path)?.is_some()
-    {
+    if final_delete(domain, key) {
+        if matches!(
+            super::row(conn, REGISTER, &path)?.map(|r| r.op),
+            Some(Op::RecordSet {
+                value: Value::Null,
+                ..
+            })
+        ) {
+            return Ok(false);
+        }
+        if value.is_null() {
+            db::state_put(conn, REGISTER, &path, hlc, None, Some(stored))?;
+            return Ok(true);
+        }
+    }
+    // 发言为不可变事件。两个设备都已持有同一发言时，较新的时间戳不能再追加一次。
+    if domain == "group-line" && db::state_get(conn, REGISTER, &path)?.is_some() {
         return Ok(false);
     }
+    if domain == "document-view" {
+        // 查看时间是单调值，离线设备的较新操作时钟不能覆盖更晚的查看时间。
+        if let Some(Op::RecordSet { value: prior, .. }) =
+            super::row(conn, REGISTER, &path)?.map(|r| r.op)
+        {
+            if prior.as_i64() >= value.as_i64() {
+                return Ok(false);
+            }
+        }
+        db::state_put(conn, REGISTER, &path, hlc, None, Some(stored))?;
+        db::state_del(conn, "document-index", "revision")?;
+        return Ok(true);
+    }
     let changed = put_remote(conn, REGISTER, &path, hlc, stored)?;
-    if changed && domain == "document" {
+    if changed && domain.starts_with("document") {
         db::state_del(conn, "document-index", "revision")?;
     }
     Ok(changed)
@@ -155,9 +382,7 @@ impl Table<'_> {
         local: Value,
         apply: impl FnOnce(&Value) -> Result<bool>,
     ) -> Result<()> {
-        let Some(tip) = session.tip.as_deref() else {
-            return Ok(());
-        };
+        let tip = session.tip.as_deref().unwrap_or("root");
         if !eligible(self.conn, self.settings, &session.channel, &session.chat_id)? {
             return Ok(());
         }
@@ -167,7 +392,7 @@ impl Table<'_> {
             .conn
             .query_row(
                 "SELECT key FROM sync_state AS s WHERE scope=?1 AND key>=?2 AND key<?3
-               AND EXISTS(SELECT 1 FROM sync_msg m WHERE m.session_id=?4 AND m.gid=substr(s.key,length(?2)+1))
+               AND (key=?2||'root' OR EXISTS(SELECT 1 FROM sync_msg m WHERE m.session_id=?4 AND m.gid=substr(s.key,length(?2)+1)))
                ORDER BY hlc DESC LIMIT 1",
                 rusqlite::params![REGISTER, prefix, format!("{prefix}~"), session.session_id],
                 |row| row.get(0),
@@ -203,9 +428,13 @@ impl Table<'_> {
     ) -> Result<()> {
         let hash = sha256_hex(serde_json::to_string(&local)?.as_bytes());
         let base = db::state_get(self.conn, BASE, base_key)?;
-        let changed = base
-            .as_ref()
-            .is_some_and(|base| base.hash.as_deref() != Some(hash.as_str()));
+        let changed = (self.domain == "document-view"
+            && remote.as_ref().is_some_and(
+                |row| matches!(&row.op,Op::RecordSet{value,..} if local.as_i64()>value.as_i64()),
+            ))
+            || base
+                .as_ref()
+                .is_some_and(|base| base.hash.as_deref() != Some(hash.as_str()));
         if let Some(Row {
             key: path,
             hlc,
@@ -213,8 +442,15 @@ impl Table<'_> {
             ..
         }) = remote
         {
-            if !changed || value == local {
-                if base.as_ref().is_some_and(|b| b.hlc >= hlc) {
+            let deleted = value.is_null() && final_delete(self.domain, key);
+            if !changed || value == local || deleted {
+                if base.as_ref().is_some_and(|b| {
+                    if deleted {
+                        b.hlc == hlc && local.is_null()
+                    } else {
+                        b.hlc >= hlc
+                    }
+                }) {
                     return Ok(());
                 }
                 if value != local {
@@ -240,6 +476,11 @@ impl Table<'_> {
         }
         let name = format!("{}/{key}", self.domain);
         let op = Op::RecordSet {
+            seen: if local.is_null() && final_delete(self.domain, key) {
+                observed(self.conn, self.domain, key)?
+            } else {
+                Vec::new()
+            },
             domain: self.domain.into(),
             key: key.into(),
             value: local,
@@ -265,6 +506,22 @@ impl Table<'_> {
     }
 }
 
+pub(crate) fn summary_store(
+    ctx: &crate::Ctx,
+    channel: &str,
+    chat: &str,
+) -> Result<rclaw_store::MemoryStore> {
+    if channel == "desktop" {
+        if let Some(name) = rclaw_store::bots::bot_name_for_chat(chat) {
+            let path = ctx.env.checked_path(&format!("bots/{name}"))?;
+            return Ok(rclaw_store::MemoryStore::new(rclaw_store::Layout::new(
+                path,
+            )));
+        }
+    }
+    Ok(ctx.memory.clone())
+}
+
 pub(super) fn summaries(ctx: &crate::Ctx, s: &Settings, report: &mut FilesReport) -> Result<()> {
     let names: BTreeSet<_> = ctx.memory.summary_files()?.into_iter().collect();
     let (sessions, tracked) = db::read(ctx.db(), |conn| {
@@ -279,16 +536,17 @@ pub(super) fn summaries(ctx: &crate::Ctx, s: &Settings, report: &mut FilesReport
             .collect::<BTreeSet<_>>();
         Ok((map::all_sessions(conn)?, tracked))
     })?;
+    detached_summaries(ctx, s, report, &names, &sessions)?;
     for session in sessions {
         let channel = &session.channel;
         let chat = &session.chat_id;
-        if session.tip.is_none()
-            || (!tracked.contains(&session.sid)
-                && !names.contains(&format!(
-                    "{}_{}.md",
-                    rclaw_store::percent_encode_key(channel),
-                    rclaw_store::percent_encode_key(chat)
-                )))
+        if !chat.starts_with("bot-")
+            && !tracked.contains(&session.sid)
+            && !names.contains(&format!(
+                "{}_{}.md",
+                rclaw_store::percent_encode_key(channel),
+                rclaw_store::percent_encode_key(chat)
+            ))
         {
             continue;
         }
@@ -299,7 +557,16 @@ pub(super) fn summaries(ctx: &crate::Ctx, s: &Settings, report: &mut FilesReport
             report.retry = true;
             continue;
         };
-        let text = match ctx.memory.read_session_summary(channel, chat) {
+        if let Some(name) = rclaw_store::bots::bot_name_for_chat(chat) {
+            if rclaw_store::BotStore::new(&ctx.layout.base)
+                .get(name)
+                .is_err()
+            {
+                continue;
+            }
+        }
+        let memory = summary_store(ctx, channel, chat)?;
+        let text = match memory.read_session_summary(channel, chat) {
             Ok(text) if text.len() <= 1024 * 1024 => text,
             Ok(_) => {
                 tracing::warn!("跳过超过 1 MiB 的会话摘要副本");
@@ -323,14 +590,111 @@ pub(super) fn summaries(ctx: &crate::Ctx, s: &Settings, report: &mut FilesReport
             let mut table = Table {
                 conn: tx,
                 settings: s,
-                domain: "summary",
+                domain: if chat.starts_with("bot-") {
+                    "bot-summary"
+                } else {
+                    "summary"
+                },
                 reload: Reload::Memory,
                 report,
             };
             table.session(&session, local, |remote| {
-                Ok(ctx
-                    .memory
-                    .sync_summary_copy(channel, chat, &text, remote.as_str())?)
+                Ok(memory.sync_summary_copy(channel, chat, &text, remote.as_str())?)
+            })
+        })?;
+    }
+    Ok(())
+}
+
+// 没有会话行的历史副本只同步 Markdown，不据此创建会话。会话出现后改用分支记录。
+fn detached_summaries(
+    ctx: &crate::Ctx,
+    s: &Settings,
+    report: &mut FilesReport,
+    names: &BTreeSet<String>,
+    sessions: &[SessionMap],
+) -> Result<()> {
+    let domain = "detached-summary";
+    let mut pending = db::read(ctx.db(), |tx| keys(tx, domain))?;
+    let mapped = sessions
+        .iter()
+        .map(|v| format!("{}/{}", v.channel, v.chat_id))
+        .collect::<BTreeSet<_>>();
+    let mut collect = |name: &str, bot: Option<&str>| {
+        let Some((channel, chat)) = name.strip_suffix(".md").and_then(|n| n.split_once('_')) else {
+            return;
+        };
+        let (Ok(channel), Ok(chat)) = (
+            percent_encoding::percent_decode_str(channel).decode_utf8(),
+            percent_encoding::percent_decode_str(chat).decode_utf8(),
+        ) else {
+            return;
+        };
+        let owner = if channel == "desktop" {
+            rclaw_store::bots::bot_name_for_chat(&chat)
+        } else {
+            None
+        };
+        let key = format!("{channel}/{chat}");
+        if owner == bot && !mapped.contains(&key) {
+            pending.insert(key);
+        }
+    };
+    for name in names {
+        collect(name, None);
+    }
+    let bots = rclaw_store::BotStore::new(&ctx.layout.base);
+    if s.scopes.bots && s.scopes.bot_chats {
+        for (bot, _) in bots.list() {
+            for name in summary_store(ctx, "desktop", &format!("bot-{bot}"))?.summary_files()? {
+                collect(&name, Some(&bot));
+            }
+        }
+    }
+    for key in pending {
+        let Some((channel, chat)) = key.split_once('/') else {
+            continue;
+        };
+        if !db::read(ctx.db(), |tx| eligible(tx, s, channel, chat))? {
+            continue;
+        }
+        if channel == "desktop"
+            && rclaw_store::bots::bot_name_for_chat(chat).is_some_and(|bot| bots.get(bot).is_err())
+        {
+            continue;
+        }
+        let Some(_guard) = ctx.gate.begin_merge(channel, chat) else {
+            report.retry = true;
+            continue;
+        };
+        let memory = summary_store(ctx, channel, chat)?;
+        db::write(ctx.db(), |tx| {
+            if !eligible(tx, s, channel, chat)? {
+                return Ok(());
+            }
+            if rclaw_store::session::raw::find_session(tx, channel, chat)?.is_some()
+                || db::state_get(tx, "summary-closed", &key)?.is_some()
+            {
+                return super::portable::withdraw(tx, s, domain, &key, report);
+            }
+            let text = memory.read_session_summary(channel, chat)?;
+            if text.len() > 1024 * 1024 {
+                return Ok(());
+            }
+            let local = if text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(clean_text(&text))
+            };
+            let mut table = Table {
+                conn: tx,
+                settings: s,
+                domain,
+                reload: Reload::Memory,
+                report,
+            };
+            table.sync(&key, local, |remote| {
+                Ok(memory.sync_summary_copy(channel, chat, &text, remote.as_str())?)
             })
         })?;
     }

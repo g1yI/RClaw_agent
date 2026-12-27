@@ -1644,6 +1644,33 @@ fn retire_local(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Result<()>
 }
 
 /// 本机任务表与上次发布的版本对比，差异发布出去。
+fn withdraw_definition(conn: &Connection, s: &Settings, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM sync_outbox WHERE json_extract(op,'$.t')='cron.put' AND json_extract(op,'$.id')=?1",[id])?;
+    let op = Op::CronDel {
+        owner: s.device.clone(),
+        id: id.into(),
+    };
+    publish_definition(conn, s, id, &op)?;
+    db::state_del(conn, SCOPE_BASE, id)?;
+    super::history::withdraw_job(conn, s, id)
+}
+
+pub(super) fn withdraw_private(
+    conn: &Connection,
+    s: &Settings,
+    channel: &str,
+    chat: &str,
+) -> Result<()> {
+    for row in super::rows(conn, scope::CRON, &format!("{}/", s.device))? {
+        if let Op::CronPut { id, job, .. } = row.op {
+            if job["channel"] == channel && job["chat_id"] == chat {
+                withdraw_definition(conn, s, &id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn publish_local(
     ctx: &Ctx,
     s: &Settings,
@@ -1659,7 +1686,10 @@ fn publish_local(
         let mut puts: Vec<(Op, String)> = Vec::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for job in &jobs {
-            if !is_job_id(&job.id) || !seen.insert(&job.id) {
+            if !is_job_id(&job.id)
+                || super::history::private(conn, s, &job.channel, &job.chat_id)?
+                || !seen.insert(&job.id)
+            {
                 continue;
             }
             let (value, target, hash) = wire_form(conn, job)?;
@@ -1693,16 +1723,17 @@ fn publish_local(
             let Op::CronPut { id, .. } = op else {
                 continue;
             };
+            // 读取定义与入队之间，目标可能已被设为仅本机。
+            if let Some(job) = jobs.iter().find(|j| j.id == *id) {
+                if super::history::private(tx, s, &job.channel, &job.chat_id)? {
+                    continue;
+                }
+            }
             publish_definition(tx, s, id, op)?;
             db::state_put(tx, SCOPE_BASE, id, db::HLC_ZERO, None, Some(hash))?;
         }
         for id in &dels {
-            let op = Op::CronDel {
-                owner: s.device.clone(),
-                id: id.clone(),
-            };
-            publish_definition(tx, s, id, &op)?;
-            db::state_del(tx, SCOPE_BASE, id)?;
+            withdraw_definition(tx, s, id)?;
         }
         Ok(())
     })

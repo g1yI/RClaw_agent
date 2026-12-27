@@ -1292,9 +1292,7 @@ impl SyncEngine {
 
     /// 标记 / 取消「仅本机」（§7.9）。
     pub fn set_local_only(&self, channel: &str, chat_id: &str, on: bool) -> Result<()> {
-        local::set_local_only(&self.inner.ctx, channel, chat_id, on)?;
-        self.notify(Trigger::LocalChange);
-        Ok(())
+        self.set_local_only_confirmed(channel, chat_id, on, true)
     }
 
     /// 同 [`Self::set_local_only`]，写事务内校验会话行主键（同键重建后旧确认失效）。
@@ -1308,6 +1306,7 @@ impl SyncEngine {
     ) -> Result<()> {
         local::set_local_only_checked(
             &self.inner.ctx,
+            &self.config(),
             channel,
             chat_id,
             on,
@@ -1327,7 +1326,15 @@ impl SyncEngine {
         on: bool,
         confirmed: bool,
     ) -> Result<()> {
-        local::set_local_only_checked(&self.inner.ctx, channel, chat_id, on, None, confirmed)?;
+        local::set_local_only_checked(
+            &self.inner.ctx,
+            &self.config(),
+            channel,
+            chat_id,
+            on,
+            None,
+            confirmed,
+        )?;
         self.notify(Trigger::LocalChange);
         Ok(())
     }
@@ -2157,19 +2164,39 @@ impl SyncEngine {
     /// 没有引擎线程替它清，用户打开回收站的这一刻就是清理的时机。
     pub fn trash_list(&self) -> Vec<TrashItem> {
         let paths = &self.inner.ctx.paths;
-        trash::sweep(paths, self.config().trash_days);
+        trash::sweep(paths, self.trash_days());
         trash::list(paths)
     }
 
     /// 从回收站恢复一个会话：作为新线程回到本机，并发布给其他设备。
     pub fn trash_restore(&self, id: &str) -> Result<Imported> {
-        let imported = trash::restore(&self.inner.ctx, id)?;
+        let imported = trash::restore_with(&self.inner.ctx, id, &self.config().scope_set())?;
         self.notify(Trigger::Imported);
         Ok(imported)
     }
 
     pub fn trash_remove(&self, id: &str) -> Result<()> {
-        trash::remove(&self.inner.ctx.paths, id)
+        trash::remove(&self.inner.ctx.paths, id)?;
+        self.notify(Trigger::LocalChange);
+        Ok(())
+    }
+
+    pub fn trash_days(&self) -> u64 {
+        let cfg = self.config();
+        if cfg.enabled && cfg.scope_set().recycle_bin {
+            files::portable::retention(&self.inner.ctx, cfg.trash_days)
+        } else {
+            cfg.trash_days
+        }
+    }
+    pub fn file_versions(&self) -> Result<Vec<files::portable::Version>> {
+        files::portable::versions(&self.inner.ctx)
+    }
+    pub fn change_file_version(&self, id: &str, restore: bool) -> Result<()> {
+        files::portable::change_version(&self.inner.ctx, id, restore)?;
+        self.inner.ctx.host.reload(crate::Reload::Documents);
+        self.notify(Trigger::LocalChange);
+        Ok(())
     }
 
     /// 回收站里的记忆条目：因为同步而从本机的记忆文件里删掉的那些（别的设备删的，或者
@@ -2207,10 +2234,18 @@ impl SyncEngine {
         Ok(())
     }
 
-    pub fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) -> Result<()> {
+    pub fn cron_result(
+        &self,
+        channel: &str,
+        chat: &str,
+        id: &str,
+        name: &str,
+        text: &str,
+        success: bool,
+    ) -> Result<()> {
         let cfg = self.config();
         let scopes = cfg.scope_set();
-        if !cfg.enabled || !scopes.cron || !scopes.cron_results {
+        if !cfg.enabled || !scopes.cron {
             return Ok(());
         }
         let ctx = &self.inner.ctx;
@@ -2226,7 +2261,7 @@ impl SyncEngine {
             if settings.device.is_empty() {
                 return Ok(());
             }
-            files::history::cron_result(tx, &settings, id, name, text, success)
+            files::history::cron_result(tx, &settings, (channel, chat), id, name, text, success)
         })?;
         ctx.host.reload(crate::Reload::Cron);
         self.notify(Trigger::LocalChange);
@@ -2255,6 +2290,183 @@ impl SyncEngine {
         Ok(())
     }
 
+    fn channel_settings(&self) -> Result<Option<publish::Settings>> {
+        let cfg = self.config();
+        if !cfg.enabled || !cfg.scope_set().channel_data || !self.in_space()? {
+            return Ok(None);
+        }
+        let s = db::read(self.inner.ctx.db(), |conn| {
+            local::local_settings(conn, &cfg, self.inner.sessions_supported)
+        })?;
+        Ok(files::records::enabled(&db::Range::of(&s), "wxbot").then_some(s))
+    }
+    pub fn channel_history(
+        &self,
+        offset: u32,
+        contacts: bool,
+    ) -> Result<Vec<files::channels::Entry>> {
+        if self.channel_settings()?.is_none() {
+            return Ok(vec![]);
+        }
+        files::channels::list(&self.inner.ctx, offset, contacts)
+    }
+
+    pub fn save_contacts(
+        &self,
+        bucket: &str,
+        rows: Vec<(String, String, String, String)>,
+    ) -> Result<()> {
+        let permit = self.inner.ctx.space.enter();
+        if !permit.ok() {
+            return Ok(());
+        }
+        if let Some(s) = self.channel_settings()? {
+            files::channels::contacts(&self.inner.ctx, &s, bucket, rows)?;
+            self.notify(Trigger::LocalChange);
+        }
+        Ok(())
+    }
+
+    pub fn message_edits(
+        &self,
+        chat: &str,
+        instance: Option<&str>,
+        change: Option<(i64, Option<String>)>,
+    ) -> Result<files::edits::Edits> {
+        let ctx = &self.inner.ctx;
+        let cfg = self.config();
+        let permit = ctx.space.enter();
+        if !permit.ok() || !cfg.enabled || !cfg.scope_set().sessions || !self.in_space()? {
+            return if change.is_none() {
+                Ok(Default::default())
+            } else {
+                Err(SyncError::invalid("会话同步未开启"))
+            };
+        }
+        let exchange = |conn: &rusqlite::Connection, change| {
+            let settings = local::local_settings(conn, &cfg, self.inner.sessions_supported)?;
+            files::edits::exchange(conn, &settings, chat, instance, change)
+        };
+        if change.is_none() {
+            return db::read(ctx.db(), |conn| exchange(conn, None));
+        }
+        let edits = db::write(ctx.db(), |tx| exchange(tx, change))?;
+        self.notify(Trigger::LocalChange);
+        Ok(edits)
+    }
+
+    pub fn saved_paths(
+        &self,
+        chat: &str,
+        input: files::preferences::SavedPaths,
+    ) -> Result<files::preferences::SavedPaths> {
+        let ctx = &self.inner.ctx;
+        let cfg = self.config();
+        let permit = ctx.space.enter();
+        let scopes = cfg.scope_set();
+        if !permit.ok()
+            || !cfg.enabled
+            || !scopes.preferences
+            || !scopes.attachments
+            || !self.in_space()?
+        {
+            return Ok(Default::default());
+        }
+        let s = db::read(ctx.db(), |c| {
+            local::local_settings(c, &cfg, self.inner.sessions_supported)
+        })?;
+        let (mut paths, changed) = files::preferences::exchange_paths(ctx, &s, chat, input)?;
+        // 远端只能提供相对路径提示。只有本机的同一内容通过核对，界面才能显示“已保存”。
+        paths.retain(|key, path| {
+            key.split_once(':').is_some_and(|(blob, _)| {
+                self.attachment_file_matches("desktop", chat, blob, path, false) == Some(true)
+            })
+        });
+        if changed {
+            self.notify(Trigger::LocalChange);
+        }
+        Ok(paths)
+    }
+
+    pub fn portable_preferences(
+        &self,
+        input: files::preferences::Prefs,
+    ) -> Result<files::preferences::Prefs> {
+        let ctx = &self.inner.ctx;
+        let cfg = self.config();
+        let permit = ctx.space.enter();
+        if !cfg.enabled || !cfg.scope_set().preferences || !permit.ok() || !self.in_space()? {
+            return Ok(Default::default());
+        }
+        let settings = db::read(ctx.db(), |conn| {
+            local::local_settings(conn, &cfg, self.inner.sessions_supported)
+        })?;
+        let (changes, published) = files::preferences::exchange(ctx, &settings, input)?;
+        if published {
+            self.notify(Trigger::LocalChange);
+        }
+        Ok(changes)
+    }
+
+    pub fn change_receipt(&self, key: &str, restore: bool) -> Result<()> {
+        let ctx = &self.inner.ctx;
+        let cfg = self.config();
+        let permit = ctx.space.enter();
+        if !permit.ok()
+            || !cfg.enabled
+            || !cfg.scope_set().cron_results
+            || !cfg.scope_set().cron
+            || !self.in_space()?
+        {
+            return Err(SyncError::invalid("定时回执同步未开启"));
+        }
+        db::write(ctx.db(), |tx| {
+            let settings = local::local_settings(tx, &cfg, self.inner.sessions_supported)?;
+            files::history::change_receipt(tx, &settings, key, restore)
+        })?;
+        ctx.host.reload(crate::Reload::Cron);
+        self.notify(Trigger::LocalChange);
+        Ok(())
+    }
+
+    fn workflow_settings(&self) -> Result<crate::publish::Settings> {
+        let cfg = self.config();
+        let scopes = cfg.scope_set();
+        if !cfg.enabled || !scopes.workflows || !scopes.workflow_files || !self.in_space()? {
+            return Err(SyncError::invalid("工作流文件同步未开启"));
+        }
+        db::read(self.inner.ctx.db(), |c| {
+            local::local_settings(c, &cfg, self.inner.sessions_supported)
+        })
+    }
+
+    pub fn received_scripts(&self) -> Result<Vec<String>> {
+        let ctx = &self.inner.ctx;
+        let permit = ctx.space.enter();
+        if !permit.ok() || !self.config().scope_set().workflow_files {
+            return Ok(vec![]);
+        }
+        files::recovery::received(ctx, &self.workflow_settings()?)
+    }
+
+    pub fn received_script(
+        &self,
+        key: &str,
+    ) -> Result<(
+        String,
+        Option<rclaw_store::workflow_copy::Checkpoint>,
+        String,
+    )> {
+        let ctx = &self.inner.ctx;
+        let permit = ctx.space.enter();
+        if !permit.ok() {
+            return Err(SyncError::invalid("同步空间正在切换"));
+        }
+        let (script, point) = files::recovery::load(ctx, &self.workflow_settings()?, key)?;
+        let digest = crate::crypto::sha256_hex(&serde_json::to_vec(&(key, &script, &point))?);
+        Ok((script, point, digest))
+    }
+
     pub fn execution_history(
         &self,
         domain: &str,
@@ -2264,7 +2476,7 @@ impl SyncEngine {
         let scopes = config.scope_set();
         let enabled = match domain {
             "workflow" => scopes.workflows,
-            "cron-result" => scopes.cron_results && scopes.cron,
+            "cron-result" | "cron-archive" => scopes.cron_results && scopes.cron,
             _ => return Err(SyncError::invalid("未知历史类型")),
         };
         if !config.enabled || !enabled {

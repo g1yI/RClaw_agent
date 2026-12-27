@@ -266,12 +266,18 @@ fn in_scope(
             {
                 return Ok(false);
             }
+            if range.as_ref().is_some_and(|r| {
+                !crate::op::key_enabled(r, domain, value["key"].as_str().unwrap_or_default())
+            }) {
+                return Ok(false);
+            }
             if domain == "gbrain" {
                 return Ok(range
                     .as_ref()
                     .is_some_and(|r| crate::knowledge::sendable(r, value)));
             }
-            if matches!(domain, "summary" | "member") {
+
+            if crate::op::session_record(domain) {
                 let Some((sid, _)) = value
                     .get("key")
                     .and_then(|v| v.as_str())
@@ -336,6 +342,16 @@ fn read_pending(conn: &Connection, ctx: &Ctx, budget: usize) -> Result<Vec<Pendi
             // 完整的线上行按线程过滤，行引用按会话过滤。载入后再核对一次通道。
             if !in_scope(conn, &range, &kind, &value)? {
                 continue;
+            }
+            let mut value = value;
+            if let Some(id) = session_id.filter(|_| {
+                kind == "session.set"
+                    || (kind == "record.set"
+                        && crate::op::session_record(value["domain"].as_str().unwrap_or_default()))
+            }) {
+                if let Some(m) = map::session_map(conn, id)? {
+                    crate::op::mark_route(&mut value, &m.channel, &m.chat_id);
+                }
             }
             let body = match (kind.as_str(), value.get("ref").and_then(|v| v.as_i64())) {
                 ("msg", Some(message_id)) => match load_row(conn, ctx, message_id)? {
@@ -475,7 +491,8 @@ fn prepare(ctx: &Ctx, opts: &SealOptions<'_>, pending: Vec<Pending>) -> Result<V
                     new_refs = Some(stored.to_column());
                 }
                 let message_id = row.message_id;
-                let line = Op::Msg(Box::new(MsgOp { sid, msg: row.msg })).to_line(&item.hlc)?;
+                let line = Op::Msg(Box::new(MsgOp { sid, msg: row.msg }))
+                    .to_line_for(&item.hlc, Some((&row.channel, &row.chat_id)))?;
                 Ready {
                     outbox_id: item.outbox_id,
                     line: Some(line),

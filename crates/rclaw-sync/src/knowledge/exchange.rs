@@ -260,8 +260,18 @@ async fn run(
             if store.unchanged(&stamp) {
                 return Ok(None);
             }
-            let book = ledger(ctx)?;
             let mut snapshot = store.snapshot(&parts, &libs).map_err(error)?;
+            let checkpoint = snapshot.checkpoint().map_err(error)?;
+            db::write(ctx.db(), |tx| {
+                let expected = db::state_get(tx, INFO, "checkpoint")?.and_then(|r| r.value);
+                if expected != checkpoint || (expected.is_none() && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_state WHERE scope=?1)",[BASE],|r|r.get::<_,bool>(0))?) {
+                    // 新挂载的库仅从空间重新建立基线。旧库里存在的对象不能据此推断为本机删除。
+                    tx.execute("DELETE FROM sync_state WHERE scope IN (?1,?2,?3)",[BASE, LOCAL, FETCH])?;
+                }
+                Ok(())
+            })?;
+            let book = ledger(ctx)?;
             let mut hashes = BTreeMap::new();
             for (key, item) in &mut snapshot.items {
                 // 同一受管原件可被多个库引用。子集设备不能因为主库不可见而反复改写归属。
@@ -296,6 +306,7 @@ async fn run(
     let mut waiting = 0usize;
     let mut more = false;
     let empty = crypto::sha256_hex(b"null");
+    let allow_deletions = range.gbrain_parts.iter().any(|p| p == "deletions");
     for key in all {
         if !commit.valid() {
             return Err(error("同步空间已切换"));
@@ -354,6 +365,13 @@ async fn run(
                             continue;
                         }
                     };
+                    if !allow_deletions
+                        && local.is_some_and(|old| {
+                            item.as_ref().is_none_or(|new| new.removes_rows_from(old))
+                        })
+                    {
+                        continue;
+                    }
                     let seen = base.is_some_and(|b| {
                         let author = b.hlc.rsplit('-').next().unwrap_or_default();
                         m.seen.get(author).is_some_and(|last| last >= &b.hlc)
@@ -448,6 +466,7 @@ async fn run(
                 });
         let needs_node = local.and_then(|i| i.first(kind)).is_some_and(|r| {
             !r["kb_node_id"].is_null()
+                || (kind == "kb_search_feedback" && !r["node_id"].is_null())
                 || r["evidence_json"]
                     .as_str()
                     .is_some_and(|json| json.contains("\"kb_node_id\""))
@@ -475,6 +494,21 @@ async fn run(
         };
         if !allowed(&range, &key, &m) {
             continue;
+        }
+        if !allow_deletions && changed {
+            if let (Some(item), Some((_, prior))) = (local, remote) {
+                if transfer.fetched.len() >= MAX_TRANSFERS && prior.payload.is_some() {
+                    more = true;
+                    continue;
+                }
+                if transfer
+                    .incoming(kind, prior)
+                    .await?
+                    .is_some_and(|old| item.removes_rows_from(&old))
+                {
+                    continue;
+                }
+            }
         }
         if transfer.sent.len() >= MAX_TRANSFERS {
             more = true;
@@ -529,6 +563,9 @@ async fn run(
         && acknowledged.is_empty()
         && !more
         && waiting == 0;
+    let checkpoint = ids::random_hex::<16>();
+    let advance = !outgoing.is_empty() || !incoming.is_empty() || !acknowledged.is_empty();
+    let next = checkpoint.clone();
     let token = commit.token();
     let done = blocking(move || {
         if idle {
@@ -538,7 +575,10 @@ async fn run(
         if !token.valid() {
             return Err(error("同步空间已切换"));
         }
-        snapshot.apply(incoming).map_err(error)
+        // 先更新知识库。若此后崩溃，两份标记不同，下次按新库处理。
+        snapshot
+            .apply_with_checkpoint(incoming, advance.then_some(next.as_str()))
+            .map_err(error)
     })
     .await?;
     waiting += done.deferred.len();
@@ -581,6 +621,19 @@ async fn run(
         if !commit.valid() {
             return Err(error("同步空间已切换"));
         }
+        if !super::store(ctx).is_some_and(|active| Arc::ptr_eq(&active, &store)) {
+            return Err(error("内嵌知识库已切换，下一轮重新对比"));
+        }
+        if advance {
+            db::state_put(
+                tx,
+                INFO,
+                "checkpoint",
+                db::HLC_ZERO,
+                None,
+                Some(&checkpoint),
+            )?;
+        }
         for id in transfer.sent.keys() {
             db::state_put(tx, OWNED, id, db::HLC_ZERO, None, None)?;
         }
@@ -606,6 +659,7 @@ async fn run(
                 REGISTER,
                 &path,
                 &Op::RecordSet {
+                    seen: vec![],
                     domain: "gbrain".into(),
                     key: key.clone(),
                     value,

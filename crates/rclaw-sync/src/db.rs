@@ -128,6 +128,18 @@ pub struct Range {
     #[serde(default)]
     pub workflows: bool,
     #[serde(default)]
+    pub workspace: bool,
+    #[serde(default)]
+    pub workflow_files: bool,
+    #[serde(default)]
+    pub preferences: bool,
+    #[serde(default)]
+    pub archives: bool,
+    #[serde(default)]
+    pub recycle_bin: bool,
+    #[serde(default)]
+    pub channel_data: bool,
+    #[serde(default)]
     pub gbrain: bool,
     #[serde(default)]
     pub gbrain_parts: Vec<String>,
@@ -161,6 +173,12 @@ impl Range {
             summaries: s.scopes.summaries,
             cron_results: s.scopes.cron_results,
             workflows: s.scopes.workflows,
+            workspace: s.scopes.workspace,
+            workflow_files: s.scopes.workflow_files,
+            preferences: s.scopes.preferences,
+            archives: s.scopes.archives,
+            recycle_bin: s.scopes.recycle_bin,
+            channel_data: s.scopes.channel_data,
             gbrain: s.scopes.gbrain,
             gbrain_parts: s.gbrain_parts.clone(),
             gbrain_libraries: s.gbrain_libraries.clone(),
@@ -784,19 +802,32 @@ pub fn blob_register_or_upload(
 /// 附件永远挡住。
 pub fn blobs_for_upload(
     conn: &Connection,
-    skip_skill: bool,
-    skill_scope: &str,
-    named_scope: &str,
+    range: Option<&Range>,
     limit: usize,
 ) -> Result<Vec<BlobRow>> {
-    if !skip_skill {
-        return blobs_in_state(conn, BLOB_PENDING, limit);
-    }
-    let mut stmt = conn.prepare_cached(
-        "SELECT b.blob_id, b.rel_path, b.size, b.state FROM sync_blob b          WHERE b.state = ?1 AND (              NOT EXISTS (SELECT 1 FROM sync_state s WHERE s.scope = ?2 AND s.key = b.blob_id)              OR EXISTS (SELECT 1 FROM sync_state s WHERE s.scope = ?3 AND s.key = b.blob_id)          ) ORDER BY b.rowid LIMIT ?4",
-    )?;
+    let domains = crate::files::portable::DOMAINS
+        .iter()
+        .filter(|domain| range.is_none_or(|r| crate::files::records::enabled(r, domain)))
+        .collect::<Vec<_>>();
+    // 先按范围选择上传原因，再分页。不能让暂停的文件占据队首。
+    let mut stmt=conn.prepare_cached("SELECT b.blob_id,b.rel_path,b.size,b.state FROM sync_blob b
+        WHERE b.state=?1 AND (
+            EXISTS(SELECT 1 FROM sync_state WHERE scope='blob-named' AND key=b.blob_id)
+            OR (?2 AND EXISTS(SELECT 1 FROM sync_state WHERE scope='blob-skill' AND key=b.blob_id))
+            OR (EXISTS(SELECT 1 FROM sync_state WHERE scope='blob-file' AND key=b.blob_id)
+             AND EXISTS(SELECT 1 FROM sync_state WHERE scope='record'
+               AND substr(key,1,instr(key,'/')-1) IN (SELECT value FROM json_each(?3))
+               AND json_extract(value,'$.op.value.blob')=b.blob_id))
+            OR (?4 AND NOT EXISTS(SELECT 1 FROM sync_state WHERE scope IN ('blob-skill','blob-file') AND key=b.blob_id))
+        ) ORDER BY b.rowid LIMIT ?5")?;
     let rows = stmt.query_map(
-        params![BLOB_PENDING, skill_scope, named_scope, limit as i64],
+        params![
+            BLOB_PENDING,
+            range.is_none_or(|r| r.skills),
+            serde_json::to_string(&domains)?,
+            range.is_none_or(|r| r.attachments),
+            limit as i64
+        ],
         row_to_blob,
     )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

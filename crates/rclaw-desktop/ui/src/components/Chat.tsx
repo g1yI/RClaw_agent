@@ -1,3 +1,4 @@
+import { HistoryChange, displayedText, useHistoryChanges } from "./HistoryChanges";
 import React, {
   Fragment,
   useCallback,
@@ -57,6 +58,7 @@ export interface Entry {
   /** 持久化消息行 id：恢复条目自带，直播条目由 turn 收尾的增量回填原位盖章；
    *  「分叉到新会话」的锚点，没有它 = 该条目尚未落库。 */
   msgId?: number;
+  corrected?: boolean;
   /** 发送失败标记：这条消息没有落库（永远拿不到行 id），不得作为「分叉到新会话」
    *  的锚点。 */
   sendFailed?: boolean;
@@ -606,7 +608,7 @@ function PlanStepsCard({
 /** 对话页（展示组件）：消息与忙碌状态由 App 按会话持有，切页 / 切会话不丢失。
  *  斜杠命令（/search /context …）直接在输入框输入。 */
 export default function Chat({
-  entries,
+  entries: originalEntries,
   busy,
   hasOlder = false,
   olderLoading = false,
@@ -643,6 +645,12 @@ export default function Chat({
   workspacePendingFor,
   suspended = false,
 }: Props) {
+  const historyChanges = useHistoryChanges(sessionKey, null);
+  const entries = useMemo(() => originalEntries.map((e) => {
+    const change = e.msgId ? historyChanges.changes[e.msgId] : null;
+    return change == null || (e.role !== "user" && e.role !== "assistant")
+      ? e : { ...e, content: displayedText(e.content, change), corrected: true };
+  }), [originalEntries, historyChanges.changes]);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // 会话文字大小：桌面 Ctrl+滚轮、安卓双指捏合。监听走原生 addEventListener——
@@ -2424,7 +2432,7 @@ export default function Chat({
     const items: GalleryItem[] = [];
     const seen = new Set<string>();
     for (const e of entries) {
-      if (e.role !== "user" && e.role !== "assistant") continue;
+      if (e.corrected || (e.role !== "user" && e.role !== "assistant")) continue;
       // 这条消息登记的附件：不在这台设备上（或本机同名文件已经不是这一份）的不进
       // 时间线——画廊按路径读取，放进去会滑到一张同名、不同内容的图；进了的带上
       // 对象名，读取前由后端核对。
@@ -2817,7 +2825,7 @@ export default function Chat({
                 >
                   {e.content}
                 </div>
-                <MediaPreviews
+                {!e.corrected && <MediaPreviews
                   content={e.content}
                   chatId={sessionKey}
                   msgId={e.msgId}
@@ -2840,7 +2848,7 @@ export default function Chat({
                       : undefined
                   }
                   workspacePendingFor={workspacePendingFor}
-                />
+                />}
                 {/* 操作行：复制 / 引用 / 分叉图标 + 时间（时间在最右），单行排列；
                     窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 → 引用 →
                     分叉 → 时间）。上边距各自带，没有有效时间且无按钮的条目整行
@@ -2857,6 +2865,7 @@ export default function Chat({
                         onQuote={() => setQuote({ who: "用户", text: buildQuoteText(e.content) })}
                       />
                       {onFork && <ForkButton onFork={() => onFork(e)} />}
+                    <HistoryChange history={historyChanges} id={e.msgId} text={e.content} />
                     </>
                   )}
                   <TimeTag ts={e.ts} />
@@ -2916,12 +2925,12 @@ export default function Chat({
               }`}
               {...(selectIds ? { onClick: () => toggleSelected(e.id) } : undefined)}
             >
-              <AssistantMarkdown
+              {e.corrected ? <div className="whitespace-pre-wrap">{e.content}</div> : <AssistantMarkdown
                 content={e.content}
                 selected={!!(selectIds && selected)}
                 selectable={textSelectId === e.id}
-              />
-              <MediaPreviews
+              />}
+              {!e.corrected && <MediaPreviews
                 content={e.content}
                 chatId={sessionKey}
                 msgId={e.msgId}
@@ -2942,7 +2951,7 @@ export default function Chat({
                     : undefined
                 }
                 workspacePendingFor={workspacePendingFor}
-              />
+              />}
               {/* 操作行：复制 / 引用 / 分叉图标 + 时间 + 模型信息（时间之后），
                   单行排列；窄屏（手机）与桌面完全同款（同一组按钮都可见：复制 →
                   引用 → 分叉 → 时间 → 模型信息）。时间及前面按钮的位置因此固定，
@@ -2962,6 +2971,7 @@ export default function Chat({
                       onQuote={() => setQuote({ who: "助手", text: buildQuoteText(e.content) })}
                     />
                     {onFork && <ForkButton onFork={() => onFork(e)} />}
+                    <HistoryChange history={historyChanges} id={e.msgId} text={e.content} />
                   </>
                 )}
                 <TimeTag ts={e.ts} />

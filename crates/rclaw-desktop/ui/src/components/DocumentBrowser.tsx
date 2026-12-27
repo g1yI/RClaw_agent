@@ -154,6 +154,7 @@ export default function DocumentBrowser({
     anchorOffset?: number;
   } | null>(null);
   const [hint, setHint] = useState<string | null>(null);
+  const [hidden, setHidden] = useState<[string, string][] | null>(null);
   const [menu, setMenu] = useState<{
     item: DocumentItem;
     x: number;
@@ -828,6 +829,10 @@ export default function DocumentBrowser({
           >
             {direction === "asc" ? "↑" : "↓"}
           </button>
+          <button className="px-2 py-1 text-xs text-gray-300" onClick={() => {
+            if (hidden !== null) setHidden(null);
+            else void api.documentHidden().then(setHidden).catch((e) => setHint(String(e)));
+          }}>{hidden === null ? "已隐藏" : "收起隐藏列表"}</button>
           <button
             onClick={() => void rescans()}
             title="重新扫描交付文档（更新文件事实与补录输出目录）"
@@ -842,6 +847,20 @@ export default function DocumentBrowser({
           {hint}
         </div>
       )}
+      {hidden && <div className="max-h-40 overflow-auto px-3 py-2 text-xs text-gray-300">
+        {!hidden.length && "没有已隐藏的文档"}
+        {hidden.map(([id, name]) => <div className="flex justify-between gap-2 py-1" key={id}>
+          <span className="truncate" title={name}>{name}</span>
+          <button className="shrink-0 text-sky-400" onClick={async () => {
+            try {
+              setHidden(await api.documentHidden(id));
+              await refresh();
+            } catch (e) {
+              setHint(String(e));
+            }
+          }}>恢复显示</button>
+        </div>)}
+      </div>}
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-3">
         {loading ? (
           <div className="py-12 text-center text-xs text-gray-500">正在加载文档…</div>

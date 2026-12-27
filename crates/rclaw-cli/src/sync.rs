@@ -202,6 +202,9 @@ impl SessionGate for RuntimeGate {
         self.0.long_running_sessions(RUNNING_HINT_AFTER)
     }
 
+    fn model_changed(&self, channel: &str, chat: &str) {
+        self.0.invalidate_model_selection(channel, chat);
+    }
     fn session_changed(&self, channel: &str, chat_id: &str, deleted: bool) {
         if deleted {
             // 确认删除：运行期缓存 + 删除标记（运行时从此丢弃该会话的消息）+
@@ -382,8 +385,16 @@ impl Control {
 
 #[async_trait::async_trait]
 impl SyncControl for Control {
-    fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) {
-        if let Err(error) = self.0.cron_result(id, name, text, success) {
+    fn cron_result(
+        &self,
+        channel: &str,
+        chat: &str,
+        id: &str,
+        name: &str,
+        text: &str,
+        success: bool,
+    ) {
+        if let Err(error) = self.0.cron_result(channel, chat, id, name, text, success) {
             tracing::warn!("记录定时任务执行结果失败: {error}");
         }
     }

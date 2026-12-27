@@ -487,6 +487,15 @@ export default function Sidebar({
   const [archivedOpen, setArchivedOpen] = useState(
     () => localStorage.getItem("rclaw_sidebar_archived_open") === "1",
   );
+  useEffect(() => {
+    const refresh = () => {
+      setCollapsedGroups(loadCollapsedGroups());
+      setSidebarView(localStorage.getItem("rclaw_sidebar_view") === "projects" ? "projects" : "type");
+      setArchivedOpen(localStorage.getItem("rclaw_sidebar_archived_open") === "1");
+    };
+    window.addEventListener("rclaw-sync-preferences", refresh);
+    return () => window.removeEventListener("rclaw-sync-preferences", refresh);
+  }, []);
   const toggleArchived = () => {
     setArchivedOpen((v) => {
       const next = !v;

@@ -1,3 +1,4 @@
+import { watchPreferences } from "./lib/syncPreferences";
 import {
   useCallback,
   useEffect,
@@ -2619,6 +2620,25 @@ ${event.payload.command}
   const [syncPending, setSyncPending] = useState(0);
   // 多端同步是不是开着：只对同步有意义的入口（「仅本机对话」）据此显示。
   const [syncOn, setSyncOn] = useState(false);
+  const [syncPreferences, setSyncPreferences] = useState(false);
+  useEffect(() => {
+    if (!syncPreferences) return;
+    return watchPreferences((prefs) => {
+      const next = localStorage.getItem("rclaw_theme") as ThemeId | null;
+      if (next && THEME_IDS.includes(next)) applyTheme(next);
+      setChatFont(readStoredChatFont());
+      setTitleScroll(readStoredTitleScroll());
+      setSidebarCollapsed(localStorage.getItem("rclaw_sidebar") === "collapsed");
+      setTaskPanelOpen(localStorage.getItem("rclaw_task_panel") !== "hidden");
+      setLeftWidth(readStoredWidth("rclaw_sidebar_width", 288, LEFT_WIDTH_MIN, LEFT_WIDTH_MAX));
+      setRightWidth(readStoredWidth("rclaw_task_width", 288, RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX));
+      if (prefs) {
+        setSlogans(prefs.slogans);
+        setSloganInterval(prefs.interval_secs);
+        setSloganIdx(0);
+      }
+    });
+  }, [syncPreferences, applyTheme]);
   // 上一份角标的内容：每轮同步都会重新取一遍，内容没变就不换状态（不白白重渲染）。
   const syncMarksSig = useRef("");
   const loadSyncMarks = useCallback(async () => {
@@ -2638,7 +2658,8 @@ ${event.payload.command}
   }, []);
   const loadSyncPending = useCallback(async () => {
     try {
-      const { status: sync } = await api.syncStatus();
+      const { status: sync, config } = await api.syncStatus();
+      setSyncPreferences(sync.state !== "off" && !!config?.scopes.includes("preferences"));
       setSyncOn(sync.state !== "off");
       setSyncPending(sync.state === "off" ? 0 : sync.pending.length);
     } catch {

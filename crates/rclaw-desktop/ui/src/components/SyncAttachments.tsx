@@ -889,6 +889,23 @@ export function useSyncAttachmentLoader(chatId: string | null) {
       failed = null;
       // 另存的文件可能已经被删：清单不描述这些路径，先探一遍目录再归类。
       // 探活只返回候选——这期间可能已经有更新的一轮装载，顺序核对过再落。
+      if (list.length) {
+        const local = Object.fromEntries(Object.entries(cards.saved).filter(([key]) => cards.savedVerified[key] === true));
+        const remote = await api.syncSavedPaths(chatId, local).catch(() => ({}));
+        if (!alive || mine !== seq || chat !== chatId) return;
+        if (Object.keys(remote).length) {
+          const saved = { ...cards.saved };
+          const savedVerified = { ...cards.savedVerified };
+          for (const [key, rel] of Object.entries(remote as Record<string, string>)) {
+            if (saved[key] !== local[key] || cards.saving[key]) continue;
+            saved[key] = rel;
+            savedVerified[key] = true;
+            savedKeyGen[key] = (savedKeyGen[key] ?? 0) + 1;
+          }
+          cards = { ...cards, saved, savedVerified };
+          persistSaved(chatId, saved, savedVerified);
+        }
+      }
       const staleSaved = await probeSavedGone(chatId);
       if (!alive || mine !== seq || chat !== chatId) return;
       dropSavedGone(staleSaved);

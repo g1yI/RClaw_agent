@@ -844,10 +844,24 @@ pub(crate) fn origins(conn: &Connection) -> Result<Vec<(String, String)>> {
 /// 登记一个本机有、要传上去的附件对象（技能里的大文件；不看「同步附件」开没开）。登记
 /// 一律指向技能目录里的这一份：它的内容刚核对过，就是这个对象。排进队列时给对象记上
 /// 「技能依赖」这个上传原因：会话附件的范围收窄不能拦住它，不然接收端装不上同一个技能。
-fn register_upload(conn: &Connection, blob: &LocalBlob) -> Result<()> {
+pub(super) fn register_upload(conn: &Connection, blob: &LocalBlob, domain: &str) -> Result<()> {
+    let mark = || {
+        if domain == "skill" {
+            crate::attach::mark_skill_blob(conn, &blob.blob_id)
+        } else {
+            db::state_put(
+                conn,
+                "blob-file",
+                &blob.blob_id,
+                db::HLC_ZERO,
+                Some(domain),
+                None,
+            )
+        }
+    };
     let Some(found) = db::blob_get(conn, &blob.blob_id)? else {
         db::blob_register(conn, &blob.blob_id, &blob.rel_path, blob.size, BLOB_PENDING)?;
-        crate::attach::mark_skill_blob(conn, &blob.blob_id)?;
+        mark()?;
         return Ok(());
     };
     if found.state == BLOB_REMOTE
@@ -874,7 +888,7 @@ fn register_upload(conn: &Connection, blob: &LocalBlob) -> Result<()> {
         _ => BLOB_PENDING,
     };
     if state == BLOB_PENDING {
-        crate::attach::mark_skill_blob(conn, &blob.blob_id)?;
+        mark()?;
     }
     db::blob_set(conn, &blob.blob_id, &blob.rel_path, state)
 }
@@ -1230,7 +1244,7 @@ impl Run<'_> {
         drop(op);
         db::write(self.ctx.db(), |tx| {
             for blob in &blobs {
-                register_upload(tx, blob)?;
+                register_upload(tx, blob, "skill")?;
             }
             publish_prepared(tx, s, scope::SKILL, name, &prepared)?;
             set_base(tx, name, &new_base)?;

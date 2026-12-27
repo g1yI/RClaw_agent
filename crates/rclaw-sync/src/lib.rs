@@ -107,6 +107,7 @@ pub trait SessionGate: Send + Sync {
     /// 同步改动了一个会话（合入了消息，或把它删了）：运行时清掉这个会话的运行期状态
     /// （usage 锚点、压缩防抖等）。
     fn session_changed(&self, channel: &str, chat_id: &str, deleted: bool);
+    fn model_changed(&self, _channel: &str, _chat: &str) {}
 
     /// 在没有任何 turn、后台 review 运行的时候执行 `f`，执行期间也不会有新的启动（与
     /// 技能 curator 持同一道静默门，§8.4）。现在不空闲就不执行，返回 `false`，调用方留到

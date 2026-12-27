@@ -5,7 +5,6 @@
 //! 「同步附件」这个范围只决定传不传；消息里的引用清单只要会话在同步就照常记录，以后
 //! 打开附件同步时存量附件才有清单可依。
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +44,7 @@ fn is_path_char(c: char) -> bool {
 /// 一段正文里可能是工作区文件的相对路径：媒体回执行里的 `path="…"`，以及正文里写出来
 /// 的 `uploads/…`、`media/…`、`output/…`。每处给出从长到短的几种截法（文件名里可以有
 /// 空格和中文，路径后面又往往紧跟着别的字），由调用方挑出真实存在的那一个。
-fn path_candidates(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn path_candidates(text: &str) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let normalize = |raw: &str| -> Option<String> {
         let path = raw.replace('\\', "/");
@@ -996,58 +995,10 @@ pub async fn upload_pending(
     keys: &Arc<Keys>,
     limit: usize,
 ) -> Result<UploadBatch> {
-    let (attachments_on, skills_on, named, skill_marked) = offload(ctx, move |ctx| {
-        db::read(ctx.db(), |conn| {
-            let range = db::kv_json::<db::Range>(conn, db::KV_RANGE)?;
-            let attachments = range.as_ref().is_none_or(|range| range.attachments);
-            let skills = range.as_ref().is_none_or(|range| range.skills);
-            let named: HashSet<String> = db::state_scan(conn, SCOPE_NAMED, "")?
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect();
-            // 技能依赖的原因要一直读出来：「同步附件」开着时也得靠它把技能范围关着的
-            // 对象筛掉（技能定义还暂缓着，先传字节等于绕过技能范围）。
-            let skill_marked: HashSet<String> = db::state_scan(conn, SCOPE_SKILL_BLOB, "")?
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect();
-            Ok((attachments, skills, named, skill_marked))
-        })
-    })
-    .await?;
-    let skill_deps: HashSet<String> = if skills_on {
-        skill_marked.clone()
-    } else {
-        HashSet::new()
-    };
     let pending = offload(ctx, move |ctx| {
         db::read(ctx.db(), |conn| {
-            let mut rows = Vec::new();
-            if attachments_on {
-                // 技能依赖的对象在技能范围关着时不传（点名的除外）：它的 `skill.put`
-                // 还暂缓着，先传字节等于绕过技能范围。过滤放在 SQL 里做——先取前 N 个
-                // 再在内存里跳过，队首一堆暂停项会把后面的普通附件永远挡住。
-                return db::blobs_for_upload(
-                    conn,
-                    !skills_on,
-                    SCOPE_SKILL_BLOB,
-                    SCOPE_NAMED,
-                    limit,
-                );
-            }
-            // 「同步附件」关着：只传有别的上传原因的——别的设备点名要的（维护，照传），
-            // 以及技能范围开着时技能发布登记的大文件。
-            for blob_id in named.iter().chain(skill_deps.iter()) {
-                if rows.len() >= limit {
-                    break;
-                }
-                if let Some(row) = db::blob_get(conn, blob_id)? {
-                    if row.state == BLOB_PENDING {
-                        rows.push(row);
-                    }
-                }
-            }
-            Ok(rows)
+            let range = db::kv_json::<db::Range>(conn, db::KV_RANGE)?;
+            db::blobs_for_upload(conn, range.as_ref(), limit)
         })
     })
     .await?;

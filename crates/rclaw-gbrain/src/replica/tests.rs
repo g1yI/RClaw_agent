@@ -33,6 +33,8 @@ impl Brain {
                     "ocr",
                     "vectors",
                     "deletions",
+                    "research",
+                    "media",
                 ]
                 .map(str::to_string),
                 &["*".into()],
@@ -353,4 +355,72 @@ fn offline_imports_in_a_shared_library_match_and_ignore_local_row_numbers() {
         .unwrap();
     assert!(!b.store.unchanged("idle"));
     assert_eq!(keys(&a), keys(&b));
+}
+
+#[test]
+fn search_metadata_and_media_use_local_targets() {
+    use crate::kb::embedding_index as index;
+    let (a, b) = (Brain::new(), Brain::new());
+    a.seed();
+    let path = a.store.kb.join("picture.jpg");
+    std::fs::create_dir_all(&a.store.kb).unwrap();
+    std::fs::write(&path, b"picture data").unwrap();
+    a.conn()
+        .execute(
+            "UPDATE kb_media_assets SET storage_path=?1",
+            [path.to_string_lossy()],
+        )
+        .unwrap();
+    a.conn().execute_batch("INSERT INTO kb_search_eval_queries(library_id,query_text,expected_document_ids) VALUES(42,'review','[44]');
+        INSERT INTO kb_search_feedback(document_id,node_id,rating,comment) VALUES(44,47,1,'yes');").unwrap();
+    let idx = index::create_embedding_index(
+        a.conn(),
+        42,
+        "openai",
+        &a.store.model,
+        a.store.dimensions as i32,
+        "vec0",
+    )
+    .unwrap();
+    index::activate_index(a.conn(), idx).unwrap();
+    a.conn()
+        .execute(
+            "INSERT INTO kb_token_synonyms VALUES('cat','kitten',0.99,?1)",
+            [idx],
+        )
+        .unwrap();
+    let snap = a.snapshot();
+    let key = snap
+        .items
+        .keys()
+        .find(|k| k.starts_with("media/"))
+        .unwrap()
+        .clone();
+    let hash = snap.items[&key].digest("media").unwrap().to_owned();
+    b.receive(snap);
+    b.store.install(&key, &path, &hash).unwrap();
+    let installed: String = b
+        .conn()
+        .query_row("SELECT storage_path FROM kb_media_assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), b"picture data");
+    let count = |sql: &str| b.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM kb_documents d JOIN kb_search_eval_queries q ON q.expected_document_ids=json_array(d.id)"),1);
+    assert_eq!(count("SELECT COUNT(*) FROM kb_search_feedback f JOIN kb_document_nodes n ON n.id=f.node_id AND n.document_id=f.document_id WHERE comment='yes'"),1);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM kb_token_synonyms WHERE token='cat'"),
+        1
+    );
+    assert!(b
+        .snapshot()
+        .apply(vec![Change {
+            key,
+            item: None,
+            conflict: false
+        }])
+        .unwrap()
+        .deferred
+        .is_empty());
+    assert!(!Path::new(&installed).exists());
+    assert!(path.exists());
 }

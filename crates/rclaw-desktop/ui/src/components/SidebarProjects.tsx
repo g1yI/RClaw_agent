@@ -240,6 +240,11 @@ export default function SidebarProjects(props: SidebarProjectsProps) {
     compact,
   } = props;
   const [expanded, setExpanded] = useState(() => loadExpanded());
+  useEffect(() => {
+    const refresh = () => setExpanded(loadExpanded());
+    window.addEventListener("rclaw-sync-preferences", refresh);
+    return () => window.removeEventListener("rclaw-sync-preferences", refresh);
+  }, []);
   const [menu, setMenu] = useState<{ project: ProjectMeta; x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [dragOver, setDragOver] = useState<{ id: number; where: "before" | "after" } | null>(null);

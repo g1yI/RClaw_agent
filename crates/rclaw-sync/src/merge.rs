@@ -356,7 +356,11 @@ pub(crate) fn is_internal_chat(channel: &str, chat_id: &str) -> bool {
 }
 
 /// 自动分支的会话键：`<原 chat_id>-b<4 位>`（§7.4），超长时截短原来的键。
-fn branch_chat_id(conn: &Connection, channel: &str, source_chat: &str) -> Result<String> {
+pub(crate) fn branch_chat_id(
+    conn: &Connection,
+    channel: &str,
+    source_chat: &str,
+) -> Result<String> {
     for _ in 0..64 {
         let tail = format!("-b{}", ids::random_hex::<2>());
         let keep = 64usize.saturating_sub(tail.len());
@@ -380,7 +384,18 @@ fn plan_msg(conn: &Connection, sid: &str, msg: &WireMsg, hint: Option<&str>) -> 
         return Ok(Plan::Skip);
     }
     let Some(parent) = msg.parent.as_deref() else {
-        if !map::thread_sessions(conn, sid)?.is_empty() {
+        let threads = map::thread_sessions(conn, sid)?;
+        if let Some(session) = threads.first() {
+            if threads.len() == 1
+                && session.tip.is_none()
+                && map::last_message_id(conn, session.session_id)?.is_none()
+            {
+                return Ok(Plan::Append {
+                    session_id: session.session_id,
+                    channel: session.channel.clone(),
+                    chat_id: session.chat_id.clone(),
+                });
+            }
             return Ok(Plan::Quarantine("线程里出现了第二条开头的消息".into()));
         }
         // 开头信息（通道、会话键）还没到：先等着，它到了再落地。
@@ -1264,7 +1279,34 @@ impl Round<'_> {
         }
     }
 
+    fn filtered(&self, row: &InboxRow, marker: &str) -> Result<Outcome> {
+        db::write(self.ctx.db(), |tx| {
+            if marker != "null" {
+                let crate::op::Filtered(catalog, refs) = serde_json::from_str(marker)?;
+                if let Some((lib, label, deleted)) = catalog {
+                    db::state_put_lww(
+                        tx,
+                        "gbrain-catalog",
+                        &lib,
+                        &row.hlc,
+                        None,
+                        (!deleted).then_some(label.as_str()),
+                    )?;
+                }
+                for id in refs {
+                    note_skipped(tx, &format!("blob/{id}"))?;
+                }
+            }
+            note_skipped(tx, "filtered")?;
+            settle(tx, row, None)
+        })?;
+        Ok(Outcome::Done)
+    }
+
     fn process_row(&mut self, row: &InboxRow) -> Result<Outcome> {
+        if row.op == "null" || row.op.starts_with('[') {
+            return self.filtered(row, &row.op);
+        }
         let line = match OpLine::parse(&row.op) {
             Ok(line) => line,
             // 取回时已经解析过一遍；走到这里说明库里这一行坏了。
@@ -1285,6 +1327,29 @@ impl Round<'_> {
             })?;
             self.report.status_changed = true;
             return Ok(Outcome::Halt);
+        }
+        // 下载后尚未处理的行也服从本轮范围。
+        if !SESSION_OPS.contains(&line.kind.as_str()) {
+            if let Some(marker) = line.filtered(&db::Range::of(self.s)) {
+                return self.filtered(row, &marker);
+            }
+            // 旧设备未在记录外层标注通道，已知线程仍按 session.open 的信息过滤。
+            if line.kind == "record.set"
+                && line.value["domain"]
+                    .as_str()
+                    .is_some_and(crate::op::session_record)
+            {
+                if let Some((sid, _)) = line.value["key"]
+                    .as_str()
+                    .and_then(|key| key.split_once('/'))
+                {
+                    if ids::is_sid(sid)
+                        && db::read(self.ctx.db(), |conn| thread_out_of_scope(conn, self.s, sid))?
+                    {
+                        return self.filtered(row, "null");
+                    }
+                }
+            }
         }
         // 不在本机会话同步范围里的线程（会话范围没开，或线程的通道不在名单里）：它的 op
         // 看过就算。`session.open` 在范围开着时照常记下——线程在哪个通道就写在它里面。
@@ -1336,12 +1401,13 @@ impl Round<'_> {
                 chain,
             } => self.op_delete(row, &sid, tip.as_deref(), purge, &chain),
             Op::SessionOpen {
+                empty,
                 sid,
                 channel,
                 chat_id,
                 created_at,
                 fork_of,
-            } => self.op_open(row, &sid, channel, chat_id, created_at, fork_of),
+            } => self.op_open(row, &sid, channel, chat_id, created_at, fork_of, empty),
             Op::SessionSet {
                 sid,
                 at,
@@ -1539,7 +1605,7 @@ impl Round<'_> {
             // 这个末条的分支已经有设备重发过了：本机不必再应答同一个请求。
             db::state_put(tx, scope::BUNDLE_SENT, &tip_key, db::HLC_ZERO, None, None)?;
             let usable = ids::is_valid_channel(&header.channel)
-                && ids::is_valid_chat_id(&header.chat_id)
+                && ids::valid_session_key(&header.channel, &header.chat_id)
                 && !is_internal_chat(&header.channel, &header.chat_id);
             if usable && !map::has_remote_open(tx, sid)? {
                 let origin = if ids::is_device_id(&header.origin) {
@@ -1695,9 +1761,10 @@ impl Round<'_> {
             SessionDeleteSync::Local,
         )?;
         if self.s.scopes.summaries {
-            if let Err(error) = ctx
-                .memory
-                .remove_session_summary(&session.channel, &session.chat_id)
+            if let Err(error) =
+                files::records::summary_store(ctx, &session.channel, &session.chat_id).and_then(
+                    |memory| Ok(memory.remove_session_summary(&session.channel, &session.chat_id)?),
+                )
             {
                 tracing::warn!("同步删除会话摘要副本失败: {error}");
             }
@@ -1707,6 +1774,7 @@ impl Round<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn op_open(
         &mut self,
         row: &InboxRow,
@@ -1715,12 +1783,13 @@ impl Round<'_> {
         chat_id: String,
         created_at: i64,
         fork_of: Option<ForkOf>,
+        empty: bool,
     ) -> Result<Outcome> {
         if !ids::is_sid(sid) {
             return self.drop_row(row, "线程标识不合规");
         }
         let valid = ids::is_valid_channel(&channel)
-            && ids::is_valid_chat_id(&chat_id)
+            && ids::valid_session_key(&channel, &chat_id)
             && !is_internal_chat(&channel, &chat_id)
             && fork_of
                 .as_ref()
@@ -1728,13 +1797,21 @@ impl Round<'_> {
         if !valid {
             return self.quarantine_row(row, sid, "线程的开头信息不合规");
         }
+        let create = empty
+            && self.s.scopes.sessions
+            && self.s.channels.contains(&channel)
+            && (!chat_id.starts_with("bot-") || self.s.scopes.bot_chats && self.s.scopes.bots);
+        if create && !self.hold(sid, vec![(channel.clone(), chat_id.clone())]) {
+            return self.park(row, INBOX_QUEUED);
+        }
+        let mut created = false;
         db::write(self.ctx.db(), |tx| {
             map::put_open_info(
                 tx,
                 sid,
                 &OpenInfo {
-                    channel,
-                    chat_id,
+                    channel: channel.clone(),
+                    chat_id: chat_id.clone(),
                     created_at,
                     fork_of,
                     origin: row.origin.clone(),
@@ -1747,8 +1824,27 @@ impl Round<'_> {
                 "UPDATE sync_session SET sealed = ?1 WHERE sid = ?2 AND sealed = ?3",
                 params![SEAL_SEALED, sid, SEAL_LOCAL],
             )?;
+            if create
+                && !bundle::key_taken(tx, &channel, &chat_id)?
+                && map::thread_sessions(tx, sid)?.is_empty()
+                && db::state_keys(tx, scope::TOMB, &format!("{sid}/"))?.is_empty()
+            {
+                let id = raw::create_session(
+                    tx,
+                    &channel,
+                    &chat_id,
+                    created_at.clamp(0, raw::now_millis()),
+                )?;
+                map::insert_session_map(tx, id, sid, &row.origin, SEAL_SEALED)?;
+                publish::refresh_attrs(tx, self.s, id)?;
+                created = true;
+            }
             settle(tx, row, None)
         })?;
+        if created {
+            self.mark_changed(&channel, &chat_id, false);
+            self.report.list_changed = true;
+        }
         // 开头的消息可能先到、正等着这份信息。
         self.touched.insert(sid.to_string());
         Ok(Outcome::Done)
@@ -3137,8 +3233,18 @@ mod tests {
         say(&a, "c1", Role::User, "一");
         let lost = testing::seal_all(&a);
         say(&a, "c1", Role::Assistant, "二");
-        // 先只到后面的消息：线程的通道还不知道，照常悬空。
+        // 新消息标注了通道，早于开头到达也不会保存正文。
         testing::ship_after(&a, &b, lost);
+        b.merge();
+        assert_eq!(inbox_len(&b), 0);
+        // 再用旧版没有通道标记的消息验证悬空清理路径。
+        testing::replay(&a, &b);
+        db::write(b.ctx.db(), |tx| {
+            tx.execute("DELETE FROM sync_inbox WHERE seq<=?1", [lost])?;
+            tx.execute("UPDATE sync_inbox SET op=json_remove(op, '$._channel')", [])?;
+            Ok(())
+        })
+        .unwrap();
         b.merge();
         assert_eq!(inbox_len(&b), 1);
         // 开头信息到了：这个线程不在本机的范围里，悬空的那条随之丢弃。

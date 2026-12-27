@@ -4435,6 +4435,91 @@ async fn workflow_race_replay_preserves_completion_order() {
 }
 
 #[tokio::test]
+async fn workflow_transfer_rebuilds_answer_order_and_never_imports_authority() {
+    use rclaw_store::workflow_copy::{Checkpoint, Effect, Replay};
+    let (runtime, _layout, _registry) = test_runtime_with_provider(Arc::new(NoopProvider));
+    let service = workflow_service_for(runtime);
+    let script = "result(2);\n";
+    let prepared = super::workflow::prepare_script(script, true).await.unwrap();
+    let point = Checkpoint {
+        label: "续跑测试".into(),
+        generation: 3,
+        args: Value::Null,
+        snapshot_hash: super::workflow_snapshot::hash_bytes(prepared.script.as_bytes()),
+        versions: vec![],
+        effects: vec![Effect {
+            key: "test".into(),
+            index: 0,
+            op: "write".into(),
+            write: true,
+            args_hash: "h".into(),
+            status: "completed".into(),
+            result: Some("ok".into()),
+        }],
+        replay: vec![
+            (1, Replay::RunStarted),
+            (
+                12,
+                Replay::Ask {
+                    actor: "coder".into(),
+                    input_hash: "a".into(),
+                },
+            ),
+            (
+                14,
+                Replay::Ask {
+                    actor: "coder".into(),
+                    input_hash: "a".into(),
+                },
+            ),
+            (
+                17,
+                Replay::Answer {
+                    ask_seq: 14,
+                    answer: "second".into(),
+                    unresolved_disclosure: None,
+                },
+            ),
+            (
+                20,
+                Replay::Answer {
+                    ask_seq: 12,
+                    answer: "first".into(),
+                    unresolved_disclosure: None,
+                },
+            ),
+        ],
+    };
+    let run = service
+        .import_stopped(script.into(), Some(point))
+        .await
+        .unwrap();
+    let store = &service.inner.store;
+    store.project_from_cursor().unwrap();
+    let row = store.get_run(&run).unwrap().unwrap();
+    assert_eq!(row.status, "stopped");
+    assert!(row.requires_fresh_auth && row.owner_instance.is_none());
+    assert_eq!(row.execution_config()["tool_access"], "sandboxed");
+    assert_eq!(store.blocking_effects(&run, 1).unwrap().len(), 1);
+    let journal = super::EventLog::workflow(store.journal(), &run);
+    let (_, replay) = super::workflow::journal_replay(&journal).unwrap();
+    assert_eq!(replay[&("coder".to_string(), 10, 0)].answer, "first");
+    assert_eq!(replay[&("coder".to_string(), 10, 1)].answer, "second");
+    let denied = service
+        .resume(
+            &run,
+            None,
+            None,
+            "desktop".into(),
+            "console".into(),
+            rclaw_core::ToolAccess::Unrestricted,
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.to_json().to_string().contains("fresh_auth_required"));
+}
+
+#[tokio::test]
 async fn workflow_resume_rejects_tampered_snapshot() {
     // §5.3：resume 不再接收 script，执行版本只认不可变快照；快照内容被改（hash 与
     // `snapshot_hash` 不一致）→ `script_mismatch`，不得按改后的脚本续跑。

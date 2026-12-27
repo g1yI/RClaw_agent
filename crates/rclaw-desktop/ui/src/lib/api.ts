@@ -52,6 +52,7 @@ export interface TurnSessionCreated {
 }
 
 export interface ExecutionHistory {
+  receipt_key?: string;
   id: string;
   title: string;
   status: string;
@@ -1632,6 +1633,13 @@ export interface SyncAttachment {
 }
 
 /** 回收站里的一个会话。 */
+export interface SyncFileVersion {
+  id: string;
+  path: string;
+  size: number;
+  deleted_at_ms: number;
+}
+
 export interface SyncTrashItem {
   id: string;
   channel: string;
@@ -1657,6 +1665,7 @@ export interface SyncTrashMemory {
 
 /** 回收站里的全部内容。 */
 export interface SyncTrashContents {
+  files: SyncFileVersion[];
   sessions: SyncTrashItem[];
   memory: SyncTrashMemory[];
 }
@@ -2654,6 +2663,7 @@ export const api = {
   documentCopy: (id: string, expectedVersion: string) =>
     invoke<DocumentCopyResult>("document_copy", { id, expectedVersion }),
   /** 设置收藏状态（幂等）。 */
+  documentHidden: (restore?: string) => invoke<[string, string][]>("document_hidden", { restore }),
   documentFavorite: (id: string, enabled: boolean) =>
     invoke<boolean>("document_favorite", { id, enabled }),
   /** 删除文档（确认后删除源文件并移除索引；只读引用仅移出列表）。返回区分
@@ -3340,6 +3350,7 @@ export const api = {
 
   /** 回收站里的会话和记忆条目。不需要开启同步，退出同步空间之后也读得出来；过了保留期
    *  的在这一次读取时清掉。 */
+  syncFileVersion: (id: string, restore: boolean) => invoke<void>("sync_file_version", { id, restore }),
   syncTrashList: () => invoke<SyncTrashContents>("sync_trash_list"),
 
   /** 从回收站恢复一个会话：作为新会话回到本机。 */
@@ -3356,7 +3367,22 @@ export const api = {
   /** 别的设备上的定时任务（只读）。 */
   syncKnowledgeOverview: () => invoke<KnowledgeOverview>("sync_knowledge_overview"),
   syncKnowledgeRequest: (key: string) => invoke<void>("sync_knowledge_request", { key }),
-  syncExecutionHistory: (domain: "workflow" | "cron-result", offset: number) =>
+  syncChannelHistory: (offset: number, contacts: boolean) =>
+    invoke<{kind: string; chat: string; sender: string; text: string; at: number; archived: boolean; sid: string | null}[]>("sync_channel_history", { offset, contacts }),
+  syncReceivedScripts: () => invoke<string[]>("sync_received_scripts"),
+  syncPreviewScript: (key: string) =>
+    invoke<{ script: string; digest: string; point: unknown }>("sync_import_script", { key, confirm: null }),
+  syncImportScript: (key: string, confirm: string) =>
+    invoke<{ run: string }>("sync_import_script", { key, confirm }),
+  syncSavedPaths: (chat: string, input: Record<string, string>) =>
+    invoke<Record<string, string>>("sync_saved_paths", { chat, input }),
+  syncMessageEdits: (chat: string, instance: string | null, change: [number, string | null] | null) =>
+    invoke<Record<number, string | null>>("sync_message_edits", { chat, instance, change }),
+  syncPortablePreferences: (input: Record<string, string | null>) =>
+    invoke<Record<string, string | null>>("sync_portable_preferences", { input }),
+  syncChangeReceipt: (key: string, restore: boolean) =>
+    invoke<void>("sync_change_receipt", { key, restore }),
+  syncExecutionHistory: (domain: "workflow" | "cron-result" | "cron-archive", offset: number) =>
     invoke<ExecutionHistory[]>("sync_execution_history", { domain, offset }),
   syncRemoteCron: () => invoke<SyncRemoteCron[]>("sync_remote_cron"),
 

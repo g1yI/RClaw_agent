@@ -24,6 +24,8 @@ pub struct History {
     pub steps: Vec<(String, String)>,
     #[serde(skip_deserializing, skip_serializing_if = "String::is_empty", default)]
     pub device: String,
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty", default)]
+    pub receipt_key: String,
 }
 
 fn clean(text: &str, limit: usize) -> String {
@@ -43,7 +45,7 @@ pub(super) fn validate(domain: &str, key: &str, value: &Value) -> Result<()> {
     if !ids::is_digest(key) {
         return Err(SyncError::invalid("执行记录标识无效"));
     }
-    if value.is_null() && domain == "workflow" {
+    if value.is_null() {
         return Ok(());
     }
     let item = serde_json::from_value::<History>(value.clone())
@@ -72,11 +74,16 @@ pub(super) fn validate(domain: &str, key: &str, value: &Value) -> Result<()> {
 pub(crate) fn cron_result(
     conn: &Connection,
     s: &Settings,
+    source: (&str, &str),
     id: &str,
     name: &str,
     text: &str,
     success: bool,
 ) -> Result<()> {
+    let (channel, chat) = source;
+    if private(conn, s, channel, chat)? {
+        return Ok(());
+    }
     let key = ids::random_hex::<32>();
     let item = History {
         id: clean(id, 512),
@@ -86,18 +93,204 @@ pub(crate) fn cron_result(
         status: if success { "success" } else { "warning" }.into(),
         steps: vec![],
         device: String::new(),
+        receipt_key: String::new(),
     };
+    let receipt = Receipt {
+        channel: channel.into(),
+        chat: chat.into(),
+        item,
+    };
+    save_receipt(conn, &key, &receipt, "pending")?;
+    if s.scopes.cron_results {
+        send_receipt(conn, s, &key, &receipt, true)?;
+    }
+    Ok(())
+}
+
+pub(super) fn private(conn: &Connection, s: &Settings, channel: &str, chat: &str) -> Result<bool> {
+    Ok(
+        rclaw_store::sync_db::kv_get(conn, &db::local_only_key(channel, chat))?.is_some()
+            || crate::merge::is_internal_chat(channel, chat)
+            || (channel == "desktop"
+                && chat.starts_with("bot-")
+                && !(s.scopes.bot_chats && s.scopes.bots)),
+    )
+}
+
+const RECEIPTS: &str = "cron-local";
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    channel: String,
+    chat: String,
+    item: History,
+}
+
+fn save_receipt(conn: &Connection, key: &str, r: &Receipt, state: &str) -> Result<()> {
+    db::state_put(
+        conn,
+        RECEIPTS,
+        key,
+        db::HLC_ZERO,
+        Some(state),
+        Some(&serde_json::to_string(r)?),
+    )
+}
+
+fn send_receipt(
+    conn: &Connection,
+    s: &Settings,
+    key: &str,
+    r: &Receipt,
+    publish: bool,
+) -> Result<()> {
+    if publish && private(conn, s, &r.channel, &r.chat)? {
+        return Err(SyncError::invalid("该会话不参与同步"));
+    }
+    conn.execute("DELETE FROM sync_outbox WHERE json_extract(op,'$.domain')='cron-result' AND json_extract(op,'$.key')=?1",[key])?;
     super::publish(
         conn,
         s,
         records::REGISTER,
         &format!("cron-result/{key}"),
         &Op::RecordSet {
+            seen: vec![],
             domain: "cron-result".into(),
-            key,
-            value: serde_json::to_value(item)?,
+            key: key.into(),
+            value: if publish {
+                serde_json::to_value(&r.item)?
+            } else {
+                Value::Null
+            },
         },
-    )
+    )?;
+    save_receipt(conn, key, r, if publish { "sent" } else { "removed" })
+}
+
+pub(crate) fn change_receipt(
+    conn: &Connection,
+    s: &Settings,
+    key: &str,
+    restore: bool,
+) -> Result<()> {
+    let row = db::state_get(conn, RECEIPTS, key)?
+        .filter(|r| r.hash.as_deref() == Some(if restore { "removed" } else { "sent" }))
+        .ok_or_else(|| SyncError::invalid("回执状态已变化，或该回执不属于本机"))?;
+    let r = row
+        .json::<Receipt>()
+        .ok_or_else(|| SyncError::invalid("回执内容缺失"))?;
+    send_receipt(conn, s, key, &r, restore)
+}
+
+pub(super) fn withdraw_job(conn: &Connection, s: &Settings, id: &str) -> Result<()> {
+    let mut stmt=conn.prepare("SELECT key FROM sync_state WHERE scope=?1 AND hash!='removed' AND json_extract(value,'$.item.id')=?2")?;
+    let keys = stmt
+        .query_map([RECEIPTS, id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in keys {
+        if let Some(row) = db::state_get(conn, RECEIPTS, &key)? {
+            if row.hash.as_deref() == Some("pending") {
+                db::state_del(conn, RECEIPTS, &key)?;
+            } else {
+                change_receipt(conn, s, &key, false)?;
+            }
+        }
+    }
+    // 升级前发布的回执没有 cron-local 行。只能撤回由本机写出的记录。
+    let mut old = conn.prepare(
+        "SELECT key FROM sync_state WHERE scope=?1 AND key GLOB 'cron-result/*'
+        AND json_extract(value,'$.op.value.id')=?2",
+    )?;
+    let keys = old
+        .query_map([records::REGISTER, id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in keys {
+        let Some(key) = name.strip_prefix("cron-result/") else {
+            continue;
+        };
+        if super::row(conn, records::REGISTER, &name)?.is_some_and(|row| s.is_me(&row.origin)) {
+            conn.execute("DELETE FROM sync_outbox WHERE json_extract(op,'$.domain')='cron-result' AND json_extract(op,'$.key')=?1",[key])?;
+            super::publish(
+                conn,
+                s,
+                records::REGISTER,
+                &name,
+                &Op::RecordSet {
+                    seen: vec![],
+                    domain: "cron-result".into(),
+                    key: key.into(),
+                    value: Value::Null,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill(conn: &Connection, s: &Settings) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT key FROM sync_state WHERE scope=?1 AND hash='pending'")?;
+    let keys = stmt
+        .query_map([RECEIPTS], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in keys {
+        if let Some(r) = db::state_get(conn, RECEIPTS, &key)?.and_then(|row| row.json::<Receipt>())
+        {
+            if !private(conn, s, &r.channel, &r.chat)? {
+                send_receipt(conn, s, &key, &r, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retract_workflow(table: &mut records::Table<'_>, key: &str) -> Result<()> {
+    let conn = table.conn;
+    if db::state_get(conn, "workflow-time", key)?.is_some() {
+        conn.execute("DELETE FROM sync_outbox WHERE json_extract(op,'$.domain')='workflow' AND json_extract(op,'$.key')=?1", [key])?;
+        table.sync(key, Value::Null, |_| Ok(false))?;
+        db::state_del(conn, "workflow-time", key)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn withdraw_private(
+    conn: &Connection,
+    s: &Settings,
+    channel: &str,
+    chat: &str,
+) -> Result<()> {
+    super::portable::withdraw(
+        conn,
+        s,
+        "detached-summary",
+        &format!("{channel}/{chat}"),
+        &mut FilesReport::default(),
+    )?;
+    if channel == "wxbot" {
+        super::channels::withdraw_private(conn, s, chat)?;
+    }
+    super::cron::withdraw_private(conn, s, channel, chat)?;
+    super::recovery::retract_private(conn, s, &mut FilesReport::default())?;
+    super::portable::retract_workspace(conn, s, &mut FilesReport::default())?;
+    let mut stmt=conn.prepare("SELECT DISTINCT json_extract(value,'$.item.id') FROM sync_state WHERE scope=?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.chat')=?3")?;
+    let jobs = stmt
+        .query_map([RECEIPTS, channel, chat], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in jobs {
+        withdraw_job(conn, s, &id)?;
+    }
+    let mut report = FilesReport::default();
+    let mut table = records::Table {
+        conn,
+        settings: s,
+        domain: "workflow",
+        reload: Reload::Workflows,
+        report: &mut report,
+    };
+    let mut stmt = conn.prepare("SELECT run_id FROM workflow_run WHERE session_key=?1")?;
+    for run in stmt.query_map([format!("{channel}/{chat}")], |r| r.get::<_, String>(0))? {
+        retract_workflow(&mut table, &sha256_hex(run?.as_bytes()))?;
+    }
+    Ok(())
 }
 
 fn workflows(conn: &Connection, s: &Settings, report: &mut FilesReport) -> Result<()> {
@@ -109,12 +302,19 @@ fn workflows(conn: &Connection, s: &Settings, report: &mut FilesReport) -> Resul
         report,
     };
     // updated_at 是工作流写入时间。未变化的运行不读取结果大字段。
-    let mut stmt = conn.prepare("SELECT run_id,updated_at FROM workflow_run WHERE status IN ('completed','errored','stopped')")?;
+    let mut stmt = conn.prepare("SELECT run_id,updated_at,session_key FROM workflow_run WHERE status IN ('completed','errored','stopped')")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let run: String = row.get(0)?;
         let at: i64 = row.get(1)?;
         let key = sha256_hex(run.as_bytes());
+        let source: String = row.get(2)?;
+        if let Some((channel, chat)) = source.split_once('/') {
+            if private(conn, s, channel, chat)? {
+                retract_workflow(&mut table, &key)?;
+                continue;
+            }
+        }
         if db::state_get(conn, "workflow-time", &key)?
             .and_then(|r| r.value)
             .as_deref()
@@ -144,6 +344,7 @@ fn workflows(conn: &Connection, s: &Settings, report: &mut FilesReport) -> Resul
             text: clean(&text, 256 * 1024),
             steps,
             device: String::new(),
+            receipt_key: String::new(),
         };
         table.sync(&key, serde_json::to_value(item)?, |_| Ok(false))?;
         db::state_put(
@@ -159,16 +360,16 @@ fn workflows(conn: &Connection, s: &Settings, report: &mut FilesReport) -> Resul
     let mut deleted = conn.prepare("SELECT run_id FROM workflow_deleted")?;
     for run in deleted.query_map([], |r| r.get::<_, String>(0))? {
         let key = sha256_hex(run?.as_bytes());
-        if db::state_get(conn, "workflow-time", &key)?.is_some() {
-            table.sync(&key, Value::Null, |_| Ok(false))?;
-            db::state_del(conn, "workflow-time", &key)?;
-        }
+        retract_workflow(&mut table, &key)?;
     }
     Ok(())
 }
 
 pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Result<()> {
     db::write(ctx.db(), |tx| {
+        if s.scopes.cron && s.scopes.cron_results {
+            backfill(tx, s)?;
+        }
         if s.scopes.workflows {
             workflows(tx, s, report)?
         }
@@ -198,6 +399,19 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
 
 /// 分页按执行时间倒序读取，设备展示名始终由本机设备表解析。
 pub(crate) fn list(conn: &Connection, domain: &str, offset: u32) -> Result<Vec<History>> {
+    if domain == "cron-archive" {
+        let mut stmt=conn.prepare("SELECT key,value FROM sync_state WHERE scope=?1 AND hash='removed' ORDER BY json_extract(value,'$.item.at') DESC,key DESC LIMIT 30 OFFSET ?2")?;
+        let mut rows = stmt.query(rusqlite::params![RECEIPTS, offset])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let r: Receipt = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let mut item = r.item;
+            item.receipt_key = row.get(0)?;
+            item.device = "本机".into();
+            out.push(item);
+        }
+        return Ok(out);
+    }
     let mut stmt = conn.prepare(
         "SELECT value FROM sync_state WHERE scope=?1 AND key GLOB ?2 AND json_type(value,'$.op.value')='object'
          ORDER BY json_extract(value,'$.op.value.at') DESC,key DESC LIMIT 30 OFFSET ?3",
@@ -210,8 +424,11 @@ pub(crate) fn list(conn: &Connection, domain: &str, offset: u32) -> Result<Vec<H
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let stored: super::Stored = serde_json::from_str(&row.get::<_, String>(0)?)?;
-        if let Op::RecordSet { value, .. } = stored.op {
+        if let Op::RecordSet { key, value, .. } = stored.op {
             let mut item: History = serde_json::from_value(value)?;
+            if domain == "cron-result" && db::state_get(conn, RECEIPTS, &key)?.is_some() {
+                item.receipt_key = key;
+            }
             item.device = db::device_label(conn, &stored.origin)?;
             out.push(item);
         }
@@ -224,6 +441,80 @@ mod tests {
     use super::*;
     use crate::testing::Device;
     #[test]
+    fn sync_guard_private_workflows_never_publish_and_withdraw_old_results() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.workflows = true;
+        b.settings.scopes.workflows = true;
+        let key = db::local_only_key("desktop", "secret");
+        db::write(a.ctx.db(), |tx| {
+            rclaw_store::sync_db::kv_put(tx,&key,"true")?;
+            tx.execute_batch("INSERT INTO workflow_run(run_id,session_key,label,status,created_at,updated_at,result_json)
+                VALUES ('private','desktop/secret','私密','completed',1,2,'敏感结果'),('public','desktop/old','普通','completed',1,2,'旧结果')")?;
+            Ok(())
+        }).unwrap();
+        records::exchange(&a, &b);
+        let history = || db::read(b.ctx.db(), |c| list(c, "workflow", 0)).unwrap();
+        assert_eq!(history().len(), 1);
+        assert_eq!(history()[0].id, "public");
+        db::write(a.ctx.db(), |tx| {
+            rclaw_store::sync_db::kv_put(tx, &db::local_only_key("desktop", "old"), "true")?;
+            Ok(())
+        })
+        .unwrap();
+        records::exchange(&a, &b);
+        assert!(history().is_empty());
+    }
+
+    #[test]
+    fn cron_receipts_backfill_restore_and_respect_private_targets() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        for d in [&mut a, &mut b] {
+            d.settings.scopes.cron = true;
+            d.settings.scopes.cron_results = true;
+        }
+        a.settings.scopes.cron_results = false;
+        db::write(a.ctx.db(), |tx| {
+            rclaw_store::sync_db::kv_put(tx, &db::local_only_key("desktop", "secret"), "true")?;
+            for target in ["secret", "visible"] {
+                cron_result(
+                    tx,
+                    &a.settings,
+                    ("desktop", target),
+                    target,
+                    "任务",
+                    "回执",
+                    true,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let list_b = || db::read(b.ctx.db(), |conn| list(conn, "cron-result", 0)).unwrap();
+        records::exchange(&a, &b);
+        assert!(list_b().is_empty());
+        a.settings.scopes.cron_results = true;
+        records::exchange(&a, &b);
+        assert_eq!(list_b().len(), 1);
+        assert_eq!(list_b()[0].id, "visible");
+        db::write(a.ctx.db(), |tx| withdraw_job(tx, &a.settings, "visible")).unwrap();
+        records::exchange(&a, &b);
+        assert!(list_b().is_empty());
+        db::write(a.ctx.db(), |tx| {
+            let removed = list(tx, "cron-archive", 0)?;
+            change_receipt(tx, &a.settings, &removed[0].receipt_key, true)
+        })
+        .unwrap();
+        records::exchange(&a, &b);
+        assert_eq!(list_b().len(), 1);
+        db::write(a.ctx.db(), |tx| {
+            withdraw_private(tx, &a.settings, "desktop", "visible")
+        })
+        .unwrap();
+        records::exchange(&a, &b);
+        assert!(list_b().is_empty());
+    }
+
+    #[test]
     fn results_are_read_only_and_workflow_deletion_propagates() {
         let (mut a, mut b) = (Device::new(), Device::new());
         for d in [&mut a, &mut b] {
@@ -232,7 +523,7 @@ mod tests {
             d.settings.scopes.workflows = true;
         }
         db::write(a.ctx.db(), |tx| {
-            cron_result(tx, &a.settings, "j", "检查", "执行完毕", true)?;
+            cron_result(tx, &a.settings, ("desktop","cron"),"j", "检查", "执行完毕", true)?;
             tx.execute(
                 "INSERT INTO workflow_run(run_id,label,status,created_at,updated_at,cwd,result_json)
              VALUES ('r','日报','completed',1,2,'private','report'),('running','执行中','running',1,2,'private',NULL)",

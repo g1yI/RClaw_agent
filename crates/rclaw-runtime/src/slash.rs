@@ -2211,19 +2211,25 @@ impl SlashRegistry {
             .map(str::trim)
             .filter(|provider| !provider.is_empty())
             .ok_or_else(|| "会话模型记录缺少 provider".to_string())?;
-        let base_url = value
-            .get("base_url")
-            .and_then(|url| url.as_str())
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .ok_or_else(|| "会话模型记录缺少 base_url".to_string())?;
+        let base_url = if value["use_local_endpoint"] == true {
+            None
+        } else {
+            Some(
+                value
+                    .get("base_url")
+                    .and_then(|url| url.as_str())
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .ok_or_else(|| "会话模型记录缺少 base_url".to_string())?,
+            )
+        };
         let profile_params = value
             .get("profile")
             .and_then(|flag| flag.as_bool())
             .ok_or_else(|| "会话模型记录缺少 profile".to_string())?;
         let (config, provider) = self.build_session_from_saved_provider(
             provider_name,
-            Some(base_url),
+            base_url,
             model,
             effort.as_deref(),
             profile_params,

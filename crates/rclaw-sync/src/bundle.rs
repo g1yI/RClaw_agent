@@ -316,7 +316,7 @@ pub fn parse_bundle(
         .map_err(|e| SyncError::invalid(format!("会话包的包头不合规: {e}")))?;
     if !ids::is_sid(&header.sid)
         || header.channel.len() > 128
-        || header.chat_id.len() > 128
+        || header.chat_id.len() > 192
         || header.tip.as_deref().is_some_and(|tip| !ids::is_gid(tip))
         || header
             .fork_of
@@ -417,6 +417,15 @@ pub fn free_chat_id(conn: &Connection, channel: &str, base: &str, suffix: &str) 
 /// 副本、把它标成「仅本机」，原件所在的设备上原件也跟着被删，哪怕原件是「仅本机」的、
 /// 从来没有发布过。代价是原件和副本以后都参与同步时，各台设备上会有两个内容相同的会话。
 pub fn import_session(env: &Env, text: &str, options: &ImportOptions) -> Result<Imported> {
+    import_with(env, text, options, |_, _| Ok(()))
+}
+
+pub(crate) fn import_with(
+    env: &Env,
+    text: &str,
+    options: &ImportOptions,
+    restore: impl FnOnce(&Connection, &Imported) -> Result<()>,
+) -> Result<Imported> {
     let (header, messages) = parse_bundle(text, BUNDLE_ARTIFACT_MAX)?;
     if messages.first().is_some_and(|first| first.parent.is_some()) {
         return Err(SyncError::invalid("会话包不完整：缺少开头的消息"));
@@ -431,7 +440,13 @@ pub fn import_session(env: &Env, text: &str, options: &ImportOptions) -> Result<
     // 先定下会话键、把 artifact 全文写好，再开事务：事务里不做磁盘写入（库锁是会话读写
     // 共用的），提交之后消息里的句柄也一定指向存在的文件。
     let base = options.chat_id.as_deref().unwrap_or(&header.chat_id);
-    let chat_id = db::read(env.db(), |conn| free_chat_id(conn, &channel, base, ""))?;
+    let chat_id = db::read(env.db(), |conn| {
+        if rclaw_store::bots::bot_name_for_chat(base).is_some() && key_taken(conn, &channel, base)?
+        {
+            return crate::merge::branch_chat_id(conn, &channel, base);
+        }
+        free_chat_id(conn, &channel, base, "")
+    })?;
     for msg in &messages {
         // 导入可能发生在配对之前，拿不到空间密钥：撞名落进缓存的内联全文只能按明文摘要
         // 登记成本机缓存（`write_artifacts` 的 `None` 分支），不发到线上；以后封段重新
@@ -483,13 +498,15 @@ pub fn import_session(env: &Env, text: &str, options: &ImportOptions) -> Result<
             sync_db::kv_put(tx, &session_pin_key(&channel, &chat_id), "true")?;
         }
         apply_fork_lineage(tx, &channel, &chat_id, header.fork_of.as_ref())?;
-        Ok(Imported {
+        let imported = Imported {
             session_id,
             channel: channel.clone(),
             chat_id: chat_id.clone(),
             sid,
             messages: messages.len(),
-        })
+        };
+        restore(tx, &imported)?;
+        Ok(imported)
     });
     match imported {
         Ok(imported) => {

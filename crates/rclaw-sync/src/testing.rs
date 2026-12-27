@@ -191,7 +191,8 @@ fn deliver(from: &Device, to: &Device, tamper: &dyn Fn(&str) -> String) {
         for line in &mut segment.lines {
             *line = tamper(line);
         }
-        let outline = pull::outline(&segment).expect("解析段里的 op");
+        let outline =
+            pull::outline(&mut segment, Some(&db::Range::of(&to.settings))).expect("解析段里的 op");
         db::write(to.ctx.db(), |tx| {
             pull::ingest(
                 tx,

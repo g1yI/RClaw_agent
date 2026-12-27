@@ -4662,3 +4662,89 @@ fn process_tree_proven_gone(process_ids: &[String]) -> bool {
         false
     }
 }
+
+// 桌面显式导入。新建停机记录，无租约、无通知、无自动运行。
+impl WorkflowService {
+    pub(crate) async fn import_stopped(
+        &self,
+        script: String,
+        point: Option<rclaw_store::workflow_copy::Checkpoint>,
+    ) -> Result<String, String> {
+        self.check_writable().map_err(|e| e.to_json().to_string())?;
+        let prepared = super::workflow::prepare_script(&script, true).await?;
+        let hash = workflow_snapshot::hash_bytes(prepared.script.as_bytes());
+        if point.as_ref().is_some_and(|p| p.snapshot_hash != hash) {
+            return Err("检查点与快照不匹配，请等待来源端完成同步".into());
+        }
+        let run = super::team::next_execution_id("wf-import");
+        let name = point.as_ref().map_or("已导入工作流".to_owned(), |p| {
+            format!("导入 {}", super::team::sanitize_agent_name(&p.label))
+        });
+        let cfg = json!({
+            "args":point.as_ref().map(|p|&p.args),
+            "max_parallel_asks":DEFAULT_MAX_PARALLEL_ASKS,"max_run_secs":DEFAULT_MAX_RUN_SECS,
+            "allowed_models":self.allowed_models(&prepared.script,None),
+            "tool_access":"sandboxed","source_kind":"inline","type_check":true,"facade_version":5,
+            "channel":"desktop","chat_id":"console","background_mode":self.inner.opts.background
+        });
+        let (path, hash) =
+            workflow_snapshot::write_snapshot(&self.inner.paths, &run, 1, &prepared.script)?;
+        let snapshot = workflow_snapshot::display_path(&self.inner.paths, &path);
+        let journal = EventLog::workflow(self.inner.store.journal(), &run);
+        let inserted=self.inner.store.transaction(|tx|{
+            let emit=|event: Value| -> Result<u64,String> {
+                let seq=journal.append_tx(tx,&event)?;
+                workflow_store::apply_event_tx(tx,&run,&event,tx.last_insert_rowid())?;
+                Ok(seq)
+            };
+            emit(json!({
+                "event":"run_started","run_id":run,"label":name,"script_generation":1,"exec_generation":0,
+                "cwd":self.inner.paths.project_key,"session_key":session_key("desktop","console"),
+                "snapshot_path":snapshot,"script_hash":hash,"execution_config":cfg,"started_by":"main"
+            }))?;
+            workflow_store::insert_script_version_tx(tx,&run,1,&snapshot,&hash,None,"import",false)
+                .map_err(|e|e.to_string())?;
+            if let Some(checkpoint)=point {
+                // 在本机重新分配 seq，不能按问题文本猜测并发问答的对应关系。
+                use rclaw_store::workflow_copy::Replay;
+                let mut calls=std::collections::HashMap::new();
+                for (old,mut step) in checkpoint.replay {
+                    match &mut step {
+                        Replay::RunStarted|Replay::RunResumed=>{
+                            calls.clear();
+                            emit(json!({"event":"run_resumed","run_id":run,"script_hash":hash,"exec_generation":0}))?;
+                            continue;
+                        }
+                        Replay::Answer{ask_seq,..}=>{
+                            let Some(seq)=calls.remove(ask_seq) else{continue};
+                            *ask_seq=seq;
+                        }
+                        _=>{}
+                    }
+                    let mut event=json!(step);
+                    event["run_id"]=json!(run);
+                    let seq=emit(event)?;
+                    if matches!(step,Replay::Ask{..}){calls.insert(old,seq);}
+                }
+                for effect in checkpoint.effects {
+                    // 写操作全部重新裁决。只复用读取成功的结果，不继承“重跑”授权。
+                    if effect.key.is_empty(){return Err("工作流检查点缺少步骤标识".into())}
+                    let status=if effect.write {"unknown"} else if effect.status=="completed" && effect.result.is_some() {"completed"}else{"failed"};
+                    emit(json!({
+                        "event":"effect","run_id":run,"effect_key":effect.key,"script_generation":1,
+                        "exec_generation":0,"call_index":effect.index,"op":effect.op,"is_write":effect.write,
+                        "args_hash":effect.args_hash,"status":status,"result":effect.result
+                    }))?;
+                }
+            }
+            emit(json!({"event":"run_stopped","run_id":run,"reason":STOP_USER,
+                "stop_origin":STOP_USER,"requires_fresh_auth":1}))?;
+            Ok(())
+        });
+        if let Err(error) = inserted {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(run)
+    }
+}

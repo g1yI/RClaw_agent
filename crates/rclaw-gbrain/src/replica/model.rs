@@ -15,7 +15,7 @@ macro_rules! tables {
 }
 
 tables! {
-    kb_libraries: "name sort_order created_at updated_at deleted_at",
+    kb_libraries: "name sort_order created_at updated_at deleted_at raptor_enabled chunk_size chunk_overlap batch_max_documents batch_max_chunks search_profile rerank_enabled title_weight augmentation_enabled",
     kb_folders: "library_id parent_id name sort_order created_at updated_at",
     pages: "slug page_type title compiled_truth timeline frontmatter content_hash created_at updated_at deleted_at title_tokens compiled_truth_tokens timeline_tokens",
     tags: "page_id tag",
@@ -46,6 +46,8 @@ tables! {
     artifact_events: "artifact_id occurrence_id event_type actor payload_json created_at",
     kb_sources: "library_id source_type display_name created_at",
     kb_source_items: "source_id document_id content_hash file_size created_at",
+    kb_search_eval_queries: "library_id query_text query_type expected_document_ids notes created_at",
+    kb_search_feedback: "document_id node_id rating comment created_at",
 }
 
 pub(super) const DETAILS: &str = "summary keywords entity_names word_total split_total normalized_content_hash simhash document_granularity content_char_count content_token_count page_count section_count chunk_strategy current_version_id";
@@ -141,6 +143,37 @@ pub(super) fn translate(
                 .to_string())
         }
     };
+    if table == "kb_search_eval_queries" {
+        // 评测问题里嵌入的文档行号必须转换，不能直接套用另一端的自增主键。
+        let ids = field(row, "expected_document_ids");
+        let expected = if outbound {
+            let mut keys = Vec::new();
+            for id in serde_json::from_str::<Vec<i64>>(ids).unwrap_or_default() {
+                if let Some(key) = uid(conn, "kb_documents", id)? {
+                    keys.push(key);
+                }
+            }
+            json!(keys)
+        } else {
+            let mut docs = Vec::new();
+            let keys = serde_json::from_str::<Vec<String>>(ids)
+                .map_err(|_| invalid("评测问题文档列表无效"))?;
+            for key in keys {
+                let id = local(conn, "kb_documents", &key)?
+                    .ok_or_else(|| invalid("评测文档尚未到达"))?;
+                if !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kb_documents WHERE id=?1 AND library_id=?2)",
+                    params![id, local(conn, "kb_libraries", field(row, "library_id"))?],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(invalid("评测文档归属错误"));
+                }
+                docs.push(id);
+            }
+            json!(docs)
+        };
+        row["expected_document_ids"] = Value::String(expected.to_string());
+    }
     if table == "artifact_projections" {
         // 回滚需从投影找到审核候选。只带该标识，不透传其他设备的私有元数据。
         let mut metadata = json!({});

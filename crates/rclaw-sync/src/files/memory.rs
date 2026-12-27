@@ -634,6 +634,81 @@ fn apply_plan(
     Ok((applied, backup))
 }
 
+// 顺序和空白独立于条目增删。只在两端持有完全相同的条目集合时重排，
+// 模板中只放条目摘要，不能借格式绕过逐条安全检查或恢复已删除的正文。
+pub(super) fn validate_layout(domain: &str, key: &str, value: &serde_json::Value) -> Result<()> {
+    if parse_target(key).is_none_or(|(bot, _)| bot.is_some() != (domain == "bot-layout"))
+        || !value.is_null() && value.as_str().is_none_or(|v| v.len() > 256 * 1024)
+    {
+        return Err(crate::SyncError::invalid("记忆格式数据不合规"));
+    }
+    Ok(())
+}
+
+fn layout(ctx: &Ctx, s: &Settings, target: &Target, report: &mut FilesReport) -> Result<()> {
+    if !s.scopes.archives
+        || target.store.is_drifted(target.which)?
+        || clearing_pending(ctx, &target.name)?
+    {
+        return Ok(());
+    }
+    let raw = target.store.read_document(target.which)?;
+    let mut entries = BTreeMap::new();
+    let mut template = String::new();
+    for line in raw.split_inclusive('\n') {
+        if let Some(entry) = line.trim_start().strip_prefix("- ") {
+            let body = entry.trim();
+            let id = mem_id(body);
+            if body.is_empty() || entries.insert(id.clone(), body).is_some() {
+                return Ok(());
+            }
+            template.push_str(&line.replacen(body, &id, 1));
+        } else {
+            template.push_str(line);
+        }
+    }
+    let domain = if target.name.starts_with("bot:") {
+        "bot-layout"
+    } else {
+        "memory-layout"
+    };
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let local = serde_json::Value::String(super::records::clean_text(&template));
+    validate_layout(domain, &target.name, &local)?;
+    db::write(ctx.db(), |tx| {
+        let mut table = super::records::Table {
+            conn: tx,
+            settings: s,
+            domain,
+            reload: crate::Reload::Memory,
+            report,
+        };
+        table.sync(&target.name, local, |value| {
+            let Some(format) = value.as_str() else {
+                return Ok(entries.is_empty());
+            };
+            let mut next = String::new();
+            for line in format.split_inclusive('\n') {
+                if let Some(id) = line.trim_start().strip_prefix("- ") {
+                    let Some(body) = entries.remove(id.trim()) else {
+                        return Ok(false);
+                    };
+                    next.push_str(&line.replacen(id.trim(), body, 1));
+                } else {
+                    next.push_str(line);
+                }
+            }
+            if !entries.is_empty() {
+                return Ok(false);
+            }
+            target.store.edit_document(target.which, &raw, &next)?;
+            Ok(true)
+        })
+    })
+}
+
 pub(crate) fn reconcile(
     ctx: &Ctx,
     s: &Settings,
@@ -641,7 +716,9 @@ pub(crate) fn reconcile(
     report: &mut FilesReport,
 ) -> Result<()> {
     for target in targets(ctx, s) {
-        if let Err(error) = reconcile_target(ctx, s, &target, cache, report) {
+        if let Err(error) = reconcile_target(ctx, s, &target, cache, report)
+            .and_then(|_| layout(ctx, s, &target, report))
+        {
             tracing::warn!("同步{}失败: {error}", describe(&target.name));
         }
     }
@@ -1379,6 +1456,38 @@ mod tests {
         assert!(report.status_changed);
         assert!(db::read(b.ctx.db(), derived).unwrap().is_empty());
         assert_eq!(list(&b, MemoryTarget::Memory), ["乙端的一条", "甲端的约定"]);
+    }
+
+    #[test]
+    fn change_order_preserves_headers_and_does_not_readd_entries() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        for d in [&mut a, &mut b] {
+            d.settings.scopes.archives = true;
+        }
+        let first = "# Memory\n- 周三\n- 周二\n";
+        a.ctx
+            .memory
+            .edit_document(
+                MemoryTarget::Memory,
+                &a.ctx.memory.read_document(MemoryTarget::Memory).unwrap(),
+                first,
+            )
+            .unwrap();
+        crate::files::records::exchange(&a, &b);
+        assert_eq!(
+            b.ctx.memory.read_document(MemoryTarget::Memory).unwrap(),
+            first
+        );
+        let reordered = "# Memory\n\n- 周二\n- 周三\n";
+        b.ctx
+            .memory
+            .edit_document(MemoryTarget::Memory, first, reordered)
+            .unwrap();
+        crate::files::records::exchange(&b, &a);
+        assert_eq!(
+            a.ctx.memory.read_document(MemoryTarget::Memory).unwrap(),
+            reordered
+        );
     }
 
     #[test]

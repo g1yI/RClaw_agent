@@ -58,7 +58,7 @@ pub const GOAL_MAX: usize = 16 * 1024;
 pub fn eligible(conn: &Connection, s: &Settings, channel: &str, chat_id: &str) -> Result<bool> {
     if !s.scopes.sessions
         || !s.channels.iter().any(|c| c == channel)
-        || !ids::is_valid_chat_id(chat_id)
+        || !ids::valid_session_key(channel, chat_id)
         || crate::merge::is_internal_chat(channel, chat_id)
         || (chat_id.starts_with("bot-") && !(s.scopes.bot_chats && s.scopes.bots))
     {
@@ -828,12 +828,13 @@ fn max_message_id(conn: &Connection) -> Result<i64> {
     )
 }
 
-/// 参与同步、而且有行 id 大于 `from` 的消息的会话：`(会话行 id, 通道, 会话键)`。没有消息
-/// 的会话不发布。
+/// 扫描新增消息、还没有身份的空会话及待处理的置顶变更。
 fn candidates(conn: &Connection, s: &Settings, from: i64) -> Result<Vec<(i64, String, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT s.id, s.channel, s.chat_id FROM session s WHERE EXISTS \
          (SELECT 1 FROM message m WHERE m.session_id = s.id AND m.id > ?1) \
+         OR (NOT EXISTS (SELECT 1 FROM message m WHERE m.session_id=s.id) AND \
+             NOT EXISTS (SELECT 1 FROM sync_session ss WHERE ss.session_id=s.id AND ss.sealed<>2)) \
          OR EXISTS (SELECT 1 FROM kv WHERE key = 'session-pin-pending/' || s.channel || '/' || s.chat_id) \
          ORDER BY s.id",
     )?;

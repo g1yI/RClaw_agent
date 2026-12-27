@@ -409,6 +409,7 @@ pub fn ensure_mapped(
             device,
             Some(session_id),
             &Op::SessionOpen {
+                empty: last_message_id(conn, session_id)?.is_none(),
                 sid: current.sid.clone(),
                 channel: channel.clone(),
                 chat_id: chat_id.clone(),

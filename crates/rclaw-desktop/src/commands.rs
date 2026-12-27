@@ -7226,6 +7226,7 @@ fn wxbot_contacts_client(
 
 #[tauri::command]
 pub async fn wxbot_contacts_list(
+    state: State<'_, AppState>,
     api_base: String,
     api_token: String,
     kind: String,
@@ -7241,7 +7242,24 @@ pub async fn wxbot_contacts_list(
         });
     }
     let client = wxbot_contacts_client(&api_base, &api_token)?;
-    Ok(client.list_contacts(&kind).await?)
+    let contacts = client.list_contacts(&kind).await?;
+    if let Some(engine) = state.sync() {
+        let copy = contacts
+            .iter()
+            .map(|c| {
+                (
+                    c.wx_id.clone(),
+                    c.nickname.clone(),
+                    c.custom_wx_id.clone(),
+                    c.remark_name.clone(),
+                )
+            })
+            .collect();
+        if let Err(error) = engine.save_contacts(&kind, copy) {
+            tracing::warn!("联系人副本更新失败: {error}");
+        }
+    }
+    Ok(contacts)
 }
 
 #[tauri::command]

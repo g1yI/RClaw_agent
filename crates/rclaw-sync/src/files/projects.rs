@@ -24,7 +24,7 @@ struct Project {
 pub(super) fn validate(domain: &str, key: &str, value: &Value) -> Result<()> {
     let valid = if domain == "member" {
         key.split_once('/')
-            .is_some_and(|(sid, gid)| ids::is_sid(sid) && ids::is_gid(gid))
+            .is_some_and(|(sid, gid)| ids::is_sid(sid) && (gid == "root" || ids::is_gid(gid)))
             && (value.is_null() || value.as_str().is_some_and(ids::is_sid))
     } else {
         ids::is_sid(key)
@@ -217,6 +217,113 @@ mod tests {
         assert!(db::read(a.ctx.db(), |c| records::keys(c, "summary"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn bot_summary_lifecycle_uses_the_bot_directory() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        for d in [&mut a, &mut b] {
+            d.settings.scopes.bot_chats = true;
+            d.settings.scopes.summaries = true;
+        }
+        let chat = "bot-writer";
+        rclaw_store::BotStore::new(&a.ctx.layout.base)
+            .save(
+                "writer",
+                rclaw_store::BotDef {
+                    title: "写手".into(),
+                    description: "写作".into(),
+                    persona: "写作".into(),
+                    provider: None,
+                    denied_tools: vec![],
+                },
+            )
+            .unwrap();
+        a.sessions()
+            .append("desktop", chat, &Message::plain(Role::User, "原文"))
+            .unwrap();
+        let store = |d: &Device| {
+            rclaw_store::MemoryStore::new(rclaw_store::Layout::new(
+                d.ctx.layout.base.join("bots/writer"),
+            ))
+        };
+        store(&a)
+            .write_session_summary("desktop", chat, "私聊摘要")
+            .unwrap();
+        exchange(&a, &b);
+        assert!(store(&b)
+            .read_session_summary("desktop", chat)
+            .unwrap()
+            .contains("私聊摘要"));
+        assert!(b
+            .ctx
+            .memory
+            .read_session_summary("desktop", chat)
+            .unwrap()
+            .is_empty());
+        store(&b)
+            .write_session_summary("desktop", chat, "修改")
+            .unwrap();
+        exchange(&b, &a);
+        assert!(store(&a)
+            .read_session_summary("desktop", chat)
+            .unwrap()
+            .contains("修改"));
+        store(&a).remove_session_summary("desktop", chat).unwrap();
+        exchange(&a, &b);
+        assert!(store(&b)
+            .read_session_summary("desktop", chat)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn detached_summary_never_creates_or_revives_a_chat() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        for d in [&mut a, &mut b] {
+            d.settings.scopes.summaries = true;
+        }
+        let chat = "old_chat";
+        let read = |d: &Device| d.ctx.memory.read_session_summary("desktop", chat).unwrap();
+        a.ctx
+            .memory
+            .write_session_summary("desktop", chat, "旧摘要")
+            .unwrap();
+        exchange(&a, &b);
+        assert!(read(&b).contains("旧摘要"));
+        assert!(b
+            .sessions()
+            .session_row_id("desktop", chat)
+            .unwrap()
+            .is_none());
+        b.ctx
+            .memory
+            .write_session_summary("desktop", chat, "修改")
+            .unwrap();
+        exchange(&b, &a);
+        assert!(read(&a).contains("修改"));
+        a.ctx
+            .memory
+            .remove_session_summary("desktop", chat)
+            .unwrap();
+        exchange(&a, &b);
+        assert!(read(&b).is_empty());
+        b.ctx
+            .memory
+            .write_session_summary("desktop", chat, "重新添加")
+            .unwrap();
+        exchange(&b, &a);
+        assert!(read(&a).contains("重新添加"));
+        a.sessions()
+            .append("desktop", chat, &Message::plain(Role::User, "新会话"))
+            .unwrap();
+        exchange(&a, &b);
+        assert!(read(&b).contains("重新添加"));
+        a.sessions().delete_session("desktop", chat).unwrap();
+        exchange(&a, &b);
+        assert!(read(&b).is_empty());
+        exchange(&a, &b);
+        assert!(read(&b).is_empty());
     }
 
     #[test]

@@ -198,7 +198,10 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStateDto, Str
     run_blocking("读取同步状态", move || {
         Ok(SyncStateDto {
             status: engine.status(),
-            config: engine.config(),
+            config: SyncConfig {
+                trash_days: engine.trash_days(),
+                ..engine.config()
+            },
         })
     })
     .await
@@ -618,6 +621,7 @@ pub async fn sync_set_local_only(
 pub struct TrashDto {
     pub sessions: Vec<TrashItem>,
     pub memory: Vec<MemoryTrashItem>,
+    pub files: Vec<rclaw_sync::files::portable::Version>,
 }
 
 /// 回收站不看同步开没开、在不在同步空间里：退出同步空间之后照样读得出来。
@@ -630,6 +634,7 @@ pub async fn sync_trash_list(state: State<'_, AppState>) -> Result<TrashDto, Str
         Ok(TrashDto {
             sessions,
             memory: engine.trash_memory_list(),
+            files: engine.file_versions().map_err(fail)?,
         })
     })
     .await
@@ -685,6 +690,19 @@ pub async fn sync_trash_restore(
             .await;
     }
     Ok(imported)
+}
+
+#[tauri::command]
+pub async fn sync_file_version(
+    state: State<'_, AppState>,
+    id: String,
+    restore: bool,
+) -> Result<(), String> {
+    let engine = handle(&state)?;
+    run_blocking("处理文件副本", move || {
+        engine.change_file_version(&id, restore).map_err(fail)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -812,6 +830,103 @@ pub async fn sync_knowledge_request(state: State<'_, AppState>, key: String) -> 
     let engine = handle(&state)?;
     run_blocking("下载知识库原件", move || {
         engine.request_original(&key).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_channel_history(
+    state: State<'_, AppState>,
+    offset: u32,
+    contacts: bool,
+) -> Result<Vec<rclaw_sync::files::channels::Entry>, String> {
+    let engine = handle(&state)?;
+    run_blocking("查看通道历史", move || {
+        engine.channel_history(offset, contacts).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_received_scripts(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let engine = handle(&state)?;
+    run_blocking("接收的工作流", move || {
+        engine.received_scripts().map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_import_script(
+    state: State<'_, AppState>,
+    key: String,
+    confirm: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let engine = handle(&state)?;
+    let (script, point, digest) = run_blocking("核对工作流", move || {
+        engine.received_script(&key).map_err(fail)
+    })
+    .await?;
+    let Some(confirm) = confirm else {
+        return Ok(serde_json::json!({"script":script,"digest":digest,"point":point}));
+    };
+    if confirm != digest {
+        return Err("脚本或检查点已变化，请重新核对".into());
+    }
+    let run = rclaw_runtime::agent_tools::workflow_api::import_stopped(script, point).await?;
+    Ok(serde_json::json!({"run":run}))
+}
+
+#[tauri::command]
+pub async fn sync_saved_paths(
+    state: State<'_, AppState>,
+    chat: String,
+    input: rclaw_sync::files::preferences::SavedPaths,
+) -> Result<rclaw_sync::files::preferences::SavedPaths, String> {
+    let engine = handle(&state)?;
+    run_blocking("同步另存路径", move || {
+        engine.saved_paths(&chat, input).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_message_edits(
+    state: State<'_, AppState>,
+    chat: String,
+    instance: Option<String>,
+    change: Option<(i64, Option<String>)>,
+) -> Result<rclaw_sync::files::edits::Edits, String> {
+    let engine = handle(&state)?;
+    run_blocking("同步历史更正", move || {
+        engine
+            .message_edits(&chat, instance.as_deref(), change)
+            .map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_portable_preferences(
+    state: State<'_, AppState>,
+    input: rclaw_sync::files::preferences::Prefs,
+) -> Result<rclaw_sync::files::preferences::Prefs, String> {
+    let engine = handle(&state)?;
+    run_blocking("同步界面偏好", move || {
+        engine.portable_preferences(input).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_change_receipt(
+    state: State<'_, AppState>,
+    key: String,
+    restore: bool,
+) -> Result<(), String> {
+    let engine = handle(&state)?;
+    run_blocking("更新定时任务回执", move || {
+        engine.change_receipt(&key, restore).map_err(fail)
     })
     .await
 }

@@ -9329,7 +9329,14 @@ impl TurnManager {
     fn observe_result(&self, msg: &BusMessage, reply: &str, success: bool) {
         if let (Some(id), Some(sync)) = (msg.cron_job_id(), self.sync_control()) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sync.cron_result(id, msg.cron_job_name().unwrap_or(id), reply, success);
+                sync.cron_result(
+                    &msg.channel,
+                    &msg.chat_id,
+                    id,
+                    msg.cron_job_name().unwrap_or(id),
+                    reply,
+                    success,
+                );
             }))
             .is_err()
             {
@@ -13338,6 +13345,12 @@ impl TurnManager {
     }
 
     /// 会话被删除（含同步远端删除）时一并失效会话级模型缓存。
+    pub fn invalidate_model_selection(&self, channel: &str, chat: &str) {
+        if let Some(slash) = self.slash.as_ref() {
+            slash.forget_session_model_cached_only(channel, chat);
+        }
+    }
+
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         if let Some(slash) = self.slash.as_ref() {
             slash.forget_session_model(channel, chat_id);

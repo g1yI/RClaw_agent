@@ -11,9 +11,17 @@ pub struct Applied {
 
 impl Snapshot {
     /// 跨网络取件期间不持有数据库锁。只要工具或后台 worker 写过库，本轮就重读。
-    pub fn apply(mut self, mut changes: Vec<Change>) -> Result<Applied> {
+    pub fn apply(self, changes: Vec<Change>) -> Result<Applied> {
+        self.apply_with_checkpoint(changes, None)
+    }
+
+    pub fn apply_with_checkpoint(
+        mut self,
+        mut changes: Vec<Change>,
+        checkpoint: Option<&str>,
+    ) -> Result<Applied> {
         let mut done = Applied::default();
-        if changes.is_empty() {
+        if changes.is_empty() && checkpoint.is_none() {
             return Ok(done);
         }
         let mut tx = self
@@ -43,6 +51,16 @@ impl Snapshot {
                         preserve_page(&sp, page)?;
                     }
                 }
+                if matches!(kind, "media" | "synonyms") {
+                    return auxiliary::apply(
+                        &sp,
+                        &self.store,
+                        kind,
+                        root,
+                        change.item.as_ref(),
+                        previous,
+                    );
+                }
                 match &change.item {
                     Some(item) if matches!(kind, "vectors" | "page_vectors") => {
                         vectors::apply(&sp, &self.store, kind, root, item)
@@ -70,7 +88,19 @@ impl Snapshot {
         if !done.keys.is_empty() {
             crate::kb::embedding_index::increment_index_version(&tx, "kb")?;
         }
+        if let Some(token) = checkpoint {
+            tx.execute(
+                "INSERT INTO replica_key(kind,local_id,uid) VALUES('_sync_checkpoint',0,?1)
+                ON CONFLICT(kind,local_id) DO UPDATE SET uid=excluded.uid",
+                [token],
+            )?;
+        }
         tx.commit()?;
+        if !done.keys.is_empty() {
+            if let Err(error) = self.store.sweep_downloads(&mut self.conn) {
+                tracing::warn!("知识库受管原件清理延期: {error}");
+            }
+        }
         Ok(done)
     }
 }
@@ -236,6 +266,15 @@ fn apply_group(
     {
         return Err(invalid("未知知识记录类型"));
     }
+    if kind == "kb_search_feedback" {
+        let row = item.first(kind).ok_or_else(|| invalid("反馈缺失"))?;
+        let lib = local(conn, "kb_libraries", &item.library)?;
+        let doc = local(conn, "kb_documents", field(row, "document_id"))?;
+        let node = local(conn, "kb_document_nodes", field(row, "node_id"))?;
+        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM kb_documents WHERE library_id=?1 AND id=?2
+            AND (?3 IS NULL OR EXISTS(SELECT 1 FROM kb_document_nodes WHERE document_id=?2 AND id=?3)))",
+            params![lib,doc,node],|r| r.get::<_,bool>(0))? { return Err(invalid("反馈文档不属于本库")); }
+    }
     if matches!(kind, "kb_folders" | "kb_documents") {
         let row = item.first(kind).ok_or_else(|| invalid("缺少知识库对象"))?;
         let field = if kind == "kb_folders" {
@@ -338,8 +377,40 @@ fn apply_group(
                 }
                 let mut data = row.clone();
                 translate(conn, table, &mut data, false)?;
-                let args = values(conn, table, spec.columns, &data)?;
-                let cols = spec.columns.split_whitespace().collect::<Vec<_>>();
+                // 老版本没有库级设置。缺失的列沿用本机值，新建库则用数据库默认值。
+                let cols = spec
+                    .columns
+                    .split_whitespace()
+                    .filter(|&col| table != "kb_libraries" || data.get(col).is_some())
+                    .collect::<Vec<_>>();
+                if table == "kb_libraries" {
+                    for (key, min, max) in [
+                        ("raptor_enabled", 0, 1),
+                        ("rerank_enabled", 0, 1),
+                        ("augmentation_enabled", 0, 1),
+                        ("chunk_size", 1, 1048576),
+                        ("chunk_overlap", 0, 1048576),
+                        ("batch_max_documents", 1, 10000),
+                        ("batch_max_chunks", 1, 100000),
+                    ] {
+                        if data
+                            .get(key)
+                            .is_some_and(|v| v.as_i64().is_none_or(|n| n < min || n > max))
+                        {
+                            return Err(invalid("库级设置超出范围"));
+                        }
+                    }
+                    if data
+                        .get("title_weight")
+                        .is_some_and(|v| v.as_f64().is_none_or(|w| !w.is_finite()))
+                        || data
+                            .get("search_profile")
+                            .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > 256))
+                    {
+                        return Err(invalid("库级检索设置无效"));
+                    }
+                }
+                let args = values(conn, table, &cols.join(" "), &data)?;
                 let id = if let Some(id) = mapped {
                     if matches!(table, "chunks" | "kb_document_nodes") {
                         let prev = old

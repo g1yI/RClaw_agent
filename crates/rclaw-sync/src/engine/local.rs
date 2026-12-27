@@ -132,6 +132,12 @@ pub(crate) fn status(
         scopes.summaries,
         scopes.cron_results,
         scopes.workflows,
+        scopes.workspace,
+        scopes.workflow_files,
+        scopes.preferences,
+        scopes.archives,
+        scopes.recycle_bin,
+        scopes.channel_data,
         scopes.gbrain,
     ];
     let mut status = SyncStatus {
@@ -374,6 +380,9 @@ pub(crate) fn delete_session_bulk_checked(
             Some(&still_unsealed),
         )?;
         if outcome != BulkOutcome::Superseded {
+            if outcome == BulkOutcome::Applied {
+                trash::remove_summary(ctx, channel, chat_id);
+            }
             return Ok(outcome);
         }
         // 删除事务内核对时已封段：重走回收站分支（占住会话再导出/删除）。
@@ -480,19 +489,29 @@ fn delete_held_bulk_checked(
             return Ok(BulkOutcome::PinBlocked);
         }
     }
-    // 先导出到暂存（不发布）；删除事务成功后才发布到回收站，失败则丢弃。
-    // 记录身份已核对；按原有语义先导出回收站，再走带行校验的删除事务。
-    if stash {
+    let copy = if stash {
         trash::stash_checked(ctx, channel, chat_id, expected_row_id).map_err(|error| {
             SyncError::other(format!(
                 "删除前把会话放进回收站失败（{error}），没有删除。不需要保留的话可以用「彻底删除」"
             ))
-        })?;
+        })?
+    } else {
+        None
+    };
+    let result = ctx.env.sessions.delete_session_bulk_checked(
+        channel,
+        chat_id,
+        mode,
+        expected_row_id,
+        pin_guard,
+        None,
+    );
+    if matches!(result, Ok(BulkOutcome::Applied)) {
+        trash::remove_summary(ctx, channel, chat_id);
+    } else if let Some(id) = copy {
+        let _ = trash::remove(&ctx.paths, &id);
     }
-    ctx.env
-        .sessions
-        .delete_session_bulk_checked(channel, chat_id, mode, expected_row_id, pin_guard, None)
-        .map_err(SyncError::from)
+    result.map_err(SyncError::from)
 }
 
 /// `/clear confirm all`（§7.5）：把参与同步、已经发布的会话逐个按「删除」处理——本机留
@@ -663,21 +682,31 @@ pub(crate) fn is_local_only(ctx: &Ctx, channel: &str, chat_id: &str) -> Result<b
 ///
 /// 标记一个已经发布的会话：向其他设备发「彻底删除」，本机这一份解除与线程的对应关系
 /// ——以后取消标记时，它作为一个新线程重新发布。
+#[cfg(test)]
 pub(crate) fn set_local_only(ctx: &Ctx, channel: &str, chat_id: &str, on: bool) -> Result<()> {
-    set_local_only_checked(ctx, channel, chat_id, on, None, true)
+    set_local_only_checked(
+        ctx,
+        &SyncConfig::default(),
+        channel,
+        chat_id,
+        on,
+        None,
+        true,
+    )
 }
 
-/// 同 [`set_local_only`]，可在写事务内核对会话行主键：确认期间同键重建时，
+/// 标记或取消「仅本机」，可在写事务内核对会话行主键：确认期间同键重建时，
 /// 「设为仅本机」不能作用到新记录上。
 pub(crate) fn set_local_only_checked(
     ctx: &Ctx,
+    config: &SyncConfig,
     channel: &str,
     chat_id: &str,
     on: bool,
     expected_row_id: Option<i64>,
     confirmed: bool,
 ) -> Result<()> {
-    if !ids::is_valid_channel(channel) || !ids::is_valid_chat_id(chat_id) {
+    if !ids::is_valid_channel(channel) || !ids::valid_session_key(channel, chat_id) {
         return Err(SyncError::invalid("会话标识不合规"));
     }
     let key = db::local_only_key(channel, chat_id);
@@ -721,6 +750,10 @@ pub(crate) fn set_local_only_checked(
         sync_db::kv_put(tx, &key, "true")?;
         if !sync_db::sync_tables_exist(tx)? {
             return Ok(());
+        }
+        let s = local_settings(tx, config, true)?;
+        if !s.device.is_empty() {
+            crate::files::history::withdraw_private(tx, &s, channel, chat_id)?;
         }
         if !confirmed {
             if let Some(session) = map::session_map_by_key(tx, channel, chat_id)? {

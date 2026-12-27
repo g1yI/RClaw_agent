@@ -347,7 +347,15 @@ struct FakeSync {
 
 #[async_trait]
 impl SyncControl for FakeSync {
-    fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) {
+    fn cron_result(
+        &self,
+        _channel: &str,
+        _chat: &str,
+        id: &str,
+        name: &str,
+        text: &str,
+        success: bool,
+    ) {
         self.cron_results
             .lock()
             .unwrap()

@@ -1,6 +1,7 @@
 //! 内嵌知识库的可移植数据视图。读写都通过 SQLite 事务，不复制运行中的数据库，
 //! 不调用上传、审核、重新解析或模型接口。存储层和传输层分开。
 mod apply;
+mod auxiliary;
 mod export;
 mod model;
 mod vectors;
@@ -81,7 +82,9 @@ impl Store {
         conn.execute_batch(
             "PRAGMA busy_timeout=2500; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS replica_key(kind TEXT NOT NULL, local_id INTEGER NOT NULL, uid TEXT NOT NULL,
-            PRIMARY KEY(kind,local_id), UNIQUE(kind,uid));",
+            PRIMARY KEY(kind,local_id), UNIQUE(kind,uid));
+             CREATE TABLE IF NOT EXISTS replica_download(path TEXT PRIMARY KEY,digest TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS replica_media(asset_id INTEGER PRIMARY KEY REFERENCES kb_media_assets(id) ON DELETE CASCADE,digest TEXT NOT NULL);",
         )?;
         Ok(conn)
     }
@@ -96,6 +99,11 @@ impl Store {
         tx.commit()?;
         Ok(result)
     }
+    /// 用户手动同步时同时检查原件，磁盘上的改动不会推进 SQLite 的 data_version。
+    pub fn invalidate_scan(&self) {
+        *self.idle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// PRAGMA data_version 只能在同一连接上比较。保留无事务的读连接，文件系统变动定期复查。
     pub fn unchanged(&self, stamp: &str) -> bool {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -123,8 +131,21 @@ impl Store {
         let version = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         let tx = conn.transaction()?;
         let mut hidden = std::collections::HashSet::new();
-        let items = export::scan(&tx, self, parts, libraries, &mut hidden)?;
+        let mut items = export::scan(&tx, self, parts, libraries, &mut hidden)?;
         tx.commit()?;
+        // 读事务结束后核验磁盘字节，避免文件被等长覆盖却仍被视为已下载。
+        let mut checked = std::collections::HashMap::new();
+        for (key, item) in &mut items {
+            let kind = key.split('/').next().unwrap_or_default();
+            if let (Some(file), Some(digest)) = (&item.file, item.digest(kind)) {
+                if !*checked
+                    .entry((file.clone(), digest.to_string()))
+                    .or_insert_with(|| verify(file, digest).is_ok())
+                {
+                    item.file = None;
+                }
+            }
+        }
         Ok(Snapshot {
             store: self.clone(),
             conn,
@@ -144,6 +165,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// 与主库中保存的对比基线成对更新。还原旧备份或换库后不能沿用旧基线推断删除。
+    pub fn checkpoint(&self) -> Result<Option<String>> {
+        uid(&self.conn, "_sync_checkpoint", 0)
+    }
+
     pub fn remember(self, stamp: String) {
         *self.store.idle.lock().unwrap_or_else(|e| e.into_inner()) = Some(Idle {
             conn: self.conn,
@@ -193,6 +219,11 @@ impl Item {
             "source_artifacts" => "sha256",
             "kb_documents" => "content_hash",
             "files" => "checksum",
+            "media" => {
+                return self.details["digest"]
+                    .as_str()
+                    .filter(|d| d.len() == 64 && valid_id(d))
+            }
             _ => return None,
         };
         let row = self.first(kind)?;
@@ -201,6 +232,20 @@ impl Item {
         }
         row[key].as_str().filter(|v| v.len() == 64 && valid_id(v))
     }
+    /// 按 prune 使用的逻辑标识判断子项移除，不能仅查看整组的软删标记。
+    pub fn removes_rows_from(&self, old: &Self) -> bool {
+        old.tables.iter().any(|(name, rows)| {
+            let remaining: std::collections::HashSet<_> = self
+                .tables
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|row| field(row, "uid"))
+                .collect();
+            rows.iter().any(|r| !remaining.contains(field(r, "uid")))
+        })
+    }
+
     pub fn deleted(&self) -> bool {
         self.tables
             .values()
@@ -219,8 +264,18 @@ pub fn enabled(kind: &str, lib: &str, parts: &[String], libraries: &[String]) ->
     let domain_matches = match kind {
         "pages" | "page_versions" | "code_edges" | "code_edges_symbol" | "files"
         | "page_vectors" => lib == "pages",
-        "kb_libraries" | "kb_folders" | "kb_documents" | "kb_sources" | "kb_source_items"
-        | "parsed" | "ocr" | "vectors" => lib != "pages",
+        "kb_libraries"
+        | "kb_folders"
+        | "kb_documents"
+        | "kb_sources"
+        | "kb_source_items"
+        | "parsed"
+        | "ocr"
+        | "vectors"
+        | "media"
+        | "synonyms"
+        | "kb_search_eval_queries"
+        | "kb_search_feedback" => lib != "pages",
         "source_artifacts"
         | "artifact_occurrences"
         | "artifact_projections"
@@ -240,6 +295,8 @@ pub fn enabled(kind: &str, lib: &str, parts: &[String], libraries: &[String]) ->
     allowed
         && match kind {
             "parsed" => has("parsed"),
+            "media" => has("media") && has("parsed"),
+            "synonyms" | "kb_search_eval_queries" | "kb_search_feedback" => has("research"),
             "ocr" => has("ocr"),
             "vectors" => has("parsed") && has("vectors"),
             "page_vectors" => has("vectors"),
@@ -254,7 +311,7 @@ pub fn order(key: &str) -> usize {
             .iter()
             .position(|s| s.table == "kb_document_versions")
             .unwrap(),
-        "ocr" | "vectors" | "page_vectors" => TABLES.len(),
+        "ocr" | "vectors" | "page_vectors" | "media" | "synonyms" => TABLES.len(),
         _ => TABLES
             .iter()
             .position(|s| s.table == kind)
@@ -264,9 +321,51 @@ pub fn order(key: &str) -> usize {
 
 impl Store {
     pub fn compatible(&self, key: &str) -> bool {
-        !key.starts_with("vectors/") && !key.starts_with("page_vectors/")
+        !key.starts_with("vectors/")
+            && !key.starts_with("page_vectors/")
+            && !key.starts_with("synonyms/")
             || key.ends_with(&vectors::signature(self))
     }
+    /// 只回收同步器创建且仍与下载摘要一致的文件。写锁内复核所有引用，保护共享原件。
+    fn sweep_downloads(&self, conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let unused = tx
+            .prepare(
+                "SELECT path,digest FROM replica_download r
+            WHERE NOT EXISTS(SELECT 1 FROM kb_documents WHERE storage_path=r.path)
+              AND NOT EXISTS(SELECT 1 FROM source_artifacts WHERE storage_path=r.path)
+              AND NOT EXISTS(SELECT 1 FROM files WHERE storage_path=r.path)
+              AND NOT EXISTS(SELECT 1 FROM kb_media_assets WHERE storage_path=r.path)",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    r.get::<_, String>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (path, hash) in unused {
+            if path.try_exists()? {
+                if hash.len() != 64
+                    || !valid_id(&hash)
+                    || path.file_stem() != Some(std::ffi::OsStr::new(&hash))
+                    || path.canonicalize()?.parent()
+                        != Some(self.artifacts.canonicalize()?.join(&hash[..2]).as_path())
+                    || verify(&path, &hash).is_err()
+                {
+                    continue;
+                }
+                std::fs::remove_file(&path)?;
+            }
+            tx.execute(
+                "DELETE FROM replica_download WHERE path=?1",
+                [path.to_string_lossy()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 只把校验过的明文装到本机管理的内容仓。远端不能指定路径或改写原目录。
     pub fn install(&self, key: &str, source: &Path, hash: &str) -> Result<()> {
         if !valid_id(hash) || hash.len() != 64 {
@@ -277,9 +376,15 @@ impl Store {
             "kb_documents" => "content_hash",
             "source_artifacts" => "sha256",
             "files" => "checksum",
+            "media" => "(SELECT digest FROM replica_media WHERE asset_id=kb_media_assets.id)",
             _ => return Err(invalid("原件类型无效")),
         };
         let conn = self.open()?;
+        let kind = if kind == "media" {
+            "kb_media_assets"
+        } else {
+            kind
+        };
         let id = local(&conn, kind, uid)?.ok_or_else(|| invalid("原件未关联"))?;
         let bucket = self.artifacts.join(&hash[..2]);
         std::fs::create_dir_all(&bucket)?;
@@ -287,7 +392,7 @@ impl Store {
         if bucket.canonicalize()? != base.join(&hash[..2]) {
             return Err(invalid("原件目录包含链接"));
         }
-        let ext = if kind == "files" {
+        let ext = if matches!(kind, "files" | "kb_media_assets") {
             String::new()
         } else {
             conn.query_row(
@@ -303,7 +408,25 @@ impl Store {
             } else {
                 bucket.join(hash)
             };
-        if !dest.exists() {
+        if dest.try_exists()? && verify(&dest, hash).is_err() {
+            // 等长改写也要保留。只移动由同步器自己安装的普通文件。
+            if !dest.symlink_metadata()?.is_file()
+                || !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM replica_download WHERE path=?1 AND digest=?2)",
+                    params![dest.to_string_lossy(), hash],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(invalid("目标原件已改变，保留本机文件"));
+            }
+            let backup = bucket.join(format!(
+                "{}.conflict-{}",
+                hash,
+                hex::encode(rand::random::<[u8; 8]>())
+            ));
+            std::fs::rename(&dest, backup)?;
+        }
+        if !dest.try_exists()? {
             let tmp = bucket.join(format!(".sync-{}", hex::encode(rand::random::<[u8; 16]>())));
             let mut out = std::fs::File::create_new(&tmp)?;
             let copied = (|| -> Result<()> {
@@ -312,7 +435,13 @@ impl Store {
                 drop(out);
                 verify(&tmp, hash)?;
                 match std::fs::hard_link(&tmp, &dest) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO replica_download(path,digest) VALUES(?1,?2)",
+                            params![dest.to_string_lossy(), hash],
+                        )?;
+                        Ok(())
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
                     Err(e) => Err(e.into()),
                 }

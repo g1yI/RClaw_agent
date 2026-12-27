@@ -371,7 +371,11 @@ enabled = false                               # true 开启多端同步
 # transport = "webdav"                        # 存储类型：webdav / file / s3
 # scopes = ["sessions", "memory", "persona"]  # 默认同步会话、记忆（含每日笔记的修改与删除）和人格
 # 还可选 skills、bots、cron、comparisons、documents、workflows、gbrain。
+# workspace 同步普通工作区文件，覆盖、移动和删除会传播。workflow_files 依赖 workflows，文件先隔离接收。
+# preferences 同步个人偏好；archives 同步相应范围的备份和使用记录；recycle_bin 共享回收站和保留期。
+# channel_data 依赖 sessions。在 channels 追加 wxbot 后可同步微信联系人和历史索引。
 # 内嵌 gbrain 在 scopes 中启用后生效。建议先在界面选库。原件按需下载，加入 download 可自动下载。
+# 可追加 research（检索辅助数据）和 media（解析图片）。
 # gbrain_parts = ["pages", "documents", "parsed", "ocr", "vectors", "deletions"]
 # gbrain_libraries = ["*"]                    # 全部库。空数组不选库，也可填写界面选择后保存的库标识
 # attachments、projects、summaries 依赖 sessions，bot_chats 同时依赖 sessions 和 bots。

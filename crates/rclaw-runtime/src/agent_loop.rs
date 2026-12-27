@@ -289,6 +289,10 @@ impl SessionLifecycle {
     }
 
     /// 删除会话（含同步远端删除）时一并失效会话级模型缓存。
+    pub fn invalidate_model_selection(&self, channel: &str, chat: &str) {
+        self.turn_mgr.invalidate_model_selection(channel, chat);
+    }
+
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         self.turn_mgr.forget_session_model(channel, chat_id);
     }

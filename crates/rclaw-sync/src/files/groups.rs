@@ -1,5 +1,5 @@
 //! 每个房间实例独立。房间设置按版本合并，发言按内容与序号去重并追加。
-//! 不传播运行令牌、执行状态、内部编排会话和本机成员水位线。
+//! 不传播运行令牌、执行状态、内部编排会话。成员阅读位置通过发言标识映射到本机序号。
 use super::{
     records::{self, Table, REGISTER},
     FilesReport, HANDLED,
@@ -62,6 +62,18 @@ pub(super) fn validate(domain: &str, key: &str, value: &Value) -> Result<()> {
     {
         return Err(invalid());
     }
+    if domain == "group-watermarks" {
+        if suffix != instance
+            || !value.is_null()
+                && serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                    value.clone(),
+                )
+                .is_err()
+        {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     if domain == "group" {
         if suffix != instance {
             return Err(invalid());
@@ -117,6 +129,33 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
     Ok(())
 }
 
+/// 删除先于尚未发布的发言到达时，保留包含归档的独立副本。重试用相同标识。
+fn keep_offline_room(store: &GroupStore, room: &GroupRoom, device: &str) -> Result<()> {
+    let hash = sha256_hex(
+        format!("{device}/{}/{}/{}", room.id, room.instance_id, room.version).as_bytes(),
+    );
+    let id = &hash[..8];
+    if let Some(existing) = store.sync_read(id)? {
+        return if existing.instance_id == hash {
+            Ok(())
+        } else {
+            Err(SyncError::other("群聊冲突副本标识重复，已保留原群"))
+        };
+    }
+    let mut header = Header::of(room);
+    header.name = format!(
+        "【离线副本】{}",
+        room.name.chars().take(34).collect::<String>()
+    );
+    let mut copy = header.build(id, &hash)?;
+    let archive = store.archived_lines(&room.id, &room.instance_id)?;
+    for line in archive.iter().chain(&room.lines) {
+        copy.push_line(&line.who, &line.text, line.ts);
+    }
+    store.create(&mut copy)?;
+    Ok(())
+}
+
 fn sync_room(
     ctx: &Ctx,
     s: &Settings,
@@ -166,9 +205,16 @@ fn sync_room(
             reload: Reload::Groups,
             report,
         };
+        let header_changed = db::state_get(tx, records::BASE, &format!("group/{key}"))?
+            .is_some_and(|base| base.hash != Some(sha256_hex(local.to_string().as_bytes())));
         table.sync(key, local, |value| {
             if value.is_null() {
                 if let Some(current) = room.as_ref() {
+                    if !outgoing.is_empty() || header_changed || records::unseen_local(tx,s,"group",key)? || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE json_extract(op,'$.domain')='group-line' AND json_extract(op,'$.key') GLOB ?1)",
+                        [format!("{key}/*")],|r| r.get::<_,bool>(0))? {
+                        keep_offline_room(store, current, &s.device)?;
+                    }
                     if !store.delete_checked(id, Some((instance, current.version)))? {
                         return Ok(false);
                     }
@@ -207,6 +253,8 @@ fn sync_room(
                     rusqlite::params![REGISTER, prefix, format!("{prefix}~")],
                 )?;
                 db::state_del(tx, "group-cursor", key)?;
+                tx.execute("DELETE FROM sync_state WHERE (scope='group-seq' AND key GLOB ?1) OR (scope IN ('record','record-base') AND (key GLOB ?2 OR key=?3))",
+                    rusqlite::params![format!("{key}/*"),format!("group-edit/{key}/*"),format!("group-watermarks/{key}")])?;
             }
             return Ok(());
         };
@@ -214,6 +262,14 @@ fn sync_room(
         for mut line in outgoing {
             line.text = records::clean_text(&line.text);
             let line_id = line_key(key, &line)?;
+            db::state_put(
+                tx,
+                "group-seq",
+                &format!("{key}/{}", line.seq),
+                db::HLC_ZERO,
+                None,
+                Some(&line_id),
+            )?;
             let value = serde_json::to_value(line)?;
             validate("group-line", &line_id, &value)?;
             let path = format!("group-line/{line_id}");
@@ -224,6 +280,7 @@ fn sync_room(
                     REGISTER,
                     &path,
                     &Op::RecordSet {
+                        seen: vec![],
                         domain: "group-line".into(),
                         key: line_id,
                         value,
@@ -240,12 +297,105 @@ fn sync_room(
             if let Op::RecordSet { value, .. } = row.op {
                 if !present.contains(&row.key) {
                     let line: GroupLine = serde_json::from_value(value)?;
-                    room.push_line(&line.who, &line.text, line.ts);
+                    let seq = room.push_line(&line.who, &line.text, line.ts);
+                    db::state_put(
+                        tx,
+                        "group-seq",
+                        &format!("{key}/{seq}"),
+                        db::HLC_ZERO,
+                        None,
+                        row.key.strip_prefix("group-line/"),
+                    )?;
                 }
                 super::mark(tx, REGISTER, &row.key, &row.hlc, HANDLED)?;
             }
         }
-        if room.next_seq != start {
+        // 旧版没有发言映射。用原始文本和时间匹配，不能只相信序号。
+        if cursor > 1 && db::state_get(tx, "group-seq", &format!("{key}/{}", cursor - 1))?.is_none()
+        {
+            let mut known = std::collections::BTreeMap::new();
+            for row in super::rows(tx, REGISTER, &prefix)? {
+                if let Op::RecordSet { key: id, value, .. } = row.op {
+                    let mut line: GroupLine = serde_json::from_value(value)?;
+                    line.seq = 0;
+                    known
+                        .entry(line_key(key, &line)?)
+                        .or_insert_with(Vec::new)
+                        .push(id);
+                }
+            }
+            let archive = store.archived_lines(id, instance)?;
+            for mut line in archive
+                .into_iter()
+                .chain(room.lines.iter().cloned())
+                .filter(|l| l.seq < cursor)
+            {
+                let seq = line.seq;
+                line.seq = 0;
+                line.text = records::clean_text(&line.text);
+                if let Some(id) = known
+                    .get_mut(&line_key(key, &line)?)
+                    .and_then(|ids| ids.pop())
+                {
+                    db::state_put(
+                        tx,
+                        "group-seq",
+                        &format!("{key}/{seq}"),
+                        db::HLC_ZERO,
+                        None,
+                        Some(&id),
+                    )?;
+                }
+            }
+        }
+        let mut marks_changed = false;
+        if s.scopes.archives {
+            let mut marks = Table {
+                conn: tx,
+                settings: s,
+                domain: "group-watermarks",
+                reload: Reload::Groups,
+                report,
+            };
+            let mut local = serde_json::Map::new();
+            for (member, seq) in &room.watermarks {
+                if let Some(id) =
+                    db::state_get(tx, "group-seq", &format!("{key}/{seq}"))?.and_then(|v| v.value)
+                {
+                    local.insert(member.clone(), Value::String(id));
+                }
+            }
+            marks.sync(
+                key,
+                if local.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(local)
+                },
+                |value| {
+                    let mut next = std::collections::BTreeMap::new();
+                    if let Some(members) = value.as_object() {
+                        let by_id: std::collections::BTreeMap<_, _> =
+                            db::state_scan(tx, "group-seq", &format!("{key}/"))?
+                                .into_iter()
+                                .filter_map(|(k, v)| {
+                                    Some((v.value?, k.rsplit('/').next()?.parse::<u64>().ok()?))
+                                })
+                                .collect();
+                        for (member, id) in members {
+                            let Some(seq) = id.as_str().and_then(|i| by_id.get(i)) else {
+                                return Ok(false);
+                            };
+                            next.insert(member.clone(), *seq);
+                        }
+                    }
+                    room.watermarks = next;
+                    marks_changed = true;
+                    Ok(true)
+                },
+            )?;
+        }
+        if room.next_seq != start || marks_changed {
             store.save(room)?;
             report.applied += 1;
             report.reload.insert(Reload::Groups);
@@ -262,6 +412,45 @@ mod tests {
     use super::*;
     use crate::testing::Device;
     use records::exchange;
+    #[test]
+    fn sync_guard_offline_group_lines_survive_a_remote_deletion() {
+        conflict_case(false);
+        conflict_case(true);
+    }
+
+    fn conflict_case(sealed: bool) {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.bot_chats = true;
+        b.settings.scopes.bot_chats = true;
+        let left = GroupStore::new(&a.ctx.layout.base);
+        let right = GroupStore::new(&b.ctx.layout.base);
+        let id = "fedcba98";
+        let mut room =
+            GroupRoom::new(id, "讨论", vec!["writer".into(), "reader".into()], 1).unwrap();
+        room.push_line("user", "原记录", 1);
+        left.create(&mut room).unwrap();
+        exchange(&a, &b);
+        let mut offline = right.get(id).unwrap();
+        left.delete(id).unwrap();
+        offline.push_line("user", "未发送", 2);
+        right.save(&mut offline).unwrap();
+        if sealed {
+            exchange(&b, &Device::new());
+        }
+        exchange(&a, &b);
+        assert!(right.sync_read(id).unwrap().is_none());
+        let saved = right.list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            right.get(&saved[0].id).unwrap().lines.last().unwrap().text,
+            "未发送"
+        );
+        exchange(&b, &a);
+        exchange(&a, &b);
+        assert_eq!(right.list().len(), 1);
+        assert_eq!(left.list().len(), 1);
+    }
+
     #[test]
     fn room_history_including_archive_edits_and_deletion_sync_without_running() {
         let (mut a, mut b) = (Device::new(), Device::new());
@@ -310,6 +499,44 @@ mod tests {
             assert_eq!(lines.iter().filter(|l| l.text == "左端").count(), 1);
             assert_eq!(lines.iter().filter(|l| l.text == "右端").count(), 1);
         }
+        let seq = |store: &GroupStore| {
+            store
+                .get(id)
+                .unwrap()
+                .lines
+                .iter()
+                .find(|l| l.text == "左端")
+                .unwrap()
+                .seq
+        };
+        assert_ne!(seq(&left), seq(&right));
+        a.settings.scopes.archives = true;
+        b.settings.scopes.archives = true;
+        let mut l = left.get(id).unwrap();
+        l.watermarks.insert("writer".into(), seq(&left));
+        left.save(&mut l).unwrap();
+        let instance = Some(l.instance_id.as_str());
+        let correction = Some("左端更正".to_owned());
+        db::write(a.ctx.db(), |tx| {
+            super::super::edits::exchange(
+                tx,
+                &a.settings,
+                id,
+                instance,
+                Some((seq(&left) as i64, correction.clone())),
+            )
+        })
+        .unwrap();
+        exchange(&a, &b);
+        let edits = db::read(b.ctx.db(), |c| {
+            super::super::edits::exchange(c, &b.settings, id, instance, None)
+        })
+        .unwrap();
+        assert_eq!(edits.get(&(seq(&right) as i64)), Some(&correction));
+        assert_eq!(
+            right.get(id).unwrap().watermarks.get("writer"),
+            Some(&seq(&right))
+        );
         left.delete(id).unwrap();
         exchange(&a, &b);
         assert!(right.sync_read(id).unwrap().is_none());
