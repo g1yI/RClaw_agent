@@ -152,7 +152,7 @@ fn seed_default_soul_locked(layout: &Layout) -> Result<bool> {
             Err(_) => false,
         },
     };
-    if !needs_seed {
+    if !needs_seed || explicitly_cleared(layout) {
         return Ok(false);
     }
     atomic_write(&layout.soul_file, default_soul().content.as_bytes())?;
@@ -918,16 +918,34 @@ pub fn sync_write(layout: &Layout, rel: &str, content: &str) -> Result<Option<Pa
         })?;
     }
     atomic_write(&target, content.as_bytes())?;
+    if rel == SYNC_ACTIVE_PATH && explicitly_cleared(layout) {
+        std::fs::remove_file(active_marker_path(layout))?;
+    }
     Ok(backup)
 }
 
-/// 多端同步删除人格库里的一个文件（生效人格不能删）。返回它原来在不在。
+/// 空占位文件不代表用户做过清空操作。
+pub fn explicitly_cleared(layout: &Layout) -> bool {
+    read_active_marker(layout).as_deref() == Some(".cleared")
+}
+
+/// 清空生效人格前留备份。标记区分首次启动的空占位文件与用户明确清空的状态。
 pub fn sync_remove(layout: &Layout, rel: &str) -> Result<bool> {
-    if rel == SYNC_ACTIVE_PATH {
-        return Err(StoreError::InvalidPath("生效人格不能删除".into()));
-    }
     let target = sync_target(layout, rel)?;
     let _guard = soul_lock();
+    if rel == SYNC_ACTIVE_PATH {
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.is_file()) {
+            return Err(StoreError::InvalidPath("生效人格不是普通文件".into()));
+        }
+        let existed = active_soul_bytes(layout)?.is_some_and(|b| !b.is_empty());
+        if existed {
+            backup_active_soul(layout)?;
+        }
+        std::fs::create_dir_all(souls_dir(layout))?;
+        write_active_marker(layout, ".cleared")?;
+        atomic_write(&target, b"")?;
+        return Ok(existed);
+    }
     match std::fs::remove_file(&target) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1649,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_write_backs_up_the_active_soul_and_sync_remove_spares_it() {
+    fn active_writes_and_clears_are_backed_up_and_clear_survives_restart() {
         let (_dir, layout) = layout_with_tempdir();
         prepare_souls(&layout).unwrap();
         std::fs::write(&layout.soul_file, "我手写的旧人格\n").unwrap();
@@ -1675,7 +1693,11 @@ mod tests {
             .is_none());
         assert!(sync_remove(&layout, "config/souls/新.md").unwrap());
         assert!(!sync_remove(&layout, "config/souls/新.md").unwrap());
-        assert!(sync_remove(&layout, SYNC_ACTIVE_PATH).is_err());
+        assert!(sync_remove(&layout, SYNC_ACTIVE_PATH).unwrap());
+        assert!(!prepare_souls(&layout).unwrap().seeded_default);
+        assert_eq!(std::fs::read(&layout.soul_file).unwrap(), b"");
+        sync_write(&layout, SYNC_ACTIVE_PATH, "重设").unwrap();
+        assert_ne!(read_active_marker(&layout).as_deref(), Some(".cleared"));
         assert!(sync_remove(&layout, "config/souls/../SOUL.md").is_err());
     }
 

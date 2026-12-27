@@ -2207,6 +2207,77 @@ impl SyncEngine {
         Ok(())
     }
 
+    pub fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) -> Result<()> {
+        let cfg = self.config();
+        let scopes = cfg.scope_set();
+        if !cfg.enabled || !scopes.cron || !scopes.cron_results {
+            return Ok(());
+        }
+        let ctx = &self.inner.ctx;
+        let permit = ctx.space.enter();
+        if !permit.ok() || !self.in_space()? {
+            return Ok(());
+        }
+        db::write(ctx.db(), |tx| {
+            if !sync_db::sync_tables_exist(tx)? {
+                return Ok(());
+            }
+            let settings = local::local_settings(tx, &cfg, self.inner.sessions_supported)?;
+            if settings.device.is_empty() {
+                return Ok(());
+            }
+            files::history::cron_result(tx, &settings, id, name, text, success)
+        })?;
+        ctx.host.reload(crate::Reload::Cron);
+        self.notify(Trigger::LocalChange);
+        Ok(())
+    }
+
+    pub fn knowledge_overview(&self) -> Result<crate::knowledge::Overview> {
+        let ctx = &self.inner.ctx;
+        db::read(ctx.db(), |conn| {
+            local::local_settings(conn, &self.config(), self.inner.sessions_supported)
+        })
+        .and_then(|s| crate::knowledge::overview(ctx, &db::Range::of(&s)))
+    }
+
+    pub fn request_original(&self, key: &str) -> Result<()> {
+        let config = self.config();
+        if !config.enabled || !self.in_space()? {
+            return Err(SyncError::invalid("未启用多端同步"));
+        }
+        let ctx = &self.inner.ctx;
+        let s = db::read(ctx.db(), |conn| {
+            local::local_settings(conn, &config, self.inner.sessions_supported)
+        })?;
+        crate::knowledge::request(ctx, &db::Range::of(&s), key)?;
+        self.notify(Trigger::LocalChange);
+        Ok(())
+    }
+
+    pub fn execution_history(
+        &self,
+        domain: &str,
+        offset: u32,
+    ) -> Result<Vec<files::history::History>> {
+        let config = self.config();
+        let scopes = config.scope_set();
+        let enabled = match domain {
+            "workflow" => scopes.workflows,
+            "cron-result" => scopes.cron_results && scopes.cron,
+            _ => return Err(SyncError::invalid("未知历史类型")),
+        };
+        if !config.enabled || !enabled {
+            return Ok(Vec::new());
+        }
+        db::read(self.inner.ctx.db(), |conn| {
+            if !sync_db::sync_tables_exist(conn)? {
+                return Ok(Vec::new());
+            }
+            files::history::list(conn, domain, offset)
+        })
+    }
+
     /// 别的设备上的定时任务（只读镜像，§8.6）。
     pub fn remote_cron(&self) -> Result<Vec<RemoteJob>> {
         local::remote_cron(

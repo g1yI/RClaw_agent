@@ -106,6 +106,82 @@ pub fn syncable(skills_dir: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// 只投影用户能修改的开关。.protected 不是固定偏好，不随远端改动。
+pub fn lifecycle(skills_dir: &Path) -> Result<Vec<(String, bool, bool)>, String> {
+    let _lifecycle = lock_lifecycle()?;
+    let store = SkillUsageStore::new(skills_dir.to_path_buf());
+    let records = store.records()?;
+    let mut states = Vec::new();
+    for name in syncable(skills_dir)? {
+        let pinned = records.get(&name).is_some_and(|r| r.pinned)
+            || skills_dir.join(&name).join(".pinned").exists();
+        states.push((name, true, pinned));
+    }
+    let bundled = store.repository_names()?;
+    for (name, r) in records {
+        if r.state == SkillState::Archived
+            && r.archive_path.is_some()
+            && !bundled.contains(&name)
+            && SkillUsageStore::validate_name(&name).is_ok()
+            && !skills_dir.join(&name).exists()
+        {
+            states.push((name, false, r.pinned));
+        }
+    }
+    Ok(states)
+}
+
+pub fn set_lifecycle(
+    skills_dir: &Path,
+    name: &str,
+    expected: (bool, bool),
+    desired: (bool, bool),
+) -> Result<bool, String> {
+    use crate::skill_usage::{CuratorConfig, SkillCurator};
+    let _lifecycle = lock_lifecycle()?;
+    SkillUsageStore::validate_name(name)?;
+    let store = SkillUsageStore::new(skills_dir.to_path_buf());
+    let live = skills_dir.join(name);
+    let record = store.record(name)?;
+    let current = match kind(skills_dir, name) {
+        SyncedSkill::Live { .. } if !live.join(".protected").exists() => {
+            (true, record.pinned || live.join(".pinned").exists())
+        }
+        SyncedSkill::Parked
+            if record.state == SkillState::Archived
+                && !live.exists()
+                && !swap_mark(skills_dir, name).exists() =>
+        {
+            (false, record.pinned)
+        }
+        _ => return Ok(false),
+    };
+    if current != expected || has_active_skill_users(skills_dir)? {
+        return Ok(false);
+    }
+    if !current.0 && desired.0 {
+        SkillCurator::new(skills_dir.to_path_buf(), CuratorConfig::default())
+            .restore_locked(name)?;
+    }
+    if current.1 != desired.1 {
+        let archived = if current.0 || desired.0 {
+            None
+        } else {
+            record.archive_path.as_deref()
+        };
+        store.set_pinned_locked(name, desired.1, archived)?;
+    }
+    if current.0 && !desired.0 {
+        let dest = archive_skill(skills_dir, &live, name)?;
+        if let Err(error) = store.mark_archived(name, &dest) {
+            std::fs::rename(&dest, &live)
+                .map_err(|rollback| format!("{error}，恢复技能失败: {rollback}"))?;
+            return Err(error);
+        }
+    }
+    Ok(true)
+}
+
 pub fn kind(skills_dir: &Path, name: &str) -> SyncedSkill {
     if SkillUsageStore::validate_name(name).is_err() {
         return SyncedSkill::Absent;
@@ -779,6 +855,35 @@ mod tests {
     fn make(dir: &Path, name: &str, body: &str) {
         fs::create_dir_all(dir.join(name)).unwrap();
         fs::write(dir.join(name).join("SKILL.md"), body).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_sync_preserves_files_and_detects_concurrent_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/SKILL.md"), "notes").unwrap();
+        assert!(set_lifecycle(root, "notes", (true, false), (true, true)).unwrap());
+        assert!(!set_lifecycle(root, "notes", (true, false), (false, false)).unwrap());
+        assert!(set_lifecycle(root, "notes", (true, true), (false, true)).unwrap());
+        assert_eq!(
+            lifecycle(root).unwrap(),
+            vec![("notes".to_string(), false, true)]
+        );
+        assert!(set_lifecycle(root, "notes", (false, true), (false, false)).unwrap());
+        assert_eq!(
+            lifecycle(root).unwrap(),
+            vec![("notes".to_string(), false, false)]
+        );
+        assert!(set_lifecycle(root, "notes", (false, false), (true, false)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/SKILL.md")).unwrap(),
+            "notes"
+        );
+        assert_eq!(
+            lifecycle(root).unwrap(),
+            vec![("notes".to_string(), true, false)]
+        );
     }
 
     fn staged(temp: &tempfile::TempDir, body: &str) -> PathBuf {

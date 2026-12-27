@@ -271,6 +271,19 @@ impl SkillHost for SkillsAdapter {
         }
     }
 
+    fn lifecycle(&self) -> std::result::Result<Vec<(String, bool, bool)>, String> {
+        skill_sync::lifecycle(&self.0)
+    }
+
+    fn set_lifecycle(
+        &self,
+        name: &str,
+        expected: (bool, bool),
+        desired: (bool, bool),
+    ) -> std::result::Result<bool, String> {
+        skill_sync::set_lifecycle(&self.0, name, expected, desired)
+    }
+
     fn in_use(&self) -> bool {
         skill_sync::in_use(&self.0)
     }
@@ -316,6 +329,10 @@ struct HostBridge {
 }
 
 impl SyncHost for HostBridge {
+    fn when_chat_idle(&self, kind: Reload, chat: &str, apply: &mut dyn FnMut()) -> bool {
+        self.inner.when_chat_idle(kind, chat, apply)
+    }
+
     fn is_metered(&self) -> bool {
         self.inner.is_metered()
     }
@@ -365,6 +382,12 @@ impl Control {
 
 #[async_trait::async_trait]
 impl SyncControl for Control {
+    fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) {
+        if let Err(error) = self.0.cron_result(id, name, text, success) {
+            tracing::warn!("记录定时任务执行结果失败: {error}");
+        }
+    }
+
     fn in_space(&self) -> std::result::Result<bool, String> {
         self.0.in_space().map_err(|error| error.to_string())
     }
@@ -764,6 +787,8 @@ fn sync_edits(before: &SyncConfig, after: &SyncConfig) -> Result<Vec<(String, Ed
         device_name,
         transport,
         scopes,
+        gbrain_parts,
+        gbrain_libraries,
         channels,
         poll_interval_sec,
         background_interval_sec,
@@ -807,6 +832,16 @@ fn sync_edits(before: &SyncConfig, after: &SyncConfig) -> Result<Vec<(String, Ed
         ),
         ("transport", before.transport != *transport, text(transport)),
         ("scopes", before.scopes != *scopes, list(scopes)),
+        (
+            "gbrain_parts",
+            before.gbrain_parts != *gbrain_parts,
+            list(gbrain_parts),
+        ),
+        (
+            "gbrain_libraries",
+            before.gbrain_libraries != *gbrain_libraries,
+            list(gbrain_libraries),
+        ),
         ("channels", before.channels != *channels, list(channels)),
         (
             "poll_interval_sec",
@@ -1272,7 +1307,14 @@ mod tests {
 
         let mut after = before.clone();
         after.enabled = true;
-        after.scopes = vec!["memory".into(), "persona".into(), "skills".into()];
+        after.scopes = vec![
+            "memory".into(),
+            "persona".into(),
+            "skills".into(),
+            "gbrain".into(),
+        ];
+        after.gbrain_parts = vec!["documents".into(), "parsed".into(), "download".into()];
+        after.gbrain_libraries = vec!["a".repeat(32)];
         after.poll_interval_sec = 30;
         after.webdav.url = "https://dav.example.com/rclaw/".into();
         after.webdav.username = "me".into();

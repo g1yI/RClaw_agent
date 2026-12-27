@@ -30,6 +30,7 @@ pub mod mcp;
 pub mod nlp;
 pub mod operations;
 pub mod progress;
+pub mod replica;
 pub mod resolver;
 pub mod runtime;
 pub mod scaffold;

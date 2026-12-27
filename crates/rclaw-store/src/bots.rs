@@ -32,6 +32,21 @@ pub fn is_valid_bot_name(name: &str) -> bool {
     rest == name.len() - 1 && name.len() <= 32 && !RESERVED_BOT_NAMES.contains(&name)
 }
 
+/// 同步分支用大写 B 分隔（合法 bot 名只能用小写），防止分支误路由给同名后缀的 bot。
+pub fn bot_name_for_chat(chat_id: &str) -> Option<&str> {
+    let raw = chat_id.strip_prefix("bot-")?;
+    let name = match raw.split_once("_B") {
+        None => raw,
+        Some((name, branch))
+            if branch.len() == 8 && branch.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    is_valid_bot_name(name).then_some(name)
+}
+
 /// 群聊 id 约束：8 位十六进制（与 cron id 同风格）。
 pub fn is_valid_group_id(id: &str) -> bool {
     id.len() == 8
@@ -4528,13 +4543,18 @@ impl GroupStore {
     /// fail-closed 封锁该房间（其归档可能仍处于隐藏暂存名，展示会造成
     /// 「房间可见、历史不可达」的假象）。
     pub fn get(&self, id: &str) -> Result<GroupRoom> {
+        self.sync_read(id)?
+            .ok_or_else(|| StoreError::Other(format!("群聊不存在: {id}")))
+    }
+
+    /// 同步只有在确认房间文件不存在时才能发布删除。
+    pub fn sync_read(&self, id: &str) -> Result<Option<GroupRoom>> {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
         let blocked = self.recover_delete_transactions_locked()?;
         self.ensure_not_delete_blocked(id, &blocked)?;
-        self.read_room(id)?
-            .ok_or_else(|| StoreError::Other(format!("群聊不存在: {id}")))
+        self.read_room(id)
     }
 
     /// 新建房间：只在文件**明确不存在**时创建（`version` 必须为 0，写入 1）。
@@ -4682,6 +4702,11 @@ impl GroupStore {
     /// 也不会以原名新建归档；不可逆清理前逐个核对暂存对象身份（staging 时记录
     /// dev:ino / volume:index），清单与现物不一致时保留对象不销毁。
     pub fn delete(&self, id: &str) -> Result<bool> {
+        self.delete_checked(id, None)
+    }
+
+    /// 远端删除必须仍命中读到的实例和版本，并避开运行中的房间。
+    pub fn delete_checked(&self, id: &str, expected: Option<(&str, u64)>) -> Result<bool> {
         let _guard = GROUP_CRITICAL
             .lock()
             .map_err(|_| StoreError::Other("群聊存储锁已毒化".into()))?;
@@ -4693,6 +4718,14 @@ impl GroupStore {
             )));
         }
         let _ = self.room_path(id)?;
+        if let Some((instance, version)) = expected {
+            let Some(room) = self.read_room(id)? else {
+                return Ok(false);
+            };
+            if room.instance_id != instance || room.version != version || room.running {
+                return Ok(false);
+            }
+        }
         if !is_valid_group_id(id) {
             return Err(StoreError::InvalidPath(format!("非法群聊 id: {id}")));
         }

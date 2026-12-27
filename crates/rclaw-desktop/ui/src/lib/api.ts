@@ -51,6 +51,16 @@ export interface TurnSessionCreated {
   record_id: number;
 }
 
+export interface ExecutionHistory {
+  id: string;
+  title: string;
+  status: string;
+  at: number;
+  text: string;
+  steps: [string, string][];
+  device: string;
+}
+
 export interface CronEntry {
   id: string;
   name: string;
@@ -1416,14 +1426,23 @@ export interface UpdateProgress {
 // ---------------------------------------------------------------------------
 
 /** `rclaw.toml` 的 `[sync]` 段。存储的密码不在这里（只存在本机，见 syncSetSecret）。 */
+export interface KnowledgeOverview {
+  connected: boolean;
+  libraries: Record<string, string>;
+  originals: Array<{ key: string; name: string; size: number; waiting: boolean }>;
+  problem: string | null;
+}
+
 export interface SyncConfig {
   enabled: boolean;
   /** 展示用的设备名；留空取主机名。 */
   device_name: string;
   /** 存储类型：webdav / file（共享文件夹）/ s3。 */
   transport: string;
-  /** 同步范围：sessions / memory / persona / attachments / skills / bots / cron。 */
+  /** 同步范围名称见 syncUi.ts 中的 SYNC_SCOPES。 */
   scopes: string[];
+  gbrain_parts: string[];
+  gbrain_libraries: string[];
   channels: string[];
   /** 前台轮询间隔（秒，≥ 5）。 */
   poll_interval_sec: number;
@@ -2219,7 +2238,7 @@ export const api = {
     invoke<void>("chat_pin", { chatId, pinned, expectedRecordId }),
 
   // -------------------------------------------------------------------
-  // 侧栏项目分组（docs/projects-sidebar-design.md）：本机数据，不参与多端同步。
+  // 侧栏项目分组与归属可选同步，目录路径保留在本机。
   // -------------------------------------------------------------------
 
   /** 侧栏项目列表 + 归属版本表（R7-P2-01：二者出自后端**同一读快照**——
@@ -2378,6 +2397,7 @@ export const api = {
 
   configState: () => invoke<ConfigStateDto>("config_state"),
   soulPersonas: () => invoke<SoulStateDto>("soul_personas"),
+  soulClear: () => invoke<void>("soul_clear"),
   soulApply: (personaId: string, force: boolean) =>
     invoke<SoulApplyDto>("soul_apply", { personaId, force }),
   soulImport: (items: { file_name: string; content_b64: string }[]) =>
@@ -3334,6 +3354,10 @@ export const api = {
   syncTrashMemoryRemove: (id: string) => invoke<void>("sync_trash_memory_remove", { id }),
 
   /** 别的设备上的定时任务（只读）。 */
+  syncKnowledgeOverview: () => invoke<KnowledgeOverview>("sync_knowledge_overview"),
+  syncKnowledgeRequest: (key: string) => invoke<void>("sync_knowledge_request", { key }),
+  syncExecutionHistory: (domain: "workflow" | "cron-result", offset: number) =>
+    invoke<ExecutionHistory[]>("sync_execution_history", { domain, offset }),
   syncRemoteCron: () => invoke<SyncRemoteCron[]>("sync_remote_cron"),
 
   /** 把别的设备上的一个定时任务移到本机执行。force：那台设备已经丢失，不等它确认。

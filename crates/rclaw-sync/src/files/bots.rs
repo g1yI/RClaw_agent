@@ -1,5 +1,5 @@
 //! bot 定义（§8.5）：`bots/<name>.toml`，整份定义后写者胜。bot 自己的记忆走记忆条目那
-//! 一套（`memory.rs`），bot 会话与群聊房间不同步。
+//! 一套（`memory.rs`），私聊与房间受独立范围控制。
 //!
 //! 远端的定义经 `BotDef` 解析（不认识的字段即拒绝，升级后重试）后直接落到本机，只有
 //! 一种情况要用户在本机确认：它比本机现有的定义**放宽了工具限制**（`denied_tools` 少了
@@ -535,6 +535,7 @@ pub(crate) fn reconcile(
                     set_base_source(tx, name, base.as_ref().map(|_| builtin_of(name)))?;
                     if matches!(op, Op::BotDel { .. }) {
                         memory::retire_bot(tx, s, name)?;
+                        super::daily::retire(tx, name, Some(s))?;
                     }
                 }
                 Step::Apply { row, remote, .. } if failure.is_none() => {
@@ -552,6 +553,7 @@ pub(crate) fn reconcile(
                         Some(_) => db::state_del(tx, SCOPE_GONE, name)?,
                         None => {
                             memory::forget_bot(tx, name)?;
+                            super::daily::retire(tx, name, None)?;
                             // 记下被删掉的这份禁用了哪些工具：之后同名的定义再来，不能
                             // 因为「本机没有它」就不问。本机本来就没有它的（已经删过一
                             // 次），上次记下的留着。
@@ -1489,5 +1491,64 @@ mod tests {
             source.is_none(),
             "base 被删除（Settle Some(None)）时来源记录也必须清掉"
         );
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use crate::{files::records::exchange, testing::Device};
+    use rclaw_core::{Message, Role};
+
+    #[test]
+    fn queued_private_messages_wait_for_opt_in_to_resume() {
+        let mut a = Device::new();
+        crate::testing::seal_all(&a);
+        a.settings.scopes.bot_chats = true;
+        a.sessions()
+            .append("desktop", "bot-writer", &Message::plain(Role::User, "待发"))
+            .unwrap();
+        crate::publish::scan_sessions(&a.ctx, &a.settings, true).unwrap();
+        assert!(crate::testing::outbox(&a)
+            .iter()
+            .any(|v| v["ref"].is_number()));
+        a.settings.scopes.bot_chats = false;
+        assert!(
+            !crate::db::read(a.ctx.db(), |c| crate::seal::has_sendable(c, &a.settings)).unwrap()
+        );
+        assert!(
+            crate::db::read(a.ctx.db(), |c| crate::seal::has_deferred(c, &a.settings)).unwrap()
+        );
+        a.settings.scopes.bot_chats = true;
+        crate::testing::seal_all(&a);
+        assert!(crate::testing::outbox(&a).is_empty());
+    }
+
+    #[test]
+    fn private_inbox_is_opt_in_and_branches_keep_the_persona() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.bot_chats = true;
+        let say = |d: &Device, key: &str, text: &str| {
+            d.sessions()
+                .append("desktop", key, &Message::plain(Role::User, text))
+                .unwrap()
+        };
+        let session = |d: &Device, key: &str| d.sessions().session_row_id("desktop", key).unwrap();
+        say(&a, "bot-writer", "你好");
+        say(&a, "grp-deadbeef-writer", "内部");
+        exchange(&a, &b);
+        assert!(session(&b, "bot-writer").is_none());
+        b.settings.scopes.bot_chats = true;
+        crate::testing::replay(&a, &b);
+        b.merge();
+        assert!(session(&b, "bot-writer").is_some());
+        assert!(session(&b, "grp-deadbeef-writer").is_none());
+        say(&a, "bot-writer", "甲");
+        say(&b, "bot-writer", "乙");
+        exchange(&a, &b);
+        let sessions = crate::db::read(b.ctx.db(), crate::map::all_sessions).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions
+            .iter()
+            .all(|s| rclaw_store::bots::bot_name_for_chat(&s.chat_id) == Some("writer")));
     }
 }

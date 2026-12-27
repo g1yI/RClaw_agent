@@ -374,7 +374,7 @@ pub fn create_candidate(conn: &Connection, input: CreateCandidateInput) -> Resul
 ///
 /// 使用确定性字段组成指纹，不含 confidence/risk_level 等可能因 KB 重新解析而变化的字段。
 /// 同一 artifact 的同一内容无论重试多少次，指纹始终相同。
-fn compute_candidate_fingerprint(
+pub(crate) fn compute_candidate_fingerprint(
     artifact_id: i64,
     candidate_type: &CandidateType,
     target_slug: &str,

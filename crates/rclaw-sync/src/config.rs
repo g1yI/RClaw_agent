@@ -25,6 +25,12 @@ pub struct SyncConfig {
     /// `bots`、`cron`。
     #[serde(default = "default_scopes")]
     pub scopes: Vec<String>,
+    /// 知识库内容选择。原件默认只按需下载。
+    #[serde(default = "default_gbrain_parts")]
+    pub gbrain_parts: Vec<String>,
+    /// "*" 为所有库，空数组只允许独立的脑页范围。
+    #[serde(default = "default_gbrain_libraries")]
+    pub gbrain_libraries: Vec<String>,
     /// 参与同步的会话通道。
     #[serde(default = "default_channels")]
     pub channels: Vec<String>,
@@ -111,6 +117,23 @@ pub(crate) fn is_false(value: &bool) -> bool {
 fn default_transport() -> String {
     "webdav".into()
 }
+pub(crate) fn default_gbrain_parts() -> Vec<String> {
+    [
+        "pages",
+        "documents",
+        "parsed",
+        "ocr",
+        "vectors",
+        "deletions",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+pub(crate) fn default_gbrain_libraries() -> Vec<String> {
+    vec!["*".into()]
+}
+
 fn default_scopes() -> Vec<String> {
     vec!["sessions".into(), "memory".into(), "persona".into()]
 }
@@ -140,6 +163,8 @@ impl Default for SyncConfig {
             device_name: String::new(),
             transport: default_transport(),
             scopes: default_scopes(),
+            gbrain_parts: default_gbrain_parts(),
+            gbrain_libraries: default_gbrain_libraries(),
             channels: default_channels(),
             poll_interval_sec: default_poll_interval(),
             background_interval_sec: default_background_interval(),
@@ -163,6 +188,14 @@ pub struct Scopes {
     pub skills: bool,
     pub bots: bool,
     pub cron: bool,
+    pub projects: bool,
+    pub comparisons: bool,
+    pub bot_chats: bool,
+    pub documents: bool,
+    pub summaries: bool,
+    pub cron_results: bool,
+    pub workflows: bool,
+    pub gbrain: bool,
 }
 
 pub const SCOPE_NAMES: &[&str] = &[
@@ -173,6 +206,14 @@ pub const SCOPE_NAMES: &[&str] = &[
     "skills",
     "bots",
     "cron",
+    "projects",
+    "comparisons",
+    "bot_chats",
+    "documents",
+    "summaries",
+    "cron_results",
+    "workflows",
+    "gbrain",
 ];
 
 impl Scopes {
@@ -187,6 +228,14 @@ impl Scopes {
                 "skills" => scopes.skills = true,
                 "bots" => scopes.bots = true,
                 "cron" => scopes.cron = true,
+                "projects" => scopes.projects = true,
+                "comparisons" => scopes.comparisons = true,
+                "bot_chats" => scopes.bot_chats = true,
+                "documents" => scopes.documents = true,
+                "summaries" => scopes.summaries = true,
+                "cron_results" => scopes.cron_results = true,
+                "workflows" => scopes.workflows = true,
+                "gbrain" => scopes.gbrain = true,
                 other => {
                     return Err(SyncError::other(format!(
                         "[sync] scopes 里有不认识的项 {other:?}（可用：{}）",
@@ -197,6 +246,10 @@ impl Scopes {
         }
         // 附件跟着会话走：没有会话就没有引用它们的消息。
         scopes.attachments &= scopes.sessions;
+        scopes.projects &= scopes.sessions;
+        scopes.summaries &= scopes.sessions;
+        scopes.bot_chats &= scopes.sessions && scopes.bots;
+        scopes.cron_results &= scopes.cron;
         Ok(scopes)
     }
 
@@ -205,6 +258,12 @@ impl Scopes {
     pub fn without_sessions(mut self) -> Scopes {
         self.sessions = false;
         self.attachments = false;
+        self.projects = false;
+        self.comparisons = false;
+        self.bot_chats = false;
+        self.documents = false;
+        self.gbrain = false;
+        self.summaries = false;
         self
     }
 
@@ -216,6 +275,14 @@ impl Scopes {
             || self.skills
             || self.bots
             || self.cron
+            || self.projects
+            || self.comparisons
+            || self.bot_chats
+            || self.documents
+            || self.summaries
+            || self.cron_results
+            || self.workflows
+            || self.gbrain
     }
 }
 
@@ -238,6 +305,18 @@ impl SyncConfig {
             )));
         }
         Scopes::parse(&self.scopes)?;
+        if self.gbrain_parts.iter().any(|name| {
+            !matches!(
+                name.as_str(),
+                "pages" | "documents" | "parsed" | "ocr" | "vectors" | "deletions" | "download"
+            )
+        }) || self
+            .gbrain_libraries
+            .iter()
+            .any(|id| id != "*" && !ids::is_lower_hex(id, 32))
+        {
+            return Err(SyncError::invalid("知识库同步内容或库标识不合规"));
+        }
         if let Some(bad) = self.channels.iter().find(|c| !ids::is_valid_channel(c)) {
             return Err(SyncError::other(format!(
                 "[sync] channels 里的通道名不合法: {bad:?}"

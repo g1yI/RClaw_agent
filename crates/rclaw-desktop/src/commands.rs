@@ -2608,7 +2608,7 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
             let mut derived = derived_titles.get(&chat_id).cloned().unwrap_or_default();
             // Bot Mode：bot 收件箱的首条「用户」消息往往是队友交接信封
             // （Message from 🤖 …），原文当标题不可读；改用 bot 显示名。
-            if let Some(name) = chat_id.strip_prefix("bot-") {
+            if let Some(name) = rclaw_store::bots::bot_name_for_chat(&chat_id) {
                 if let Some(def) = layout
                     .as_ref()
                     .and_then(|layout| rclaw_store::BotStore::new(&layout.base).get(name).ok())
@@ -2749,7 +2749,7 @@ fn notify_sync_local_change(state: &AppState) {
 }
 
 // ---------------------------------------------------------------------------
-// 侧栏项目分组（docs/projects-sidebar-design.md）。本机数据、不参与多端同步，
+// 侧栏项目分组（docs/projects-sidebar-design.md）。目录路径只在本机生效，
 // 所以这里的所有写操作都不触发 notify_sync_local_change。
 // ---------------------------------------------------------------------------
 
@@ -18663,6 +18663,18 @@ pub async fn soul_personas(state: State<'_, AppState>) -> Result<SoulStateDto, S
     })
     .await
     .map_err(|e| format!("读取人格库失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn soul_clear(state: State<'_, AppState>) -> Result<(), String> {
+    let layout = soul_layout(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        rclaw_store::soul::sync_remove(&layout, rclaw_store::soul::SYNC_ACTIVE_PATH)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 应用人格。`personaId` 接受内置 id 或库内文件名（两者都映射到库内文件名）。

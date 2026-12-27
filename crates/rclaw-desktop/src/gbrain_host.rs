@@ -143,6 +143,7 @@ pub fn prepare(
 
     match opened {
         Ok(tools) => {
+            tools.register_sync_root(home);
             let handle = Arc::new(EmbeddedGbrain {
                 tools,
                 call_timeout,

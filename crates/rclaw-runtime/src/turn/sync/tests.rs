@@ -339,6 +339,7 @@ struct FakeSync {
     purged: AtomicUsize,
     synced: AtomicUsize,
     changed: Mutex<Vec<bool>>,
+    cron_results: Mutex<Vec<(String, String, String, bool)>>,
     fail_leave: AtomicBool,
     /// 引擎一直忙着：退出同步空间的请求等不到回话。
     stall_leave: AtomicBool,
@@ -346,6 +347,13 @@ struct FakeSync {
 
 #[async_trait]
 impl SyncControl for FakeSync {
+    fn cron_result(&self, id: &str, name: &str, text: &str, success: bool) {
+        self.cron_results
+            .lock()
+            .unwrap()
+            .push((id.into(), name.into(), text.into(), success));
+    }
+
     fn in_space(&self) -> Result<bool, String> {
         Ok(self.in_space.load(Ordering::SeqCst))
     }
@@ -651,12 +659,30 @@ async fn the_engine_hears_when_a_history_turn_ends() {
     recv(&mut rig.outbound).await;
     idle(&rig.mgr).await;
     assert_eq!(*sync.changed.lock().unwrap(), [true]);
-    // 定时任务的轮次不写会话历史，不通知。
+    // 普通会话与无任务标识的内部轮次不发布任务结果。
+    assert!(sync.cron_results.lock().unwrap().is_empty());
     rig.mgr
         .route(BusMessage::new_cron(CHANNEL_WEIXIN, "u1", "到点了"))
         .await;
     recv(&mut rig.outbound).await;
     idle(&rig.mgr).await;
+    assert_eq!(*sync.changed.lock().unwrap(), [true]);
+    assert!(sync.cron_results.lock().unwrap().is_empty());
+    rig.mgr
+        .route(BusMessage::new_cron_job(
+            CHANNEL_WEIXIN,
+            "u1",
+            "j1",
+            "提醒",
+            "开始",
+        ))
+        .await;
+    let result = recv(&mut rig.outbound).await;
+    idle(&rig.mgr).await;
+    let records = sync.cron_results.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!((&*records[0].0, &*records[0].1), ("j1", "提醒"));
+    assert_eq!(records[0].2, result.content);
     assert_eq!(*sync.changed.lock().unwrap(), [true]);
 }
 

@@ -366,6 +366,14 @@ export default function DocumentBrowser({
   }, [active, refresh]);
 
   useEffect(() => {
+    if (!active) return;
+    const un = api.onSync((event) => {
+      if (event.kind === "reload" && event.what === "documents") void refresh();
+    });
+    return () => { void un.then((fn) => fn()); };
+  }, [active, refresh]);
+
+  useEffect(() => {
     if (!active || !scanning) return;
     let stopped = false;
     let timer: number | undefined;

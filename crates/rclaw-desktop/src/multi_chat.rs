@@ -892,7 +892,7 @@ impl MultiRuns {
 
     /// 占用会话闸门（名单变更/删除共用）：有活跃 run 或已在删除态时返回 None，
     /// Drop 时释放。A12：名单变更与派发互斥。
-    fn try_delete_guard(&self, chat_id: &str) -> Option<DeleteGuard<'_>> {
+    pub(crate) fn try_delete_guard(&self, chat_id: &str) -> Option<DeleteGuard<'_>> {
         let inner = self.inner.lock().ok()?;
         if inner.contains_key(chat_id) {
             return None;
@@ -1112,7 +1112,7 @@ type DeleteTakeover<'a> = (
 );
 
 /// 删除占位：期间 `begin_chat` 拒绝新 run，删除结束（含失败）才释放（R5）。
-struct DeleteGuard<'a> {
+pub(crate) struct DeleteGuard<'a> {
     runs: &'a MultiRuns,
     chat_id: String,
 }

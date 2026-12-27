@@ -165,11 +165,15 @@ export default function GroupRoomView({
 
   useEffect(() => {
     void refresh();
+    const sync = api.onSync((event) => {
+      if (event.kind === "reload" && event.what === "groups") void refresh();
+    });
     const un = api.onGroup((payload) => {
       if (payload.id === id) void refresh();
     });
     return () => {
       void un.then((fn) => fn());
+      void sync.then((fn) => fn());
     };
   }, [id, refresh]);
 

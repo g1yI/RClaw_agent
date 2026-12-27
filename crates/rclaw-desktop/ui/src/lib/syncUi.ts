@@ -37,11 +37,11 @@ export const SYNC_INFO_BOX =
 /** 同步范围的名字（与后端 SCOPE_NAMES 同序）与界面说明。 */
 export const SYNC_SCOPES: Array<{ name: string; label: string; hint: string }> = [
   { name: "sessions", label: "会话", hint: "对话内容、标题和归档状态。" },
-  { name: "memory", label: "记忆与每日笔记", hint: "长期记忆、用户画像和每日笔记，按条目合并。" },
+  { name: "memory", label: "记忆与每日笔记", hint: "长期记忆、用户画像和每日笔记，编辑和删除也会同步。" },
   {
     name: "persona",
     label: "人格",
-    hint: "别的设备改了人格，要在这台设备上看过差异、确认之后才写入；重启后生效。",
+    hint: "人格内容、启停与清空需在本机确认，重启后生效。",
   },
   {
     name: "attachments",
@@ -51,14 +51,22 @@ export const SYNC_SCOPES: Array<{ name: string; label: string; hint: string }> =
   {
     name: "skills",
     label: "技能",
-    hint: "自己装的和 agent 自建的技能。带可执行文件的改动要在这台设备上确认。",
+    hint: "自装和自建技能，含启停与固定状态。带可执行文件的改动要在本机确认。",
   },
-  { name: "bots", label: "智能体定义", hint: "放宽了工具限制的改动要在这台设备上确认。" },
+  { name: "bots", label: "智能体定义", hint: "与记忆一起开启可同步智能体每日笔记。放宽工具限制需本机确认。" },
   {
     name: "cron",
     label: "定时任务",
     hint: "各设备的任务互相看得到；任务仍在原来的设备上执行，可以移到这台设备。",
   },
+  { name: "projects", label: "项目分组", hint: "项目、排序和会话归属，目录路径保留在本机。" },
+  { name: "comparisons", label: "多模型对比", hint: "对比会话、参与模型、回答和总结。" },
+  { name: "bot_chats", label: "智能体私聊与群聊", hint: "私聊历史、群聊房间和聊天记录。需同时同步会话和智能体定义。" },
+  { name: "documents", label: "文档状态", hint: "收藏、隐藏和删除状态。不会远程删除磁盘文件。" },
+  { name: "summaries", label: "会话摘要副本", hint: "同步会话对应的 Markdown 摘要及删除。" },
+  { name: "cron_results", label: "定时任务执行结果", hint: "查看其他设备上的执行结果，任务仍由原设备执行。" },
+  { name: "workflows", label: "工作流历史", hint: "查看已结束的工作流、执行步骤和结果。仅供查阅。" },
+  { name: "gbrain", label: "gbrain 知识库", hint: "同步内嵌知识库，原件默认按需下载。" },
 ];
 
 /** 引擎状态 → 界面上的说法与颜色。 */

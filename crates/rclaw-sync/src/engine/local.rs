@@ -58,6 +58,8 @@ pub(crate) fn settings_of(
         device,
         my_ids,
         scopes: scopes_of(config, sessions_supported),
+        gbrain_parts: config.gbrain_parts.clone(),
+        gbrain_libraries: config.gbrain_libraries.clone(),
         channels: config.channels.clone(),
         device_name: config.effective_device_name(),
         trash_days: config.trash_days,
@@ -123,6 +125,14 @@ pub(crate) fn status(
         scopes.skills,
         scopes.bots,
         scopes.cron,
+        scopes.projects,
+        scopes.comparisons,
+        scopes.bot_chats,
+        scopes.documents,
+        scopes.summaries,
+        scopes.cron_results,
+        scopes.workflows,
+        scopes.gbrain,
     ];
     let mut status = SyncStatus {
         state: view.state.to_string(),

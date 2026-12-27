@@ -1662,11 +1662,16 @@ ${event.payload.command}
 
   // 群房间快照：App 单一持有（首载 + onGroup 防抖 + 代次丢弃过期响应）。
   const roomsGen = useRef(0);
-  const refreshRooms = useCallback(async () => {
+  const refreshRooms = useCallback(async (fromSync = false) => {
     const gen = ++roomsGen.current;
+    const selected = roomIdRef.current;
     try {
       const list = await api.groupsList();
-      if (gen === roomsGen.current) setRooms(list);
+      if (gen !== roomsGen.current) return;
+      setRooms(list);
+      if (fromSync && selected && !list.some((room) => room.id === selected)) {
+        setRoomId((current) => current === selected ? null : current);
+      }
     } catch {
       /* 群列表失败不阻塞主界面 */
     }
@@ -1930,7 +1935,7 @@ ${event.payload.command}
     if (chat?.title && (chat.record_id !== undefined || chat.title !== "新对话")) {
       return chat.title;
     }
-    if (activeId.startsWith("bot-")) return `@${activeId.slice(4)}`;
+    if (activeId.startsWith("bot-")) return `@${activeId.slice(4).split("_B")[0]}`;
     if (!activeId) return "RClaw";
     return "新对话";
   })();
@@ -5003,7 +5008,7 @@ ${event.payload.command}
 
   // ---------------------------------------------------------------------
   // 侧栏项目分组 handlers（docs/projects-sidebar-design.md §5.8）：写命令统一
-  // 「成功 → refreshProjects」，失败 toast；项目是本机数据，不触发同步发布。
+  // 「成功 → refreshProjects」，失败 toast；项目变更由同步引擎在下一轮扫描。
   // ---------------------------------------------------------------------
 
   /** 项目内新建对话：复用 newChat 守卫链，获准创建后登记**前端待归属**（占位
@@ -5783,8 +5788,9 @@ ${event.payload.command}
     loadSyncPending,
     refreshChats,
     resyncChat,
+    refreshProjects, loadMultiChats, refreshRooms,
   });
-  syncHandlers.current = { forgetChat, loadSyncMarks, loadSyncPending, refreshChats, resyncChat };
+  syncHandlers.current = { forgetChat, loadSyncMarks, loadSyncPending, refreshChats, resyncChat, refreshProjects, loadMultiChats, refreshRooms };
   useEffect(() => {
     if (agentState !== "ready") return;
     const on = () => syncHandlers.current;
@@ -5806,6 +5812,12 @@ ${event.payload.command}
         // 一直不断的话，每 400 毫秒最多查一次。
         if (Date.now() - lastAt > 3000) refresh();
         else if (timer === undefined) timer = window.setTimeout(refresh, 400);
+        return;
+      }
+      if (event.kind === "reload") {
+        if (event.what === "projects") void on().refreshProjects();
+        if (event.what === "comparisons") void on().loadMultiChats();
+        if (event.what === "groups") void on().refreshRooms(true);
         return;
       }
       if (event.kind !== "sessions") return;
@@ -9216,7 +9228,7 @@ ${event.payload.command}
           >
             导出会话包
           </button>
-          {/* 仅本机：bot 收件会话与群聊内部会话本来就不同步，不给这一项。 */}
+          {/* 仅本机：智能体私聊由单独的范围控制，群聊内部会话不参与。 */}
           {!chatMenu.chatId.startsWith("bot-") && !chatMenu.chatId.startsWith("grp-") && (
             <button
               className={CHAT_MENU_ITEM}

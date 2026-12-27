@@ -434,6 +434,9 @@ pub(crate) fn publish_clear(
             "这次清空的登记已经变化（可能已经重新执行过或撤销），没有登记任何删除",
         ));
     }
+    if target == "memory" {
+        super::daily::retire(conn, "", Some(s))?;
+    }
     let prefix = format!("{target}/");
     let mut known: BTreeSet<String> = db::state_get(conn, SCOPE_BASE, target)?
         .and_then(|row| row.json::<BTreeMap<String, String>>())
@@ -601,7 +604,7 @@ fn plan(
 /// 真正动文件或登记操作之前复核清理标记：`/clear confirm all` 可能刚好在另一个线程上
 /// 登记了待提交的清理（在这轮对比读过状态之后才发生），这个目标必须整体让路，下一轮
 /// 再对比。
-fn clearing_pending(ctx: &Ctx, target: &str) -> Result<bool> {
+pub(super) fn clearing_pending(ctx: &Ctx, target: &str) -> Result<bool> {
     db::read(ctx.db(), |conn| {
         Ok(db::state_get(conn, SCOPE_CLEARING, target)?.is_some())
     })

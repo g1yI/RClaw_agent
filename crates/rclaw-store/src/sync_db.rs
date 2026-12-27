@@ -393,6 +393,20 @@ pub fn on_session_delete(
         "DELETE FROM sync_outbox WHERE session_id = ?1",
         params![session_id],
     )?;
+    // 会话附属记录随分支清理，避免队列取消后仍被快照重发。其他分支仍引用的公共前缀保留。
+    for domain in ["summary", "member"] {
+        conn.execute(
+            "DELETE FROM sync_state WHERE scope='record-base' AND key=?1",
+            [format!("{domain}/local/{sid}/{session_id}")],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_state WHERE scope='record' AND key IN (
+               SELECT ?1 || m.gid FROM sync_msg m WHERE m.session_id=?2
+               AND NOT EXISTS (SELECT 1 FROM sync_msg other WHERE other.gid=m.gid AND other.session_id<>?2)
+             )",
+            params![format!("{domain}/{sid}/"),session_id],
+        )?;
+    }
     if !propagate || sealed != SEAL_SEALED {
         return Ok(());
     }

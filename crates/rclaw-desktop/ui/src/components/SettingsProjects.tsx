@@ -1,7 +1,7 @@
 /** 设置›项目管理（docs/projects-sidebar-design.md §5.7，「管理项目…」落点）。
  *
  * 最小版：项目列表（名称 / 置顶 / 成员数 / 更新时间 + 行尾菜单）+「已删除的项目」
- * 折叠区（恢复按钮）。项目数据仅本机（页首注明，不随多端同步）。编辑复用 App
+ * 折叠区（恢复按钮）。项目目录仅在本机生效。编辑复用 App
  * 宿主的 ProjectEditorDialog；移除走 App 的软删确认框；本组件自取全量清单
  * （含软删），App 侧 projects 变化（编辑/删除回执刷新）时重取。
  */
@@ -74,9 +74,8 @@ export default function SettingsProjects(props: SettingsProjectsProps) {
       <div className="mx-auto max-w-2xl">
         <h2 className="text-sm font-semibold text-gray-100">项目管理</h2>
         <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
-          移除项目只把它从侧栏拿掉，会话不受影响。项目分组仅保存在本机，不随多端同步。
-          配置了「工作目录」的项目：成员会话的文件与命令操作以该目录为工作根（📁
-          标记；目录数据同样仅本机）。
+          移除项目会把它从侧栏隐藏，保留其中的会话。开启项目分组同步后，分组和会话归属会同步到其他设备。
+          工作目录需在每台设备上单独设置。带 📁 标记的项目中，成员会话会在该目录下操作文件和运行命令。
         </p>
 
         {loadError && (

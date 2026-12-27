@@ -195,7 +195,7 @@ fn download_max(size: u64) -> u64 {
     sealed_blob_len(size).saturating_add(sealed_blob_len(BLOB_CHUNK as u64))
 }
 
-fn tmp_file(ctx: &Ctx, tag: &str) -> PathBuf {
+pub(crate) fn tmp_file(ctx: &Ctx, tag: &str) -> PathBuf {
     ctx.paths
         .tmp
         .join(format!("{tag}-{}", ids::random_hex::<8>()))
@@ -203,7 +203,7 @@ fn tmp_file(ctx: &Ctx, tag: &str) -> PathBuf {
 
 /// 本次任务写下的临时文件：任务被取消（换空间、清理）时 `Drop` 就把它删掉，不等调用
 /// 方走到那一步的去删。明文与密文都用它兜底。
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {

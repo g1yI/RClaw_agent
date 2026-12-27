@@ -248,7 +248,10 @@ pub(crate) fn thread_out_of_scope(conn: &Connection, s: &Settings, sid: &str) ->
     if !s.scopes.sessions {
         return Ok(true);
     }
-    Ok(map::open_info(conn, sid)?.is_some_and(|open| !s.channels.contains(&open.channel)))
+    Ok(map::open_info(conn, sid)?.is_some_and(|open| {
+        !s.channels.contains(&open.channel)
+            || (open.chat_id.starts_with("bot-") && !(s.scopes.bot_chats && s.scopes.bots))
+    }))
 }
 
 /// 记下「这个线程因为通道不在名单里没有在本机落地」。有这种线程的设备手里的会话不全，
@@ -346,8 +349,10 @@ impl Plan {
     }
 }
 
-fn is_internal_chat(chat_id: &str) -> bool {
-    chat_id.starts_with("bot-") || chat_id.starts_with("grp-")
+pub(crate) fn is_internal_chat(channel: &str, chat_id: &str) -> bool {
+    chat_id.starts_with("grp-")
+        || (chat_id.starts_with("bot-")
+            && (channel != "desktop" || rclaw_store::bots::bot_name_for_chat(chat_id).is_none()))
 }
 
 /// 自动分支的会话键：`<原 chat_id>-b<4 位>`（§7.4），超长时截短原来的键。
@@ -356,7 +361,11 @@ fn branch_chat_id(conn: &Connection, channel: &str, source_chat: &str) -> Result
         let tail = format!("-b{}", ids::random_hex::<2>());
         let keep = 64usize.saturating_sub(tail.len());
         let base: String = source_chat.chars().take(keep).collect();
-        let candidate = format!("{base}{tail}");
+        let candidate = if let Some(name) = rclaw_store::bots::bot_name_for_chat(source_chat) {
+            format!("bot-{name}_B{}", ids::random_hex::<4>())
+        } else {
+            format!("{base}{tail}")
+        };
         if !bundle::key_taken(conn, channel, &candidate)? {
             return Ok(candidate);
         }
@@ -388,7 +397,11 @@ fn plan_msg(conn: &Connection, sid: &str, msg: &WireMsg, hint: Option<&str>) -> 
         // 键被别的线程占了（或者是本机标成「仅本机」的键）：落到
         // `<chat_id>-<来源设备 id 前 4 位>`（§6）。
         let suffix = open.origin.get(..4).unwrap_or("sync");
-        let chat_id = bundle::free_chat_id(conn, &open.channel, &open.chat_id, suffix)?;
+        let chat_id = if open.chat_id.starts_with("bot-") {
+            branch_chat_id(conn, &open.channel, &open.chat_id)?
+        } else {
+            bundle::free_chat_id(conn, &open.channel, &open.chat_id, suffix)?
+        };
         return Ok(Plan::New {
             channel: open.channel,
             chat_id,
@@ -1527,7 +1540,7 @@ impl Round<'_> {
             db::state_put(tx, scope::BUNDLE_SENT, &tip_key, db::HLC_ZERO, None, None)?;
             let usable = ids::is_valid_channel(&header.channel)
                 && ids::is_valid_chat_id(&header.chat_id)
-                && !is_internal_chat(&header.chat_id);
+                && !is_internal_chat(&header.channel, &header.chat_id);
             if usable && !map::has_remote_open(tx, sid)? {
                 let origin = if ids::is_device_id(&header.origin) {
                     header.origin.clone()
@@ -1681,6 +1694,14 @@ impl Round<'_> {
             &session.chat_id,
             SessionDeleteSync::Local,
         )?;
+        if self.s.scopes.summaries {
+            if let Err(error) = ctx
+                .memory
+                .remove_session_summary(&session.channel, &session.chat_id)
+            {
+                tracing::warn!("同步删除会话摘要副本失败: {error}");
+            }
+        }
         self.mark_changed(&session.channel, &session.chat_id, true);
         self.report.list_changed = true;
         Ok(())
@@ -1700,7 +1721,7 @@ impl Round<'_> {
         }
         let valid = ids::is_valid_channel(&channel)
             && ids::is_valid_chat_id(&chat_id)
-            && !is_internal_chat(&chat_id)
+            && !is_internal_chat(&channel, &chat_id)
             && fork_of
                 .as_ref()
                 .is_none_or(|fork| ids::is_sid(&fork.sid) && ids::is_gid(&fork.gid));

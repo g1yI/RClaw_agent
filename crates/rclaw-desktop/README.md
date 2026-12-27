@@ -34,6 +34,10 @@ cargo build --release -p rclaw-desktop
   模型与思考强度走输入框底部的独立选择器（`chat_llm_state` / `chat_set_model` /
   `chat_set_thinking`），不另开配置命令面。
 
+## 内嵌知识库同步
+
+Windows 桌面版和 Android APK 可在「设置 → 多端同步 → gbrain 知识库」中按库选择同步范围。此项默认关闭，原件默认按需下载。详见[知识库多端同步](../../docs/gbrain.md#多端同步)。
+
 ## 模块
 
 | 文件 | 职责 |
@@ -42,5 +46,6 @@ cargo build --release -p rclaw-desktop
 | `src/wizard.rs` | 首运行 `rclaw.toml` 生成（字段白名单校验，防 TOML 注入） |
 | `src/agent.rs` | agent loop 装配 + outbound→事件桥（`bus` / `agent` 事件） |
 | `src/commands.rs` | Tauri command 层（`get_status` / `wizard_save` / `send_message` / `cancel` / `cron_list` / `cron_remove`） |
+| `src/commands/sync.rs` | 多端同步设置、知识库同步状态和原件下载请求 |
 | `src/state.rs` | managed state：数据目录 + 运行中 agent 句柄 |
 | `ui/` | React + Vite + Tailwind 前端（向导 / 对话 / 定时任务 / 关于） |

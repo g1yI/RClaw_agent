@@ -1,3 +1,5 @@
+import KnowledgeSync from "./KnowledgeSync";
+import ExecutionHistoryList from "./ExecutionHistoryList";
 import { useState } from "react";
 import { api, type SyncConfig, type SyncStatus } from "../lib/api";
 import {
@@ -24,21 +26,27 @@ type CardProps = {
 };
 
 /** 同步范围：勾一下立即保存。附件跟着会话走。 */
-function ScopesCard({ config, onError, onChanged }: CardProps) {
+function ScopesCard({ config, status, onError, onChanged }: CardProps) {
   const [busy, setBusy] = useState(false);
 
   const toggle = async (name: string, on: boolean) => {
     const wanted = config.scopes.filter((scope) => scope !== name);
     if (on) wanted.push(name);
-    if (name === "attachments" && on && wanted.indexOf("sessions") < 0) wanted.push("sessions");
-    const pruned =
-      name === "sessions" && !on ? wanted.filter((scope) => scope !== "attachments") : wanted;
+    const requires: Record<string, string[]> = {
+      attachments: ["sessions"], projects: ["sessions"], summaries: ["sessions"],
+      bot_chats: ["sessions", "bots"], cron_results: ["cron"],
+    };
+    if (on) wanted.push(...(requires[name] ?? []));
     const scopes = SYNC_SCOPES.map((scope) => scope.name).filter(
-      (scope) => pruned.indexOf(scope) >= 0,
+      (key) => wanted.includes(key) && (requires[key] ?? []).every((dep) => wanted.includes(dep)),
     );
+    await save({ ...config, scopes });
+  };
+
+  const save = async (next: SyncConfig) => {
     setBusy(true);
     try {
-      await api.syncSaveConfig({ ...config, scopes });
+      await api.syncSaveConfig(next);
     } catch (e) {
       onError(String(e));
     } finally {
@@ -51,7 +59,7 @@ function ScopesCard({ config, onError, onChanged }: CardProps) {
     <div className={SYNC_CARD}>
       <SyncCardHead title="同步哪些内容" />
       <div className="space-y-2.5">
-        {SYNC_SCOPES.map((scope) => (
+        {SYNC_SCOPES.filter((scope) => scope.name !== "gbrain").map((scope) => (
           <SyncCheck
             key={scope.name}
             checked={config.scopes.indexOf(scope.name) >= 0}
@@ -61,6 +69,13 @@ function ScopesCard({ config, onError, onChanged }: CardProps) {
             hint={scope.hint}
           />
         ))}
+        <KnowledgeSync
+          config={config}
+          busy={busy}
+          lastSync={status.last_sync_ms}
+          save={save}
+          toggle={(on) => void toggle("gbrain", on)}
+        />
       </div>
       <p className={`mt-3 ${SYNC_HINT}`}>
         每台设备各自选。关掉某一项，这台设备就不再收发它；已经在这台设备上的内容不会被删除。API
@@ -318,6 +333,8 @@ export default function SyncSettings(props: CardProps) {
   return (
     <>
       <ScopesCard {...props} />
+      {props.config.scopes.includes("workflows") && <ExecutionHistoryList domain="workflow" />}
+      {props.config.scopes.includes("cron_results") && <ExecutionHistoryList domain="cron-result" />}
       <StorageCard {...props} />
       <AdvancedCard {...props} />
     </>

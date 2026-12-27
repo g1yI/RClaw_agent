@@ -988,6 +988,7 @@ impl Producer {
                     "快照寄存器 {scope}/{key} 的来源设备不合规"
                 )));
             }
+            self.blobs.extend(crate::knowledge::refs(&op));
             if let Op::SkillPut { files, .. } = &op {
                 self.blobs
                     .extend(files.iter().filter_map(|file| file.blob.clone()));
@@ -3452,6 +3453,14 @@ fn local_blob_refs(ctx: &Ctx) -> Result<HashSet<String>> {
             );
         }
     }
+    db::read(ctx.db(), |conn| {
+        for (_, row) in db::state_scan(conn, files::records::REGISTER, "gbrain/")? {
+            if let Some((_, op)) = row.value.as_deref().and_then(files::parse_register) {
+                out.extend(crate::knowledge::refs(&op));
+            }
+        }
+        Ok(())
+    })?;
     let skills: Vec<String> = db::read(ctx.db(), |conn| {
         Ok(db::state_scan(conn, scope::SKILL, "")?
             .into_iter()
@@ -3490,7 +3499,8 @@ async fn collect_blobs(
             }
             let mut stmt = conn.prepare_cached("SELECT blob_id FROM sync_blob WHERE state = ?1")?;
             let rows = stmt.query_map(params![BLOB_UPLOADED], |row| row.get(0))?;
-            let uploaded = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+            let mut uploaded = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+            uploaded.extend(db::state_keys(conn, crate::knowledge::OWNED, "")?);
             Ok((newest, maint(conn)?.blob_snap, uploaded))
         })
     })
@@ -3586,7 +3596,9 @@ fn note_unreferenced(
         if now - first < BLOB_GRACE_MS {
             continue;
         }
-        if db::blob_get(tx, &blob)?.is_some_and(|row| row.state == BLOB_UPLOADED) {
+        if db::blob_get(tx, &blob)?.is_some_and(|row| row.state == BLOB_UPLOADED)
+            || db::state_get(tx, crate::knowledge::OWNED, &blob)?.is_some()
+        {
             queue_delete(
                 tx,
                 &codec::blob_path(&blob),
@@ -3602,13 +3614,17 @@ fn note_unreferenced(
                 },
             )?;
             // 文件还在本机：以后又有人要的话（`blob.want`）重新上传。
-            db::blob_set_state(tx, &blob, BLOB_HELD)?;
+            db::state_del(tx, crate::knowledge::OWNED, &blob)?;
+            if db::blob_get(tx, &blob)?.is_some_and(|row| row.state == BLOB_UPLOADED) {
+                db::blob_set_state(tx, &blob, BLOB_HELD)?;
+            }
         }
         db::state_del(tx, scope::BLOB_GC, &blob)?;
     }
     for blob in unreferenced {
         if db::state_get(tx, scope::BLOB_GC, blob)?.is_none()
-            && db::blob_get(tx, blob)?.is_some_and(|row| row.state == BLOB_UPLOADED)
+            && (db::blob_get(tx, blob)?.is_some_and(|row| row.state == BLOB_UPLOADED)
+                || db::state_get(tx, crate::knowledge::OWNED, blob)?.is_some())
         {
             db::state_put(
                 tx,
@@ -3843,6 +3859,60 @@ mod tests {
             .sessions()
             .set_session_title("desktop", "c1", "行程")
             .unwrap();
+    }
+
+    #[cfg(feature = "gbrain")]
+    #[tokio::test(start_paused = true)]
+    async fn knowledge_snapshot_preserves_encrypted_original_and_large_payload_refs() {
+        let (_dir, transport) = storage();
+        let mut a = node();
+        a.device.settings.scopes.gbrain = true;
+        let key = format!("kb_documents/{}", "1".repeat(32));
+        let file = "2".repeat(64);
+        let payload = "3".repeat(64);
+        let value = serde_json::json!({
+            "library":"4".repeat(32),"label":"book.pdf","hash":"5".repeat(64),"parent":"","deleted":false,
+            "file":{"id":file,"size":120},"payload":{"id":payload,"size":60}
+        });
+        let op = Op::RecordSet {
+            domain: "gbrain".into(),
+            key: key.clone(),
+            value,
+        };
+        db::write(a.ctx().db(), |tx| {
+            let s = &a.device.settings;
+            db::kv_put_json(tx, db::KV_RANGE, &db::Range::of(s))?;
+            files::publish(
+                tx,
+                s,
+                files::records::REGISTER,
+                &format!("gbrain/{key}"),
+                &op,
+            )
+        })
+        .unwrap();
+        a.publish(&transport, 100).await;
+        let snap = a
+            .snapshot(&transport)
+            .await
+            .expect("写出含知识库记录的快照");
+        assert_eq!(snap.ops, a.log().seq);
+        // 未打开知识库的设备也必须保留两个引用，避免压缩日志后回收仍在用的对象。
+        let b = node();
+        let boot = bootstrap_new(
+            b.ctx(),
+            &transport,
+            &b.keys,
+            &b.device.settings,
+            &mut Memo::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(boot.applied, 1);
+        // bootstrap_new 只把快照放入收件箱，和正常轮次一样先合入再检查引用。
+        b.device.merge_full();
+        let refs = local_blob_refs(b.ctx()).unwrap();
+        assert!(refs.contains(&file) && refs.contains(&payload));
     }
 
     #[tokio::test(start_paused = true)]

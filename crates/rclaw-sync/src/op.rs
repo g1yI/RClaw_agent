@@ -186,13 +186,28 @@ pub enum Op {
     },
     #[serde(rename = "daily.append")]
     DailyAppend {
-        /// `YYYY-MM-DD`。
+        /// 主控日期，或 bot:<name>:<日期>。旧版本拒绝无法识别的日期。
         date: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        revision: String,
         id: String,
         text: String,
         /// 没有本机基线时发布的存量，可能与别的设备已有的行重叠。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         initial: bool,
+    },
+    /// 替换整个日期。空值是持久化的删除记录；后续追加引用这一版的 HLC。
+    #[serde(rename = "daily.replace")]
+    DailyReplace {
+        date: String,
+        content: Option<String>,
+    },
+    /// 独立的可移植记录，空值为删除。每个 domain 有独立的键空间及应用规则。
+    #[serde(rename = "record.set")]
+    RecordSet {
+        domain: String,
+        key: String,
+        value: serde_json::Value,
     },
     #[serde(rename = "file.put")]
     FilePut {
@@ -282,6 +297,8 @@ pub const KNOWN_TYPES: &[&str] = &[
     "mem.add",
     "mem.del",
     "daily.append",
+    "daily.replace",
+    "record.set",
     "file.put",
     "file.del",
     "blob.want",

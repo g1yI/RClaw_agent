@@ -1,3 +1,4 @@
+import ExecutionHistoryList from "./ExecutionHistoryList";
 import { useCallback, useEffect, useState } from "react";
 import { api, type CronEntry, type SyncRemoteCron } from "../lib/api";
 import { SyncConfirm } from "./SyncBits";
@@ -111,6 +112,7 @@ export default function CronPanel({ agentReady }: { agentReady: boolean }) {
         </button>
       </div>
 
+      <ExecutionHistoryList domain="cron-result" />
       <p className="mb-4 rounded-lg border border-[#2a2f3a] bg-[#141821] px-4 py-3 text-xs text-gray-500">
         新增任务无需表单：直接在对话里说「每天早上 8 点提醒我…」，RClaw 会自己调用 cron
         工具登记。这里查看与删除已登记的任务。

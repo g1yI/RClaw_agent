@@ -382,7 +382,7 @@ impl BotRegistry {
         if channel != BOT_CHANNEL {
             return None;
         }
-        if let Some(name) = chat_id.strip_prefix("bot-") {
+        if let Some(name) = rclaw_store::bots::bot_name_for_chat(chat_id) {
             return self.get(name);
         }
         if let Some(rest) = chat_id.strip_prefix("grp-") {

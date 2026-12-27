@@ -797,6 +797,39 @@ impl From<RemoteJob> for RemoteCronDto {
 }
 
 #[tauri::command]
+pub async fn sync_knowledge_overview(
+    state: State<'_, AppState>,
+) -> Result<rclaw_sync::knowledge::Overview, String> {
+    let engine = handle(&state)?;
+    run_blocking("读取知识库同步状态", move || {
+        engine.knowledge_overview().map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_knowledge_request(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    let engine = handle(&state)?;
+    run_blocking("下载知识库原件", move || {
+        engine.request_original(&key).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_execution_history(
+    state: State<'_, AppState>,
+    domain: String,
+    offset: u32,
+) -> Result<Vec<rclaw_sync::files::history::History>, String> {
+    let engine = handle(&state)?;
+    run_blocking("读取执行历史", move || {
+        engine.execution_history(&domain, offset).map_err(fail)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn sync_remote_cron(state: State<'_, AppState>) -> Result<Vec<RemoteCronDto>, String> {
     let engine = handle(&state)?;
     run_blocking("读取其他设备的定时任务", move || {

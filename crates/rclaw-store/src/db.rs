@@ -650,7 +650,7 @@ const SCHEMA_V14_MIGRATION: &str =
 /// v14 → v15：侧栏项目分组（ZCode「项目/任务」形态移植）。
 ///
 /// `project` = 用户定义的手动分组（名称 + 置顶 + 手动排序 position + 软删 deleted_at），
-/// 本机数据、不参与多端同步。`project_member` = 会话归属，成员键
+/// 通过同步标识跨设备匹配。`project_member` = 会话归属，成员键
 /// `(channel, chat_id)`（跨端同步/同键重建后仍稳定），`record_id` 是归属提交时
 /// 捕获的 session 行主键——成员只对已落库会话存在（前端待归属不落库，见
 /// docs/projects-sidebar-design.md §5.8），record_id 失配的成员行由 UI 按会话
@@ -690,7 +690,7 @@ CREATE TABLE IF NOT EXISTS persisted_commit (
 "#;
 
 /// v18 → v19：内置文档浏览器与收藏夹索引（docs/document-browser-design.md）。
-/// 本机数据，不参与多端同步；文件内容仍留在原位置。
+/// 文档索引和文件留在本机。可按名称与版本同步收藏、隐藏和删除状态。
 const SCHEMA_V19_MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS document (
   doc_id         TEXT PRIMARY KEY,

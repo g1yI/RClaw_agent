@@ -32,6 +32,29 @@ const SCOPE_BASE: &str = "file-base";
 const SCOPE_REJ: &str = "file-rej";
 const REJ_DEL: &str = "del";
 const CACHE_KEY: &str = "persona";
+/// 虚拟路径只允许布尔值，绝不把整个 rclaw.toml 放进同步寄存器。
+const TOGGLE: &str = "config/agent.soul_enabled";
+
+fn config_path(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.paths.root.with_file_name("rclaw.toml")
+}
+
+fn local_files(ctx: &Ctx) -> Result<BTreeMap<String, String>> {
+    let mut files: BTreeMap<_, _> = soul::sync_files(&ctx.layout)?.into_iter().collect();
+    let path = config_path(ctx);
+    if path.try_exists()? {
+        let cfg = std::fs::read_to_string(path)?
+            .parse::<toml::Table>()
+            .map_err(|_| SyncError::other("读取人格开关失败"))?;
+        let enabled = cfg
+            .get("agent")
+            .and_then(|v| v.get("soul_enabled"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        files.insert(TOGGLE.into(), enabled.to_string());
+    }
+    Ok(files)
+}
 
 /// 合入时记一条 `file.put` / `file.del`。路径必须在白名单里：生效人格，或人格库里用户
 /// 自建的一级文件（内置人格随各端程序下发，不同步）。
@@ -42,7 +65,9 @@ pub(crate) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
             hash,
             content,
         } => {
-            if !soul::is_sync_path(path) {
+            if !(soul::is_sync_path(path)
+                || (path == TOGGLE && matches!(content.as_str(), "true" | "false")))
+            {
                 return Err(SyncError::invalid("不是可同步的人格文件"));
             }
             if content.trim().is_empty()
@@ -55,7 +80,7 @@ pub(crate) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
             put_remote(conn, scope::FILE, path, hlc, stored)
         }
         Op::FileDel { path, .. } => {
-            if path == SYNC_ACTIVE_PATH || !soul::is_sync_path(path) {
+            if !soul::is_sync_path(path) {
                 return Err(SyncError::invalid("不是可以删除的人格文件"));
             }
             put_remote(conn, scope::FILE, path, hlc, stored)
@@ -75,6 +100,8 @@ fn remote_hash(op: &Op) -> Option<&str> {
 fn stamp(ctx: &Ctx) -> Stamp {
     let (len, mtime) = file_stamp(&ctx.layout.soul_file);
     let mut out = vec![(SYNC_ACTIVE_PATH.to_string(), len, mtime)];
+    let (len, mtime) = file_stamp(&config_path(ctx));
+    out.push((TOGGLE.to_string(), len, mtime));
     if let Ok(entries) = std::fs::read_dir(rclaw_store::souls_dir(&ctx.layout)) {
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata() {
@@ -92,6 +119,7 @@ fn stamp(ctx: &Ctx) -> Stamp {
 /// 界面上怎么称呼一个人格文件。
 fn describe(path: &str) -> String {
     match path.rsplit_once('/') {
+        _ if path == TOGGLE => "人格开关".to_string(),
         _ if path == SYNC_ACTIVE_PATH => "当前人格".to_string(),
         Some((_, name)) => format!("人格「{name}」"),
         None => format!("人格「{path}」"),
@@ -165,15 +193,21 @@ pub(crate) fn reconcile(
     if !register.iter().any(Row::is_new) && cache.is_current(CACHE_KEY, &stamp) {
         return Ok(());
     }
-    let local: BTreeMap<String, String> = soul::sync_files(&ctx.layout)?.into_iter().collect();
+    let local = local_files(ctx)?;
     let register: BTreeMap<&str, &Row> =
         register.iter().map(|row| (row.key.as_str(), row)).collect();
-    let paths: BTreeSet<&str> = local
+    let mut paths: BTreeSet<&str> = local
         .keys()
         .map(String::as_str)
         .chain(register.keys().copied())
         .chain(bases.keys().map(String::as_str))
         .collect();
+    let first_clear = !register.contains_key(SYNC_ACTIVE_PATH)
+        && !local.contains_key(SYNC_ACTIVE_PATH)
+        && soul::explicitly_cleared(&ctx.layout);
+    if first_clear {
+        paths.insert(SYNC_ACTIVE_PATH);
+    }
     // 基线可能记在远端那个写法上（旧版本只按原字符串记）：按本机落点建一份索引，
     // 盘上的名字也能找回同一份文件的基线，免得把它当成新改动再发一遍。
     let on_disk_bases: BTreeMap<String, &String> = bases
@@ -194,7 +228,26 @@ pub(crate) fn reconcile(
             .get(path)
             .or_else(|| bases.get(&local_path))
             .or_else(|| on_disk_bases.get(&local_path).copied());
-        // 本机的版本能不能发布：有内容就能；删除只对人格库文件有意义。盘上的名字和远端
+        if path == TOGGLE && content.is_none() && !register.contains_key(path) {
+            continue;
+        }
+        // 非法、过大或读不出的 SOUL.md 不代表清空，避免误发删除。
+        if path == SYNC_ACTIVE_PATH
+            && base.is_some()
+            && content.is_none()
+            && ctx.layout.soul_file.try_exists()?
+        {
+            let meta = std::fs::symlink_metadata(&ctx.layout.soul_file)?;
+            if !meta.is_file()
+                || meta.len() > rclaw_store::MAX_IMPORT_BYTES as u64
+                || !std::fs::read_to_string(&ctx.layout.soul_file)?
+                    .trim()
+                    .is_empty()
+            {
+                continue;
+            }
+        }
+        // 盘上的名字和远端
         // 给的不一样时不从这里发：本机那个名字自己会发，同一个改动不发两遍。
         let local_op = match content {
             Some(content) if !aliased => Some(Op::FilePut {
@@ -202,13 +255,13 @@ pub(crate) fn reconcile(
                 hash: local_hash.clone().unwrap_or_default(),
                 content: content.clone(),
             }),
-            None if !aliased && path != SYNC_ACTIVE_PATH => Some(Op::FileDel {
+            None if !aliased && path != TOGGLE => Some(Op::FileDel {
                 path: path.to_string(),
                 hash: base.cloned().unwrap_or_default(),
             }),
             _ => None,
         };
-        let changed = local_hash.as_ref() != base;
+        let changed = local_hash.as_ref() != base || (path == SYNC_ACTIVE_PATH && first_clear);
         match register.get(path).copied().filter(|row| row.is_unapplied()) {
             Some(row) => {
                 let remote = remote_hash(&row.op);
@@ -216,7 +269,7 @@ pub(crate) fn reconcile(
                     // 上次同步之后本机也改过：本机的更新。
                     Some(_) => changed,
                     // 从没同步过的本机文件遇上一条早先的删除记录：那条删除说的不是它。
-                    None => remote.is_none() && content.is_some(),
+                    None => remote.is_none() && content.is_some() && path != SYNC_ACTIVE_PATH,
                 };
                 if remote == local_hash.as_deref() {
                     steps.push((
@@ -322,7 +375,7 @@ pub(crate) fn reconcile(
                         Op::FilePut { .. } => (format!("「{label}」新增了{what}"), "put"),
                         _ => (format!("「{label}」删除了{what}"), "del"),
                     };
-                    let mut detail = if *path == SYNC_ACTIVE_PATH {
+                    let mut detail = if matches!(*path, SYNC_ACTIVE_PATH | TOGGLE) {
                         "人格决定 agent 的行为方式，所以别的设备上的改动要你在这台设备上看过、\
                          确认之后才会写入；接受后在下次启动 RClaw 时生效。拒绝则这台设备继续用现在的人格。"
                             .to_string()
@@ -397,10 +450,7 @@ pub(crate) fn detail(ctx: &Ctx, item: &PendingItem) -> Result<serde_json::Value>
     let (path, row) = pending_row(ctx, item)?;
     // 本机落点可能和远端给的名字只差大小写：确认页要显示真正命中的那个文件。
     let local_path = soul::sync_local_rel(&ctx.layout, &path);
-    let local = soul::sync_files(&ctx.layout)?
-        .into_iter()
-        .find(|(rel, _)| *rel == local_path)
-        .map(|(_, content)| content);
+    let local = local_files(ctx)?.remove(&local_path);
     let remote = match row.op {
         Op::FilePut { content, .. } => Some(content),
         _ => None,
@@ -416,10 +466,7 @@ pub(crate) fn decide(ctx: &Ctx, _s: &Settings, item: &PendingItem, accept: bool)
     // 只差大小写的名字在不分大小写的卷上就是同一个文件：备份、写入、删除都按盘上那个
     // 文件来，不能按远端给的写法另起一份（或者当成本机没有）。
     let local_path = soul::sync_local_rel(&ctx.layout, &path);
-    let local = soul::sync_files(&ctx.layout)?
-        .into_iter()
-        .find(|(rel, _)| *rel == local_path)
-        .map(|(_, content)| content);
+    let local = local_files(ctx)?.remove(&local_path);
     let local_hash = local.as_ref().map(|content| sha256_hex(content.as_bytes()));
     let remote = remote_hash(&row.op).map(str::to_string);
     let aliased = local_path != path;
@@ -427,7 +474,7 @@ pub(crate) fn decide(ctx: &Ctx, _s: &Settings, item: &PendingItem, accept: bool)
     if accept {
         // 被替换、被删除的人格库文件留一个副本；生效人格由 `sync_write` 自己备份。
         if let (Some(content), Some((_, name))) = (&local, local_path.rsplit_once('/')) {
-            if local_path != SYNC_ACTIVE_PATH {
+            if local_path != SYNC_ACTIVE_PATH && local_path != TOGGLE {
                 keep_copy(
                     ctx,
                     "souls",
@@ -437,6 +484,21 @@ pub(crate) fn decide(ctx: &Ctx, _s: &Settings, item: &PendingItem, accept: bool)
             }
         }
         match &row.op {
+            Op::FilePut { content, .. } if path == TOGGLE => {
+                let file = rclaw_store::RclawToml::new(config_path(ctx));
+                let (baseline, text) = file
+                    .apply_edits_preview_creating(&[(
+                        "agent.soul_enabled".into(),
+                        rclaw_store::EditValue::Bool(content == "true"),
+                    )])
+                    .map_err(SyncError::other)?;
+                if let Some(old) = baseline {
+                    file.write_text_expecting(&text, Some(&old))
+                } else {
+                    file.write_text_creating(&text)
+                }
+                .map_err(SyncError::other)?;
+            }
             Op::FilePut { content, .. } => {
                 soul::sync_write(&ctx.layout, &local_path, content)?;
             }
@@ -555,6 +617,48 @@ mod tests {
             .iter()
             .filter(|op| op["t"] == "file.put")
             .count()
+    }
+
+    #[test]
+    fn explicit_clear_before_first_scan_is_published_once() {
+        let (a, b) = (Device::new(), Device::new());
+        set_soul(&a, "原人格");
+        set_soul(&b, "另一端");
+        soul::sync_remove(&a.ctx.layout, SYNC_ACTIVE_PATH).unwrap();
+        exchange(&a, &b);
+        assert_eq!(pending(&b).len(), 1);
+        decide_first(&b, "accept");
+        assert_eq!(soul(&b), "");
+        assert_eq!(sync_files(&a).published, 0);
+        assert_eq!(sync_files(&b).published, 0);
+    }
+
+    #[test]
+    fn toggle_and_clear_wait_for_confirmation_and_preserve_local_config() {
+        let (a, b) = (Device::new(), Device::new());
+        let (x, y) = (config_path(&a.ctx), config_path(&b.ctx));
+        std::fs::write(&x, "[agent]\nsoul_enabled=true\n").unwrap();
+        std::fs::write(&y, "[agent]\nsoul_enabled=false\nmax_turns=3\n").unwrap();
+        set_soul(&a, "同一份");
+        set_soul(&b, "同一份");
+        exchange(&a, &b);
+        assert_eq!(pending(&b).len(), 1);
+        decide_first(&b, "accept");
+        let cfg = std::fs::read_to_string(&y)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(cfg["agent"]["max_turns"].as_integer(), Some(3));
+        assert_eq!(cfg["agent"]["soul_enabled"].as_bool(), Some(true));
+        soul::sync_remove(&a.ctx.layout, SYNC_ACTIVE_PATH).unwrap();
+        exchange(&a, &b);
+        assert_eq!(soul(&b), "同一份");
+        decide_first(&b, "accept");
+        assert_eq!(soul(&b), "");
+        std::fs::write(&x, "[agent]\nsoul_enabled=false\n").unwrap();
+        exchange(&a, &b);
+        decide_first(&b, "accept");
+        assert!(std::fs::read_to_string(y).unwrap().contains("false"));
     }
 
     #[test]
@@ -704,14 +808,15 @@ mod tests {
                     Err(SyncError::Invalid(_))
                 ));
             }
-            // 摘要对不上、删除生效人格同样拒绝。
+            // 摘要对不上、人格开关值非法都要拒绝。
             let mut wrong = put("config/SOUL.md", "内容");
             if let Op::FilePut { hash, .. } = &mut wrong {
                 *hash = sha256_hex(b"other");
             }
             assert!(record(tx, "0123456789abcdef", hlc, &wrong).is_err());
+            assert!(record(tx, "0123456789abcdef", hlc, &put(TOGGLE, "1")).is_err());
             let del = Op::FileDel {
-                path: "config/SOUL.md".into(),
+                path: TOGGLE.into(),
                 hash: String::new(),
             };
             assert!(record(tx, "0123456789abcdef", hlc, &del).is_err());

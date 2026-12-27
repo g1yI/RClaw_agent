@@ -131,7 +131,7 @@ fn is_portable_component(part: &str) -> bool {
 
 /// 技能名：工具层的规则（小写字母、数字、`-_.`，字母或数字开头，不超过 64 个字符），
 /// 外加各个系统上都建得出同名目录。
-fn is_skill_name(name: &str) -> bool {
+pub(super) fn is_skill_name(name: &str) -> bool {
     name.len() <= 64
         && name
             .bytes()
@@ -1544,6 +1544,55 @@ impl Run<'_> {
     }
 }
 
+pub(super) fn lifecycle(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Result<()> {
+    let Some(host) = &ctx.skills else {
+        return Ok(());
+    };
+    for (name, enabled, pinned) in host.lifecycle().map_err(SyncError::other)? {
+        if !is_skill_name(&name) {
+            continue;
+        }
+        let mut retry = false;
+        let result = db::write(ctx.db(), |tx| {
+            let mut table = super::records::Table {
+                conn: tx,
+                settings: s,
+                domain: "skill-state",
+                reload: Reload::Skills,
+                report,
+            };
+            table.sync(&name, serde_json::json!([enabled, pinned]), |remote| {
+                let desired = serde_json::from_value::<(bool, bool)>(remote.clone())?;
+                // 同一轮的远端取消固定/停用不能绕开待确认的内容替换或删除。
+                if enabled
+                    && (!desired.0 || (pinned && !desired.1))
+                    && super::row(tx, scope::SKILL, &name)?.is_some_and(|row| row.is_unapplied())
+                {
+                    return Ok(false);
+                }
+                let mut applied = Ok(false);
+                if !ctx.gate.when_quiet(&mut || {
+                    if !host.in_use() {
+                        applied = host
+                            .set_lifecycle(&name, (enabled, pinned), desired)
+                            .map_err(SyncError::other);
+                    } else {
+                        retry = true
+                    }
+                }) {
+                    retry = true
+                }
+                applied
+            })
+        });
+        if let Err(error) = result {
+            tracing::warn!("同步技能「{name}」状态失败: {error}");
+        }
+        report.retry |= retry;
+    }
+    Ok(())
+}
+
 pub(crate) fn reconcile(
     ctx: &Ctx,
     s: &Settings,
@@ -1825,6 +1874,35 @@ mod tests {
             } else {
                 SkillKind::Absent
             }
+        }
+
+        fn lifecycle(&self) -> std::result::Result<Vec<(String, bool, bool)>, String> {
+            Ok(self
+                .syncable()?
+                .into_iter()
+                .map(|name| {
+                    let enabled = !self.archived.lock().unwrap().contains(&name);
+                    let pinned = self.pinned.lock().unwrap().contains(&name);
+                    (name, enabled, pinned)
+                })
+                .collect())
+        }
+
+        fn set_lifecycle(
+            &self,
+            name: &str,
+            _expected: (bool, bool),
+            (enabled, pinned): (bool, bool),
+        ) -> std::result::Result<bool, String> {
+            for (flag, set) in [(!enabled, &self.archived), (pinned, &self.pinned)] {
+                let mut state = set.lock().unwrap();
+                if flag {
+                    state.insert(name.to_owned());
+                } else {
+                    state.remove(name);
+                }
+            }
+            Ok(true)
         }
 
         fn in_use(&self) -> bool {
@@ -2118,6 +2196,48 @@ mod tests {
         // 比本机的附件大小上限还大的文件取不回来，这个版本用不了。
         big.size = (1 << 20) + 1;
         assert!(check(&with(big)).is_err());
+    }
+
+    #[test]
+    fn unpin_cannot_override_a_pending_pinned_content_review() {
+        let (a, left) = device();
+        let (b, right) = device();
+        write(&a, "notes/SKILL.md", "original");
+        left.pinned.lock().unwrap().insert("notes".into());
+        exchange(&a, &b);
+        assert!(right.pinned.lock().unwrap().contains("notes"));
+        left.pinned.lock().unwrap().clear();
+        write(&a, "notes/SKILL.md", "changed");
+        exchange(&a, &b);
+        sync_files(&b);
+        assert!(right.pinned.lock().unwrap().contains("notes"));
+        assert_eq!(pending(&b).len(), 1);
+        assert_eq!(read(&b, "notes/SKILL.md").as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn skill_pin_disable_restore_sync_and_wait_while_busy() {
+        let (a, left) = device();
+        let (b, right) = device();
+        write(&a, "notes/SKILL.md", "notes");
+        exchange(&a, &b);
+        left.pinned.lock().unwrap().insert("notes".into());
+        right.busy.store(true, Ordering::SeqCst);
+        exchange(&a, &b);
+        assert!(!right.pinned.lock().unwrap().contains("notes"));
+        right.busy.store(false, Ordering::SeqCst);
+        sync_files(&b);
+        assert!(right.pinned.lock().unwrap().contains("notes"));
+        left.archived.lock().unwrap().insert("notes".into());
+        exchange(&a, &b);
+        assert!(matches!(right.kind("notes"), SkillKind::Archived));
+        left.archived.lock().unwrap().clear();
+        left.pinned.lock().unwrap().clear();
+        exchange(&a, &b);
+        assert!(matches!(
+            right.kind("notes"),
+            SkillKind::Live { pinned: false }
+        ));
     }
 
     #[test]

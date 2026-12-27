@@ -29,10 +29,16 @@ use crate::status::{self, PendingItem};
 use crate::{Ctx, Reload};
 
 pub mod bots;
+mod comparisons;
 pub mod cron;
 pub mod daily;
+mod documents;
+mod groups;
+pub mod history;
 pub mod memory;
 pub mod persona;
+mod projects;
+pub(crate) mod records;
 pub mod skills;
 
 pub(crate) const HANDLED: &str = "1";
@@ -41,9 +47,11 @@ pub(crate) const AWAITING: &str = "?";
 
 /// 参与 [`HANDLED`] / [`REJECTED`] 标记的寄存器。全量快照、换身份后的重新发布都按这张表
 /// 把各寄存器当前生效的 op 取出来。
-pub(crate) const REGISTERS: [&str; 7] = [
+pub(crate) const REGISTERS: [&str; 9] = [
     db::scope::MEM,
     db::scope::DAILY,
+    daily::EDITION,
+    records::REGISTER,
     db::scope::FILE,
     db::scope::SKILL,
     db::scope::BOT,
@@ -60,6 +68,7 @@ pub struct Dirty {
     pub skills: bool,
     pub bots: bool,
     pub cron: bool,
+    pub records: bool,
 }
 
 impl Dirty {
@@ -71,11 +80,18 @@ impl Dirty {
             skills: true,
             bots: true,
             cron: true,
+            records: true,
         }
     }
 
     pub fn any(&self) -> bool {
-        self.memory || self.daily || self.persona || self.skills || self.bots || self.cron
+        self.memory
+            || self.daily
+            || self.persona
+            || self.skills
+            || self.bots
+            || self.cron
+            || self.records
     }
 
     pub fn merge(&mut self, other: Dirty) {
@@ -85,6 +101,7 @@ impl Dirty {
         self.skills |= other.skills;
         self.bots |= other.bots;
         self.cron |= other.cron;
+        self.records |= other.records;
     }
 }
 
@@ -103,10 +120,13 @@ pub fn record_op(
 ) -> Result<Dirty> {
     let mut dirty = Dirty::default();
     match op {
+        Op::RecordSet { .. } => dirty.records = records::record(conn, hlc, op, stored)?,
         Op::MemAdd { .. } | Op::MemDel { .. } => {
             dirty.memory = memory::record(conn, hlc, op, stored)?;
         }
-        Op::DailyAppend { .. } => dirty.daily = daily::record(conn, hlc, op, stored)?,
+        Op::DailyAppend { .. } | Op::DailyReplace { .. } => {
+            dirty.daily = daily::record(conn, hlc, op, stored)?
+        }
         Op::FilePut { .. } | Op::FileDel { .. } => {
             dirty.persona = persona::record(conn, hlc, op, stored)?;
         }
@@ -481,9 +501,27 @@ pub fn reconcile(
             tracing::warn!("同步{what}失败: {error}");
         }
     };
+    if s.scopes.workflows || (s.scopes.cron && s.scopes.cron_results) {
+        failed("执行历史", history::reconcile(ctx, s, &mut report));
+    }
+    if s.scopes.documents {
+        failed("文档状态", documents::reconcile(ctx, s, keys, &mut report));
+    }
+    if s.scopes.comparisons {
+        failed("多模型对比", comparisons::reconcile(ctx, s, &mut report));
+    }
+    if s.scopes.summaries && s.scopes.sessions {
+        failed("会话摘要副本", records::summaries(ctx, s, &mut report));
+    }
+    if s.scopes.projects && s.scopes.sessions {
+        failed("项目", projects::reconcile(ctx, s, &mut report));
+    }
     if s.scopes.bots {
         // bot 定义先于 bot 记忆：新来的 bot 落地之后，它的记忆才有地方放。
         failed("bot 定义", bots::reconcile(ctx, s, cache, &mut report));
+    }
+    if s.scopes.bot_chats && s.scopes.sessions && s.scopes.bots {
+        failed("群聊", groups::reconcile(ctx, s, &mut report));
     }
     if s.scopes.memory {
         failed("记忆", memory::reconcile(ctx, s, cache, &mut report));
@@ -494,6 +532,7 @@ pub fn reconcile(
     }
     if s.scopes.skills {
         failed("技能", skills::reconcile(ctx, s, keys, cache, &mut report));
+        failed("技能状态", skills::lifecycle(ctx, s, &mut report));
     }
     if s.scopes.cron {
         failed("定时任务", cron::reconcile(ctx, s, &mut report));

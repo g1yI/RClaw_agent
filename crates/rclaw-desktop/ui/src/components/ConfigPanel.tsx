@@ -249,7 +249,25 @@ function SoulCard({ enabled, pending, saving, onToggle }: {
 
   useEffect(() => {
     void refresh();
+    const un = api.onSync((event) => {
+      if (event.kind === "reload" && event.what === "persona") void refresh();
+    });
+    return () => { void un.then((fn) => fn()); };
   }, [refresh]);
+
+  const clearSoul = async () => {
+    if (!window.confirm("清空当前人格？原内容将自动备份，人格库会保留。其他设备需确认后才会清空。")) return;
+    setBusy(true);
+    try {
+      await api.soulClear();
+      setMsg({ text: "已清空当前人格，重启应用后生效。" });
+      await refresh();
+    } catch (e) {
+      setMsg({ text: String(e), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const apply = useCallback(
     async (persona: SoulPersonaDto, force: boolean) => {
@@ -366,6 +384,10 @@ function SoulCard({ enabled, pending, saving, onToggle }: {
         >
           从文件导入
         </button>
+        {state && !state.active_empty && (
+          <button type="button" disabled={busy || saving} onClick={() => void clearSoul()}
+            className="text-xs text-gray-400 hover:text-red-400 disabled:opacity-50">清空当前人格</button>
+        )}
         <input
           ref={fileRef}
           type="file"

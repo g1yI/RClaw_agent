@@ -14,7 +14,7 @@
 # apk-host 绝不进 default——否则 Termux 构建直接拉 tauri（D7，v1.7 review #3）。
 default = []
 # APK 宿主：tauri/android 表可选依赖 + rclaw-android(rlib) + jni。
-apk-host = ["dep:tauri", "dep:rclaw-android", "dep:jni", "dep:wry", "dep:tauri-runtime"]
+apk-host = ["rclaw-sync/gbrain", "dep:tauri", "dep:rclaw-android", "dep:jni", "dep:wry", "dep:tauri-runtime"]
 [lib]
 name = "rclaw_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -93,6 +93,7 @@ serde_json = { workspace = true }
 # 进程内 gbrain（Windows 桌面与 APK 同语义：配置了 [mcp.servers.gbrain] 就直连）。
 # 仅 Windows：其它桌面平台不链接这个约 3 万行的知识库依赖。
 rclaw-gbrain = { workspace = true }
+rclaw-sync = { workspace = true, features = ["gbrain"] }
 windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

@@ -638,6 +638,35 @@ export default function MultiChatView({
     });
   };
 
+  useEffect(() => {
+    let sequence = 0;
+    const un = api.onSync((event) => {
+      if (event.kind !== "reload" || event.what !== "comparisons") return;
+      const seq = ++sequence;
+      const selected = chatIdRef.current;
+      const known = new Set(chatsRef.current.map((item) => item.id));
+      if (selected) known.add(selected);
+      void api.multiChatList().then((list) => {
+        if (sequence !== seq || unmountedRef.current) return;
+        const present = new Set(list.map((item) => item.id));
+        for (const id of known) {
+          if (!present.has(id)) onExternalDeletedRef.current?.(id);
+        }
+        setChats((current) => {
+          const merged = new Map(current.map((item) => [item.id, item]));
+          for (const item of list) {
+            if (!merged.has(item.id) && !deletedIdsRef.current.has(item.id)) merged.set(item.id, item);
+          }
+          return Array.from(merged.values()).sort((a, b) => b.updated_ts - a.updated_ts);
+        });
+        if (selected && selected === chatIdRef.current && present.has(selected)) void refresh(selected);
+      }).catch((error) => {
+        if (sequence === seq && !unmountedRef.current) onError?.(String(error));
+      });
+    });
+    return () => { sequence++; void un.then((fn) => fn()); };
+  }, []);
+
   const refresh = async (id?: string) => {
     const target = id || chatIdRef.current;
     if (!target || deletedIdsRef.current.has(target)) return;

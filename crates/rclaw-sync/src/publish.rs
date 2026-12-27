@@ -32,6 +32,8 @@ pub struct Settings {
     /// 本机用过的全部身份（当前的在最前）。
     pub my_ids: Vec<String>,
     pub scopes: Scopes,
+    pub gbrain_parts: Vec<String>,
+    pub gbrain_libraries: Vec<String>,
     /// 参与同步的会话通道。
     pub channels: Vec<String>,
     pub device_name: String,
@@ -51,14 +53,14 @@ pub const KV_SCAN: &str = "sync/scan";
 /// 目标（`/goal`）在线上的大小上限。
 pub const GOAL_MAX: usize = 16 * 1024;
 
-/// 这个会话是否参与会话同步：范围开着、通道在名单里、键合规、不是 bot / 群聊的内部
+/// 这个会话是否参与会话同步：范围开着、通道在名单里、键合规、已授权私聊、不是群聊的内部
 /// 会话、没有被标成「仅本机」。
 pub fn eligible(conn: &Connection, s: &Settings, channel: &str, chat_id: &str) -> Result<bool> {
     if !s.scopes.sessions
         || !s.channels.iter().any(|c| c == channel)
         || !ids::is_valid_chat_id(chat_id)
-        || chat_id.starts_with("bot-")
-        || chat_id.starts_with("grp-")
+        || crate::merge::is_internal_chat(channel, chat_id)
+        || (chat_id.starts_with("bot-") && !(s.scopes.bot_chats && s.scopes.bots))
     {
         return Ok(false);
     }
@@ -978,8 +980,8 @@ pub fn check_local(ctx: &Ctx, s: &Settings, seen: i64, recheck: bool) -> Result<
 /// 置顶待登记标记的键前缀（与 `rclaw_store::session::session_pin_pending_key` 同一规则）。
 const PIN_MARKER_PREFIX: &str = "session-pin-pending/";
 
-/// 清掉**结构性不参与同步**的会话（bot / 群聊内部会话）上的置顶待登记标记：这些
-/// 会话永远不会发布，标记是死残留。其余不合格（会话同步范围关闭、通道移出名单、
+/// 清掉不参与同步的内部会话上的置顶待登记标记（群成员会话等）。这些
+/// 会话永远不会发布。其余不合格（会话或私聊同步范围关闭、通道移出名单、
 /// 「仅本机」）都是**暂时**状态——标记必须保留：属性扫描会因它跳过 pinned，重开
 /// 范围后由受守卫保护的消息扫描按真正的末条消费；删掉它反而会把置顶当普通本地
 /// 改动登记到旧 tip、误作用到同线程的其他分支。先读后写：没有标记时不开写事务。
@@ -987,7 +989,7 @@ fn drop_ineligible_pin_markers(ctx: &Ctx) -> Result<()> {
     let mut upper = PIN_MARKER_PREFIX.to_string();
     upper.pop();
     upper.push('0');
-    // 读阶段就筛出结构性不同步（bot- / grp-）的待删键；没有待删键就不开写事务
+    // 读阶段就筛出内部会话的待删键；没有待删键就不开写事务
     // （暂时不合格的标记会长期保留，不能让清理每轮都去争写锁）。
     let keys: Vec<String> = db::read(ctx.db(), |conn| {
         let mut stmt = conn.prepare_cached("SELECT key FROM kv WHERE key >= ?1 AND key < ?2")?;
@@ -995,10 +997,10 @@ fn drop_ineligible_pin_markers(ctx: &Ctx) -> Result<()> {
         let mut out = Vec::new();
         for row in rows {
             let key: String = row?;
-            let Some((_, chat_id)) = key[PIN_MARKER_PREFIX.len()..].split_once('/') else {
+            let Some((channel, chat_id)) = key[PIN_MARKER_PREFIX.len()..].split_once('/') else {
                 continue;
             };
-            if chat_id.starts_with("bot-") || chat_id.starts_with("grp-") {
+            if crate::merge::is_internal_chat(channel, chat_id) {
                 out.push(key);
             }
         }
@@ -2595,37 +2597,68 @@ mod tests {
     }
 
     #[test]
+    fn private_pin_marker_survives_scope_pause_and_is_sent_on_resume() {
+        let (_g, ctx, mut s) = setup();
+        let sessions = &ctx.env.sessions;
+        let chat = "bot-x";
+        s.scopes.bot_chats = true;
+        sessions
+            .append("desktop", chat, &Message::plain(Role::User, "一"))
+            .unwrap();
+        scan_sessions(&ctx, &s, true).unwrap();
+        s.scopes.bot_chats = false;
+        let id = sessions.session_row_id("desktop", chat).unwrap();
+        sessions
+            .set_session_pin_checked("desktop", chat, true, id)
+            .unwrap();
+        let before = ops(&ctx).len();
+        scan_sessions(&ctx, &s, false).unwrap();
+        assert!(pin_marker_exists(&ctx, "desktop", chat));
+        assert_eq!(ops(&ctx).len(), before);
+        s.scopes.bot_chats = true;
+        scan_sessions(&ctx, &s, true).unwrap();
+        assert!(!pin_marker_exists(&ctx, "desktop", chat));
+        assert!(ops(&ctx)[before..]
+            .iter()
+            .any(|op| op["field"] == "pinned" && op["value"] == true));
+    }
+
+    #[test]
     fn pin_marker_on_ineligible_session_is_swept() {
-        // bot / 群聊内部会话结构性不参与同步：标记是死残留，扫描时清掉；本机置顶
+        // 群聊内部会话结构性不参与同步：标记是死残留，扫描时清掉；本机置顶
         // 状态不受影响，也不会发出任何 pinned 操作。「仅本机」是暂时状态（用户可
         // 取消）：标记保留，取消仅本机后由消息扫描按真正的末条消费。
         let (_g, ctx, s) = setup();
         let sessions = &ctx.env.sessions;
         sessions
-            .append("desktop", "bot-x", &Message::plain(Role::User, "一"))
+            .append(
+                "desktop",
+                "grp-deadbeef-x",
+                &Message::plain(Role::User, "一"),
+            )
             .unwrap();
         let row_id = sessions
             .list_sessions(Some("desktop"))
             .unwrap()
             .into_iter()
-            .find(|summary| summary.chat_id == "bot-x")
+            .find(|summary| summary.chat_id == "grp-deadbeef-x")
             .unwrap()
             .row_id;
         sessions
-            .set_session_pin_checked("desktop", "bot-x", true, Some(row_id))
+            .set_session_pin_checked("desktop", "grp-deadbeef-x", true, Some(row_id))
             .unwrap();
-        assert!(pin_marker_exists(&ctx, "desktop", "bot-x"));
+        assert!(pin_marker_exists(&ctx, "desktop", "grp-deadbeef-x"));
         let before = ops(&ctx).len();
         scan_sessions(&ctx, &s, false).unwrap();
         assert!(
-            !pin_marker_exists(&ctx, "desktop", "bot-x"),
+            !pin_marker_exists(&ctx, "desktop", "grp-deadbeef-x"),
             "不可同步会话的待登记标记应被清掉"
         );
         assert!(
-            sessions.session_pin("desktop", "bot-x").unwrap(),
+            sessions.session_pin("desktop", "grp-deadbeef-x").unwrap(),
             "本机置顶保留"
         );
-        assert_eq!(ops(&ctx).len(), before, "bot 会话的置顶不发布");
+        assert_eq!(ops(&ctx).len(), before, "群聊内部会话的置顶不发布");
         // 「仅本机」是暂时状态：标记保留（删掉会把置顶当普通本地改动登记到旧 tip）。
         sessions
             .append("desktop", "c9", &Message::plain(Role::User, "一"))

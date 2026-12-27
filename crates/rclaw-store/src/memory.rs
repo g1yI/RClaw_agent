@@ -699,6 +699,30 @@ impl MemoryStore {
         }
     }
 
+    /// 同步只替换对应的 Markdown 副本，不改聊天记录里的压缩边界。
+    pub fn sync_summary_copy(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected: &str,
+        next: Option<&str>,
+    ) -> Result<bool> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.read_session_summary(channel, chat_id)? != expected {
+            return Ok(false);
+        }
+        let path = self.session_summary_path(channel, chat_id);
+        if let Some(text) = next {
+            if text.len() > SUMMARY_EDIT_MAX_BYTES {
+                return Err(StoreError::Other("摘要副本不能超过 1 MB".into()));
+            }
+            crate::fs::atomic_write(path, crate::redact_sensitive_text(text).as_bytes())?;
+        } else if !expected.is_empty() {
+            fs::remove_file(path)?;
+        }
+        Ok(true)
+    }
+
     /// 仅清理指定会话的压缩副本，不遍历其他会话或群聊。
     pub fn remove_session_summary(&self, channel: &str, chat_id: &str) -> Result<()> {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1088,6 +1112,36 @@ impl MemoryStore {
             }
         }
         Ok(())
+    }
+
+    /// 比对原文和写入共用本地编辑锁。允许多设备合并后超过单日追加预算。
+    pub fn sync_replace_daily(
+        &self,
+        date: &str,
+        expected: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<bool> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if self.read_daily(date)?.as_deref() != expected {
+            return Ok(false);
+        }
+        if expected != next {
+            let path = self.daily_path(date);
+            if let Some(text) = next {
+                // 对于追加，只检查新写入的部分。本机原有的行不会挡住其他设备的安全追加。
+                let added = expected
+                    .and_then(|old| text.strip_prefix(old))
+                    .unwrap_or(text);
+                let (clean, blocked) = sync_check_daily_block(added);
+                if blocked > 0 || (clean.is_empty() && !added.trim().is_empty()) {
+                    return Err(StoreError::Other("每日笔记包含不安全内容".into()));
+                }
+                crate::fs::atomic_write(path, text.as_bytes())?;
+            } else {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(true)
     }
 
     /// 多端同步往某一天的每日笔记末尾追加 `tail`（原样写入；文件不存在时调用方自己带上

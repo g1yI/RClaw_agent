@@ -18,7 +18,11 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+gbrain = ["dep:rclaw-gbrain"]
+
 [dependencies]
+rclaw-gbrain = { workspace = true, optional = true }
 rclaw-core = { workspace = true }
 rclaw-store = { workspace = true }
 tokio = { workspace = true }

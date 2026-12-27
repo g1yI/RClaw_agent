@@ -324,6 +324,9 @@ impl Drop for CleanupGuard {
 /// 上调用。
 #[async_trait::async_trait]
 pub trait SyncControl: Send + Sync {
+    /// 仅有任务身份的最终回执，不包含中间工具事件、心跳或用户对话。
+    fn cron_result(&self, _id: &str, _name: &str, _text: &str, _success: bool) {}
+
     /// 这台设备（这个数据目录）是否在一个同步空间里：创建或加入过，还没有退出。同步此刻
     /// 关着、或者由用同一个数据目录的另一个进程在做，也算在——清空本机时同样要问范围。
     /// **阻塞**（可能要读一次磁盘上的配对状态）。
@@ -396,9 +399,8 @@ pub(super) fn clear_scope(content: &str) -> Option<ClearScope> {
 /// 这台设备在同步空间里时，确认 `/clear` 的两种写法。
 pub(super) const CLEAR_SCOPE_HINT: &str = "这台设备在一个多端同步空间里，确认时要指明范围：\n\
      - /clear confirm local：只清空这台设备，并让它退出同步空间；其他设备上的会话与记忆不受影响\n\
-     - /clear confirm all：清空这台设备，并把参与同步的会话与记忆（MEMORY.md）的删除同步出去。\
-     各设备按自己的回收站保留设置保存副本。每日笔记（memory/daily/）只同步追加、不同步\
-     删除：其他设备上的每日笔记不会被清掉，要清请到那台设备上再执行一次";
+     - /clear confirm all：清空这台设备，并同步删除参与同步的会话、长期记忆和主控每日笔记。\
+     各设备按自己的回收站保留设置保存会话和记忆副本。";
 
 const SYNC_USAGE: &str =
     "用法：/sync [status|now|pause|resume|show <编号>|accept <编号>|reject <编号>]\n\
@@ -1740,10 +1742,7 @@ impl TurnManager {
                     format!(
                         "\n\n多端同步已把 {deleted} 个已发布会话的删除传给其他设备。\
                          记忆的删除等本机清空成功后再登记。\n\
-                         每日笔记只同步追加、不同步删除：这次只清了这台设备上的，其他设备上的还在\
-                         （以后新加入的设备也会收到）。要清掉它们，请到每台设备上各执行一次 \
-                         /clear confirm all；要让它们从同步空间里也消失，各端清空之后在多端同步的\
-                         设置里重置同步空间。"
+                         开启记忆同步后，主控每日笔记的删除也会传到其他设备。"
                     ),
                     Some(intent),
                     deleted_keys,

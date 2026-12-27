@@ -14,6 +14,7 @@ use std::time::Duration;
 
 /// Owns the embedded gbrain runtime and registers its tools in RClaw.
 pub struct GBrainTools {
+    replica: Arc<crate::replica::Store>,
     service: Arc<Mutex<EmbeddedGBrain>>,
     defs: Vec<ToolDef>,
     healthy: Arc<AtomicBool>,
@@ -26,9 +27,15 @@ impl GBrainTools {
         working_dir: impl AsRef<Path>,
         config: Config,
     ) -> Result<Self, GBrainError> {
+        let replica = Arc::new(crate::replica::Store::new(
+            db_path.as_ref(),
+            working_dir.as_ref(),
+            &config,
+        ));
         let service = EmbeddedGBrain::open(db_path, working_dir, config)?;
         let defs = service.tool_defs();
         Ok(Self {
+            replica,
             service: Arc::new(Mutex::new(service)),
             defs,
             healthy: Arc::new(AtomicBool::new(true)),
@@ -60,6 +67,11 @@ impl GBrainTools {
             }));
         }
         registry.schemas().len() - before
+    }
+
+    /// 只向使用同一数据根的宿主提供已成功打开的内嵌库。
+    pub fn register_sync_root(&self, home: &Path) {
+        self.replica.register(home);
     }
 
     pub fn shutdown(&self) {

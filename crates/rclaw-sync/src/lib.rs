@@ -23,6 +23,7 @@ pub mod error;
 pub mod files;
 pub mod identity;
 pub mod ids;
+pub mod knowledge;
 pub mod map;
 pub mod merge;
 pub mod op;
@@ -184,6 +185,20 @@ pub trait SkillHost: Send + Sync {
 
     fn kind(&self, name: &str) -> SkillKind;
 
+    /// 用户技能的（名字、启用、固定）。不包含脚本授权、使用次数或归档路径。
+    fn lifecycle(&self) -> std::result::Result<Vec<(String, bool, bool)>, String> {
+        Ok(Vec::new())
+    }
+
+    fn set_lifecycle(
+        &self,
+        _name: &str,
+        _expected: (bool, bool),
+        _desired: (bool, bool),
+    ) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+
     /// turn 之外还有后台任务正在用技能目录（静默门管不到它们）：这时不换版本、不移走
     /// 技能，留到下一轮。
     fn in_use(&self) -> bool {
@@ -229,6 +244,11 @@ pub enum Reload {
     Skills,
     Bots,
     Cron,
+    Projects,
+    Comparisons,
+    Groups,
+    Documents,
+    Workflows,
 }
 
 /// 引擎发给宿主的事件。界面把它当作「该重新取数了」的提示，内容以重新查询为准。
@@ -265,6 +285,12 @@ pub struct ChatKey {
 
 /// 宿主提供的环境。
 pub trait SyncHost: Send + Sync {
+    /// 多模型对比和群聊的派发闸门由界面宿主持有。同步与派发互斥，忙时留到下一轮。
+    fn when_chat_idle(&self, _kind: Reload, _chat: &str, apply: &mut dyn FnMut()) -> bool {
+        apply();
+        true
+    }
+
     /// 当前网络是否按流量计费（移动数据）。桌面端恒为否。只用于两处：后台轮询只在非
     /// 计费网络下进行、计费网络下的首次同步要用户确认。附件的上传下载不看它。
     fn is_metered(&self) -> bool {

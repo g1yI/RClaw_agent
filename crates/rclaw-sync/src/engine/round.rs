@@ -126,9 +126,11 @@ impl Outcome {
 impl Range {
     /// 比 `old` 多出了要同步的会话（会话同步从关到开，或多了通道）。
     fn widens(&self, old: &Range) -> bool {
-        self.channels
-            .iter()
-            .any(|channel| !old.channels.contains(channel))
+        (self.bot_chats && !old.bot_chats)
+            || self
+                .channels
+                .iter()
+                .any(|channel| !old.channels.contains(channel))
     }
 }
 
@@ -535,6 +537,19 @@ impl Session {
         if primed {
             self.reconcile(shared, &s, &mut out, &mut status_changed)
                 .await?;
+            #[cfg(feature = "gbrain")]
+            if s.scopes.gbrain && !pulled.more {
+                match crate::knowledge::reconcile(ctx, transport, keys, &s).await {
+                    Ok(changed) => {
+                        out.again |= changed;
+                        status_changed |= changed;
+                    }
+                    Err(error) => {
+                        tracing::warn!("知识库同步稍后重试: {error}");
+                        status_changed = true;
+                    }
+                }
+            }
         }
 
         // 首次同步收尾（§8.8）。发布扫描这一轮跑过、没有会话被搁下、本机的东西都传完了

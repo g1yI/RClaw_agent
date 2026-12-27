@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use rclaw_store::session::raw;
 use rclaw_store::sync_db::SEAL_SEALED;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::attach;
@@ -122,10 +122,14 @@ const BATCH_ROWS: usize = 500;
 
 /// 这个通道还在生效的会话同步范围内吗。读不到范围记录（还没开过同步）时按「在」算：
 /// 排队不因为缺记录而被拦。
-fn in_range(range: &Option<db::Range>, channel: &str) -> bool {
+fn in_range(range: &Option<db::Range>, channel: &str, chat_id: &str) -> bool {
     match range {
         None => true,
-        Some(range) => range.sessions && range.channels.iter().any(|known| known == channel),
+        Some(range) => {
+            range.sessions
+                && range.channels.iter().any(|known| known == channel)
+                && (!chat_id.starts_with("bot-") || (range.bot_chats && range.bots))
+        }
     }
 }
 
@@ -149,12 +153,7 @@ pub(crate) fn has_sendable(conn: &Connection, s: &crate::publish::Settings) -> R
                 return Ok(true);
             };
             let kind = value.get("t").and_then(|v| v.as_str()).unwrap_or_default();
-            if in_scope(
-                conn,
-                &Some(range.clone()),
-                kind,
-                value.get("sid").and_then(|v| v.as_str()),
-            )? {
+            if in_scope(conn, &Some(range.clone()), kind, &value)? {
                 return Ok(true);
             }
         }
@@ -185,12 +184,7 @@ pub(crate) fn has_deferred(conn: &Connection, s: &crate::publish::Settings) -> R
                 continue;
             };
             let kind = value.get("t").and_then(|v| v.as_str()).unwrap_or_default();
-            if !in_scope(
-                conn,
-                &Some(range.clone()),
-                kind,
-                value.get("sid").and_then(|v| v.as_str()),
-            )? {
+            if !in_scope(conn, &Some(range.clone()), kind, &value)? {
                 return Ok(true);
             }
         }
@@ -209,33 +203,91 @@ fn in_scope(
     conn: &Connection,
     range: &Option<db::Range>,
     kind: &str,
-    sid: Option<&str>,
+    value: &serde_json::Value,
 ) -> Result<bool> {
+    let sid = value.get("sid").and_then(|v| v.as_str());
     let file = |flag: bool| match range {
         // 读不到范围记录（还没开过同步）时按「在」算：排队不因为缺记录而被拦。
         None => Ok(true),
         Some(_) => Ok(flag),
     };
     match kind {
+        // 本机消息排队时只有行引用。暂缓判断也要按真实会话过滤，否则扫描会反复
+        // 把已关闭范围的消息判成可发。失效的引用留给封段清理。
+        "msg" if value.get("ref").is_some() => {
+            let Some(message_id) = value["ref"].as_i64() else {
+                return Ok(true);
+            };
+            let session = conn.prepare_cached(
+                "SELECT s.channel, s.chat_id FROM sync_msg m JOIN session s ON s.id = m.session_id
+                 WHERE m.message_id = ?1",
+            )?.query_row([message_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }).optional()?;
+            Ok(session.is_none_or(|(channel, chat)| in_range(range, &channel, &chat)))
+        }
         "msg" | "session.open" | "session.set" | "session.delete" | "session.want"
         | "session.bundle" => {
             let Some(sid) = sid else {
                 return Ok(true);
             };
             match map::thread_sessions(conn, sid)?.first() {
-                Some(session) => Ok(in_range(range, &session.channel)),
+                Some(session) => Ok(in_range(range, &session.channel, &session.chat_id)),
                 // 这个线程还没有落到本机（比如 `session.open` 还排在前面）：先查它已经
                 // 登记的开头信息（别的设备发布过、本机导入过），按那里的通道裁剪。查不到
                 // 时，会话同步整个关着就不放行——关掉会话同步就是不再发会话内容；开着
                 // 时让它过（查不到通道多半是历史重放，合入那边本来也只会把它排回队列）。
                 None => match map::open_info(conn, sid)? {
-                    Some(info) => Ok(in_range(range, &info.channel)),
+                    Some(info) => Ok(in_range(range, &info.channel, &info.chat_id)),
                     None => Ok(range.as_ref().is_none_or(|range| range.sessions)),
                 },
             }
         }
-        "mem.add" | "mem.del" | "daily.append" => {
-            file(range.as_ref().is_none_or(|range| range.memory))
+        "mem.add" | "mem.del" | "daily.append" | "daily.replace" => {
+            let bot = value
+                .get("date")
+                .or_else(|| value.get("target"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|target| target.starts_with("bot:"));
+            file(
+                range
+                    .as_ref()
+                    .is_none_or(|range| range.memory && (!bot || range.bots)),
+            )
+        }
+        "record.set" => {
+            let domain = value
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !range
+                .as_ref()
+                .is_none_or(|r| crate::files::records::enabled(r, domain))
+            {
+                return Ok(false);
+            }
+            if domain == "gbrain" {
+                return Ok(range
+                    .as_ref()
+                    .is_some_and(|r| crate::knowledge::sendable(r, value)));
+            }
+            if matches!(domain, "summary" | "member") {
+                let Some((sid, _)) = value
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .and_then(|key| key.split_once('/'))
+                else {
+                    return Ok(false);
+                };
+                if let Some(session) = map::thread_sessions(conn, sid)?.first() {
+                    return Ok(in_range(range, &session.channel, &session.chat_id));
+                }
+                if let Some(info) = map::open_info(conn, sid)? {
+                    return Ok(in_range(range, &info.channel, &info.chat_id));
+                }
+                return Ok(false);
+            }
+            Ok(true)
         }
         "file.put" | "file.del" => file(range.as_ref().is_none_or(|range| range.persona)),
         "skill.put" | "skill.del" => file(range.as_ref().is_none_or(|range| range.skills)),
@@ -281,20 +333,14 @@ fn read_pending(conn: &Connection, ctx: &Ctx, budget: usize) -> Result<Vec<Pendi
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            // 完整的线上行（设备轮换重排的 msg 没有引用）与带引用的消息行都带着线程 id，
-            // 统一按范围过滤；带引用的消息在载入之后还有一道按会话通道的核对。
-            if !in_scope(
-                conn,
-                &range,
-                &kind,
-                value.get("sid").and_then(|v| v.as_str()),
-            )? {
+            // 完整的线上行按线程过滤，行引用按会话过滤。载入后再核对一次通道。
+            if !in_scope(conn, &range, &kind, &value)? {
                 continue;
             }
             let body = match (kind.as_str(), value.get("ref").and_then(|v| v.as_i64())) {
                 ("msg", Some(message_id)) => match load_row(conn, ctx, message_id)? {
                     Some((sid, row)) => {
-                        if !in_range(&range, &row.channel) {
+                        if !in_range(&range, &row.channel, &row.chat_id) {
                             continue;
                         }
                         size += row.msg.data.len();

@@ -9323,6 +9323,19 @@ impl TurnManager {
     }
 
     fn observe_terminal(&self, msg: &BusMessage, reply: &str) {
+        self.observe_result(msg, reply, false);
+    }
+
+    fn observe_result(&self, msg: &BusMessage, reply: &str, success: bool) {
+        if let (Some(id), Some(sync)) = (msg.cron_job_id(), self.sync_control()) {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sync.cron_result(id, msg.cron_job_name().unwrap_or(id), reply, success);
+            }))
+            .is_err()
+            {
+                tracing::warn!("同步定时任务结果异常");
+            }
+        }
         self.observe("turn_terminal", |observer| {
             observer.turn_terminal(msg, reply)
         });
@@ -17132,7 +17145,11 @@ impl TurnManager {
             if stale_session_discard {
                 tracing::info!("会话记录已变化，跳过最终回复交付");
             } else {
-                self.observe_terminal(&msg, &reply_text);
+                self.observe_result(
+                    &msg,
+                    &reply_text,
+                    terminal_kind == TerminalKind::Supported && !disclosed_delivery,
+                );
                 // CLI 的 streaming provider 输出经过完成门禁缓冲；验证通过后才一次性写 stdout。
                 // 非 CLI 通道仍经 outbound 投递。
                 let skip_outbound = self.opts.stream_enabled && cli;

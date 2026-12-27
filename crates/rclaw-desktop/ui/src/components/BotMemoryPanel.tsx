@@ -56,6 +56,13 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
     }
   }
   useEffect(() => { void load(); }, [bot.name]);
+  useEffect(() => {
+    if (busy || saving || pending || draft) return;
+    const un = api.onSync((event) => {
+      if (event.kind === "reload" && event.what === "memory") void load();
+    });
+    return () => { void un.then((fn) => fn()); };
+  }, [bot.name, busy, saving, pending, draft]);
 
   async function select(item: string, remove: boolean) {
     setBusy(true);
@@ -156,7 +163,7 @@ export default function BotMemoryPanel({ bot, onClose }: { bot: BotEntry; onClos
           {pending.action === "reset"
             ? "将清空此智能体的长期记忆、用户画像和所有每日笔记。保留角色配置和聊天记录，其他智能体不受影响。"
             : <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words">{pending.action === "remove_daily" && pending.date + "\n"}{pending.original}</p>}
-          <p>操作无法在此撤销。若已启用多端同步，长期记忆和用户画像的删除可能同步到其他设备。</p>
+          <p>操作无法在此撤销。若已启用多端同步，长期记忆、用户画像和每日笔记的删除可能同步到其他设备。</p>
         </SyncConfirm>
       )}
     </div>

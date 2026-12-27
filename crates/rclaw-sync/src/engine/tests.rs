@@ -211,6 +211,113 @@ async fn two_devices_exchange_and_continue_a_session() {
 }
 
 #[tokio::test]
+async fn new_scopes_catch_up_after_opt_in_and_daily_deletion_reaches_a_late_joiner() {
+    use rclaw_store::{project::ProjectStore, web_store::FreeMultiStore};
+    let storage = tempfile::tempdir().unwrap();
+    let all = |name: &str| {
+        let mut config = config_for(storage.path(), name, true);
+        config.scopes = crate::config::SCOPE_NAMES
+            .iter()
+            .filter(|&&s| s != "attachments")
+            .map(|s| s.to_string())
+            .collect();
+        config
+    };
+    let a = rig_with(all("甲"));
+    let b = rig(storage.path(), "乙");
+    a.engine.create_space().await.unwrap();
+    let code = a.engine.pairing_code(false).await.unwrap();
+    b.engine.join_space(&code).await.unwrap();
+    let (ma, mb) = (
+        MemoryStore::new(a.sessions.layout().clone()),
+        MemoryStore::new(b.sessions.layout().clone()),
+    );
+    let (pa, pb) = (
+        ProjectStore::new(a.sessions.db().clone()),
+        ProjectStore::new(b.sessions.db().clone()),
+    );
+    let (ca, cb) = (
+        FreeMultiStore::new(a.sessions.clone()),
+        FreeMultiStore::new(b.sessions.clone()),
+    );
+    say(&a, "c1", Role::User, "会话");
+    say(&a, "bot-writer", Role::User, "私聊");
+    let project = pa.create("分组", None).unwrap();
+    let id = a.sessions.session_row_id("desktop", "c1").unwrap().unwrap();
+    pa.set_member(Some(project.id), "desktop", "c1", id, None)
+        .unwrap();
+    ca.create_chat("mc-1", "对比", 1).unwrap();
+    ma.write_session_summary("desktop", "c1", "摘要").unwrap();
+    let day = "2024-03-01";
+    ma.edit_daily(day, None, Some("初稿")).unwrap();
+    a.engine.cron_result("job", "检查", "已完成", true).unwrap();
+    sync_until(
+        "默认范围只收到普通会话和笔记",
+        &[&a.engine, &b.engine],
+        || mb.read_daily(day).unwrap().is_some() && !texts(&b, "c1").is_empty(),
+    )
+    .await;
+    assert!(pb.list(false).unwrap().is_empty());
+    assert!(cb.get_chat("mc-1").unwrap().is_none());
+    assert!(mb.summary_files().unwrap().is_empty());
+    assert!(texts(&b, "bot-writer").is_empty());
+    assert!(b
+        .engine
+        .execution_history("cron-result", 0)
+        .unwrap()
+        .is_empty());
+
+    b.engine.apply_config(all("乙")).unwrap();
+    sync_until(
+        "打开范围后补齐项目、对比、私聊、摘要和历史",
+        &[&a.engine, &b.engine],
+        || {
+            pb.list(false).unwrap().iter().any(|p| p.members.len() == 1)
+                && cb.get_chat("mc-1").unwrap().is_some()
+                && texts(&b, "bot-writer") == ["私聊"]
+                && mb
+                    .read_session_summary("desktop", "c1")
+                    .unwrap()
+                    .contains("摘要")
+                && !b
+                    .engine
+                    .execution_history("cron-result", 0)
+                    .unwrap()
+                    .is_empty()
+        },
+    )
+    .await;
+    mb.edit_daily(day, mb.read_daily(day).unwrap().as_deref(), Some("改稿"))
+        .unwrap();
+    sync_until("编辑回传", &[&b.engine, &a.engine], || {
+        ma.read_daily(day)
+            .unwrap()
+            .is_some_and(|t| t.contains("改稿"))
+    })
+    .await;
+    ma.edit_daily(day, ma.read_daily(day).unwrap().as_deref(), None)
+        .unwrap();
+    sync_until("按日期删除", &[&a.engine, &b.engine], || {
+        mb.read_daily(day).unwrap().is_none()
+    })
+    .await;
+    let c = rig_with(all("丙"));
+    c.engine.join_space(&code).await.unwrap();
+    let mc = MemoryStore::new(c.sessions.layout().clone());
+    sync_until("新设备已读取历史", &[&c.engine], || {
+        !texts(&c, "bot-writer").is_empty()
+            && !c
+                .engine
+                .execution_history("cron-result", 0)
+                .unwrap()
+                .is_empty()
+    })
+    .await;
+    c.engine.sync_now().await.unwrap();
+    assert!(mc.read_daily(day).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn deleting_a_session_reaches_the_other_device_and_its_trash() {
     let storage = tempfile::tempdir().unwrap();
     let (a, b) = paired(storage.path()).await;
@@ -487,4 +594,187 @@ async fn joining_without_an_engine_saves_the_key_for_the_next_start() {
     assert!(join_space_offline(a.root(), &config, &code, None)
         .await
         .is_err());
+}
+
+#[cfg(feature = "gbrain")]
+#[tokio::test]
+async fn knowledge_two_devices_filter_download_delete_restore_and_catch_up() {
+    use rclaw_gbrain::{replica::Store, BrainEngine, GBrainConfig, SqliteEngine};
+    let storage = tempfile::tempdir().unwrap();
+    let (a, b) = paired(storage.path()).await;
+    let open = |rig: &Rig| {
+        let path = rig.root().join("brain.db");
+        let mut engine = SqliteEngine::with_config(&path, GBrainConfig::default());
+        engine.connect().unwrap();
+        engine.init_schema().unwrap();
+        let store = Arc::new(Store::new(&path, rig.root(), &GBrainConfig::default()));
+        store.register(rig.root());
+        (engine, store)
+    };
+    let (source, source_store) = open(&a);
+    let (dest, _dest_store) = open(&b);
+    let (ca, cb) = (source.connection().unwrap(), dest.connection().unwrap());
+    let original = b"original file for sync".repeat(8192);
+    let path = a.root().join("artifacts").join("paper.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    ca.execute_batch(
+        "INSERT INTO kb_libraries(id,name) VALUES(17,'share'),(18,'private');
+        INSERT INTO pages(slug,compiled_truth) VALUES('notes/first','remote page');
+        INSERT INTO kb_folders(id,library_id,name) VALUES(21,17,'work');",
+    )
+    .unwrap();
+    ca.execute("INSERT INTO kb_documents(library_id,folder_id,original_name,storage_path,content_hash,extension,mime_type,current_version_id,summary) VALUES(17,21,'paper.txt',?1,?2,'txt','text/plain',99,?3)",
+        rusqlite::params![path.to_string_lossy(),crate::crypto::sha256_hex(&original),"summary".repeat(10_000)]).unwrap();
+    ca.execute(
+        "INSERT INTO kb_document_versions(id,document_id) SELECT 99,id FROM kb_documents",
+        [],
+    )
+    .unwrap();
+    ca.execute_batch("INSERT INTO source_artifacts(id,artifact_uid,sha256,original_name,extension,storage_path)
+        SELECT 61,'artifact-a',content_hash,original_name,extension,storage_path FROM kb_documents;
+        INSERT INTO artifact_occurrences(occurrence_uid,artifact_id,library_id) VALUES('shared',61,17),('other',61,18);
+        INSERT INTO artifact_projections(artifact_id,occurrence_id,projection_type,projection_key,projection_ref)
+        SELECT 61,o.id,'kb_document','library:17','kb_document:'||d.id FROM kb_documents d JOIN artifact_occurrences o ON d.library_id=o.library_id;").unwrap();
+    let selected = source_store
+        .libraries()
+        .unwrap()
+        .into_iter()
+        .find(|(_, n)| n == "share")
+        .unwrap()
+        .0;
+    let enable = |r: &Rig| {
+        let mut cfg = r.engine.config();
+        cfg.scopes.push("gbrain".into());
+        cfg.gbrain_libraries = vec![selected.clone()];
+        r.engine.apply_config(cfg).unwrap();
+    };
+    let count =
+        |c: &rusqlite::Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let pair = [&a.engine, &b.engine];
+    enable(&a);
+    for _ in 0..3 {
+        for e in pair {
+            e.sync_now().await.unwrap();
+        }
+    }
+    assert_eq!(count(cb, "SELECT count(*) FROM kb_documents"), 0);
+    assert!(b.engine.knowledge_overview().unwrap().originals.is_empty());
+    enable(&b);
+    sync_until("补齐知识库、解析结果和脑页",&pair,||{
+        count(cb,"SELECT count(*) FROM kb_documents d JOIN kb_folders f ON d.folder_id=f.id WHERE length(d.summary)=70000 AND f.name='work'")==1
+        && count(cb,"SELECT count(*) FROM pages WHERE slug='notes/first'")==1
+    }).await;
+    assert_eq!(
+        count(cb, "SELECT count(*) FROM kb_libraries WHERE name='private'"),
+        0
+    );
+    let file = || {
+        cb.query_row("SELECT storage_path FROM kb_documents", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert!(file().is_empty());
+    let view = b.engine.knowledge_overview().unwrap();
+    assert_eq!(view.problem, None);
+    assert_eq!(view.originals.len(), 1);
+    b.engine.request_original(&view.originals[0].key).unwrap();
+    sync_until("按需下载", &pair, || !file().is_empty()).await;
+    assert_eq!(std::fs::read(file()).unwrap(), original);
+    assert!(Path::new(&file()).starts_with(b.root()));
+    assert!(b.engine.knowledge_overview().unwrap().originals.is_empty());
+    assert_eq!(
+        count(
+            cb,
+            "SELECT count(*) FROM artifact_occurrences WHERE occurrence_uid='other'"
+        ),
+        0
+    );
+    assert_eq!(count(cb,"SELECT count(*) FROM source_artifacts a JOIN kb_documents d ON d.storage_path=a.storage_path AND d.content_hash=a.sha256"),1);
+    // 乙离线期间甲多次连续发布，乙看到的是最终版本，不应误报并发冲突。
+    for text in ["second", "third"] {
+        ca.execute(
+            "UPDATE pages SET compiled_truth=?1 WHERE slug='notes/first'",
+            [text],
+        )
+        .unwrap();
+        a.engine.sync_now().await.unwrap();
+    }
+    sync_until("离线后跨版本追平", &pair, || {
+        count(
+            cb,
+            "SELECT count(*) FROM pages WHERE compiled_truth='third'",
+        ) == 1
+    })
+    .await;
+    assert_eq!(
+        count(
+            cb,
+            "SELECT count(*) FROM pages WHERE slug LIKE 'sync-conflicts/%'"
+        ),
+        0
+    );
+    let before = b.engine.config();
+    let mut no_delete = before.clone();
+    no_delete.gbrain_parts.retain(|p| p != "deletions");
+    b.engine.apply_config(no_delete).unwrap();
+    ca.execute_batch(
+        "UPDATE kb_documents SET deleted_at='2025-01-01'; UPDATE pages SET deleted_at='2025-01-01'",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        for e in pair {
+            e.sync_now().await.unwrap();
+        }
+    }
+    assert_eq!(
+        count(
+            cb,
+            "SELECT count(*) FROM kb_documents WHERE deleted_at IS NULL"
+        ),
+        1
+    );
+    b.engine.apply_config(before).unwrap();
+    sync_until("补齐删除", &pair, || {
+        count(
+            cb,
+            "SELECT count(*) FROM kb_documents WHERE deleted_at IS NOT NULL",
+        ) == 1
+            && count(
+                cb,
+                "SELECT count(*) FROM pages WHERE deleted_at IS NOT NULL",
+            ) == 1
+    })
+    .await;
+    cb.execute_batch("UPDATE kb_documents SET deleted_at=NULL; UPDATE pages SET deleted_at=NULL; UPDATE kb_libraries SET name='renamed'").unwrap();
+    sync_until("反向恢复", &pair, || {
+        count(
+            ca,
+            "SELECT count(*) FROM kb_documents WHERE deleted_at IS NULL",
+        ) == 1
+            && count(ca, "SELECT count(*) FROM pages WHERE deleted_at IS NULL") == 1
+            && count(ca, "SELECT count(*) FROM kb_libraries WHERE name='renamed'") == 1
+    })
+    .await;
+    assert!(path.exists());
+    let mut narrowed = b.engine.config();
+    narrowed.gbrain_libraries.clear();
+    b.engine.apply_config(narrowed).unwrap();
+    ca.execute(
+        "UPDATE kb_libraries SET name='still shared' WHERE id=17",
+        [],
+    )
+    .unwrap();
+    ca.execute("DELETE FROM pages WHERE slug='notes/first'", [])
+        .unwrap();
+    sync_until("脑页彻底删除，关闭的库保留", &pair, || {
+        count(cb, "SELECT count(*) FROM pages WHERE slug='notes/first'") == 0
+    })
+    .await;
+    assert_eq!(
+        count(cb, "SELECT count(*) FROM kb_libraries WHERE name='renamed'"),
+        1
+    );
+    assert_eq!(count(ca, "SELECT count(*) FROM kb_documents"), 1);
 }

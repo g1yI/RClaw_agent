@@ -1,7 +1,7 @@
 //! 侧栏项目分组（docs/projects-sidebar-design.md）。
 //!
-//! `project` = 用户定义的手动分组（名称 + 置顶 + 手动排序 + 软删），本机数据、
-//! 不参与多端同步。`project_member` = 会话归属，成员键 `(channel, chat_id)`，
+//! `project` = 用户定义的手动分组（名称 + 置顶 + 手动排序 + 软删），目录绑定仅保留在本机。
+//! `project_member` = 会话归属，成员键 `(channel, chat_id)`，
 //! `record_id` 是归属提交时捕获的 session 行主键（换代防线）。成员只对已落库
 //! 会话存在——项目内新建对话的归属由前端 pending、在会话落库后经
 //! [`ProjectStore::set_member`] 提交，占位期不写任何行。
@@ -582,7 +582,7 @@ fn membership_version_key(channel: &str, chat_id: &str) -> String {
 ///
 /// R11-P2-04：缺行 = 0 → 1；已有值解析失败或溢出必须报错（事务回滚），不得
 /// 按 0 重置——损坏的版本一旦被写成 1，旧 hint（冻结版本 0）会重新通过比对。
-fn bump_membership_version_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<()> {
+pub fn bump_membership_version_tx(tx: &Connection, channel: &str, chat_id: &str) -> Result<()> {
     let key = membership_version_key(channel, chat_id);
     let current: Option<String> = tx
         .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {

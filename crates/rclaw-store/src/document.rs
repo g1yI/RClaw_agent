@@ -1,6 +1,6 @@
 //! 内置文档浏览器索引（`docs/document-browser-design.md`）。
 //!
-//! 本机数据，不参与多端同步：`document` 保存文件事实 + 收藏/最近查看，
+//! `document` 保存本机文件事实、收藏和最近查看。可跨设备同步收藏、隐藏和删除状态。
 //! `document_origin` 保存来源会话/任务，`document_open_event` 给打开事件去重。
 //! 文件内容仍在原位置，本模块只读写元数据与文件版本（SHA-256）。
 
@@ -155,9 +155,9 @@ fn document_is_trusted_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Resul
 /// 文档列表快照的变更修订号（codex R8 #44）：同一连接内的写入不会推进
 /// `PRAGMA data_version`，且按行数/时间戳相加的指纹会互相抵消；任何改动
 /// 列表成员/排序/展示字段的 DocumentStore 事务都递增这个 kv 修订号。
-const DOCUMENT_LIST_REVISION_KV: &str = "document-list-revision";
+pub const DOCUMENT_LIST_REVISION_KV: &str = "document-list-revision";
 
-fn bump_list_revision(conn: &rusqlite::Connection) -> Result<()> {
+pub fn bump_list_revision(conn: &rusqlite::Connection) -> Result<()> {
     let updated = conn.execute(
         "UPDATE kv SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ?2 \
          WHERE key = ?1",

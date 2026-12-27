@@ -550,8 +550,31 @@ impl SkillUsageStore {
 
     pub fn set_pinned(&self, name: &str, pinned: bool) -> Result<(), String> {
         let _lifecycle = lock_lifecycle()?;
-        self.live_skill_dir(name)?;
-        let marker = self.skills_dir.join(name).join(".pinned");
+        self.set_pinned_locked(name, pinned, None)
+    }
+
+    /// 同步可能一次跨过「恢复、修改固定、再次停用」。此时只改本机归档的固定标记。
+    pub(crate) fn set_pinned_locked(
+        &self,
+        name: &str,
+        pinned: bool,
+        archived: Option<&str>,
+    ) -> Result<(), String> {
+        let path = if let Some(relative) = archived {
+            Self::validate_archive_relative(name, relative)?;
+            let dir = self.skills_dir.join(relative);
+            if !dir.is_dir()
+                || crate::skill_manage::skill_path_is_redirect(&dir)
+                || !rclaw_store::resolve_within_base(&self.skills_dir, &dir)
+                || dir.join(".protected").exists()
+            {
+                return Err("技能归档不可修改".into());
+            }
+            dir
+        } else {
+            self.live_skill_dir(name)?
+        };
+        let marker = path.join(".pinned");
         if !rclaw_store::resolve_within_base(&self.skills_dir, &marker) {
             return Err(format!("{} resolves outside skills_dir", marker.display()));
         }

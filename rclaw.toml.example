@@ -369,8 +369,14 @@ file = false
 enabled = false                               # true 开启多端同步
 # device_name = ""                            # 这台设备在其他设备上显示的名字；留空用主机名
 # transport = "webdav"                        # 存储类型：webdav / file / s3
-# scopes = ["sessions", "memory", "persona"]  # 同步范围；可追加 attachments（会话里的图片与文件）/ skills / bots / cron
-#                                             #   命令行版没有会话列表，不同步 sessions 与 attachments（写了也不生效）
+# scopes = ["sessions", "memory", "persona"]  # 默认同步会话、记忆（含每日笔记的修改与删除）和人格
+# 还可选 skills、bots、cron、comparisons、documents、workflows、gbrain。
+# 内嵌 gbrain 在 scopes 中启用后生效。建议先在界面选库。原件按需下载，加入 download 可自动下载。
+# gbrain_parts = ["pages", "documents", "parsed", "ocr", "vectors", "deletions"]
+# gbrain_libraries = ["*"]                    # 全部库。空数组不选库，也可填写界面选择后保存的库标识
+# attachments、projects、summaries 依赖 sessions，bot_chats 同时依赖 sessions 和 bots。
+# cron_results 依赖 cron。智能体每日笔记需开启 memory 和 bots。
+# 命令行版跳过 sessions 及其依赖范围、comparisons、documents 和 gbrain。
 # channels = ["desktop"]                      # 参与同步的会话通道
 # poll_interval_sec = 60                      # 前台轮询间隔（秒，不小于 5）；自建文件服务器没有配额，可以调小
 # background_interval_sec = 900               # 手机转入后台之后的轮询间隔（秒，不小于 60；仅在非计费网络下进行）

@@ -78,7 +78,7 @@ function NoteClearDialog({ target, all, busy, onCancel, onConfirm }: {
       onConfirm={() => onConfirm(files.filter((file) => selected.has(file.name)))}>
       {message ? <p role="status" className="break-words">{message}</p> : daily ? (
         <>
-          <p>仅删除本机勾选日期的工作笔记。其他设备已同步的笔记会保留。</p>
+          <p>启用记忆同步后，其他设备也会删除勾选日期的工作笔记。</p>
           <div className="flex items-center justify-between">
             <span>已选 {selected.size} / {files.length} 天</span>
             <button disabled={busy} className="px-2 py-1 text-indigo-300"
@@ -101,7 +101,7 @@ function NoteClearDialog({ target, all, busy, onCancel, onConfirm }: {
             ))}
           </div>
         </>
-      ) : <p>将删除本机的 {files.length} 份会话摘要副本。聊天记录、模型上下文和其他记忆都会保留。</p>}
+      ) : <p>将删除 {files.length} 份会话摘要副本。开启摘要副本同步后，删除也会传到其他设备。聊天记录、模型上下文和其他记忆都会保留。</p>}
       {!message && <p>此操作无法撤销。</p>}
     </SyncConfirm>
   );
@@ -215,8 +215,8 @@ function MemoryDocument({ target, info, refresh, onDirty }: {
       {collection && (
         <p className="mb-2 text-xs leading-relaxed text-gray-400">
           {target === "daily"
-            ? "按日期记录当天的工作。近期笔记会作为对话参考。多端同步只追加笔记，不覆盖其他设备的原文。"
-            : "这里只修改本机的 Markdown 副本，不影响会话历史或模型上下文。下次压缩该会话时会覆盖副本。"}
+            ? "按日期记录当天的工作。近期笔记会作为对话参考。开启记忆同步后，追加会合并，修改和删除会同步到其他设备。"
+            : "这里修改 Markdown 副本，开启摘要副本同步后会同步到其他设备。会话历史和模型上下文保持不变。下次压缩该会话时会覆盖副本。"}
         </p>
       )}
       {draft ? (
@@ -317,7 +317,12 @@ export default function EvolutionPanel({ agentReady, onEditorDirtyChange }: {
   }, []);
 
   useEffect(() => {
-    if (agentReady) void refresh();
+    if (!agentReady) return;
+    void refresh();
+    const un = api.onSync((event) => {
+      if (event.kind === "reload" && event.what === "memory") void refresh();
+    });
+    return () => { void un.then((fn) => fn()); };
   }, [agentReady, refresh]);
 
   const maxDay = insights

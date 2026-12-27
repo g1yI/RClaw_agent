@@ -113,6 +113,26 @@ pub struct Range {
     /// 按关算——引擎下一轮写 [`KV_RANGE`] 时就会带上当前值。
     #[serde(default)]
     pub cron: bool,
+    #[serde(default)]
+    pub projects: bool,
+    #[serde(default)]
+    pub comparisons: bool,
+    #[serde(default)]
+    pub bot_chats: bool,
+    #[serde(default)]
+    pub documents: bool,
+    #[serde(default)]
+    pub summaries: bool,
+    #[serde(default)]
+    pub cron_results: bool,
+    #[serde(default)]
+    pub workflows: bool,
+    #[serde(default)]
+    pub gbrain: bool,
+    #[serde(default)]
+    pub gbrain_parts: Vec<String>,
+    #[serde(default)]
+    pub gbrain_libraries: Vec<String>,
 }
 
 impl Range {
@@ -134,6 +154,16 @@ impl Range {
             skills: s.scopes.skills,
             bots: s.scopes.bots,
             cron: s.scopes.cron,
+            projects: s.scopes.projects,
+            comparisons: s.scopes.comparisons,
+            bot_chats: s.scopes.bot_chats,
+            documents: s.scopes.documents,
+            summaries: s.scopes.summaries,
+            cron_results: s.scopes.cron_results,
+            workflows: s.scopes.workflows,
+            gbrain: s.scopes.gbrain,
+            gbrain_parts: s.gbrain_parts.clone(),
+            gbrain_libraries: s.gbrain_libraries.clone(),
         }
     }
 }

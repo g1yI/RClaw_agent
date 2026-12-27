@@ -1741,6 +1741,8 @@ impl Worker {
             || old.file != new.file
             || old.s3 != new.s3;
         let range = old.scopes != new.scopes
+            || old.gbrain_parts != new.gbrain_parts
+            || old.gbrain_libraries != new.gbrain_libraries
             || old.channels != new.channels
             || old.device_name != new.device_name;
         if self.session.is_none() {

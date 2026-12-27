@@ -22,12 +22,14 @@ use crate::seal::{self, SealOptions};
 use crate::wire::Env;
 use crate::{Ctx, NoGate, NoHost, SessionGate};
 
-/// 建好设备身份，给出一份「全部范围都开着」的设置。
+/// 建好设备身份，开启原有范围。新增范围由各测试显式开启。
 pub(crate) fn settings(ctx: &Ctx) -> Settings {
     let device = crate::db::write(ctx.db(), |tx| crate::db::ensure_device(tx)).expect("设备身份");
     Settings {
         device: device.clone(),
         my_ids: vec![device],
+        gbrain_parts: crate::config::default_gbrain_parts(),
+        gbrain_libraries: crate::config::default_gbrain_libraries(),
         scopes: Scopes {
             sessions: true,
             memory: true,
@@ -36,6 +38,7 @@ pub(crate) fn settings(ctx: &Ctx) -> Settings {
             skills: true,
             bots: true,
             cron: true,
+            ..Scopes::default()
         },
         channels: vec!["desktop".into()],
         device_name: "测试机".into(),

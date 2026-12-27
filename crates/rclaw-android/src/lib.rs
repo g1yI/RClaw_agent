@@ -3825,9 +3825,9 @@ pub(crate) fn open_gbrain(
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| resolved.files_dir.join("gbrain/brain.db"));
-    GBrainTools::open(database_path, workspace_dir, gbrain_config)
-        .map(Some)
-        .map_err(anyhow::Error::from)
+    let tools = GBrainTools::open(database_path, workspace_dir, gbrain_config)?;
+    tools.register_sync_root(&resolved.files_dir);
+    Ok(Some(tools))
 }
 
 fn normalize_gbrain_paths(files_dir: &Path, env: &mut HashMap<String, String>) {

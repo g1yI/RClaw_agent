@@ -15,6 +15,18 @@ gbrain 是进程内的知识库子系统（`crates/rclaw-gbrain`，lib-only）�
 - **RAPTOR**：可按库启用，以 KMeans 聚类递归生成父摘要节点，默认最多两层；LLM 失败时退化为拼接摘要。
 - **后台 worker / autopilot**：异步处理索引与维护作业。
 
+## 多端同步
+
+在 Windows 桌面版或 Android APK 启用内嵌 gbrain 后，进入「设置 → 多端同步 → gbrain 知识库 → 范围与下载」。先选范围，再在每台设备勾选「gbrain 知识库」。默认关闭。CLI、Termux 和外部 MCP 服务不读写这份内嵌库。
+
+- 默认选择全部库，含以后新增的库。也可以取消全选，逐个按标识选择。两端同名的独立库各自保留。关闭某个库不清理已下载的数据。
+- 脑页包含标签、链接、时间线、分块和历史版本。脑页单独选择，内容可能来自未选的库或「仅本机」会话。同步前请确认脑页内容适合共享。选库控制本机收发范围，同一空间内的设备都持有解密密钥，仍可看到库名。并发修改同一脑页时，接收端会在 `sync-conflicts/` 保留本机正文副本。
+- 文档包含目录、受管原件和版本信息。默认上传原件，其他设备可以按需下载或开启「自动下载原件」。单件受同步设置的附件大小上限约束，默认 50 MiB。超过上限可调大后再同步。外部原始路径、连接凭据、后台作业和本机日志不随库传输。
+- 可分别选择解析结果与摘要、OCR 和向量。已写入正文的 OCR 文字随正文传输。文档向量需要解析结果，只有模型、维度与分块匹配才复用。单个脑页、一份文档的整组解析结果、OCR 或向量各自最多 128 MiB（按未压缩同步数据计算）。超过上限的对象会暂缓，其余对象仍可同步。接收过程不会调用模型或启动付费解析。
+- 同时选择脑页与对应文档可同步来源、审核和回滚所需的历史。引用分块的审核证据需要开启解析结果。发生并发修改时，可在数据目录的 `sync/conflicts/gbrain/` 查看被替换记录的本机 JSON 副本。删除和恢复默认同步。取消「同步删除」会暂停本机收发删除，重新勾选会补齐。同步不会删除电脑上的外部源文件。
+
+这些选项保存在本机配置的 `[sync]` 下，主范围为 `gbrain`。`gbrain_parts` 默认包含 `pages`、`documents`、`parsed`、`ocr`、`vectors` 和 `deletions`。加上 `download` 可自动取回原件。`gbrain_libraries` 默认是 `["*"]`，空数组只关闭库的选择，不影响脑页。
+
 ## 支持的文档类型
 
 `pdf` `docx` `xls` `xlsx` `csv` `tsv` `html` `htm` `txt` `md` `markdown` `rst` `json` `xml` `yaml` `yml` `toml` `png` `jpg` `jpeg`。PDF、DOCX、XLS / XLSX、CSV、HTML、Markdown（`md`）有专用解析器，其余文本扩展名（含 `markdown`）走 UTF-8 文本回退。上传受 `GBRAIN_KB_MAX_FILE_SIZE_MB` 与 `GBRAIN_KB_ALLOWED_EXTENSIONS` 白名单约束；源代码扩展名走 code import / sync，不进 KB。

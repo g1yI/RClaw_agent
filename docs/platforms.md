@@ -6,10 +6,12 @@ RClaw 的核心（`rclaw-cli` 以 lib 形式暴露 config / bootstrap / logging�
 
 | 平台 | 形态 | 说明 |
 |---|---|---|
-| Windows / Linux / macOS | CLI 二进制 `rclaw` | 控制台对话与外部通道，仅同步文件类数据，不含图形界面、内嵌 gbrain 和 CDP 浏览器 |
+| Windows / Linux / macOS | CLI 二进制 `rclaw` | 控制台对话与外部通道，可同步记忆、人格、技能等内容，不含图形界面、内嵌 gbrain 和 CDP 浏览器 |
 | Windows | 桌面 GUI（Tauri 2 + React） | 托盘常驻 + 全部图形面板 + 进程内 gbrain |
 | Android | 原生 APK（arm64-v8a，包名 `ai.rclaw.app`） | Tauri Android 壳，内置 Python 3.12 技能运行时、whisper、gbrain |
 | Android | Termux CLI | 手机上直接编译运行 `rclaw`，专用低内存构建档 |
+
+Windows 桌面版与 Android APK 支持[内嵌 gbrain 知识库同步](gbrain.md#多端同步)，默认关闭。CLI 和 Termux 不参与这项同步。
 
 预构建产物在 [GitHub Releases](https://github.com/sky6776/RClaw_agent/releases)。
 

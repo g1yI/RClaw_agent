@@ -62,6 +62,35 @@ pub fn emit_status() {
 struct DesktopHost;
 
 impl SyncHost for DesktopHost {
+    fn when_chat_idle(&self, kind: Reload, chat: &str, apply: &mut dyn FnMut()) -> bool {
+        use tauri::Manager;
+        let app = app_slot().read().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(state) = app
+            .as_ref()
+            .and_then(|a| a.try_state::<crate::state::AppState>())
+        {
+            match kind {
+                Reload::Comparisons => {
+                    let Some(_guard) = state.multi_runs.try_delete_guard(chat) else {
+                        return false;
+                    };
+                    apply();
+                    return true;
+                }
+                Reload::Groups => {
+                    let Some(_guard) = state.group_runs.try_delete_guard(chat) else {
+                        return false;
+                    };
+                    apply();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        apply();
+        true
+    }
+
     fn is_metered(&self) -> bool {
         #[cfg(target_os = "android")]
         {

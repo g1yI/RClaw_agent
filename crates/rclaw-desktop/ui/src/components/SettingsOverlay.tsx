@@ -71,7 +71,7 @@ const SECTION_META: Array<{
   { id: "memory", label: "记忆与自进化", desc: "长期记忆、用户画像、每日笔记与会话摘要", icon: BrainIcon },
   { id: "cron", label: "定时任务", desc: "cron 任务列表与编辑", icon: ClockIcon },
   { id: "sync", label: "多端同步", desc: "设备、空间与回收站", icon: SyncIcon },
-  { id: "projects", label: "项目管理", desc: "侧栏项目分组（仅本机），含已删除项目的恢复", icon: FolderIcon },
+  { id: "projects", label: "项目管理", desc: "管理侧栏项目分组、工作目录和已移除的项目", icon: FolderIcon },
   { id: "files", label: "运行目录", desc: "Agent 数据与产物（<home>/agent）", icon: FolderIcon },
   { id: "about", label: "关于", desc: "版本、路径与说明", icon: InfoIcon },
 ];
