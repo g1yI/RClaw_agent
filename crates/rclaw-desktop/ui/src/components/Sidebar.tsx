@@ -1362,7 +1362,7 @@ export default function Sidebar({
           {/* 多模型对比（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
           <button
             onClick={onOpenMultiChat}
-            title="多模型对比（一次广播多个免费网页模型 + 总结）"
+            title="多模型对比（同时提问免费网页模型和付费模型，汇总回答）"
             aria-label="多模型对比"
             className={actionClass}
           >

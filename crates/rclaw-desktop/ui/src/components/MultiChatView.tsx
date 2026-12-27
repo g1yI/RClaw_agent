@@ -11,12 +11,16 @@ import {
 import { useBackClose } from "../lib/backNav";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import { useWebLogin } from "../lib/useWebLogin";
+import { writeClipboard } from "../lib/syncUi";
+import { useFocusTrap } from "../lib/focusTrap";
 import { AssistantMarkdown } from "./Markdown";
+import { ClockIcon, PlusIcon, SlidersIcon } from "./NavIcons";
+import { CopyIcon } from "./icons";
 
 /**
  * 全屏「多模型对比」页（设计稿 §25 / §26）。
  *
- * - 自由添加免费网页模型（未登录也能加，卡片上引导登录）；
+ * - 免费网页模型和已配置的付费模型可混用；
  * - 底部一次广播，全部参与者同时派发，各自独立线程；
  * - 每次发送/重试/总结都先取服务端外发预览票据（展示接收方、正文与历史范围）再确认；
  * - 卡片点开查看该模型线程并可调整模型/档位/搜索；全部结束后可选付费/free 模型 + 4 种模板总结；
@@ -42,6 +46,14 @@ interface LiveChunk {
 
 const TERMINAL = ["done", "error", "cancelled", "needs_login", "interrupted"];
 
+const ATTEMPT_LABEL: Record<string, string> = {
+  queued: "排队中", running: "回答中", done: "已完成", error: "失败",
+  cancelled: "已取消", needs_login: "需登录", interrupted: "已中断",
+};
+const TEMPLATE_LABEL: Record<string, string> = {
+  standard: "标准", concise: "精简", detailed: "详尽", comparison: "对比表",
+};
+
 function timeLabel(ts: number): string {
   const date = new Date(ts * 1000);
   if (Number.isNaN(date.getTime())) return "";
@@ -57,24 +69,14 @@ function timeLabel(ts: number): string {
 
 const MULTI_LIST_PANEL_H_KEY = "rclaw_multi_list_panel_h";
 const MULTI_ADD_PANEL_H_KEY = "rclaw_multi_add_panel_h";
-/** 面板高度夹取下限（px）。 */
-const PANEL_H_MIN = 96;
-/** 面板与对比页其余区域（顶栏/输入区/最小正文）之间的余量（px）：拖动时
- *  按对比页容器实时高度夹取，另一个面板开着时按它**当前**的渲染高度扣除
- *  （两个面板可同时打开，不能把正文区压成 0）。 */
-const PANEL_H_RESERVED = 140;
-/** 拖拽手柄占位（px，随开合面板数累加）。 */
-const PANEL_HANDLE_H = 12;
-/** 极端短视口下的绝对下限：预算连两个 96 都放不下时同步降低下限，
- *  保证两块面板 + 手柄 + 正文预留的总和不超过容器（codex r6 P2）。 */
-const PANEL_H_FLOOR = 48;
+/** 会话和选模面板互斥，给标题、手柄和对比结果留出空间。 */
+const PANEL_H_RESERVED = 180;
 
 /** 从 localStorage 读面板高度偏好：缺失/非法/低于下限回退 null（默认
  *  max-h-% 行为）。写侧只存夹取过的值。 */
 function readStoredPanelHeight(key: string): number | null {
   const raw = Number.parseInt(localStorage.getItem(key) ?? "", 10);
-  // 拖动下限是硬底 24（与 clampPanelHeight 同口径，codex r7/r8 P2）：
-  // 读写同一有效范围，显示时再按视口夹取。
+  // 兼容旧版本已存的窄面板偏好，显示时再按视口夹取。
   if (!Number.isFinite(raw) || raw < 24) return null;
   return raw;
 }
@@ -159,25 +161,54 @@ function PanelResizeHandle({
       onPointerDown={onPointerDown}
       onDoubleClick={onReset}
       title="拖动调整面板高度（双击恢复默认）"
-      className="h-3 shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-indigo-400/30"
+      className="flex h-3 shrink-0 cursor-row-resize items-center justify-center hover:bg-indigo-500/10"
       style={{ touchAction: "none" }}
-    />
+    >
+      <span className="h-1 w-10 rounded-full bg-gray-500/30" />
+    </div>
   );
 }
 
 /** 厂商小 logo（r3-UI-D/E）：会话列表/详情头部区分对话归属；轮次未结束时闪烁。 */
+function CopyButton({ text, onError }: { text: string; onError?: (message: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      onClick={() => void writeClipboard(text).then(() => setCopied(true)).catch((error) => onError?.(String(error)))}
+      className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-gray-400 hover:bg-[#1a2030]"
+    >
+      <CopyIcon /> {copied ? "已复制" : "复制"}
+    </button>
+  );
+}
+
 function VendorBadge({
   vendor,
+  paid,
   pulse,
 }: {
   vendor?: WebVendorDto;
+  paid?: boolean;
   pulse?: boolean;
 }) {
+  if (paid) {
+    return (
+      <span className="shrink-0 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
+        付费
+      </span>
+    );
+  }
   if (!vendor) return null;
   return (
     <span
       title={vendor.label}
-      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[9px] text-white ${
+      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] text-white ${
         pulse ? "animate-pulse" : ""
       }`}
       style={{ backgroundColor: vendor.color }}
@@ -266,9 +297,9 @@ export default function MultiChatView({
   const [chats, setChats] = useState<MultiChatDto[]>([]);
   const [chat, setChat] = useState<MultiChatDto | null>(null);
   const [vendors, setVendors] = useState<WebVendorDto[]>([]);
-  const [paidSummaries, setPaidSummaries] = useState<
-    Array<{ value: string; label: string }>
-  >([]);
+  const [paidModels, setPaidModels] = useState<Awaited<ReturnType<typeof api.multiChatSummaryModels>>>([]);
+  const [addPaid, setAddPaid] = useState(false);
+  const [modelFilter, setModelFilter] = useState("");
   const [listOpen, setListOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   /** 添加面板选中的模型（r3-UI-C：加时即选档位/联网；加后的「编辑」保留可再调）。 */
@@ -289,6 +320,7 @@ export default function MultiChatView({
   const [sending, setSending] = useState(false);
   const [busy, setBusy] = useState(false);
   const [activeParticipant, setActiveParticipant] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [summarizer, setSummarizer] = useState("paid");
   const [summarizerEffort, setSummarizerEffort] = useState("");
@@ -298,7 +330,15 @@ export default function MultiChatView({
   const [summaryLive, setSummaryLive] = useState<string | null>(null);
   const [preview, setPreview] = useState<MultiPreviewDto | null>(null);
   const [previewAction, setPreviewAction] = useState<PreviewAction | null>(null);
+  const [preparing, setPreparing] = useState(false);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const summaryRef = useFocusTrap<HTMLDivElement>(summaryOpen);
+  const previewRef = useFocusTrap<HTMLDivElement>(preview?.preview_id);
+  const detailRef = useFocusTrap<HTMLDivElement>(activeParticipant);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const summaryResultRef = useRef<HTMLDivElement>(null);
+  const followThread = useRef(true);
   const [live, setLive] = useState<Record<string, LiveChunk>>({});
   const [edit, setEdit] = useState<{
     model: string;
@@ -431,184 +471,17 @@ export default function MultiChatView({
       dragOwnerRef.current = null;
     };
   }, [listOpen, addOpen]);
-  /** 面板可用高度（codex r1 P2 / r2 P2 / r3 P2）：**偏好不动、显示取
-   *  min(偏好, 可用)**——容器变矮（安卓旋转/软键盘）时收敛显示值、空间
-   *  恢复自动回弹；localStorage 偏好与拖动值不受影响。两块面板同时有自定义
-   *  高度时**在同一次计算里分配同一份预算**（按偏好比例，各保下限）——各自
-   *  按对方上一帧高度夹取会在窗口恢复时双双重叠超预算。初始 Infinity 避免
-   *  首帧误夹（effect 首跑即校正）。 */
-  const [listPanelMaxH, setListPanelMaxH] = useState(Number.POSITIVE_INFINITY);
-  const [addPanelMaxH, setAddPanelMaxH] = useState(Number.POSITIVE_INFINITY);
-  useEffect(() => {
-    const measure = () => {
-      const total = rootRef.current?.clientHeight ?? 0;
-      if (total <= 0) return;
-      const handles =
-        (listOpen ? PANEL_HANDLE_H : 0) + (addOpen ? PANEL_HANDLE_H : 0);
-      // 预留量随容器收缩（codex r8 P2）：极短容器里固定 140px 会把预算
-      // 压到下限以下，反过来溢出可用空间。
-      const reserved = Math.min(PANEL_H_RESERVED, Math.floor(total / 3));
-      const budget = Math.max(PANEL_H_FLOOR, total - reserved - handles);
-      // 短视口动态下限（codex r6 P2）：预算不足两个 96 时按预算/2 收缩，
-      // 保证面板+手柄+正文预留不超容器。
-      // 短视口下限（codex r6/r7 P2）：预算不足两个 96 时按预算/2 收缩，
-      // 极短视口（预算 < 96）允许降到硬底 24——面板+手柄+正文预留永不超容器。
-      const min = Math.max(
-        24,
-        Math.min(PANEL_H_MIN, Math.floor(budget / 2)),
-      );
-      const listPref = listPanelH;
-      const addPref = addPanelH;
-      if (listOpen && addOpen && listPref != null && addPref != null) {
-        // 双自定义高度：一次分配，两项之和不超过预算（codex r4 P2）：
-        // 一侧偏好已在/低于下限 → 它按偏好原样显示，另一侧吃剩余；两侧都
-        // 高于下限 → 按偏好比例缩放，份额不足下限的一侧改以下限保底、
-        // 另一侧取剩余（预算 ≥ 2×下限时总和恰为预算）。
-        const sum = listPref + addPref;
-        if (sum <= budget) {
-          setListPanelMaxH(Number.POSITIVE_INFINITY);
-          setAddPanelMaxH(Number.POSITIVE_INFINITY);
-        } else if (listPref <= min) {
-          setListPanelMaxH(listPref);
-          setAddPanelMaxH(Math.max(min, budget - listPref));
-        } else if (addPref <= min) {
-          setAddPanelMaxH(addPref);
-          setListPanelMaxH(Math.max(min, budget - addPref));
-        } else {
-          const listShare = Math.floor((budget * listPref) / sum);
-          if (listShare < min) {
-            setListPanelMaxH(min);
-            setAddPanelMaxH(Math.max(min, budget - min));
-          } else if (budget - listShare < min) {
-            setAddPanelMaxH(min);
-            setListPanelMaxH(Math.max(min, budget - min));
-          } else {
-            setListPanelMaxH(listShare);
-            setAddPanelMaxH(budget - listShare);
-          }
-        }
-        return;
-      }
-      if (listOpen && addOpen && listPref != null && addPref == null) {
-        // 混合（自定义 + 自动，codex r5 P2）：自动侧的自然高度先扣，自定义
-        // 侧再扣回给自动侧留出下限——两侧上限同吃一份预算，不再只夹一侧。
-        // 用 scrollHeight（自然内容高度）而非被夹取后的 offsetHeight（codex
-        // r8 P2）：否则「夹取→变高→判定充足→解除上限」会反复伸缩。
-        const addEl = addPanelRef.current;
-        const addNatural = addEl
-          ? Math.min(addEl.scrollHeight, Math.floor(total * 0.45))
-          : 0;
-        if (listPref + addNatural <= budget) {
-          setListPanelMaxH(Number.POSITIVE_INFINITY);
-          setAddPanelMaxH(Number.POSITIVE_INFINITY);
-        } else {
-          const listMax = Math.max(min, budget - addNatural);
-          setListPanelMaxH(listMax);
-          setAddPanelMaxH(
-            Math.max(min, budget - Math.min(listPref, listMax)),
-          );
-        }
-        return;
-      }
-      if (listOpen && addOpen && listPref == null && addPref != null) {
-        // 自然高度同上（codex r8 P2）。
-        const listEl = listPanelRef.current;
-        const listNatural = listEl
-          ? Math.min(listEl.scrollHeight, Math.floor(total * 0.40))
-          : 0;
-        if (addPref + listNatural <= budget) {
-          setListPanelMaxH(Number.POSITIVE_INFINITY);
-          setAddPanelMaxH(Number.POSITIVE_INFINITY);
-        } else {
-          const addMax = Math.max(min, budget - listNatural);
-          setAddPanelMaxH(addMax);
-          setListPanelMaxH(
-            Math.max(min, budget - Math.min(addPref, addMax)),
-          );
-        }
-        return;
-      }
-      if (listOpen && addOpen) {
-        // 双自动（codex r7/r8 P2）：五五分同一份预算，且不越过类上的
-        // 百分比上限（内联 maxHeight 会盖过 40%/45% 类，必须取较小值）。
-        const half = Math.floor(budget / 2);
-        setListPanelMaxH(Math.min(half, Math.floor(total * 0.40)));
-        setAddPanelMaxH(
-          Math.min(budget - half, Math.floor(total * 0.45)),
-        );
-      } else {
-        // 单开（codex r9/r10 P2）：自定义高度按整份预算（拖动结果不被类
-        // 百分比上限反压）；**自动**面板才受类上的 40% / 45% 约束。
-        setListPanelMaxH(
-          listPanelH != null
-            ? budget
-            : listOpen
-              ? Math.min(budget, Math.floor(total * 0.40))
-              : Number.POSITIVE_INFINITY,
-        );
-        setAddPanelMaxH(
-          addPanelH != null
-            ? budget
-            : addOpen
-              ? Math.min(budget, Math.floor(total * 0.45))
-              : Number.POSITIVE_INFINITY,
-        );
-      }
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    // 自动高度面板内容变化（如厂商列表回执后变高）不触发 window resize
-    // （codex r4 P2）：观察根容器与两个面板，尺寸变化即重算预算。测量的
-    // 输出对相同输入幂等，观察自身高度的变化不会形成回路。
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(() => measure());
-      for (const el of [rootRef.current, listPanelRef.current, addPanelRef.current]) {
-        if (el) observer.observe(el);
-      }
-    }
-    return () => {
-      window.removeEventListener("resize", measure);
-      observer?.disconnect();
-    };
-    // 受限面板的内容变化不改变外框（RO 不触发，codex r9 P2）：把影响
-    // scrollHeight 的状态并入依赖，内容一变就重算预算。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    listOpen,
-    addOpen,
-    listPanelH,
-    addPanelH,
-    picked,
-    vendors,
-    chats.length,
-    chat?.id,
-    chat?.participants.length,
-    chat?.rounds.length,
-  ]);
-  /** 拖动中的夹取：期望高度 = clientY - 面板顶缘；上限 = 容器高 - 预留 -
-   *  另一面板（若开着）当前渲染高度。返回 null = 拿不到参照（放弃本次）。 */
+  // 容器变矮时由 CSS 限高，不改写拖拽偏好。软键盘收起后恢复原高度。
   const clampPanelHeight = (me: "list" | "add", clientY: number): number | null => {
     const panel = me === "list" ? listPanelRef.current : addPanelRef.current;
     if (!panel) return null;
-    const top = panel.getBoundingClientRect().top;
     const total = rootRef.current?.clientHeight ?? window.innerHeight;
-    const handles =
-      (listOpen ? PANEL_HANDLE_H : 0) + (addOpen ? PANEL_HANDLE_H : 0);
-    // 与 measure 同口径的收缩预留（codex r9 P2）：短视口下拖动可达的
-    // 高度必须等于自动显示允许的高度。
-    const reserved = Math.min(PANEL_H_RESERVED, Math.floor(total / 3));
-    const budget = Math.max(PANEL_H_FLOOR, total - reserved - handles);
-    // 短视口下限同上（codex r6/r7 P2）：硬底 24，且不超过预算的一半。
-    const min = Math.max(
-      24,
-      Math.min(PANEL_H_MIN, Math.floor(budget / 2)),
-    );
-    const otherOpen = me === "list" ? addOpen : listOpen;
-    const otherRect = me === "list" ? addPanelRef.current : listPanelRef.current;
-    const otherH = otherOpen ? otherRect?.offsetHeight ?? 0 : 0;
-    const max = Math.max(min, budget - otherH);
-    return Math.max(min, Math.min(max, clientY - top));
+    const max = Math.max(96, total - PANEL_H_RESERVED);
+    return Math.max(96, Math.min(max, clientY - panel.getBoundingClientRect().top));
+  };
+  const panelStyle = (height: number | null) => height == null ? undefined : {
+    height: Math.max(96, height),
+    maxHeight: `max(96px, calc(100% - ${PANEL_H_RESERVED}px))`,
   };
   /** 已处理的导航请求（seq,id）：同 seq 同 id 不重复触发（挂载时不重复选中）。 */
   const handledNavRef = useRef<{ seq: number; id: string | null }>({
@@ -641,6 +514,7 @@ export default function MultiChatView({
   /** 关闭预览：票据、动作与持有者一并清（持有者只能由关闭/收尾释放）。 */
   const dismissPreview = () => {
     previewHoldRef.current = null;
+    setPreparing(false);
     setPreview(null);
     setPreviewAction(null);
   };
@@ -679,10 +553,6 @@ export default function MultiChatView({
     void refresh();
     void api.webVendors().then(setVendors).catch(() => undefined);
   });
-
-  useEffect(() => {
-    summarizingRef.current = summarizing;
-  }, [summarizing]);
 
   const rememberAttempts = (detail: MultiChatDto) => {
     const ids = new Set<string>();
@@ -852,6 +722,7 @@ export default function MultiChatView({
     onActiveChatChangedRef.current?.(id);
     setActiveParticipant(null);
     setEdit(null);
+    setSummaryOpen(false);
     setListOpen(false);
     setLive({});
     setSummaryLive(null);
@@ -904,25 +775,29 @@ export default function MultiChatView({
 
   useEffect(() => {
     let cancelled = false;
-    // 挂载即**独立**发起三组请求（R28-10）：列表、厂商目录、付费总结模型各自
-    // 成功各自写入、各自失败各自报错——单个请求失败不牵连其余（R27-09 的
-    // 解耦再进一步：失败链路也不串联）。
+    // 从设置页返回时刷新可用模型，不打断当前会话、草稿及在途请求。
+    if (suspendBack) return;
     void (async () => {
       try {
         const vendorList = await api.webVendors();
         if (!cancelled) setVendors(vendorList);
       } catch (error) {
-        if (!cancelled) onError?.(String(error));
+        if (!cancelled && String(error) !== "免费网页模型未启用") onError?.(String(error));
       }
     })();
     void (async () => {
       try {
         const paidList = await api.multiChatSummaryModels();
-        if (!cancelled) setPaidSummaries(paidList);
+        if (!cancelled) setPaidModels(paidList);
       } catch (error) {
         if (!cancelled) onError?.(String(error));
       }
     })();
+    return () => { cancelled = true; };
+  }, [suspendBack]);
+
+  useEffect(() => {
+    let cancelled = false;
     const mountEpoch = viewEpochRef.current;
     // StrictMode 效果重放（开发模式，codex r3 P1 MultiChatView:759）：上一轮
     // cleanup 已上报 null，重放时把**当前**选中的会话重新发布给 App（若有），
@@ -1215,6 +1090,7 @@ export default function MultiChatView({
         if (payload.chat_id !== chatIdRef.current) return;
         if (!summarizingRef.current) return;
         summaryStreamIdRef.current = payload.summary_id;
+        setSummaryLive("");
       })
       .then((fn) => track(fn));
     void api
@@ -1342,14 +1218,20 @@ export default function MultiChatView({
    *  当次状态。被上层覆盖（suspendBack）时整体让位。 */
   const backDispatch = () => {
     if (preview !== null) {
-      dismissPreview();
+      if (!previewBusy) dismissPreview();
       return;
     }
     if (summaryOpen) {
+      dismissPreview();
       setSummaryOpen(false);
       return;
     }
     if (activeParticipant !== null) {
+      if (preparing) dismissPreview();
+      if (editing) {
+        setEditing(false);
+        return;
+      }
       setActiveParticipant(null);
       setEdit(null);
       return;
@@ -1375,11 +1257,13 @@ export default function MultiChatView({
   // 避免把 A 选的模型/档位/联网选项带进 B 直接添加。
   useEffect(() => {
     setPicked(null);
+    setModelFilter("");
     setAddEffort("");
     setAddSearch(false);
+    setAddOpen(false);
+    setEditing(false);
+    setSummaryOpen(false);
   }, [chat?.id]);
-  // 关闭预览必须同时清掉票据与动作（codex r1 P1-1）：只清 preview 会让
-  // requestSend 的守卫（previewAction 残留）把广播/单席发送永久静默拦截。
 
   // 卡片右键菜单的收起（问题 5）：切会话/开预览时收起；外点与 Esc 见下方
   // effect（chatMenu 同款监听；卡片自带 data-multi-card，右键另一张卡片
@@ -1752,13 +1636,12 @@ export default function MultiChatView({
       if (chatIdRef.current === target) {
         await refresh(target);
       }
-      // 只关闭发起本次添加的面板实例（codex r8/r9 P2）：表单复位同样按
+      // 保留面板以连续添加。表单复位按
       // 发起时的会话与面板代次约束，迟到的回执不得清空用户重开面板的输入。
       if (
         addPanelSeqRef.current === panelSeq &&
         chatIdRef.current === target
       ) {
-        setAddOpen(false);
         setPicked(null);
         setAddEffort("");
         setAddSearch(false);
@@ -1775,116 +1658,61 @@ export default function MultiChatView({
   const startLogin = (vendorId: string) => {
     // 详情身份门（R27-11）：目标会话详情未加载时渲染的是旧卡片，旧卡片不得
     // 为别的会话发起全局登录窗口（凭据会提交到全局登录态）。
-    if (!detailReady) return;
+    if (!detailReady || vendorId === "paid") return;
     void login.begin(vendorId);
   };
 
-  /** 发送统一入口（键盘与按钮同源，2026-12-09 问题 2）：预览/忙碌/在途任一
-   *  存在即拒绝——Enter 在预览弹窗打开时不再二次签票。participantId 提供时
-   *  走单席发送（参与者详情页继续对话，问题 4）。 */
-  const requestSend = async (text: string, participantId?: string) => {
-    if (previewHoldActive() || preview || previewAction || previewBusy || sending || hasRunning) return;
-    const scopeChat = chatIdRef.current;
-    // 详情未加载完成时界面仍是旧页（R23-11）：不允许用旧正文给新会话签预览。
-    if (!scopeChat || !text.trim() || loadingChatRef.current || chat?.id !== scopeChat) {
-      return;
-    }
-    const scopeEpoch = viewEpochRef.current;
-    // 冻结预览时的原始草稿（R25-09）：确认后的清稿只在草稿未被再次编辑时生效。
-    // 草稿按 scope 隔离（2026-12-09）：广播 = 会话键；单席 = `会话::席位`。
-    const draftKey = participantId ? `${scopeChat}::${participantId}` : scopeChat;
-    const rawDraft = drafts[draftKey] ?? "";
-    // 同步持有（codex r2 P2 MultiChatView:881 / r3 P2 MultiChatView:928）：
-    // 从在途到预览关闭由持有者全程占位；持有者按**对象身份**判定——失败或
-    // 被身份检查丢弃的旧签票只能释放自己的锁，不得解除别的会话正在等待的
-    // 锁；成功时持有延续到 dismissPreview/确认收尾。
-    const hold = { chatId: scopeChat, epoch: scopeEpoch };
-    previewHoldRef.current = hold;
-    try {
-      const ticket = await api.multiChatPreview({
-        chatId: scopeChat,
-        kind: "send",
-        text,
-        participantId: participantId ?? null,
-      });
-      // 预览回执按发起时的页面身份写入（R22-09）：期间切页/换代即丢弃。
-      if (chatIdRef.current !== scopeChat || viewEpochRef.current !== scopeEpoch) {
-        if (previewHoldRef.current === hold) previewHoldRef.current = null;
-        return;
-      }
-      setPreviewAction({ type: "send", text, draft: rawDraft, participantId });
-      setPreview(ticket);
-    } catch (error) {
-      if (previewHoldRef.current === hold) previewHoldRef.current = null;
-      onError?.(String(error));
-    }
-  };
+  const freeSummaryModel = freeModels.find((model) => model.canonical === summarizer);
+  const summaryAvailable = !!freeSummaryModel || paidModels.some((model) => model.value === summarizer);
 
-  const requestRetry = async (participantId: string, roundId: string) => {
-    if (previewHoldActive() || preview || previewAction || previewBusy) return;
-    const scopeChat = chatIdRef.current;
-    if (!scopeChat || loadingChatRef.current || chat?.id !== scopeChat) return;
-    const scopeEpoch = viewEpochRef.current;
-    const hold = { chatId: scopeChat, epoch: scopeEpoch };
+  // 三类预览共用同一把锁。关闭浮层、切换会话后，迟到的票据不能再打开确认框。
+  const requestPreview = async (action: PreviewAction) => {
+    if (previewHoldActive() || preview || previewAction || busyForNav || busy) return;
+    const chatId = chatIdRef.current;
+    if (!chatId || loadingChatRef.current || chat?.id !== chatId) return;
+    const hold = { chatId, epoch: viewEpochRef.current };
     previewHoldRef.current = hold;
+    setPreparing(true);
     try {
       const ticket = await api.multiChatPreview({
-        chatId: scopeChat,
-        kind: "retry",
-        roundId,
-        participantId,
+        chatId,
+        kind: action.type,
+        text: action.type === "send" ? action.text : null,
+        participantId: action.type === "summary" ? null : action.participantId,
+        roundId: action.type === "send" ? null : action.roundId,
+        ...(action.type === "summary" && {
+          summarizerModel: action.summarizerModel,
+          summarizerEffort: action.summarizerEffort,
+          summarizerSearch: action.summarizerSearch,
+          template: action.template,
+        }),
       });
-      if (chatIdRef.current !== scopeChat || viewEpochRef.current !== scopeEpoch) {
-        if (previewHoldRef.current === hold) previewHoldRef.current = null;
+      if (previewHoldRef.current !== hold) return;
+      if (!previewHoldActive()) {
+        dismissPreview();
         return;
       }
-      setPreviewAction({ type: "retry", participantId, roundId });
-      setPreview(ticket);
-    } catch (error) {
-      if (previewHoldRef.current === hold) previewHoldRef.current = null;
-      onError?.(String(error));
-    }
-  };
-
-  const requestSummary = async () => {
-    if (previewHoldActive() || preview || previewAction || previewBusy) return;
-    const scopeChat = chatIdRef.current;
-    if (!scopeChat || !latestRound || loadingChatRef.current || chat?.id !== scopeChat) {
-      return;
-    }
-    const scopeEpoch = viewEpochRef.current;
-    const hold = { chatId: scopeChat, epoch: scopeEpoch };
-    previewHoldRef.current = hold;
-    try {
-      const ticket = await api.multiChatPreview({
-        chatId: scopeChat,
-        kind: "summary",
-        roundId: latestRound.id,
-        summarizerModel: summarizer,
-        summarizerEffort: summarizerEffort || null,
-        summarizerSearch:
-          !summarizer.startsWith("paid") && summarizerSearch,
-        template,
-      });
-      if (chatIdRef.current !== scopeChat || viewEpochRef.current !== scopeEpoch) {
-        if (previewHoldRef.current === hold) previewHoldRef.current = null;
-        return;
-      }
-      setPreviewAction({
-        type: "summary",
-        summarizerModel: summarizer,
-        summarizerEffort: summarizerEffort || null,
-        summarizerSearch:
-          !summarizer.startsWith("paid") && summarizerSearch,
-        template,
-        roundId: latestRound.id,
-      });
+      setPreparing(false);
+      setPreviewAction(action);
       setPreview(ticket);
       setSummaryOpen(false);
     } catch (error) {
-      if (previewHoldRef.current === hold) previewHoldRef.current = null;
+      if (previewHoldRef.current !== hold) return;
+      dismissPreview();
       onError?.(String(error));
     }
+  };
+
+  const requestSummary = () => {
+    if (!latestRound || !summaryAvailable) return;
+    return requestPreview({
+      type: "summary",
+      summarizerModel: summarizer,
+      summarizerEffort: summarizerEffort || null,
+      summarizerSearch: !!freeSummaryModel?.web_search && summarizerSearch,
+      template,
+      roundId: latestRound.id,
+    });
   };
 
   /** 签票确认的派发代次（codex r10）：A 的刷新收尾不得清掉同会话 B 的
@@ -1892,7 +1720,7 @@ export default function MultiChatView({
   const previewDispatchSeqRef = useRef(0);
   const confirmPreview = async () => {
     const id = chatIdRef.current;
-    if (!id || !preview || !previewAction) return;
+    if (!id || !preview || !previewAction || previewBusy || preview.chat_id !== id) return;
     const dispatchSeq = ++previewDispatchSeqRef.current;
     // 每次确认派发（发送/重试/总结）都推进活动代次（codex r4 P1）：旧轮
     // 尾声到新操作之间聚合 busy 可能始终为真（旧 hasRunning → previewBusy →
@@ -1910,11 +1738,6 @@ export default function MultiChatView({
         viewEpochRef.current += 1;
         const submitEpoch = viewEpochRef.current;
         scopeEpoch = submitEpoch;
-        // 持有者随代次同步迁移（codex r3 P2 MultiChatView:928）：确认失败时
-        // 保留的预览继续持锁（持有者的 epoch 与新代次一致）。
-        if (previewHoldRef.current) {
-          previewHoldRef.current = { ...previewHoldRef.current, epoch: submitEpoch };
-        }
         awaitingReceiptRef.current = true;
         pendingDoneRef.current = [];
         setDispatchPending({ chatId: id });
@@ -1941,6 +1764,8 @@ export default function MultiChatView({
           return;
         }
         // 新 round 的增量可能早于 refresh 到达：先登记本轮 id 与 run 身份。
+        setAddOpen(false);
+        setListOpen(false);
         roundRef.current = receipt.round_id;
         runRef.current = receipt.run_id;
         awaitingReceiptRef.current = false;
@@ -1972,17 +1797,13 @@ export default function MultiChatView({
         // 部分目标身份已变：它们本轮没有派发，需要单独重新确认（R14-06）。
         if (receipt.needs_confirmation.length > 0) {
           onError?.(
-            `以下目标本轮未发送，请重新确认：${receipt.needs_confirmation.join("、")}`,
+            `其余模型已发送。请单独确认以下未发送的模型：${receipt.needs_confirmation.join("、")}`,
           );
         }
       } else if (previewAction.type === "retry") {
         viewEpochRef.current += 1;
         const retryEpoch = viewEpochRef.current;
         scopeEpoch = retryEpoch;
-        // 持有者随代次同步迁移（同 send 分支，codex r3 P2 MultiChatView:928）。
-        if (previewHoldRef.current) {
-          previewHoldRef.current = { ...previewHoldRef.current, epoch: retryEpoch };
-        }
         awaitingReceiptRef.current = true;
         pendingDoneRef.current = [];
         setDispatchPending({ chatId: id });
@@ -2027,8 +1848,9 @@ export default function MultiChatView({
           setRetrySettling(false);
         }
       } else {
+        summarizingRef.current = true;
         setSummarizing(true);
-        setSummaryLive("");
+        dismissPreview();
         summaryStreamIdRef.current = "";
         await api.multiChatSummarize(
           id,
@@ -2042,6 +1864,7 @@ export default function MultiChatView({
         // 总结回执按发起时身份收尾（R22-09）：过期调用不得改写新页面状态。
         if (chatIdRef.current === id && viewEpochRef.current === scopeEpoch) {
           setSummaryLive(null);
+          summarizingRef.current = false;
           setSummarizing(false);
         }
       }
@@ -2066,8 +1889,10 @@ export default function MultiChatView({
         awaitingReceiptRef.current = false;
         pendingDoneRef.current = [];
         setSending(false);
+        summarizingRef.current = false;
         setSummarizing(false);
         setSummaryLive(null);
+        dismissPreview();
         // 提交失败不补读详情会让已移除席位留在页面（codex r5 P2 1766）：
         // 名单待刷新标记在位则补刷。标记不在这里清——补刷可能再次被淘汰，
         // 等待覆盖本次移除的详情**实际应用**后由 applyChat 清除（codex r6
@@ -2093,17 +1918,17 @@ export default function MultiChatView({
     }
   };
 
-  const cancelParticipant = async (participantId: string) => {
+  const cancelParticipant = async (participantId?: string) => {
     if (!detailReady || !chat) return;
     try {
-      await api.multiChatCancel(chat.id, participantId);
+      await api.multiChatCancel(chat.id, participantId, true);
     } catch (error) {
       onError?.(String(error));
     }
   };
 
   const openParticipant = (participantId: string) => {
-    if (!detailReady) return;
+    if (!detailReady || preparing) return;
     const participant = chat?.participants.find((item) => item.id === participantId);
     if (!participant) return;
     // 编辑实例代次 +1（codex r2 P1 MultiChatView:1126）：保存/移除回据它判定
@@ -2111,6 +1936,8 @@ export default function MultiChatView({
     // 不再清掉/关闭新席位的编辑与详情。
     editSeqRef.current += 1;
     setActiveParticipant(participantId);
+    setEditing(false);
+    followThread.current = true;
     setEdit({
       model: participant.model,
       effort: participant.effort ?? "",
@@ -2134,7 +1961,7 @@ export default function MultiChatView({
       await api.multiChatUpdateParticipant(
         active.id,
         edit.model,
-        edit.effort || null,
+        edit.effort,
         edit.search,
         edit.label.trim() || null,
       );
@@ -2143,7 +1970,7 @@ export default function MultiChatView({
         viewEpochRef.current === scopeEpoch &&
         editSeqRef.current === scopeEditSeq
       ) {
-        setEdit(null);
+        setEditing(false);
       }
       // 席位配置变化（模型/档位/备注）也算会话集合变化：同步侧栏摘要
       //（codex r1 P2-1）。
@@ -2158,10 +1985,16 @@ export default function MultiChatView({
     }
   };
 
-  const threadOf = (participantId: string) =>
-    (chat?.messages || []).filter(
-      (message) => message.participant_id === participantId,
-    );
+  const threads = useMemo(() => {
+    const byParticipant = new Map<string, MultiChatDto["messages"]>();
+    for (const message of chat?.messages ?? []) {
+      const thread = byParticipant.get(message.participant_id);
+      if (thread) thread.push(message);
+      else byParticipant.set(message.participant_id, [message]);
+    }
+    return byParticipant;
+  }, [chat?.messages]);
+  const activeThread = activeParticipant ? threads.get(activeParticipant) ?? [] : [];
 
   // 详情就绪门（R24-09/R26-07）：输入框与**所有会话操作**（加/编/删模型、
   // 总结、重试）都只对「当前已加载的会话」开放；过渡期旧页面不可写。
@@ -2180,104 +2013,212 @@ export default function MultiChatView({
     .filter((attempt) => attempt.participant_id === activeParticipant)
     .sort((a, b) => a.attempt_no - b.attempt_no)
     .slice(-1)[0];
-  const activeLive = activeLatestAttempt ? live[activeLatestAttempt.id] : undefined;
   const activeStreaming =
     !!activeLatestAttempt &&
     (activeLatestAttempt.state === "running" || activeLatestAttempt.state === "queued");
+  const activePaid = active?.vendor === "paid";
+  const activeLive = activeStreaming && activeLatestAttempt ? live[activeLatestAttempt.id] : undefined;
   const editModelSpec = activeVendor?.models.find((model) => model.canonical === edit?.model);
+
+  const participants = chat?.participants ?? [];
+  const paidCount = participants.filter((item) => item.vendor === "paid").length;
+  const paidChoices = paidModels.filter((item) => item.participant_model);
+  const editModels = activePaid
+    ? paidChoices.map((item) => ({ canonical: item.participant_model!, label: item.label.replace(/^当前 · /, "") }))
+    : activeVendor?.models ?? [];
+  const latestSummary = chat?.summaries[chat.summaries.length - 1];
+  const summaryModelName = latestSummary && (
+    (latestSummary.summarizer === "paid" ? "付费模型" : paidModels.find((item) => item.value === latestSummary.summarizer)?.label) ??
+    freeModels.find((item) => item.canonical === latestSummary.summarizer)?.label ??
+    latestSummary.summarizer
+  );
+  const previewPaid = previewAction?.type === "summary"
+    ? previewAction.summarizerModel.startsWith("paid")
+    : preview?.participants.some((item) => item.vendor === "paid");
+  const previewFree = previewAction?.type === "summary"
+    ? !previewPaid
+    : preview?.participants.some((item) => item.vendor !== "paid");
+  const canChange = detailReady && !busy && !busyForNav && !preparing && !preview;
+  const completed = new Set(latestRound?.attempts.filter((attempt) => attempt.state === "done").map((attempt) => attempt.participant_id)).size;
+  const total = new Set(latestRound?.attempts.map((attempt) => attempt.participant_id)).size;
+  const composer = (value: string, key: string | null, participantId?: string) => {
+    const targeting = participantId ? active?.label : `${participants.length} 个模型`;
+    const running = participantId ? activeStreaming : hasRunning || summarizing;
+    const send = () => {
+      if (!canChange || !key || !value.trim()) return;
+      void requestPreview({ type: "send", text: value.trim(), draft: value, participantId });
+    };
+    return (
+      <div className="mx-auto flex w-full max-w-4xl items-end gap-2 rounded-2xl border border-[#2a2f3a] bg-[#141821] p-2 shadow-sm focus-within:border-indigo-400">
+        <textarea
+          value={value}
+          disabled={!key || !composerReady}
+          aria-label={`向${targeting}提问`}
+          placeholder={`向${targeting}提问…`}
+          title={isAndroidDevice() ? undefined : "Enter 发送，Shift+Enter 换行"}
+          onChange={(event) => {
+            if (!key) return;
+            const next = event.target.value;
+            setDrafts((current) => ({ ...current, [key]: next }));
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+            if (isAndroidDevice() && !(event.ctrlKey || event.metaKey)) return;
+            event.preventDefault();
+            send();
+          }}
+          rows={2}
+          className="min-h-[44px] min-w-0 flex-1 resize-none bg-transparent px-2 py-1 text-sm leading-5 outline-none"
+        />
+        {running ? (
+          <button
+            type="button"
+            disabled={summarizing && summaryLive === null}
+            onClick={() => void cancelParticipant(participantId)}
+            className="h-10 shrink-0 rounded-xl bg-red-500/10 px-3 text-sm text-red-300"
+          >
+            {participantId ? "停止" : summarizing ? (summaryLive === null ? "准备中…" : "停止总结") : "全部停止"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={!canChange || !value.trim()}
+            onClick={send}
+            className="h-10 shrink-0 rounded-xl bg-indigo-500 px-4 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-40"
+          >
+            {preparing ? "预览中…" : sending ? "发送中" : "发送"}
+          </button>
+        )}
+      </div>
+    );
+  };
+  const query = modelFilter.trim().toLowerCase();
+  const matchesModel = (label: string) => label.toLowerCase().includes(query);
+  const visibleVendors = (addOpen && !addPaid ? vendors : []).map((vendor) => ({
+    ...vendor,
+    models: vendor.models.filter((item) => matchesModel(`${vendor.label} ${item.label}`)),
+  })).filter((vendor) => vendor.models.length);
+  const visiblePaid = addOpen && addPaid ? paidChoices.filter((model) => matchesModel(model.label)) : [];
+  const toggleAdd = () => {
+    if (!addOpen) {
+      if (!canChange) return;
+      addPanelSeqRef.current += 1;
+      setPicked(null);
+      setModelFilter("");
+      setAddPaid(!freeModels.length && !!paidChoices.length);
+      setListOpen(false);
+    }
+    setAddOpen(!addOpen);
+  };
+
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el && followThread.current) el.scrollTop = el.scrollHeight;
+  }, [active?.id, chat?.messages, activeLive, editing]);
+
+  useEffect(() => {
+    if (resultsRef.current) resultsRef.current.scrollTop = 0;
+  }, [chat?.id, latestRound?.id]);
+
+  useEffect(() => {
+    if (summaryLive !== null) summaryResultRef.current?.scrollIntoView({ block: "start" });
+  }, [summaryLive !== null]);
+
+  useEffect(() => {
+    if (!picked) return;
+    addPanelRef.current?.querySelector("[data-model-options]")?.scrollIntoView({ block: "nearest" });
+  }, [picked]);
 
   return (
     <div
       ref={rootRef}
-      className={`absolute inset-0 z-40 flex flex-col bg-[#0f131b] text-gray-200 ${
-        blockPointer ? "pointer-events-none" : ""
+      aria-label="多模型对比"
+      className={`absolute inset-0 flex min-w-0 flex-col overflow-hidden bg-[#0f131b] text-gray-200 ${
+        blockPointer ? "pointer-events-none z-30" : "z-40"
       }`}
+      style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}
     >
-      <div className="flex items-center gap-2 border-b border-[#252b36] px-3 py-2">
+      <div className="flex shrink-0 items-center gap-1 border-b border-[#2a2f3a] bg-[#141821] px-2 py-2 sm:gap-3 sm:px-4">
         <button
           type="button"
-          onClick={requestClose}
-          className="rounded px-1 text-gray-400 hover:text-gray-200"
+          onClick={backDispatch}
+          className="flex h-10 w-9 shrink-0 items-center justify-center rounded-lg text-gray-300 hover:bg-[#1a2030]"
           aria-label="返回"
+          title="返回"
         >
-          ←
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 12H4m7-7-7 7 7 7" />
+          </svg>
         </button>
-        <div className="min-w-0 truncate text-sm font-medium">
-          {/* 顶栏标题优先取侧栏改名的最新值（问题 1，briefs 由 App 刷新）。 */}
-          {chat ? briefTitle(chat.id, chat.title) : "多模型对比"}
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-[15px] font-semibold">
+            {detailReady && chat ? briefTitle(chat.id, chat.title) : "多模型对比"}
+          </h1>
+          {participants.length > 0 && (
+            <div className="truncate text-xs text-gray-400">
+              {participants.length} 个模型{paidCount > 0 && ` · 付费 ${paidCount}`}
+            </div>
+          )}
         </div>
-        <div className="text-[11px] text-gray-500">
-          参与者 {chat?.participants.length || 0}
-        </div>
         <button
           type="button"
-          onClick={() => setListOpen((open) => !open)}
-          className="ml-auto rounded-md border border-[#2a2f3a] px-2 py-1 text-xs hover:bg-[#1a2030]"
-        >
-          会话
-        </button>
-        <button
-          type="button"
-          disabled={!detailReady}
+          aria-label="对比会话"
+          aria-expanded={listOpen}
+          title="对比会话"
           onClick={() => {
-            if (!detailReady) return;
-            if (!addOpen) {
-              addPanelSeqRef.current += 1;
-              // 每次打开都是新的选择（codex r9 P2）：不复用上次的模型/档位。
-              setPicked(null);
-              setAddEffort("");
-              setAddSearch(false);
-            }
-            setAddOpen((open) => !open);
+            setAddOpen(false);
+            setListOpen(!listOpen);
           }}
-          className="rounded-md border border-[#2a2f3a] px-2 py-1 text-xs hover:bg-[#1a2030] disabled:opacity-40"
+          className={`flex h-10 shrink-0 items-center gap-1 rounded-lg px-2 hover:bg-[#1a2030] ${listOpen ? "bg-indigo-500/15 text-indigo-300" : "text-gray-300"}`}
         >
-          ＋ 模型
+          <ClockIcon />
+          <span className="hidden text-sm sm:inline">会话</span>
         </button>
         <button
           type="button"
-          disabled={!detailReady || !allDone || summarizing}
-          onClick={() => {
-            if (!detailReady) return;
-            setSummaryOpen(true);
-          }}
-          className="rounded-md border border-indigo-400/40 px-2 py-1 text-xs text-indigo-200 hover:bg-indigo-500/10 disabled:opacity-40"
+          disabled={!addOpen && !canChange}
+          aria-label={addOpen ? "完成选择" : "选择模型"}
+          aria-expanded={addOpen}
+          onClick={toggleAdd}
+          className="flex h-10 shrink-0 items-center gap-1 rounded-lg border border-[#2a2f3a] px-2.5 text-sm text-indigo-300 hover:bg-[#1a2030] disabled:opacity-40"
         >
-          总结
+          {!addOpen && <PlusIcon />}
+          {addOpen ? "完成" : "模型"}
         </button>
+        {latestRound && !addOpen && (
+          <button
+            type="button"
+            disabled={!canChange || !allDone || !latestRound.attempts.some((item) => item.state === "done")}
+            onClick={() => setSummaryOpen(true)}
+            className="h-10 shrink-0 rounded-lg bg-indigo-500 px-3 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-40"
+          >
+            {summarizing ? "总结中" : "总结"}
+          </button>
+        )}
       </div>
 
       {listOpen && (
         <>
           <div
             ref={listPanelRef}
-            className="max-h-[40%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2"
-            style={
-              listPanelH != null
-                ? {
-                    height: Math.min(listPanelH, listPanelMaxH),
-                    maxHeight: "none",
-                  }
-                : listPanelMaxH !== Number.POSITIVE_INFINITY
-                  ? { maxHeight: listPanelMaxH }
-                  : undefined
-            }
+            className="max-h-[40%] overflow-y-auto border-b border-[#2a2f3a] bg-[#141821] px-3 py-2"
+            style={panelStyle(listPanelH)}
           >
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-[11px] text-gray-500">已存对比会话</span>
+            <span className="text-sm font-medium">对比会话</span>
             <button
               type="button"
               disabled={busy}
               onClick={() => void createChat()}
-              className="rounded border border-[#2a2f3a] px-2 py-0.5 text-[11px] hover:bg-[#1a2030]"
+              className="flex h-9 items-center gap-1 rounded-lg px-2 text-sm text-indigo-300 hover:bg-[#1a2030]"
             >
-              新建
+              <PlusIcon /> 新建对比
             </button>
           </div>
           {chats.map((item) => (
             <div
               key={item.id}
-              className={`mb-1 flex items-center gap-2 rounded border px-2 py-1 text-xs ${
+              className={`mb-1 flex items-center gap-2 rounded-lg border pl-3 text-sm ${
                 item.id === chat?.id
                   ? "border-indigo-400/40 bg-indigo-500/10"
                   : "border-[#2a2f3a] hover:bg-[#1a2030]"
@@ -2285,19 +2226,20 @@ export default function MultiChatView({
             >
               <button
                 type="button"
-                className="min-w-0 flex-1 truncate text-left"
+                className="min-w-0 flex-1 truncate py-2.5 text-left"
                 onClick={() => void selectChat(item.id)}
               >
                 {/* 行标题同样优先 briefs（问题 1）：侧栏改名后页内立即可见。 */}
                 {briefTitle(item.id, item.title)}
-                <span className="ml-2 text-[10px] text-gray-500">
-                  {timeLabel(item.updated_ts)}
+                <span className="ml-2 text-xs text-gray-400">
+                  {item.participants.length} 个模型 · {timeLabel(item.updated_ts)}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => void deleteChat(item.id)}
-                className="text-[10px] text-red-400"
+                className="shrink-0 px-3 py-2.5 text-xs text-red-400"
+                aria-label={`删除会话 ${briefTitle(item.id, item.title)}`}
               >
                 删除
               </button>
@@ -2333,130 +2275,149 @@ export default function MultiChatView({
         <>
           <div
             ref={addPanelRef}
-            className="max-h-[45%] overflow-y-auto border-b border-[#252b36] bg-[#141821] px-3 py-2"
-            style={
-              addPanelH != null
-                ? {
-                    height: Math.min(addPanelH, addPanelMaxH),
-                    maxHeight: "none",
-                  }
-                : addPanelMaxH !== Number.POSITIVE_INFINITY
-                  ? { maxHeight: addPanelMaxH }
-                  : undefined
-            }
+            className="max-h-[56%] min-h-0 overflow-y-auto border-b border-[#2a2f3a] bg-[#141821] px-3 sm:px-5"
+            style={panelStyle(addPanelH)}
           >
-          {vendors.map((vendor) => (
-            <div key={vendor.id} className="mb-2">
-              <div className="mb-1 flex items-center gap-1 text-[11px] text-gray-400">
-                <span
-                  className="flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
-                  style={{ backgroundColor: vendor.color }}
-                >
-                  {vendor.badge}
-                </span>
-                {vendor.label}
-                {vendor.login_state !== "ready" && (
-                  <span className="text-amber-300">未登录</span>
-                )}
-                {vendor.catalog_stale && (
-                  <span
-                    className="text-amber-400/80"
-                    title="该厂商的模型列表尚未从官网更新成功；当前显示上次成功获取的列表或内置列表"
+            <div className="mb-2 flex flex-wrap items-center gap-2 pt-3">
+              <div className="flex rounded-lg bg-[#12151d] p-1 text-xs font-medium">
+                {[false, true].map((paid) => (
+                  <button
+                    key={String(paid)}
+                    type="button"
+                    aria-pressed={addPaid === paid}
+                    onClick={() => {
+                      setAddPaid(paid);
+                      setPicked(null);
+                      setModelFilter("");
+                    }}
+                    className={`rounded-md px-3 py-2 ${addPaid === paid
+                      ? "bg-[#141821] text-indigo-300 shadow-sm" : "text-gray-400"}`}
                   >
-                    模型列表未刷新
-                  </span>
+                    {paid ? "付费模型" : "免费网页"}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="search"
+                aria-label="搜索模型"
+                placeholder="搜索模型"
+                value={modelFilter}
+                onChange={(event) => {
+                  setModelFilter(event.target.value);
+                  setPicked(null);
+                }}
+                className="h-9 w-24 min-w-0 max-w-xs flex-1 rounded-lg border border-[#2a2f3a] bg-[#0f131b] px-2.5 text-sm outline-none focus:border-indigo-400"
+              />
+            </div>
+            {addPaid ? (
+              <div className="mb-4">
+                <p className="mb-2 text-xs leading-relaxed text-gray-400">
+                  可添加已配置的模型。发送和重试前会再次确认，费用按各服务商规则计算。
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {visiblePaid.map(({ participant_model: id, label }) => {
+                    if (!id) return null;
+                    const added = participants.some((item) => item.model === id);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={!canChange || added}
+                        onClick={() => void add("paid", id, null, false)}
+                        className="flex min-h-[40px] max-w-full items-center gap-1 rounded-lg border border-[#2a2f3a] px-3 text-sm hover:bg-[#1a2030] disabled:opacity-60"
+                      >
+                        {added ? "✓" : <PlusIcon />} <span className="truncate">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : visibleVendors.map((vendor) => (
+              <div key={vendor.id} className="mb-3">
+                <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs text-gray-400">
+                  <VendorBadge vendor={vendor} />
+                  {vendor.label}
+                  {vendor.login_state !== "ready" && (
+                    <span className="text-amber-300">{vendor.id === "glm-web" ? "可用游客模式" : "未登录"}</span>
+                  )}
+                  {vendor.catalog_stale && (
+                    <span className="text-amber-300" title="当前显示上次成功获取的列表或内置列表">
+                      模型列表未刷新
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {vendor.models.map((model) => {
+                    const added = participants.some((p) => p.model === model.canonical);
+                    const selected = picked?.model.canonical === model.canonical;
+                    return (
+                      <button
+                        key={model.canonical}
+                        type="button"
+                        disabled={!canChange || added}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          if (!model.web_search && !model.thinking_levels.length) {
+                            void add(vendor.id, model.canonical, null, false);
+                            return;
+                          }
+                          setPicked(selected ? null : { vendorId: vendor.id, model });
+                          setAddEffort(model.default_thinking ?? "");
+                          setAddSearch(false);
+                        }}
+                        className={`min-h-[38px] max-w-full break-words rounded-lg border px-3 py-1 text-[13px] hover:bg-[#1a2030] disabled:opacity-60 ${
+                          selected ? "border-indigo-400 bg-indigo-500/15 text-indigo-300" : "border-[#2a2f3a]"
+                        }`}
+                      >
+                        {added ? "✓ " : ""}{model.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {picked?.vendorId === vendor.id && (
+                  <div data-model-options className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-[#12151d] p-2 text-xs">
+                    {picked.model.thinking_levels.length > 0 && (
+                      <select
+                        value={addEffort}
+                        onChange={(event) => setAddEffort(event.target.value)}
+                        disabled={!canChange}
+                        aria-label="思考档位"
+                        className="h-9 rounded-md border border-[#2a2f3a] bg-[#0f131b] px-1.5"
+                      >
+                        <option value="">默认档位</option>
+                        {picked.model.thinking_levels.map((level) => (
+                          <option key={level} value={level}>{effortLabel(level)}</option>
+                        ))}
+                      </select>
+                    )}
+                    {picked.model.web_search && (
+                      <label className="flex h-9 items-center gap-1">
+                        <input
+                          type="checkbox"
+                          checked={addSearch}
+                          disabled={!canChange}
+                          onChange={(event) => setAddSearch(event.target.checked)}
+                        />
+                        联网搜索
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!canChange}
+                      onClick={() => void add(picked.vendorId, picked.model.canonical, addEffort || null, addSearch && picked.model.web_search)}
+                      className="ml-auto h-9 rounded-lg bg-indigo-500 px-4 text-sm text-white hover:bg-indigo-600 disabled:opacity-40"
+                    >
+                      添加
+                    </button>
+                  </div>
                 )}
               </div>
-              {vendor.models.map((model) => {
-                const added = chat?.participants.some(
-                  (participant) => participant.model === model.canonical,
-                );
-                const pickedHere = picked?.model.canonical === model.canonical;
-                return (
-                  <button
-                    key={model.canonical}
-                    type="button"
-                    disabled={busy || added || !detailReady}
-                    onClick={() => {
-                      if (pickedHere) {
-                        setPicked(null);
-                        setAddEffort("");
-                        setAddSearch(false);
-                        return;
-                      }
-                      // r3-UI-C：点选模型（不立即添加），下方先选档位/联网。
-                      setPicked({ vendorId: vendor.id, model });
-                      setAddEffort(model.default_thinking ?? "");
-                      setAddSearch(false);
-                    }}
-                    className={`mr-1 mb-1 rounded-md border px-2 py-1 text-[11px] text-gray-300 hover:bg-[#1a2030] disabled:opacity-40 ${
-                      pickedHere
-                        ? "border-indigo-400/60 bg-[#1a2030]"
-                        : "border-[#2a2f3a]"
-                    }`}
-                  >
-                    {model.label}
-                    {added ? " ✓" : ""}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-          {/* r3-UI-C：加时即选档位/联网——加完后的「编辑参与者」保留可再调。 */}
-          {picked && (
-            <div className="mt-1 flex flex-wrap items-center gap-2 rounded-md border border-indigo-400/30 bg-[#12151d] px-2 py-1.5">
-              <span className="max-w-[45%] truncate text-[11px] text-gray-300">
-                {picked.model.label}
-              </span>
-              <label className="flex items-center gap-1 text-[11px] text-gray-400">
-                <input
-                  type="checkbox"
-                  checked={addSearch && picked.model.web_search}
-                  disabled={busy || !detailReady || !picked.model.web_search}
-                  onChange={(event) => setAddSearch(event.target.checked)}
-                />
-                联网搜索（仅在模型声明支持时可用）
-              </label>
-              <select
-                value={addEffort}
-                onChange={(event) => setAddEffort(event.target.value)}
-                disabled={busy || !detailReady || !picked.model.thinking_levels.length}
-                aria-label="思考档位"
-                title={
-                  picked.model.thinking_levels.length
-                    ? undefined
-                    : "该模型的思考强度不可调"
-                }
-                className="rounded border border-[#2a2f3a] bg-[#0f131b] px-1.5 py-0.5 text-[11px] disabled:opacity-40"
-              >
-                <option value="">默认档位</option>
-                {picked.model.thinking_levels.map((level) => (
-                  <option key={level} value={level}>
-                    {effortLabel(level)}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={busy || !detailReady}
-                onClick={() => {
-                  if (!picked) return;
-                  void add(
-                    picked.vendorId,
-                    picked.model.canonical,
-                    addEffort || null,
-                    addSearch && picked.model.web_search,
-                  );
-                }}
-                className="ml-auto rounded-md bg-indigo-500 px-2 py-1 text-[11px] text-white hover:bg-indigo-600 disabled:opacity-40"
-              >
-                添加
-              </button>
-            </div>
-          )}
-          {freeModels.length === 0 && (
-            <p className="text-xs text-gray-500">模型列表为空，请先在模型菜单登录。</p>
-          )}
+            ))}
+            {(addPaid ? !visiblePaid.length : !visibleVendors.length) && (
+              <p className="pb-4 text-sm text-gray-400">
+                {query ? "没有匹配的模型" : addPaid ? "暂无可用配置，请在设置中检查模型与 API 密钥。" : "暂无网页模型，可切换到付费模型。"}
+              </p>
+            )}
           </div>
           <PanelResizeHandle
             onDrag={(clientY) => {
@@ -2482,42 +2443,79 @@ export default function MultiChatView({
         </>
       )}
 
-      <div className="flex-1 overflow-y-auto px-3 py-2">
-        {chat?.participants.length === 0 && (
-          <p className="mt-8 text-center text-xs text-gray-500">
-            点击「＋ 模型」加入免费网页模型（未登录也可以先加）。
-          </p>
+      <div ref={resultsRef} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+        {!detailReady && !detailError && (
+          <div className="py-8 text-center text-sm text-gray-400">
+            {chatIdRef.current || busy ? "正在加载对比会话…" : "在「对比会话」中打开或新建会话"}
+          </div>
         )}
-        <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+        {detailReady && !participants.length && !addOpen && !listOpen && !latestRound && (
+          <div className="flex min-h-full flex-col items-center justify-center py-6 text-center">
+            <svg width="136" height="92" viewBox="0 0 136 92" fill="none" aria-hidden="true" className="mb-4 text-indigo-300">
+              <circle cx="68" cy="46" r="44" fill="currentColor" opacity=".06" />
+              {[0, 1].map((n) => (
+                <g key={n} transform={`translate(${n ? 72 : 10} ${n ? 12 : 22})`}>
+                  <rect width="54" height="58" rx="9" fill="currentColor" opacity={n ? ".12" : ".06"} />
+                  <rect width="54" height="58" rx="9" stroke="currentColor" strokeOpacity=".5" strokeWidth="1.5" />
+                  <circle cx="13" cy="14" r="4" fill="currentColor" opacity={n ? "1" : ".55"} />
+                  <path d="M23 14h14M11 27h32M11 35h30M11 43h18" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" opacity=".65" />
+                </g>
+              ))}
+            </svg>
+            <h2 className="text-xl font-semibold">一个问题，多份回答</h2>
+            <p className="mt-2 max-w-xs text-sm leading-6 text-gray-400">
+              选择免费网页模型或付费模型，并排查看回答。<br />可以单独追问，也可以汇总差异。
+            </p>
+            <button
+              type="button"
+              onClick={toggleAdd}
+              disabled={!canChange}
+              className="mt-6 flex h-11 items-center gap-1.5 rounded-xl bg-indigo-500 px-5 text-sm font-medium text-white shadow-sm hover:bg-indigo-600"
+            >
+              <PlusIcon /> 添加模型
+            </button>
+          </div>
+        )}
+        {latestRound && (
+          <div className="mb-3 flex items-start gap-3">
+            <p className="max-h-24 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words text-sm font-medium leading-relaxed">
+              {latestRound.user_text}
+            </p>
+            <span className="shrink-0 pt-0.5 text-xs text-gray-400" aria-live="polite">
+              {completed} / {total} 已回答
+            </span>
+          </div>
+        )}
+        {login.active && (
+          <div className="mb-2 flex items-center gap-2 text-xs text-gray-400">
+            {login.note || "等待登录…"}
+            <button type="button" className="p-2 text-indigo-300" onClick={login.cancel}>取消登录</button>
+          </div>
+        )}
+        {login.error && <p className="mb-2 text-xs text-red-400">{login.error}</p>}
+        <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))" }}>
           {chat?.participants.map((participant) => {
-            const thread = threadOf(participant.id);
-            const round = chat.rounds[chat.rounds.length - 1];
+            const round = latestRound;
             const attempt = round?.attempts
               .filter((item) => item.participant_id === participant.id)
-              .sort((a, b) => a.attempt_no - b.attempt_no)
-              .slice(-1)[0];
-            // 最新轮存在但本席没有 attempt（单席发送后的其他席位）：标记
-            // 「未参与本轮」，正文回落该席线程的最后一条消息，不再显示
-            // 「等待中…」（2026-12-09 问题 4）。
-            const notParticipating = !!round && !attempt;
-            const messages = thread.filter(
-              (message) => !round || message.round_id === round.id,
+              .sort((a, b) => b.attempt_no - a.attempt_no)[0];
+            const paid = participant.vendor === "paid";
+            const vendor = vendors.find((item) => item.id === participant.vendor);
+            const unavailable = participant.login_state === "unavailable" ||
+              (paid && paidModels.length > 0 && !paidChoices.some((item) => item.participant_model === participant.model));
+            const needsLogin = !paid && !unavailable && (
+              !["ready", "guest"].includes(participant.login_state) ||
+              attempt?.error_code === "material_incomplete"
             );
-            const last = notParticipating
-              ? thread[thread.length - 1]
-              : messages[messages.length - 1];
-            const chunk = attempt ? live[attempt.id] : undefined;
-            const streaming =
-              !!attempt &&
-              (attempt.state === "running" || attempt.state === "queued");
-            const previewText = streaming
-              ? chunk?.text || "…"
-              : notParticipating
-                ? last?.content || ""
-                : last?.content ||
-                  (attempt?.error_code
-                    ? `失败：${attempt.error_code}`
-                    : "等待中…");
+            const streaming = attempt?.state === "running" || attempt?.state === "queued";
+            const chunk = attempt && streaming ? live[attempt.id] : undefined;
+            const last = attempt && threads.get(participant.id)?.filter((m) =>
+              m.role !== "user" && m.round_id === round?.id,
+            ).slice(-1)[0];
+            const answer = last?.role === "assistant" && attempt?.state === "done" ? last.content : "";
+            const status = attempt ? ATTEMPT_LABEL[attempt.state]
+              : round ? "未参与本轮" : unavailable ? "不可用"
+              : needsLogin ? "未登录" : participant.login_state === "guest" ? "游客" : "已就绪";
             return (
               <div
                 key={participant.id}
@@ -2538,247 +2536,155 @@ export default function MultiChatView({
                     y: Math.min(event.clientY, window.innerHeight - 90),
                   });
                 }}
-                className="flex h-44 flex-col rounded-lg border border-[#2a2f3a] bg-[#141821] p-2 text-left hover:border-indigo-400/40"
+                className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-[#2a2f3a] bg-[#141821] shadow-sm hover:border-indigo-400/50"
               >
                 <button
                   type="button"
                   onClick={() => openParticipant(participant.id)}
-                  className="mb-1 flex items-center gap-1.5 text-left"
+                  className="flex min-h-[48px] items-center gap-2 px-3 py-2 text-left"
+                  title={participant.label}
                 >
-                  <VendorBadge
-                    vendor={vendors.find((item) => item.id === participant.vendor)}
-                    pulse={streaming}
-                  />
-                  <span className="truncate text-xs font-medium">
-                    {participant.label}
-                  </span>
-                  {participant.effort && (
-                    <span className="rounded bg-indigo-500/15 px-1 text-[9px] text-indigo-300">
-                      {participant.effort}
-                    </span>
-                  )}
-                  {participant.search && (
-                    <span className="rounded bg-emerald-500/15 px-1 text-[9px] text-emerald-300">
-                      联网
-                    </span>
-                  )}
-                  {notParticipating && (
-                    <span className="ml-auto text-[9px] text-amber-300/80">
-                      未参与本轮
-                    </span>
-                  )}
-                  <span
-                    className={
-                      notParticipating
-                        ? "text-[9px] text-gray-500"
-                        : "ml-auto text-[9px] text-gray-500"
-                    }
-                  >
-                    {/* 登录态三分支（2026-12-09 问题 1）：ready → attempt 状态；
-                        guest（清言纯无凭据，可直接发送）→ attempt 状态否则「游客」；
-                        其余 → 未登录。 */}
-                    {participant.login_state === "ready"
-                      ? attempt?.state || ""
-                      : participant.login_state === "guest"
-                        ? attempt
-                          ? attempt.state
-                          : "游客"
-                        : "未登录"}
-                  </span>
+                  <VendorBadge vendor={vendor} paid={paid} pulse={streaming} />
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold">{participant.label}</span>
+                  <span className={`shrink-0 text-xs ${
+                    streaming ? "animate-pulse text-indigo-300" : attempt?.state === "done"
+                      ? "text-emerald-400" : needsLogin || unavailable || last?.role === "error"
+                        ? "text-amber-300" : "text-gray-400"
+                  }`}>{status}</span>
                 </button>
-                {/* r7-P2：材料不完整（如 MiMo 缺 ph）凭据仍是 ready，但必须
-                    重登换材料——按本次 attempt 的错误码补登录入口并隐藏重试。 */}
-                {(participant.login_state !== "ready" ||
-                  attempt?.error_code === "material_incomplete") && (
-                  <button
-                    type="button"
-                    onClick={() => startLogin(participant.vendor)}
-                    className="mb-1 self-start rounded border border-indigo-400/40 px-2 py-0.5 text-[10px] text-indigo-200"
-                  >
-                    登录
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => openParticipant(participant.id)}
-                  className="min-h-0 flex-1 overflow-hidden whitespace-pre-wrap break-words text-left text-[11px] leading-relaxed text-gray-400"
+                <div
+                  key={attempt?.id ?? participant.id}
+                  className={`min-w-0 flex-1 overflow-y-auto break-words px-3 text-sm leading-relaxed ${
+                    participants.length > 1 ? "max-h-[38vh] md:max-h-[54vh]" : ""
+                  }`}
                 >
-                  {previewText}
-                </button>
-                <div className="mt-1 flex items-center gap-2">
-                  {streaming && (
-                    <button
-                      type="button"
-                      onClick={() => void cancelParticipant(participant.id)}
-                      className="text-[10px] text-amber-300"
-                    >
-                      取消
+                  {attempt && attempt.label !== participant.label && (
+                    <div className="mb-1 text-xs text-gray-400">本轮模型 · {attempt.label}</div>
+                  )}
+                  {answer ? (
+                    <AssistantMarkdown content={answer} className="text-gray-200" />
+                  ) : streaming ? (
+                    <p className="whitespace-pre-wrap text-gray-300">
+                      {chunk?.text || (chunk?.reasoning ? "正在思考…" : "正在等待回答…")}
+                    </p>
+                  ) : (
+                    <p className={last?.role === "error" ? "text-red-300" : "text-gray-400"}>
+                      {attempt?.state === "cancelled" || attempt?.state === "interrupted"
+                        ? "可以单独重试此模型。" : last?.content || (unavailable ? "模型不可用，请检查配置或更换模型。"
+                          : needsLogin ? "请先登录，再向这个模型提问。"
+                          : round ? "暂无回答" : "等待提问")}
+                    </p>
+                  )}
+                </div>
+                <div className="mt-2 flex min-h-[44px] flex-wrap items-center gap-1 border-t border-[#2a2f3a] px-2 text-xs">
+                  {needsLogin && (
+                    <button type="button" disabled={login.active || !detailReady} onClick={() => startLogin(participant.vendor)}
+                      className="h-9 rounded-lg px-2 text-indigo-300 hover:bg-[#1a2030] disabled:opacity-50">
+                      登录
                     </button>
                   )}
-                  {attempt &&
-                    // r8-P2：材料不完整且**已重新登录**（login_state=ready，
-                    // 材料已被重登替换）→ 恢复重试入口；未重登时只给「登录」。
-                    (attempt.error_code !== "material_incomplete" ||
-                      participant.login_state === "ready") &&
-                    ["error", "needs_login", "cancelled", "interrupted"].includes(
-                      attempt.state,
-                    ) &&
-                    round && (
-                      <button
-                        type="button"
-                        onClick={() => void requestRetry(participant.id, round.id)}
-                        className="text-[10px] text-indigo-300"
-                      >
-                        重试
-                      </button>
-                    )}
+                  {streaming && (
+                    <button type="button" onClick={() => void cancelParticipant(participant.id)}
+                      className="h-9 px-2 text-amber-300">停止</button>
+                  )}
+                  {attempt && !streaming && attempt.state !== "done" && round &&
+                    (attempt.error_code !== "material_incomplete" || participant.login_state === "ready") && (
+                      <button type="button" disabled={!canChange}
+                        onClick={() => void requestPreview({ type: "retry", participantId: participant.id, roundId: round.id })}
+                        className="h-9 px-2 text-indigo-300 disabled:opacity-40">重试</button>
+                  )}
+                  {answer && <CopyButton key={last?.id} text={answer} onError={onError} />}
+                  {participant.effort && <span className="px-1 text-gray-400">思考 · {effortLabel(participant.effort)}</span>}
+                  {participant.search && <span className="text-emerald-400">联网</span>}
+                  <button
+                    type="button"
+                    onClick={() => openParticipant(participant.id)}
+                    className="ml-auto h-9 shrink-0 rounded-lg px-2 text-indigo-300 hover:bg-indigo-500/10"
+                  >
+                    {answer ? "查看与追问" : "查看详情"} →
+                  </button>
                 </div>
               </div>
             );
           })}
         </div>
 
-        {summaryLive !== null && (
-          <div className="mt-3 rounded-lg border border-indigo-400/30 bg-[#141821] p-3">
-            <div className="mb-1 text-xs font-medium text-indigo-200">
-              总结生成中…
+        {(summaryLive !== null || latestSummary) && (
+          <div ref={summaryResultRef} className="mt-4 rounded-xl border border-indigo-400/40 bg-[#141821] p-4">
+            <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-indigo-300">
+              {summaryLive !== null ? "正在生成总结…" : latestSummary && (
+                <>
+                  <span className="min-w-0 flex-1 truncate">
+                    {latestSummary.round_id === latestRound?.id ? "本轮总结" : "上次总结"}
+                    {" · "}{TEMPLATE_LABEL[latestSummary.template]} · {summaryModelName}
+                  </span>
+                  <CopyButton key={latestSummary.id} text={latestSummary.content} onError={onError} />
+                </>
+              )}
             </div>
-            {/* 与对话页同一 Markdown 管线（2026-12-09 问题 7）：`##`/表格不再
-                以裸文本显示；流式期间 memo 边界沿用，内容不变不重解析。 */}
-            <AssistantMarkdown
-              content={summaryLive || "…"}
-              className="text-[11px] leading-relaxed text-gray-300"
-            />
-          </div>
-        )}
-
-        {chat && chat.summaries.length > 0 && summaryLive === null && (
-          <div className="mt-3 rounded-lg border border-[#2a2f3a] bg-[#141821] p-3">
-            <div className="mb-1 text-xs font-medium">
-              总结（{chat.summaries[chat.summaries.length - 1].template} ·{" "}
-              {chat.summaries[chat.summaries.length - 1].summarizer === "paid"
-                ? "付费模型"
-                : chat.summaries[chat.summaries.length - 1].summarizer}
-              ）
-            </div>
-            <AssistantMarkdown
-              content={chat.summaries[chat.summaries.length - 1].content}
-              className="text-[11px] leading-relaxed text-gray-300"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                const content = chat.summaries[chat.summaries.length - 1].content;
-                void navigator.clipboard
-                  ?.writeText(content)
-                  .catch((error) => onError?.(String(error)));
-              }}
-              className="mt-2 rounded border border-[#2a2f3a] px-2 py-0.5 text-[10px] text-gray-400 hover:bg-[#1a2030]"
-            >
-              复制总结
-            </button>
+            <AssistantMarkdown content={summaryLive ?? latestSummary?.content ?? ""} className="text-sm text-gray-200" />
           </div>
         )}
       </div>
 
-      <div className="border-t border-[#252b36] p-2">
-        {detailError && composerReady && (
-          // 旧详情仍可用时刷新失败也要给出重试入口（codex r9 P2）：添加席位
-          // 后 refresh 失败、名单过旧的情况可见可重试。
-          <div className="mb-1 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-300">
-            <span className="min-w-0 flex-1 truncate">
-              刷新失败：{detailError}
-            </span>
-            <button
-              type="button"
-              onClick={() => void refresh(chatIdRef.current ?? undefined)}
-              className="rounded border border-red-400/40 px-2 py-0.5"
-            >
-              重试
-            </button>
-          </div>
-        )}
-        {detailError && !composerReady ? (
-          <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-[11px] text-red-300">
-            <span className="min-w-0 flex-1 truncate">
-              会话加载失败：{detailError}
-            </span>
-            <button
-              type="button"
-              onClick={() => void refresh(chatIdRef.current ?? undefined)}
-              className="rounded border border-red-400/40 px-2 py-0.5"
-            >
-              重试
-            </button>
-          </div>
-        ) : (
-        <div className="flex items-end gap-2">
-          <textarea
-            value={input}
-            disabled={!composerReady}
-            onChange={(event) => {
-              const target = chat?.id;
-              if (!target) return;
-              const value = event.target.value;
-              setDrafts((current) => ({ ...current, [target]: value }));
-            }}
-            onKeyDown={(event) => {
-              // Enter 发送（问题 2，Chat.tsx 同款）：无 Shift 且非 IME 组合
-              // 时发送；安卓软键盘仍换行（发送走右侧发送钮），外接键盘用
-              // Ctrl/⌘+Enter。键盘与按钮走同一 requestSend（同一忙碌检查）。
-              if (
-                event.key === "Enter" &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-              ) {
-                if (isAndroidDevice() && !(event.ctrlKey || event.metaKey)) return;
-                event.preventDefault();
-                void requestSend(input.trim());
-              }
-            }}
-            rows={2}
-            placeholder={
-              composerReady
-                ? `输入一次，广播给所有参与者…（${
-                    isAndroidDevice()
-                      ? "用发送按钮发送"
-                      : "Enter 发送，Shift+Enter 换行"
-                  }）`
-                : "正在加载会话…"
-            }
-            className="min-h-[44px] flex-1 resize-none rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2 py-1.5 text-sm outline-none focus:border-indigo-400/50 disabled:opacity-50"
-          />
-          <button
-            type="button"
-            disabled={!composerReady || sending || hasRunning || !input.trim()}
-            onClick={() => void requestSend(input.trim())}
-            className="h-10 rounded-lg bg-indigo-500 px-4 text-sm text-white disabled:opacity-40"
-          >
-            {sending ? "发送中" : "发送"}
-          </button>
+      {(detailError || participants.length > 0) && (
+        <div className="shrink-0 px-3 pb-3 sm:px-5 sm:pb-4">
+          {detailError && (
+            <div className="mb-1 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-xs text-red-300">
+              <span className="min-w-0 flex-1 truncate">
+                {composerReady ? "刷新失败" : "会话加载失败"}：{detailError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refresh(chatIdRef.current ?? undefined)}
+                className="rounded-lg border border-red-400/40 px-3 py-2"
+              >
+                重试
+              </button>
+            </div>
+          )}
+          {composerReady && participants.length > 0 && composer(input, chat?.id ?? null)}
         </div>
-        )}
-      </div>
+      )}
 
       {active && (
-        <div className="absolute inset-0 z-10 flex flex-col bg-[#0f131b]">
-          <div className="flex items-center gap-2 border-b border-[#252b36] px-3 py-2">
+        <div
+          ref={detailRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={active.label}
+          className="absolute inset-0 z-10 flex flex-col bg-[#0f131b]"
+          style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}
+        >
+          <div className="flex shrink-0 items-center gap-2 border-b border-[#2a2f3a] bg-[#141821] px-2 py-2 sm:px-4">
             <button
               type="button"
+              aria-label="返回对比"
               onClick={() => {
+                if (preparing) dismissPreview();
                 setActiveParticipant(null);
                 setEdit(null);
               }}
-              className="rounded px-1 text-gray-400 hover:text-gray-200"
+              className="h-10 w-9 shrink-0 rounded-lg text-lg text-gray-300 hover:bg-[#1a2030]"
             >
               ←
             </button>
-            <VendorBadge vendor={activeVendor} pulse={activeStreaming} />
-            <div className="min-w-0 truncate text-sm">{active.label}</div>
+            <VendorBadge vendor={activeVendor} paid={activePaid} pulse={activeStreaming} />
+            <div className="min-w-0 flex-1 truncate text-sm font-semibold">{active.label}</div>
             <button
               type="button"
+              disabled={!canChange && !editing}
+              aria-expanded={editing}
+              onClick={() => setEditing(!editing)}
+              className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-indigo-300 hover:bg-[#1a2030] disabled:opacity-40"
+            >
+              <SlidersIcon /> {editing ? "收起" : "设置"}
+            </button>
+            <button
+              type="button"
+              disabled={!canChange}
               onClick={() => {
-                if (!detailReady) return;
+                if (!detailReady || !chat) return;
                 // 与卡片右键菜单共用移除流程（问题 5）：回执身份判据
                 // （codex r1 P1-7 / r2 P1 1126）收进 removeParticipantFlow。
                 removeParticipantFlow(active.id, active.label, {
@@ -2787,100 +2693,97 @@ export default function MultiChatView({
                   editSeq: editSeqRef.current,
                 });
               }}
-              className="ml-auto text-[11px] text-red-400"
+              className="h-10 shrink-0 px-2 text-sm text-red-400 disabled:opacity-40"
             >
               移除
             </button>
           </div>
 
-          {edit && (
-            <div className="border-b border-[#252b36] bg-[#141821] px-3 py-2 text-[11px]">
-              <div className="mb-1 text-gray-500">
-                模型 / 档位只影响后续轮次，历史保留
+          {editing && edit && (
+            <div className="max-h-[45%] overflow-y-auto border-b border-[#2a2f3a] bg-[#141821] px-3 py-3 text-sm">
+              <div className="mb-2 text-xs leading-relaxed text-gray-400">
+                更改模型后，下次提问会把此线程的历史发给新模型。重试仍使用原模型。
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={edit.model}
+                  disabled={!canChange}
+                  aria-label="参与模型"
                   onChange={(event) => {
-                    const model = activeVendor?.models.find(
-                      (item) => item.canonical === event.target.value,
-                    );
+                    const selected = editModels.find((item) => item.canonical === event.target.value);
+                    const model = activeVendor?.models.find((item) => item.canonical === event.target.value);
                     setEdit({
                       ...edit,
                       model: event.target.value,
                       effort: model?.default_thinking ?? "",
                       search: edit.search && !!model?.web_search,
+                      label: selected?.label ?? edit.label,
                     });
                   }}
-                  className="max-w-[240px] rounded border border-[#2a2f3a] bg-[#12151d] px-1 py-0.5"
+                  className="h-10 max-w-full rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2"
                 >
-                  {(activeVendor?.models ?? []).map((model) => (
-                    <option key={model.canonical} value={model.canonical}>
+                  {!editModels.some((model) => model.canonical === edit.model) && (
+                    <option disabled value={edit.model}>{active.label}（不可用）</option>
+                  )}
+                  {editModels.map((model) => (
+                    <option key={model.canonical} value={model.canonical}
+                      disabled={participants.some((p) => p.id !== active.id && p.model === model.canonical)}>
                       {model.label}
                     </option>
                   ))}
                 </select>
-                <select
-                  value={edit.effort}
-                  onChange={(event) =>
-                    setEdit({ ...edit, effort: event.target.value })
-                  }
-                  className="rounded border border-[#2a2f3a] bg-[#12151d] px-1 py-0.5"
-                  aria-label="思考档位"
-                  disabled={!(editModelSpec?.thinking_levels.length ?? 0)}
-                  title={
-                    editModelSpec?.thinking_levels.length
-                      ? undefined
-                      : "该模型的思考强度不可调"
-                  }
-                >
-                  <option value="">默认档位</option>
-                  {(editModelSpec?.thinking_levels ?? []).map((level) => (
-                    <option key={level} value={level}>
-                      {effortLabel(level)}
-                    </option>
-                  ))}
-                </select>
-                <label
-                  className={`flex items-center gap-1 ${
-                    editModelSpec?.web_search ? "" : "opacity-40"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={edit.search && !!editModelSpec?.web_search}
-                    disabled={!editModelSpec?.web_search}
-                    onChange={(event) =>
-                      setEdit({ ...edit, search: event.target.checked })
-                    }
-                  />
-                  联网搜索
-                </label>
+                {!!editModelSpec?.thinking_levels.length && (
+                  <select
+                    value={edit.effort}
+                    onChange={(event) => setEdit({ ...edit, effort: event.target.value })}
+                    className="h-10 rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2"
+                    aria-label="思考档位"
+                  >
+                    <option value="">默认档位</option>
+                    {editModelSpec.thinking_levels.map((level) => (
+                      <option key={level} value={level}>{effortLabel(level)}</option>
+                    ))}
+                  </select>
+                )}
+                {editModelSpec?.web_search && (
+                  <label className="flex h-10 items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={edit.search}
+                      onChange={(event) => setEdit({ ...edit, search: event.target.checked })}
+                    />
+                    联网搜索
+                  </label>
+                )}
                 <input
                   value={edit.label}
-                  onChange={(event) =>
-                    setEdit({ ...edit, label: event.target.value })
-                  }
+                  onChange={(event) => setEdit({ ...edit, label: event.target.value })}
                   placeholder="备注名"
-                  className="w-28 rounded border border-[#2a2f3a] bg-[#12151d] px-1 py-0.5"
+                  aria-label="备注名"
+                  className="h-10 w-36 rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2"
                 />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void saveEdit()}
-                  className="rounded bg-indigo-500 px-2 py-0.5 text-white disabled:opacity-40"
-                >
+                <button type="button" disabled={!canChange} onClick={() => void saveEdit()}
+                  className="h-10 rounded-lg bg-indigo-500 px-4 text-white disabled:opacity-40">
                   保存
                 </button>
               </div>
             </div>
           )}
 
-          <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2">
-            {threadOf(active.id).map((message) => (
+          <div ref={threadRef}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              followThread.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+            }}
+            className="mx-auto w-full max-w-4xl flex-1 space-y-3 overflow-y-auto p-3 sm:p-5"
+          >
+            {!activeThread.length && (
+              <p className="py-5 text-center text-sm text-gray-400">在这里单独提问，其他模型不会收到消息。</p>
+            )}
+            {activeThread.map((message) => (
               <div
                 key={message.id}
-                className={`rounded-lg px-2 py-1.5 text-[12px] leading-relaxed ${
+                className={`rounded-xl px-3 py-2.5 text-sm leading-relaxed ${
                   message.role === "user"
                     ? "ml-8 bg-indigo-500/15 text-indigo-100"
                     : message.role === "error"
@@ -2888,9 +2791,14 @@ export default function MultiChatView({
                       : "mr-8 bg-[#141821] text-gray-200"
                 }`}
               >
-                <div className="whitespace-pre-wrap break-words">
-                  {message.content}
-                </div>
+                {message.role === "assistant" ? (
+                  <>
+                    <AssistantMarkdown content={message.content} />
+                    <CopyButton text={message.content} onError={onError} />
+                  </>
+                ) : (
+                  <div className="whitespace-pre-wrap break-words">{message.content}</div>
+                )}
               </div>
             ))}
             {activeLive?.reasoning && (
@@ -2902,7 +2810,7 @@ export default function MultiChatView({
               </div>
             )}
             {activeLive?.text && (
-              <div className="mr-8 rounded-lg bg-[#141821] px-2 py-1.5 text-[12px] leading-relaxed text-gray-200">
+              <div className="mr-8 rounded-xl bg-[#141821] px-3 py-2.5 text-sm leading-relaxed text-gray-200">
                 <div className="whitespace-pre-wrap break-words">
                   {activeLive.text}
                 </div>
@@ -2913,178 +2821,104 @@ export default function MultiChatView({
             )}
           </div>
 
-          {activeStreaming && (
-            <div className="border-t border-[#252b36] px-3 py-2">
-              <button
-                type="button"
-                onClick={() => void cancelParticipant(active.id)}
-                className="rounded border border-amber-400/40 px-2 py-1 text-[11px] text-amber-300"
-              >
-                取消该模型
-              </button>
-            </div>
-          )}
-
-          {/* 单席继续对话（2026-12-09 问题 4）：详情页底部输入框，走与广播
-              同一 requestSend（participantId 定范围）。禁用服从会话级互斥
-              （hasRunning/sending），不只看本席的流式状态。 */}
-          <div className="border-t border-[#252b36] p-2">
-            <div className="flex items-end gap-2">
-              <textarea
-                value={activeInput}
-                disabled={!detailReady || hasRunning || sending}
-                onChange={(event) => {
-                  if (!activeDraftKey) return;
-                  const value = event.target.value;
-                  setDrafts((current) => ({
-                    ...current,
-                    [activeDraftKey]: value,
-                  }));
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    event.key === "Enter" &&
-                    !event.shiftKey &&
-                    !event.nativeEvent.isComposing
-                  ) {
-                    if (isAndroidDevice() && !(event.ctrlKey || event.metaKey))
-                      return;
-                    event.preventDefault();
-                    void requestSend(activeInput.trim(), active.id);
-                  }
-                }}
-                rows={2}
-                placeholder={
-                  detailReady
-                    ? `继续与 ${active.label} 对话…（${
-                        isAndroidDevice()
-                          ? "用发送按钮发送"
-                          : "Enter 发送，Shift+Enter 换行"
-                      }）`
-                    : "正在加载会话…"
-                }
-                className="min-h-[44px] flex-1 resize-none rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2 py-1.5 text-sm outline-none focus:border-indigo-400/50 disabled:opacity-50"
-              />
-              <button
-                type="button"
-                disabled={
-                  !detailReady || hasRunning || sending || !activeInput.trim()
-                }
-                onClick={() => void requestSend(activeInput.trim(), active.id)}
-                className="h-10 rounded-lg bg-indigo-500 px-4 text-sm text-white disabled:opacity-40"
-              >
-                {sending ? "发送中" : "发送"}
-              </button>
-            </div>
+          <div className="shrink-0 px-3 pb-3 sm:pb-4">
+            {composer(activeInput, activeDraftKey, active.id)}
           </div>
         </div>
       )}
 
       {summaryOpen && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-sm rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4">
-            <div className="mb-2 text-sm font-medium">生成总结</div>
-            <label className="mb-1 block text-[11px] text-gray-500">
-              总结模型
-            </label>
+          <div ref={summaryRef} role="dialog" aria-modal="true" aria-label="生成总结"
+            className="max-h-full w-full max-w-md overflow-y-auto rounded-2xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-xl">
+            <h2 className="mb-4 text-base font-semibold">生成本轮总结</h2>
+            <label className="mb-1.5 block text-xs text-gray-400" htmlFor="summary-model">总结模型</label>
             <select
+              id="summary-model"
+              disabled={preparing}
               value={summarizer}
               onChange={(event) => {
                 setSummarizer(event.target.value);
                 setSummarizerEffort("");
+                setSummarizerSearch(false);
               }}
-              className="mb-2 w-full rounded border border-[#2a2f3a] bg-[#12151d] px-2 py-1 text-sm"
+              className="mb-3 h-11 w-full rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2 text-sm"
             >
-              <option value="paid">当前付费模型</option>
-              {paidSummaries.map((model) => (
-                <option key={model.value} value={model.value}>
-                  {model.label}
-                </option>
-              ))}
-              {freeModels.map((model) => (
-                <option key={model.canonical} value={model.canonical}>
-                  {model.label}
-                </option>
-              ))}
-            </select>
-            {!summarizer.startsWith("paid") && (
-              <>
-                <label className="mb-2 flex items-center gap-2 text-[11px] text-gray-400">
-                  <input
-                    type="checkbox"
-                    checked={
-                      summarizerSearch &&
-                      !!freeModels.find((model) => model.canonical === summarizer)
-                        ?.web_search
-                    }
-                    disabled={
-                      !freeModels.find((model) => model.canonical === summarizer)
-                        ?.web_search
-                    }
-                    onChange={(event) =>
-                      setSummarizerSearch(event.target.checked)
-                    }
-                  />
-                  联网搜索（仅在模型声明支持时可用）
-                </label>
-                <label className="mb-1 block text-[11px] text-gray-500">
-                  思考档位
-                </label>
-                <select
-                  value={summarizerEffort}
-                  onChange={(event) => setSummarizerEffort(event.target.value)}
-                  className="mb-2 w-full rounded border border-[#2a2f3a] bg-[#12151d] px-2 py-1 text-sm"
-                  aria-label="摘要模型思考档位"
-                  disabled={
-                    !(
-                      freeModels.find((model) => model.canonical === summarizer)
-                        ?.thinking_levels.length ?? 0
-                    )
-                  }
-                  title={
-                    freeModels.find((model) => model.canonical === summarizer)
-                      ?.thinking_levels.length
-                      ? undefined
-                      : "该模型的思考强度不可调"
-                  }
-                >
-                  <option value="">默认档位</option>
-                  {(freeModels.find((model) => model.canonical === summarizer)
-                    ?.thinking_levels ?? []
-                  ).map((level) => (
-                    <option key={level} value={level}>
-                      {effortLabel(level)}
+              <optgroup label="付费模型">
+                {!summaryAvailable && <option value={summarizer} disabled>请选择可用模型</option>}
+                {paidModels.map((model) => (
+                  <option key={model.value} value={model.value}>付费 · {model.label}</option>
+                ))}
+              </optgroup>
+              {!!freeModels.length && (
+                <optgroup label="免费网页">
+                  {freeModels.map((model) => (
+                    <option key={model.canonical} value={model.canonical}>
+                      {model.vendorLabel} · {model.label}
                     </option>
                   ))}
-                </select>
-              </>
-            )}
-            <label className="mb-1 block text-[11px] text-gray-500">模板</label>
-            <select
-              value={template}
-              onChange={(event) => setTemplate(event.target.value)}
-              className="mb-3 w-full rounded border border-[#2a2f3a] bg-[#12151d] px-2 py-1 text-sm"
-            >
-              <option value="standard">标准</option>
-              <option value="concise">精简</option>
-              <option value="detailed">详尽</option>
-              <option value="comparison">对比表</option>
+                </optgroup>
+              )}
             </select>
+            {freeSummaryModel?.web_search && (
+              <label className="mb-3 flex items-center gap-2 text-sm text-gray-300">
+                <input
+                  type="checkbox"
+                  disabled={preparing}
+                  checked={summarizerSearch}
+                  onChange={(event) => setSummarizerSearch(event.target.checked)}
+                />
+                联网搜索
+              </label>
+            )}
+            {!!freeSummaryModel?.thinking_levels.length && (
+              <select
+                disabled={preparing}
+                value={summarizerEffort}
+                onChange={(event) => setSummarizerEffort(event.target.value)}
+                className="mb-3 h-10 w-full rounded-lg border border-[#2a2f3a] bg-[#12151d] px-2 text-sm"
+                aria-label="总结模型思考档位"
+              >
+                <option value="">默认档位</option>
+                {freeSummaryModel.thinking_levels.map((level) => (
+                  <option key={level} value={level}>{effortLabel(level)}</option>
+                ))}
+              </select>
+            )}
+            <div className="mb-2 text-xs text-gray-400">总结方式</div>
+            <div className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {Object.entries(TEMPLATE_LABEL).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={preparing}
+                  aria-pressed={template === id}
+                  onClick={() => setTemplate(id)}
+                  className={`h-10 rounded-lg border text-sm ${template === id
+                    ? "border-indigo-400 bg-indigo-500/15 text-indigo-300" : "border-[#2a2f3a] text-gray-300"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setSummaryOpen(false)}
-                className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs"
+                onClick={() => {
+                  dismissPreview();
+                  setSummaryOpen(false);
+                }}
+                className="h-10 rounded-lg border border-[#2a2f3a] px-4 text-sm disabled:opacity-40"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={previewBusy}
+                disabled={!canChange || !summaryAvailable}
                 onClick={() => void requestSummary()}
-                className="rounded-md bg-indigo-500 px-3 py-1.5 text-xs text-white disabled:opacity-40"
+                className="h-10 rounded-lg bg-indigo-500 px-4 text-sm font-medium text-white disabled:opacity-40"
               >
-                下一步
+                {preparing ? "预览中…" : "预览发送内容"}
               </button>
             </div>
           </div>
@@ -3093,56 +2927,56 @@ export default function MultiChatView({
 
       {preview && previewAction && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4">
-          <div className="flex max-h-[85%] w-full max-w-md flex-col rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4">
-            <div className="mb-2 text-sm font-medium">
+          <div ref={previewRef} role="dialog" aria-modal="true" aria-label="确认外发"
+            className="flex max-h-full w-full max-w-lg flex-col rounded-2xl border border-[#2a2f3a] bg-[#141821] p-4 shadow-xl sm:p-5">
+            <div className="mb-3 text-base font-semibold">
               {previewAction.type === "send"
                 ? previewAction.participantId
-                  ? "确认外发（单席）"
-                  : "确认外发（广播）"
+                  ? "确认单独提问"
+                  : "确认发送给所选模型"
                 : previewAction.type === "retry"
-                  ? "确认重试外发"
-                  : "确认总结外发"}
+                  ? "确认重新提问"
+                  : "确认发送并总结"}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto text-[11px] leading-relaxed text-gray-400">
+            <div className="min-h-0 flex-1 overflow-y-auto break-words text-[13px] leading-relaxed text-gray-400">
               <div className="mb-1 text-gray-500">将发送的问题</div>
-              <div className="mb-2 whitespace-pre-wrap break-words rounded bg-[#12151d] p-2 text-gray-200">
+              <div className="mb-3 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-[#12151d] p-3 text-sm text-gray-200">
                 {preview.user_text}
               </div>
               {previewAction.type !== "summary" ? (
                 <>
-                  <div className="mb-1 text-gray-500">
-                    接收方与将收到的历史范围
-                  </div>
-                  <div className="space-y-1">
+                  <div className="mb-1.5 text-gray-400">接收模型 · {preview.participants.length} 个</div>
+                  <div className="space-y-2">
                     {preview.participants.map((participant) => (
-                      <div
-                        key={participant.participant_id}
-                        className="rounded border border-[#2a2f3a] px-2 py-1"
-                      >
-                        <span className="text-gray-200">{participant.label}</span>
-                        <span className="ml-1 text-gray-500">
-                          {participant.vendor} · {participant.model}
-                        </span>
-                        <span className="ml-1 text-gray-500">
-                          历史 {participant.history_messages} 条 /{" "}
-                          {participant.history_chars} 字 → 合计{" "}
-                          {participant.projected_chars} 字
-                        </span>
-                        {/* guest（清言纯无凭据）可直接发送，不标「将失败」；
-                            其余未登录仍提示。 */}
-                        {participant.login_state !== "ready" &&
-                          participant.login_state !== "guest" && (
-                            <span className="ml-1 text-amber-300">
-                              未登录（将失败）
-                            </span>
+                      <div key={participant.participant_id} className="rounded-lg border border-[#2a2f3a] px-3 py-2">
+                        <div className="flex items-center gap-1.5 text-sm font-medium text-gray-200">
+                          <VendorBadge
+                            paid={participant.vendor === "paid"}
+                            vendor={vendors.find((item) => item.id === participant.vendor)}
+                          />
+                          <span className="min-w-0">{participant.label}</span>
+                          {participant.login_state === "guest" && <span className="text-xs text-gray-400">游客</span>}
+                          {!["ready", "guest"].includes(participant.login_state) && (
+                            <span className="shrink-0 text-xs text-amber-300">未登录，无法回答</span>
                           )}
+                        </div>
+                        <div className="mt-1">
+                          {participant.endpoint_hint || vendors.find((item) => item.id === participant.vendor)?.label || participant.vendor}
+                          {" · "}{participant.model}
+                          {participant.effort && ` · 思考${effortLabel(participant.effort)}`}
+                          {participant.search && " · 联网"}
+                        </div>
+                        历史 {participant.history_messages} 条（{participant.history_chars} 字），共 {participant.projected_chars} 字
                       </div>
                     ))}
                   </div>
+                  {preview.unavailable.length > 0 && (
+                    <p className="mt-2 text-amber-300">本次跳过：{preview.unavailable.join("、")}</p>
+                  )}
                 </>
               ) : (
                 <>
-                  <div className="mb-1 text-gray-500">总结服务</div>
+                  <div className="mb-1 text-gray-500">总结服务 · {TEMPLATE_LABEL[previewAction.template]}</div>
                   <div className="mb-2 rounded border border-[#2a2f3a] px-2 py-1 text-gray-200">
                     {preview.endpoint_hint ||
                       preview.resolved_summarizer ||
@@ -3178,7 +3012,7 @@ export default function MultiChatView({
                         >
                           <span className="text-gray-200">{source.label}</span>
                           <span className="ml-1 text-gray-500">
-                            {source.vendor} · {source.model}
+                            {source.vendor === "paid" ? "付费模型" : source.vendor} · {source.model}
                           </span>
                           <span className="ml-1 text-gray-500">
                             {source.failed
@@ -3193,17 +3027,23 @@ export default function MultiChatView({
                   </div>
                 </>
               )}
-              <p className="mt-2 text-[10px] text-amber-300/80">
-                免费产品可能记录 prompt 用于改进服务；请勿发送敏感内容。
-              </p>
+              {previewFree && (
+                <p className="mt-2 text-xs text-amber-300">
+                  网页服务可能记录提问和历史，请勿发送敏感内容。
+                </p>
+              )}
             </div>
+            {previewPaid && (
+              <p className="mt-3 shrink-0 rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-300">
+                本次将调用 {previewAction.type === "summary" ? 1 : preview.participants.filter((item) => item.vendor === "paid").length} 个付费模型，可能产生费用。
+              </p>
+            )}
             <div className="mt-3 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  dismissPreview();
-                }}
-                className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs"
+                disabled={previewBusy}
+                onClick={dismissPreview}
+                className="h-10 rounded-lg border border-[#2a2f3a] px-4 text-sm disabled:opacity-40"
               >
                 取消
               </button>
@@ -3211,7 +3051,7 @@ export default function MultiChatView({
                 type="button"
                 disabled={previewBusy}
                 onClick={() => void confirmPreview()}
-                className="rounded-md bg-indigo-500 px-3 py-1.5 text-xs text-white disabled:opacity-40"
+                className="h-10 rounded-lg bg-indigo-500 px-4 text-sm font-medium text-white disabled:opacity-40"
               >
                 {previewBusy ? "发送中…" : "确认并发送"}
               </button>
@@ -3237,7 +3077,8 @@ export default function MultiChatView({
             >
               <button
                 type="button"
-                className="block w-full px-3 py-1.5 text-left text-xs text-red-400 transition hover:bg-red-500/10 hover:text-red-300"
+                disabled={!canChange}
+                className="block w-full px-3 py-1.5 text-left text-xs text-red-400 transition hover:bg-red-500/10 hover:text-red-300 disabled:opacity-40"
                 onClick={() => {
                   // 点击时刻再核身份（codex r1 P1-1 / r2 P2）：读**实时**
                   // chatIdRef（不是渲染期 detailReady）——菜单开着时切走了
@@ -3247,7 +3088,7 @@ export default function MultiChatView({
                   removeParticipantFlow(participant.id, participant.label);
                 }}
               >
-                移除席位
+                移除模型
               </button>
             </div>
           );

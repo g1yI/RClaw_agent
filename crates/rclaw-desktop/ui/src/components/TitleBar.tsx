@@ -71,7 +71,7 @@ export default function TitleBar({
   syncPending?: number;
   activityPulse: boolean;
   onOpenActivity: () => void;
-  onToggleTaskPanel: () => void;
+  onToggleTaskPanel?: () => void;
 }) {
   const [maximized, setMaximized] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -177,9 +177,11 @@ export default function TitleBar({
             </span>
           </BarButton>
         )}
-        <BarButton title={taskPanelOpen ? "收起任务面板" : "展开任务面板"} onClick={onToggleTaskPanel}>
-          <PanelRightIcon active={taskPanelOpen} />
-        </BarButton>
+        {onToggleTaskPanel && (
+          <BarButton title={taskPanelOpen ? "收起任务面板" : "展开任务面板"} onClick={onToggleTaskPanel}>
+            <PanelRightIcon active={taskPanelOpen} />
+          </BarButton>
+        )}
 
         {/* 浏览器快捷入口：窗控按钮左侧（最大/最小化左边）。地球图标点亮 =
             可见浏览器窗口已开启（用户可像 Firefox 一样上网，与助手共享会话）。 */}

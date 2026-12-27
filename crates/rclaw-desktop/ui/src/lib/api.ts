@@ -322,6 +322,7 @@ export interface MultiPreviewParticipant {
   effort: string | null;
   search: boolean;
   login_state: string;
+  endpoint_hint: string | null;
   history_messages: number;
   history_chars: number;
   projected_chars: number;
@@ -344,6 +345,7 @@ export interface MultiPreviewDto {
   round_id: string | null;
   user_text: string;
   participants: MultiPreviewParticipant[];
+  unavailable: string[];
   summarizer_model: string | null;
   summarizer_effort: string | null;
   summarizer_search: boolean;
@@ -1919,12 +1921,12 @@ export const api = {
     }),
 
   /** 取消整轮（participantId 为空）或单个参与者当前尝试。 */
-  multiChatCancel: (chatId: string, participantId?: string | null) =>
-    invoke<boolean>("multi_chat_cancel", { chatId, participantId }),
+  multiChatCancel: (chatId: string, participantId?: string | null, activeOnly = false) =>
+    invoke<boolean>("multi_chat_cancel", { chatId, participantId, activeOnly }),
 
-  /** 总结可选付费模型（value = "paid:<model>"）。 */
+  /** 对比和总结共用付费配置。participant_model 为空表示已列出同款模型。 */
   multiChatSummaryModels: () =>
-    invoke<Array<{ value: string; label: string }>>(
+    invoke<Array<{ value: string; label: string; participant_model: string | null }>>(
       "multi_chat_summary_models",
       {},
     ),

@@ -3010,12 +3010,22 @@ impl SlashRegistry {
     }
 
     /// 按模型 profile 构造一个**不落盘**的付费 provider（多模型对比的总结用）。
-    ///
-    /// 与 `set_model_at` 使用同一套同源/鉴权校验，但不修改配置与 live provider。
     pub fn build_provider_for_model(
         &self,
         model: &str,
     ) -> Result<(ProviderConfig, Arc<dyn rclaw_llm::Provider>), String> {
+        let (pcfg, _) = self.paid_model_config(model)?;
+        let built: Arc<dyn rclaw_llm::Provider> = Arc::from(
+            rclaw_llm::build_provider(pcfg.clone())
+                .map_err(|error| format!("构造付费 provider 失败：{error}"))?,
+        );
+        Ok((pcfg, built))
+    }
+
+    /// 对比选型和外发预览只需配置与上下文长度，无需为每个候选创建 HTTP 客户端。
+    ///
+    /// 与 `set_model_at` 使用同一套同源/鉴权校验，但不修改配置与 live provider。
+    pub fn paid_model_config(&self, model: &str) -> Result<(ProviderConfig, usize), String> {
         let profile =
             resolve_model_spec(model).ok_or_else(|| format!("不支持的模型「{model}」"))?;
         let current_cfg = self
@@ -3069,11 +3079,8 @@ impl SlashRegistry {
                 "provider「{target_provider}」使用自定义鉴权头，官方 profile 只接受 bearer"
             ));
         }
-        let built: Arc<dyn rclaw_llm::Provider> = Arc::from(
-            rclaw_llm::build_provider(pcfg.clone())
-                .map_err(|error| format!("构造付费 provider 失败：{error}"))?,
-        );
-        Ok((pcfg, built))
+        rclaw_llm::config::validate_provider_config(&pcfg).map_err(|error| error.to_string())?;
+        Ok((pcfg, profile.context_length))
     }
 
     /// `/search` 显示状态；`/search <provider>` 把方式移到首位；

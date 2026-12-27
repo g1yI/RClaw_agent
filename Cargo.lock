@@ -4550,6 +4550,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rfd",
  "rqrr",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2",

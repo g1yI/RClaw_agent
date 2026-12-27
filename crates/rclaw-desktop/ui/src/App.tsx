@@ -1458,6 +1458,9 @@ ${event.payload.command}
     drawerViaBack.current = false;
     setDrawerOpen(false);
   }, []);
+  useEffect(() => {
+    if (!compactLayout && !multiOpen && drawerOpen) closeDrawer();
+  }, [compactLayout, multiOpen, drawerOpen, closeDrawer]);
   /** 从侧栏进入文档时保留群聊草稿、活动详情和对比页，返回后继续使用。 */
   const openDocumentsBrowser = useCallback(() => {
     const open = () => {
@@ -1615,6 +1618,11 @@ ${event.payload.command}
       // 免得关掉前景页并丢掉未发送的草稿。
       if (event.isComposing) return;
       if (dispatchBackKey()) return;
+      if (multiOpenRef.current && drawerOpenRef.current) {
+        event.preventDefault();
+        closeDrawer();
+        return;
+      }
       const s = settingsRef.current;
       if (s) {
         event.preventDefault();
@@ -8239,7 +8247,7 @@ ${event.payload.command}
       if (key === "k") {
         if (settingsRef.current || activityRef.current || roomIdRef.current) return;
         event.preventDefault();
-        if (compactLayout && !drawerOpenRef.current) {
+        if ((compactLayout || multiOpenRef.current) && !drawerOpenRef.current) {
           drawerViaBack.current = false;
           setDrawerOpen(true);
         }
@@ -8308,11 +8316,11 @@ ${event.payload.command}
   } else {
     const activeBusy = busyFor(activeId);
     const activeEntries = entriesByChat.get(activeId) ?? [];
-    const overlayOpen = settings !== null || activity !== null || roomId !== null;
+    const useDrawer = compactLayout || multiOpen;
     body = (
       <div className="flex h-full">
-        {compactLayout && drawerOpen && <DrawerScrim onClose={closeDrawer} />}
-        {compactLayout ? (
+        {useDrawer && drawerOpen && <DrawerScrim onClose={closeDrawer} />}
+        {useDrawer ? (
           drawerOpen ? (
             <Drawer>
               <Sidebar
@@ -8503,15 +8511,17 @@ ${event.payload.command}
             />
           </div>
         )}
-        {!compactLayout && !sidebarCollapsed && <ResizeHandle onDrag={resizeLeft} />}
+        {!useDrawer && !sidebarCollapsed && <ResizeHandle onDrag={resizeLeft} />}
 
         {/* 主内容区：Chat 始终挂载（设置/活动/群聊为覆盖层）。 */}
         <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-          <SyncChatBar
-            chatId={activeId}
-            runningOn={syncMarks[activeId] ? syncMarks[activeId].running_on : undefined}
-            onError={setErrorToast}
-          />
+          {!multiOpen && (
+            <SyncChatBar
+              chatId={activeId}
+              runningOn={syncMarks[activeId] ? syncMarks[activeId].running_on : undefined}
+              onError={setErrorToast}
+            />
+          )}
           <div className="relative min-h-0 flex-1">
             {agentState === "starting" && (
               <div className="absolute bottom-0 left-0 right-0 top-0 flex h-full flex-col items-center justify-center gap-3 text-sm text-gray-400">
@@ -8601,9 +8611,7 @@ ${event.payload.command}
                 onQueueSendNow={(item) => {
                   void dispatchQueuedItem(activeId, item, true);
                 }}
-                suspended={
-                  settings !== null || activity !== null || roomId !== null || docsVisible
-                }
+                suspended={otherOverlayOpen || docsVisible}
                 futureThinkingCollapsed={futureThinkingCollapsed[activeId] ?? false}
                 onToggleThinking={(collapsed) =>
                   setFutureThinkingCollapsed((prev) => ({ ...prev, [activeId]: collapsed }))
@@ -8674,8 +8682,7 @@ ${event.payload.command}
                 suspendBack={
                   settings !== null || activity !== null || drawerOpen || docsVisible
                 }
-                // 抽屉 scrim 与本页同为 z-40 且本页后渲染：抽屉开时本页
-                // 不接收指针，点击落到遮罩上收起抽屉（codex r7 基线 P1）。
+                // 抽屉打开时让对比页退到遮罩下。
                 blockPointer={drawerOpen}
               />
             )}
@@ -8832,7 +8839,7 @@ ${event.payload.command}
             )}
           </div>
         </div>
-        {taskPanelOpen && agentState === "ready" && !compactLayout && (
+        {taskPanelOpen && agentState === "ready" && !useDrawer && (
           <>
             <ResizeHandle onDrag={resizeRight} />
             <TaskPanel
@@ -8863,11 +8870,11 @@ ${event.payload.command}
             status && !status.wizard_needed ? () => openSettings() : undefined
           }
           syncPending={syncPending}
-          onToggleTaskPanel={toggleTaskPanel}
+          onToggleTaskPanel={multiOpen ? undefined : toggleTaskPanel}
         />
       )}
       {/* 紧凑布局（含 Android 横屏/平板）统一顶栏：☰ / 标题 / 活动 / 设置。 */}
-      {compactLayout && status && !status.wizard_needed && (
+      {compactLayout && !multiOpen && status && !status.wizard_needed && (
         <MobileTopBar
           title={activeChatTitle}
           titleScroll={titleScroll}

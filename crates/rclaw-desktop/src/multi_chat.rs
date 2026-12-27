@@ -5,7 +5,7 @@
 //! - 每次广播/重试/总结都必须持有服务端生成的**外发预览票据**（§26.1/§26.3），
 //!   票据绑定正文、参与者快照、账号指纹、凭据代际与历史投影，派发前再复核一次；
 //! - 每轮一个 `round_id`，用户消息只投影一次；重试沿用原轮快照；
-//! - 总结可选付费（当前 live provider）或 free 模型，4 种 chatAllAI2_new 模板。
+//! - 对比与总结均可选择免费网页模型或付费模型，支持 4 种总结模板。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -13,11 +13,14 @@ use std::sync::{Arc, Mutex};
 use rclaw_core::{ChatRequest, Message, Role};
 use rclaw_llm::web::projection::WebChatInput;
 use rclaw_llm::web::WebVendor;
-use rclaw_runtime::web_models::WebModels;
+use rclaw_llm::{Provider, ProviderConfig, WebModel};
+use rclaw_runtime::web_models::{CredentialLease, WebModels};
+use rclaw_runtime::SlashRegistry;
 use rclaw_store::web_store::{
     FreeMultiStore, MultiAttempt, MultiMessage, MultiParticipant, MultiPreview, MultiRound,
     MultiSummary,
 };
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -340,6 +343,7 @@ fn material_incomplete_reason(vendor_id: &str) -> &'static str {
 fn failure_reason(code: &str) -> &'static str {
     match code {
         "auth_expired" | "needs_login" => "需要登录或登录已失效",
+        "paid_auth" => "付费模型鉴权失败，请检查 API 密钥和模型权限",
         "forbidden" => "账号无权使用该模型",
         "captcha" => "需要完成人机验证",
         "rate_limited" => "请求过于频繁",
@@ -355,6 +359,20 @@ fn failure_reason(code: &str) -> &'static str {
         "interrupted" => "任务被中断",
         "egress_changed" => "外发确认已失效（账号或历史已变化），请重新确认",
         _ => "调用失败",
+    }
+}
+
+fn paid_error_code(error: &rclaw_llm::LlmError) -> &'static str {
+    use rclaw_llm::LlmError;
+    match error {
+        LlmError::BadStatus {
+            status: 401 | 403, ..
+        } => "paid_auth",
+        LlmError::BadStatus { status: 429, .. } => "rate_limited",
+        LlmError::StreamAborted(message) if message == "超时" => "timeout",
+        LlmError::StreamAborted(message) if message == "已取消" => "cancelled",
+        LlmError::StreamAborted(_) => "protocol_aborted",
+        _ => "error",
     }
 }
 
@@ -459,6 +477,7 @@ pub struct PreviewParticipantDto {
     pub effort: Option<String>,
     pub search: bool,
     pub login_state: String,
+    pub endpoint_hint: Option<String>,
     pub history_messages: usize,
     pub history_chars: usize,
     pub projected_chars: usize,
@@ -481,6 +500,7 @@ pub struct MultiPreviewDto {
     pub round_id: Option<String>,
     pub user_text: String,
     pub participants: Vec<PreviewParticipantDto>,
+    pub unavailable: Vec<String>,
     pub summarizer_model: Option<String>,
     pub summarizer_effort: Option<String>,
     pub summarizer_search: bool,
@@ -536,6 +556,7 @@ struct PreviewParticipantEntry {
     model: String,
     effort: Option<String>,
     search: bool,
+    endpoint_hint: Option<String>,
     account_fingerprint: String,
     credential_generation: u64,
     history_ids: Vec<String>,
@@ -610,9 +631,13 @@ struct SummaryPayload {
 
 /// 总结来源归因：preview 与执行必须用同一文案（否则 prompt_sha256 不一致）。
 fn summary_attribution(vendor: &str, model: &str, label: &str) -> String {
-    let vendor_name = WebVendor::from_id(vendor)
-        .map(|vendor| vendor.label().to_string())
-        .unwrap_or_else(|| "未知厂商".to_string());
+    let vendor_name = if vendor == "paid" {
+        "付费模型"
+    } else {
+        WebVendor::from_id(vendor)
+            .map(|vendor| vendor.label())
+            .unwrap_or("未知厂商")
+    };
     // R7 P2-03：旧预览可能保存未核实的 model；含码/为空一律用固定占位。
     let model_name = if model.trim().is_empty()
         || rclaw_store::redact::contains_pairing_code_in_filename(model)
@@ -1097,22 +1122,163 @@ impl Drop for DeleteGuard<'_> {
 // 组件装配
 // ---------------------------------------------------------------------------
 
-fn components(
-    state: &State<'_, AppState>,
-) -> Result<
-    (
-        FreeMultiStore,
-        Arc<WebModels>,
-        Arc<rclaw_runtime::SlashRegistry>,
-    ),
-    String,
-> {
+fn components(state: &State<'_, AppState>) -> Result<(FreeMultiStore, Arc<SlashRegistry>), String> {
     let session = state.session().ok_or("agent 尚未启动")?;
     let slash = state.slash().ok_or("agent 尚未启动")?;
-    let web = slash
-        .web_models()
-        .ok_or_else(|| "免费网页模型未启用".to_string())?;
-    Ok((FreeMultiStore::new(session), web, slash))
+    Ok((FreeMultiStore::new(session), slash))
+}
+
+// 付费参与者使用明确的 profile；自定义当前模型用路由键固定，不能在切换
+// 全局模型后把原线程静默转发给另一个模型。
+fn live_participant_id(config: &ProviderConfig) -> String {
+    format!("paid@{}:{}", config.route_key(), config.default_model)
+}
+
+fn same_paid_model(a: &ProviderConfig, b: &ProviderConfig) -> bool {
+    a.name == b.name && a.default_model == b.default_model && a.base_url == b.base_url
+}
+
+fn paid_identity(config: &ProviderConfig) -> String {
+    // 预览只持久化指纹，API key 和带查询参数的 URL 不进票据/前端。
+    digest(&format!(
+        "{}:{:?}:{:?}:{}:{}",
+        config.route_key(),
+        config.auth,
+        config.reasoning,
+        config.max_tokens,
+        digest(config.api_key.expose_secret())
+    ))
+}
+
+fn paid_endpoint(config: &ProviderConfig) -> Result<String, String> {
+    reqwest::Url::parse(&config.base_url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some())
+        .map(|url| url.origin().ascii_serialization())
+        .ok_or_else(|| "付费模型的 API 地址无效".to_string())
+}
+
+enum ParticipantTarget {
+    Web(Arc<WebModels>, WebModel),
+    Paid(Box<ProviderConfig>, usize),
+}
+
+impl ParticipantTarget {
+    fn resolve(slash: &SlashRegistry, vendor: &str, model: &str) -> Result<Self, String> {
+        if vendor == "paid" {
+            let (config, context) = if let Some(id) = model.strip_prefix("paid:") {
+                let (config, context) = slash
+                    .paid_model_config(id)
+                    .map_err(|_| "付费模型不可用，请检查模型配置和 API 密钥")?;
+                if config.default_model != id {
+                    return Err("付费模型标识无效".into());
+                }
+                (config, context)
+            } else {
+                let config = slash.current_config()?;
+                if live_participant_id(&config) != model {
+                    return Err("当前付费模型已变更，请移除后重新添加".into());
+                }
+                if slash
+                    .paid_model_config(&config.default_model)
+                    .is_ok_and(|(profile, _)| same_paid_model(&profile, &config))
+                {
+                    return Err("请使用列表中的同名付费模型，避免重复计费".into());
+                }
+                // 自定义端点未声明 profile 时沿用运行时的未知窗口估算。
+                (
+                    config,
+                    rclaw_runtime::options::COMPRESSION_DEFAULT_ASSUMED_CONTEXT_LENGTH,
+                )
+            };
+            if outbound_text_has_pairing_code(&config.default_model) {
+                return Err("付费模型名包含配对码，已拦截".into());
+            }
+            paid_endpoint(&config)?;
+            return Ok(Self::Paid(Box::new(config), context));
+        }
+        let web = slash.web_models().ok_or("免费网页模型未启用")?;
+        let entry = web.resolve(model).ok_or("模型不在当前目录，请移除或更换")?;
+        if entry.vendor().id() != vendor {
+            return Err("模型与厂商不匹配".into());
+        }
+        Ok(Self::Web(web, entry))
+    }
+
+    fn settings(&self, effort: Option<&str>, search: bool) -> (Option<String>, bool) {
+        match self {
+            Self::Web(_, model) => (model.normalize_effort(effort), search && model.web_search),
+            Self::Paid(..) => (None, false),
+        }
+    }
+
+    /// 从刚复核过的配置直接构造本次请求的 provider，期间不切换全局模型。
+    async fn admit(
+        self,
+        entry: &PreviewParticipantEntry,
+        token: &CancellationToken,
+    ) -> Result<(Arc<dyn Provider>, Option<(Arc<WebModels>, CredentialLease)>), &'static str> {
+        match self {
+            Self::Paid(config, _) => {
+                if paid_identity(&config) != entry.account_fingerprint {
+                    return Err("egress_changed");
+                }
+                let provider = rclaw_llm::build_provider(*config).map_err(|_| "unavailable")?;
+                Ok((Arc::from(provider), None))
+            }
+            Self::Web(web, model) => {
+                let vendor = model.vendor();
+                // 清言纯游客放行，不能把已登录的旧网页账号降级成游客外发。
+                let guest = vendor == WebVendor::Glm && web.credential(vendor).is_none();
+                if web.generation(vendor) != entry.credential_generation
+                    || web.account_fingerprint(vendor).unwrap_or_default()
+                        != entry.account_fingerprint
+                {
+                    return Err("egress_changed");
+                }
+                web.ensure_ready_async_with(vendor, token)
+                    .await
+                    .map_err(|e| error_code_of(&e))?;
+                if web.generation(vendor) != entry.credential_generation {
+                    return Err("egress_changed");
+                }
+                let (provider, lease) = web
+                    .provider_at_generation(
+                        &model,
+                        entry.credential_generation,
+                        entry.effort.clone(),
+                        entry.search,
+                        None,
+                    )
+                    .map_err(|e| error_code_of(&e))?;
+                if lease.generation() != entry.credential_generation
+                    || lease.fingerprint() != entry.account_fingerprint
+                {
+                    return Err("egress_changed");
+                }
+                if !guest && !WebModels::account_scope_credential_ok(vendor, provider.credential())
+                {
+                    return Err("needs_login");
+                }
+                Ok((provider, Some((web, lease))))
+            }
+        }
+    }
+
+    fn limits(&self) -> (usize, usize) {
+        let (context, output, chars) = match self {
+            Self::Web(_, model) => (
+                model.context_length,
+                model.max_tokens,
+                rclaw_llm::web::projection::vendor_prompt_char_cap(model.vendor()),
+            ),
+            Self::Paid(config, context) => (*context, config.max_tokens.min(8_192), 0),
+        };
+        (
+            context.saturating_sub(output as usize).saturating_sub(512),
+            chars,
+        )
+    }
 }
 
 /// 参与席位的实时登录态展示值（participant_dto 与预览参与者 DTO 同口径，
@@ -1127,14 +1293,17 @@ fn participant_login_state(web: &WebModels, vendor: WebVendor) -> String {
     }
 }
 
-fn participant_dto(
-    _store: &FreeMultiStore,
-    web: &WebModels,
-    participant: MultiParticipant,
-) -> ParticipantDto {
-    let login_state = match web.resolve(&participant.model) {
-        Some(model) => participant_login_state(web, model.vendor()),
-        None => "unavailable".to_string(),
+fn participant_dto(slash: &SlashRegistry, participant: MultiParticipant) -> ParticipantDto {
+    let login_state = if participant.vendor == "paid" {
+        "ready".to_string()
+    } else {
+        slash
+            .web_models()
+            .and_then(|web| {
+                web.resolve(&participant.model)
+                    .map(|model| participant_login_state(&web, model.vendor()))
+            })
+            .unwrap_or_else(|| "unavailable".to_string())
     };
     // R4 P1-04：旧记录标签命中配对码时不回显原值（保存入口已拒绝新增）。
     let label = sanitize_multi_label(&participant.label, &participant.vendor, &participant.model);
@@ -1150,7 +1319,7 @@ fn participant_dto(
     }
 }
 
-fn detail(store: &FreeMultiStore, web: &WebModels, id: &str) -> Result<MultiChatDto, String> {
+fn detail(store: &FreeMultiStore, slash: &SlashRegistry, id: &str) -> Result<MultiChatDto, String> {
     let chat = store
         .get_chat(id)
         .map_err(|e| e.to_string())?
@@ -1159,7 +1328,7 @@ fn detail(store: &FreeMultiStore, web: &WebModels, id: &str) -> Result<MultiChat
         .participants(id)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|participant| participant_dto(store, web, participant))
+        .map(|participant| participant_dto(slash, participant))
         .collect();
     let mut rounds = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -1263,18 +1432,34 @@ fn new_id(prefix: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn participant_entry(
     store: &FreeMultiStore,
-    web: &WebModels,
+    slash: &SlashRegistry,
     chat_id: &str,
     participant_id: &str,
     label: &str,
-    vendor: WebVendor,
+    vendor: &str,
     model: &str,
     effort: Option<&str>,
     search: bool,
     before_round: Option<&str>,
     question: &str,
-    max_input_tokens: usize,
 ) -> Result<PreviewParticipantEntry, String> {
+    let target = ParticipantTarget::resolve(slash, vendor, model)?;
+    let (max_input_tokens, max_prompt_chars) = target.limits();
+    let (account_fingerprint, credential_generation, endpoint_hint) = match &target {
+        ParticipantTarget::Web(web, model) => (
+            web.account_fingerprint(model.vendor()).unwrap_or_default(),
+            web.generation(model.vendor()),
+            None,
+        ),
+        ParticipantTarget::Paid(config, _) => {
+            (paid_identity(config), 0, Some(paid_endpoint(config)?))
+        }
+    };
+    let (effort, search) = if before_round.is_some() {
+        (effort.map(str::to_string), search)
+    } else {
+        target.settings(effort, search)
+    };
     // 重试旧轮：直接复用该轮已确认过的冻结投影（后续新增回答不得混入）。
     let frozen = match before_round {
         Some(round_id) => {
@@ -1339,19 +1524,20 @@ fn participant_entry(
         current: &current,
         media: &[],
         max_input_tokens,
-        max_prompt_chars: rclaw_llm::web::projection::vendor_prompt_char_cap(vendor),
+        max_prompt_chars,
     })
     .map_err(|error| format!("投影失败: {error}"))?;
     Ok(PreviewParticipantEntry {
         participant_id: participant_id.to_string(),
         // 旧记录里的标签可能含配对码：换成可信显示名（新增/修改入口直接拒绝）。
-        label: sanitize_multi_label(label, vendor.id(), model),
-        vendor: vendor.id().to_string(),
+        label: sanitize_multi_label(label, vendor, model),
+        vendor: vendor.to_string(),
         model: model.to_string(),
-        effort: effort.map(str::to_string),
+        effort,
         search,
-        account_fingerprint: web.account_fingerprint(vendor).unwrap_or_default(),
-        credential_generation: web.generation(vendor),
+        endpoint_hint,
+        account_fingerprint,
+        credential_generation,
         history_ids: history.iter().map(|message| message.id.clone()).collect(),
         history_chars: history
             .iter()
@@ -1384,15 +1570,14 @@ fn participant_entry(
 /// 广播预览（send/retry）：当前参与者的入轮快照 + 各自历史投影。
 fn broadcast_payload(
     store: &FreeMultiStore,
-    web: &WebModels,
+    slash: &SlashRegistry,
     chat_id: &str,
     text: &str,
-    before_round: Option<&str>,
     only: Option<&str>,
 ) -> Result<BroadcastPayload, String> {
     let participants = store.participants(chat_id).map_err(|e| e.to_string())?;
     if participants.is_empty() {
-        return Err("请先添加至少一个免费模型".into());
+        return Err("请先添加至少一个模型".into());
     }
     let mut entries = Vec::new();
     // R15-04：逐席独立解析——单席模型下架/厂商不匹配/投影失败只把该席剔除并
@@ -1408,40 +1593,19 @@ fn broadcast_payload(
         // 无法验证的旧标签。
         let safe_label =
             sanitize_multi_label(&participant.label, &participant.vendor, &participant.model);
-        let parsed = (|| -> Result<PreviewParticipantEntry, String> {
-            // R5 P2-03：旧记录里的 model 字段无法验证，下架原因只回显安全显示名
-            // 与固定原因，不把原模型 ID 带进预览/回执。
-            let model = web
-                .resolve(&participant.model)
-                .ok_or_else(|| format!("参与者「{safe_label}」的模型已不在目录中，请移除或更换"))?;
-            let vendor = model.vendor();
-            if vendor.id() != participant.vendor {
-                return Err(format!(
-                    "参与者「{}」的厂商与模型不匹配，请重新设置",
-                    safe_label
-                ));
-            }
-            let max_input_tokens = model
-                .context_length
-                .saturating_sub(model.max_tokens as usize)
-                .saturating_sub(512);
-            participant_entry(
-                store,
-                web,
-                chat_id,
-                &participant.id,
-                &participant.label,
-                vendor,
-                &model.canonical,
-                model
-                    .normalize_effort(participant.effort.as_deref())
-                    .as_deref(),
-                participant.search && model.web_search,
-                before_round,
-                text,
-                max_input_tokens,
-            )
-        })();
+        let parsed = participant_entry(
+            store,
+            slash,
+            chat_id,
+            &participant.id,
+            &participant.label,
+            &participant.vendor,
+            &participant.model,
+            participant.effort.as_deref(),
+            participant.search,
+            None,
+            text,
+        );
         match parsed {
             Ok(entry) => entries.push(entry),
             Err(reason) => unavailable.push((participant.id.clone(), safe_label.clone(), reason)),
@@ -1469,33 +1633,22 @@ fn broadcast_payload(
 /// 重试快照：原轮首个尝试的厂商/模型/档位/搜索/展示名。
 fn attempt_entry(
     store: &FreeMultiStore,
-    web: &WebModels,
+    slash: &SlashRegistry,
     round: &MultiRound,
     attempt: &MultiAttempt,
 ) -> Result<PreviewParticipantEntry, String> {
-    let vendor = WebVendor::from_id(&attempt.vendor).ok_or("未知厂商")?;
-    // R6 P2-03：旧 attempt 的 model 字段无法验证，错误文案只回显安全显示名。
-    let safe_label = sanitize_multi_label(&attempt.label, &attempt.vendor, &attempt.model);
-    let model = web
-        .resolve(&attempt.model)
-        .ok_or_else(|| format!("参与者「{safe_label}」的模型已不可用，无法重试"))?;
-    let max_input_tokens = model
-        .context_length
-        .saturating_sub(model.max_tokens as usize)
-        .saturating_sub(512);
     participant_entry(
         store,
-        web,
+        slash,
         &round.chat_id,
         &attempt.participant_id,
         &attempt.label,
-        vendor,
+        &attempt.vendor,
         &attempt.model,
         attempt.effort.as_deref(),
         attempt.search,
         Some(&round.id),
         &round.user_text,
-        max_input_tokens,
     )
 }
 
@@ -1524,8 +1677,43 @@ fn preview_dto(
     preview_id: &str,
     kind: &str,
     payload: &BroadcastPayload,
-    participants: Vec<PreviewParticipantDto>,
+    web: Option<&WebModels>,
 ) -> MultiPreviewDto {
+    let participants = payload
+        .participants
+        .iter()
+        .map(|entry| {
+            let (login_state, model) = if entry.vendor == "paid" {
+                (
+                    "ready".to_string(),
+                    entry
+                        .model
+                        .split_once(':')
+                        .map(|(_, id)| id)
+                        .unwrap_or("未知模型"),
+                )
+            } else {
+                let login = web
+                    .zip(WebVendor::from_id(&entry.vendor))
+                    .map(|(web, vendor)| participant_login_state(web, vendor))
+                    .unwrap_or_else(|| "unavailable".to_string());
+                (login, entry.model.as_str())
+            };
+            PreviewParticipantDto {
+                participant_id: entry.participant_id.clone(),
+                label: entry.label.clone(),
+                vendor: entry.vendor.clone(),
+                model: rclaw_store::redact::safe_display_text(model, "未知模型").into_owned(),
+                effort: entry.effort.clone(),
+                search: entry.search,
+                login_state,
+                endpoint_hint: entry.endpoint_hint.clone(),
+                history_messages: entry.request_messages,
+                history_chars: entry.request_chars,
+                projected_chars: entry.request_chars + entry.question_chars,
+            }
+        })
+        .collect();
     MultiPreviewDto {
         preview_id: preview_id.to_string(),
         kind: kind.to_string(),
@@ -1533,6 +1721,11 @@ fn preview_dto(
         round_id: None,
         user_text: payload.user_text.clone(),
         participants,
+        unavailable: payload
+            .unavailable
+            .iter()
+            .map(|(_, label, reason)| format!("{label}（{reason}）"))
+            .collect(),
         summarizer_model: None,
         summarizer_effort: None,
         summarizer_search: false,
@@ -1554,7 +1747,7 @@ pub async fn multi_chat_create(
     state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<MultiChatDto, String> {
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     let id = new_id("mc");
     let title = title
         .map(|title| title.trim().to_string())
@@ -1563,12 +1756,12 @@ pub async fn multi_chat_create(
     store
         .create_chat(&id, &title, now())
         .map_err(|e| e.to_string())?;
-    detail(&store, &web, &id)
+    detail(&store, &slash, &id)
 }
 
 #[tauri::command]
 pub async fn multi_chat_list(state: State<'_, AppState>) -> Result<Vec<MultiChatDto>, String> {
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     let chats = store.list_chats().map_err(|e| e.to_string())?;
     // 逐条读详情；「会话不存在」（侧栏删除与本次读取并发的级联删除，
     // codex r3 P2 / r4 P2 multi_chat.rs:1519）只跳过该条并记日志；**其它**
@@ -1576,7 +1769,7 @@ pub async fn multi_chat_list(state: State<'_, AppState>) -> Result<Vec<MultiChat
     // 的会话当成不存在、删除当前会话后误走兜底新建。
     let mut out = Vec::with_capacity(chats.len());
     for chat in chats {
-        match detail(&store, &web, &chat.id) {
+        match detail(&store, &slash, &chat.id) {
             Ok(dto) => out.push(dto),
             Err(error) if error == "会话不存在" => {
                 tracing::warn!(id = %chat.id, "对比会话已被并发删除，列表跳过");
@@ -1601,7 +1794,7 @@ pub struct MultiChatBriefDto {
 pub async fn multi_chat_list_brief(
     state: State<'_, AppState>,
 ) -> Result<Vec<MultiChatBriefDto>, String> {
-    let (store, _, _) = components(&state)?;
+    let (store, _) = components(&state)?;
     // P2-2（codex r1）：聚合查询一次取齐（会话元数据 + 席位数），不做逐会话
     // 子查询——并发删除时多次查询可能各自来自不同数据库快照。
     let rows = store.list_chat_briefs().map_err(|e| e.to_string())?;
@@ -1621,7 +1814,7 @@ pub async fn multi_chat_get(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<MultiChatDto, String> {
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     // 会话空闲时的残留收口（2026-12-09）：无活动 run 时把 queued/running 孤儿
     // 尝试标 interrupted，详情与发送按钮不再被假在途锁死（发送中卡死修复）。
     // 修复失败不影响读取（详情按现状返回，仅记日志）。
@@ -1632,12 +1825,12 @@ pub async fn multi_chat_get(
     }) {
         tracing::warn!(%id, %error, "对比残留收口失败（详情按现状返回）");
     }
-    detail(&store, &web, &id)
+    detail(&store, &slash, &id)
 }
 
 #[tauri::command]
 pub async fn multi_chat_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let (store, _, _) = components(&state)?;
+    let (store, _) = components(&state)?;
     // 删除接管（R18-09）：同一登记临界区占 Deleting + 捕获在途 run。新 run 被
     // deleting 拒绝；在途 run 在**捕获的执行闸门下**撤销并等待退役（RunGuard
     // Drop 出表），之后才级联删除——撤销与占位之间没有可被新 run 抢占的窗口。
@@ -1687,7 +1880,7 @@ pub async fn multi_chat_rename(
     id: String,
     title: String,
 ) -> Result<(), String> {
-    let (store, _, _) = components(&state)?;
+    let (store, _) = components(&state)?;
     let title = title.trim();
     if title.is_empty() {
         return Err("会话名不能为空".to_string());
@@ -1715,32 +1908,26 @@ pub async fn multi_chat_add_participant(
     search: Option<bool>,
     label: Option<String>,
 ) -> Result<MultiChatDto, String> {
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     // A12：名单变更与派发互斥——持有会话运行闸门（有活跃 run/删除中即拒绝），
     // 避免派发名单在预览与领取之间被增删。
     let _roster_gate = state
         .multi_runs
         .try_delete_guard(&chat_id)
         .ok_or_else(|| "该会话有进行中的任务，请等待完成或先取消".to_string())?;
-    let vendor = WebVendor::from_id(&vendor).ok_or("未知厂商")?;
-    let entry = web.resolve(&model).ok_or_else(|| {
-        format!(
-            "模型 {} 不在当前目录",
-            rclaw_store::redact::safe_display_text(&model, "未知模型")
-        )
-    })?;
-    if entry.vendor() != vendor {
-        return Err("模型与厂商不匹配".to_string());
-    }
+    let target = ParticipantTarget::resolve(&slash, &vendor, &model)?;
     let existing = store.participants(&chat_id).map_err(|e| e.to_string())?;
     if existing.iter().any(|p| p.model == model) {
         return Err("同一模型不能重复添加".to_string());
     }
-    let effort = entry.normalize_effort(effort.as_deref());
+    let (effort, search) = target.settings(effort.as_deref(), search.unwrap_or(false));
     let label = label
         .map(|label| label.trim().to_string())
         .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| entry.label.clone());
+        .unwrap_or_else(|| match &target {
+            ParticipantTarget::Web(_, entry) => entry.label.clone(),
+            ParticipantTarget::Paid(config, _) => config.default_model.clone(),
+        });
     // C2：只校验**最终保存的标签**（缺省时是目录显示名）；含配对码直接拒绝。
     // 标签是任意文本，按去空白、不要求词边界的文件名口径检查（R5 P0-03）。
     if rclaw_store::redact::contains_pairing_code_in_filename(&label) {
@@ -1749,11 +1936,11 @@ pub async fn multi_chat_add_participant(
     let participant = MultiParticipant {
         id: new_id("mp"),
         chat_id: chat_id.clone(),
-        vendor: vendor.id().to_string(),
-        model: entry.canonical.clone(),
+        vendor,
+        model,
         label,
         effort,
-        search: search.unwrap_or(false) && entry.web_search,
+        search,
         position: existing.len() as i64,
         created_ts: now(),
     };
@@ -1763,7 +1950,7 @@ pub async fn multi_chat_add_participant(
     store
         .touch_chat(&chat_id, now())
         .map_err(|e| e.to_string())?;
-    detail(&store, &web, &chat_id)
+    detail(&store, &slash, &chat_id)
 }
 
 #[tauri::command]
@@ -1775,7 +1962,7 @@ pub async fn multi_chat_update_participant(
     search: Option<bool>,
     label: Option<String>,
 ) -> Result<(), String> {
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     let Some(current) = store
         .get_participant(&participant_id)
         .map_err(|e| e.to_string())?
@@ -1788,18 +1975,23 @@ pub async fn multi_chat_update_participant(
         .try_delete_guard(&current.chat_id)
         .ok_or_else(|| "该会话有进行中的任务，请等待完成或先取消".to_string())?;
     let target_model = model.unwrap_or_else(|| current.model.clone());
-    let entry = web.resolve(&target_model).ok_or_else(|| {
-        format!(
-            "模型 {} 不在当前目录",
-            rclaw_store::redact::safe_display_text(&target_model, "未知模型")
-        )
-    })?;
-    if search == Some(true) && !entry.web_search {
-        return Err(format!("{} 未声明联网搜索能力", entry.label));
+    let target = ParticipantTarget::resolve(&slash, &current.vendor, &target_model)?;
+    if target_model != current.model
+        && store
+            .participants(&current.chat_id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|p| p.model == target_model)
+    {
+        return Err("同一模型不能重复添加".to_string());
     }
-    let effort_input = effort.or_else(|| current.effort.clone());
-    let normalized_effort = entry.normalize_effort(effort_input.as_deref());
-    let normalized_search = search.unwrap_or(current.search) && entry.web_search;
+    let (normalized_effort, normalized_search) = target.settings(
+        effort.as_deref().or(current.effort.as_deref()),
+        search.unwrap_or(current.search),
+    );
+    if search == Some(true) && !normalized_search {
+        return Err("该模型未声明联网搜索能力".into());
+    }
     let label = label
         .map(|label| label.trim().to_string())
         .filter(|label| !label.is_empty())
@@ -1810,7 +2002,7 @@ pub async fn multi_chat_update_participant(
     store
         .update_participant(
             &participant_id,
-            Some((entry.vendor().id(), entry.canonical.as_str())),
+            Some((&current.vendor, &target_model)),
             Some(normalized_effort.as_deref()),
             Some(normalized_search),
             Some(&label),
@@ -1827,7 +2019,7 @@ pub async fn multi_chat_remove_participant(
     state: State<'_, AppState>,
     participant_id: String,
 ) -> Result<(), String> {
-    let (store, _, _) = components(&state)?;
+    let (store, _) = components(&state)?;
     let Some(current) = store
         .get_participant(&participant_id)
         .map_err(|e| e.to_string())?
@@ -1868,17 +2060,12 @@ pub async fn multi_chat_preview(
     summarizer_search: Option<bool>,
     template: Option<String>,
 ) -> Result<MultiPreviewDto, String> {
-    // C2：只有真正走 Web 的路径才拦——付费总结（缺省/`paid`/`paid:<model>`）放行。
-    // UI 的预览类型是 `summary`（不是 `summarize`，R2 P0）。
-    let paid_summary = kind == "summary"
-        && summarizer_model
-            .as_deref()
-            .map(summarizer_target_is_paid)
-            .unwrap_or(true);
-    if !paid_summary {
+    // 免费路径按实际目标过入口门；纯付费对比和总结都不需要网页登录。
+    if kind == "summary" && !summarizer_target_is_paid(summarizer_model.as_deref().unwrap_or("")) {
         crate::c2_entry::require_entry(&webview)?;
     }
-    let (store, web, slash) = components(&state)?;
+    let (store, slash) = components(&state)?;
+    let web = slash.web_models();
     // C2：配对码先于预览行写入（R12–R19）。正文与（重试用）旧轮原文用聊天正文口径；
     // 旧参与者标签不在这里整名单拒绝——只有**实际参与**的席位在材料入口被清洗成
     // 可信显示名，未参与席位的旧数据不得阻塞本轮（R3 P1-03）。
@@ -1914,11 +2101,7 @@ pub async fn multi_chat_preview(
             // 单席发送（2026-12-09，参与者详情页继续对话）：participant_id 提供
             // 时只投影该席，票据 target 记录派发范围；非法/不属于本会话的 target
             // 直接拒绝，不回落为广播（评审 P04 条件风险）。
-            let scope_only: Option<String> = participant_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|pid| !pid.is_empty())
-                .map(str::to_string);
+            let scope_only = participant_id.map(|id| id.trim().to_string());
             if let Some(target) = &scope_only {
                 let listed = store
                     .participants(&chat_id)
@@ -1941,6 +2124,11 @@ pub async fn multi_chat_preview(
                 {
                     continue;
                 }
+                if participant.vendor == "paid" {
+                    continue;
+                }
+                let Some(web) = &web else { continue };
+                crate::c2_entry::require_entry(&webview)?;
                 if let Some(model) = web.resolve(&participant.model) {
                     if proactive_vendors.insert(model.vendor()) {
                         web.ensure_ready_proactive(model.vendor()).await;
@@ -1948,7 +2136,14 @@ pub async fn multi_chat_preview(
                 }
             }
             let payload =
-                broadcast_payload(&store, &web, &chat_id, &text, None, scope_only.as_deref())?;
+                broadcast_payload(&store, &slash, &chat_id, &text, scope_only.as_deref())?;
+            if payload
+                .participants
+                .iter()
+                .any(|entry| entry.vendor != "paid")
+            {
+                crate::c2_entry::require_entry(&webview)?;
+            }
             let json = canonical_json(&payload)?;
             store
                 .create_preview(&MultiPreview {
@@ -1963,29 +2158,7 @@ pub async fn multi_chat_preview(
                     consumed_ts: None,
                 })
                 .map_err(|e| e.to_string())?;
-            let participants = payload
-                .participants
-                .iter()
-                .map(|entry| {
-                    let login_state = WebVendor::from_id(&entry.vendor)
-                        .map(|vendor| participant_login_state(&web, vendor))
-                        .unwrap_or_else(|| "unavailable".to_string());
-                    PreviewParticipantDto {
-                        participant_id: entry.participant_id.clone(),
-                        label: entry.label.clone(),
-                        vendor: entry.vendor.clone(),
-                        model: rclaw_store::redact::safe_display_text(&entry.model, "未知模型")
-                            .into_owned(),
-                        effort: entry.effort.clone(),
-                        search: entry.search,
-                        login_state,
-                        history_messages: entry.request_messages,
-                        history_chars: entry.request_chars,
-                        projected_chars: entry.request_chars + entry.question_chars,
-                    }
-                })
-                .collect();
-            Ok(preview_dto(&preview_id, "send", &payload, participants))
+            Ok(preview_dto(&preview_id, "send", &payload, web.as_deref()))
         }
         "retry" => {
             let round_id = round_id.ok_or("缺少轮次")?;
@@ -2023,9 +2196,13 @@ pub async fn multi_chat_preview(
                 .ok_or("该参与者不在本轮")?;
             // 到期前主动续期（2026-12-09，同 send 分支）：重试票据按新代际签出。
             if let Some(vendor) = WebVendor::from_id(&original.vendor) {
-                web.ensure_ready_proactive(vendor).await;
+                crate::c2_entry::require_entry(&webview)?;
+                web.as_ref()
+                    .ok_or("免费网页模型未启用")?
+                    .ensure_ready_proactive(vendor)
+                    .await;
             }
-            let entry = attempt_entry(&store, &web, &round, original)?;
+            let entry = attempt_entry(&store, &slash, &round, original)?;
             let payload = BroadcastPayload {
                 kind: "broadcast".into(),
                 chat_id: chat_id.clone(),
@@ -2047,29 +2224,7 @@ pub async fn multi_chat_preview(
                     consumed_ts: None,
                 })
                 .map_err(|e| e.to_string())?;
-            let participants: Vec<PreviewParticipantDto> = payload
-                .participants
-                .iter()
-                .map(|entry| {
-                    let login_state = WebVendor::from_id(&entry.vendor)
-                        .map(|vendor| participant_login_state(&web, vendor))
-                        .unwrap_or_else(|| "unavailable".to_string());
-                    PreviewParticipantDto {
-                        participant_id: entry.participant_id.clone(),
-                        label: entry.label.clone(),
-                        vendor: entry.vendor.clone(),
-                        model: rclaw_store::redact::safe_display_text(&entry.model, "未知模型")
-                            .into_owned(),
-                        effort: entry.effort.clone(),
-                        search: entry.search,
-                        login_state,
-                        history_messages: entry.request_messages,
-                        history_chars: entry.request_chars,
-                        projected_chars: entry.request_chars + entry.question_chars,
-                    }
-                })
-                .collect();
-            let mut dto = preview_dto(&preview_id, "retry", &payload, participants);
+            let mut dto = preview_dto(&preview_id, "retry", &payload, web.as_deref());
             dto.round_id = Some(round_id);
             Ok(dto)
         }
@@ -2090,7 +2245,7 @@ pub async fn multi_chat_preview(
             let summarizer_model = summarizer_model.unwrap_or_else(|| "paid".to_string());
             let (payload, users) = summary_payload(
                 &store,
-                &web,
+                web.as_deref(),
                 &slash,
                 &chat_id,
                 &round,
@@ -2123,6 +2278,7 @@ pub async fn multi_chat_preview(
                 round_id: Some(round.id),
                 user_text: payload.user_text.clone(),
                 participants: Vec::new(),
+                unavailable: Vec::new(),
                 summarizer_model: Some(payload.summarizer_model.clone()),
                 summarizer_effort: payload.summarizer_effort.clone(),
                 summarizer_search: payload.summarizer_search,
@@ -2152,8 +2308,8 @@ pub async fn multi_chat_preview(
 #[allow(clippy::too_many_arguments)]
 fn summary_payload(
     store: &FreeMultiStore,
-    web: &WebModels,
-    slash: &rclaw_runtime::SlashRegistry,
+    web: Option<&WebModels>,
+    slash: &SlashRegistry,
     chat_id: &str,
     round: &MultiRound,
     template: &str,
@@ -2195,12 +2351,29 @@ fn summary_payload(
         };
         // R7/R8 P2-03：旧 attempt 的 vendor/model 无法验证——来源快照只保留经
         // 目录/厂商表核实的值，未知或含码的值留空（归因侧用固定占位）。
-        let source_vendor = WebVendor::from_id(&final_attempt.vendor)
-            .map(|vendor| vendor.id().to_string())
-            .unwrap_or_else(|| "未知厂商".to_string());
-        let source_model = web
-            .resolve(&final_attempt.model)
-            .map(|model| model.canonical.clone())
+        let (source_vendor, source_model) = if final_attempt.vendor == "paid" {
+            let model = if let Some(id) = final_attempt.model.strip_prefix("paid:") {
+                SlashRegistry::paid_model_choices()
+                    .into_iter()
+                    .find(|(model, _)| model == id)
+                    .map(|(model, _)| model)
+            } else {
+                slash
+                    .live_provider_config()
+                    .filter(|config| live_participant_id(config) == final_attempt.model)
+                    .map(|config| config.default_model)
+            };
+            ("paid".to_string(), model)
+        } else {
+            let vendor = WebVendor::from_id(&final_attempt.vendor)
+                .map(|vendor| vendor.id().to_string())
+                .unwrap_or_else(|| "未知厂商".to_string());
+            let model = web
+                .and_then(|web| web.resolve(&final_attempt.model))
+                .map(|model| model.canonical);
+            (vendor, model)
+        };
+        let source_model = source_model
             // R9 P2-03：目录命中值也要先过配对码检查（canonical 来自远端目录，
             // 不可信）；含码按未知模型处理，预览 DTO/持久载荷与归因共用这份值。
             .filter(|canonical| !rclaw_store::redact::contains_pairing_code_in_filename(canonical))
@@ -2276,7 +2449,7 @@ fn summary_payload(
     }
     // r7-P1：总结回答按总结席位厂商的字符上限整条裁减（与派发同一规则）。
     let summarizer_cap = web
-        .resolve(summarizer_model)
+        .and_then(|web| web.resolve(summarizer_model))
         .map(|model| rclaw_llm::web::projection::vendor_prompt_char_cap(model.vendor()))
         .unwrap_or(0);
     let (responses, summary_dropped) = fit_responses_to_char_cap(
@@ -2292,57 +2465,25 @@ fn summary_payload(
     }
     let prompt =
         build_summary_prompt_with_failures(template, &round.user_text, &responses, &failures);
-    let endpoint_hint = |base_url: &str| -> String {
-        reqwest::Url::parse(base_url)
-            .ok()
-            .map(|mut url| {
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.set_query(None);
-                url.set_fragment(None);
-                let path = url.path().trim_end_matches('/');
-                let authority = match url.port() {
-                    Some(port) => format!("{}:{port}", url.host_str().unwrap_or("")),
-                    None => url.host_str().unwrap_or("").to_string(),
-                };
-                if path.is_empty() {
-                    format!("{}://{authority}", url.scheme())
-                } else {
-                    format!("{}://{authority}{path}", url.scheme())
-                }
-            })
-            .unwrap_or_else(|| "未知端点".to_string())
-    };
     let (resolved_summarizer, account_fingerprint, credential_generation, endpoint, model_label) =
-        if summarizer_model == "paid" || summarizer_model.is_empty() {
-            let config = slash.current_config().map_err(|e| e.to_string())?;
+        if summarizer_target_is_paid(summarizer_model) {
+            let config = if let Some(model) = summarizer_model.strip_prefix("paid:") {
+                slash.paid_model_config(model)?.0
+            } else {
+                slash.current_config()?
+            };
+            if outbound_text_has_pairing_code(&config.default_model) {
+                return Err("付费模型名包含配对码，已拦截".into());
+            }
             (
-                format!(
-                    "paid:{}:{}:{}",
-                    config.name,
-                    config.default_model,
-                    digest(&config.base_url)
-                ),
-                String::new(),
+                config.paid_route_tag(),
+                paid_identity(&config),
                 0,
-                format!("付费 · {}", endpoint_hint(&config.base_url)),
-                config.default_model.clone(),
-            )
-        } else if let Some(model) = summarizer_model.strip_prefix("paid:") {
-            let (config, _) = slash.build_provider_for_model(model)?;
-            (
-                format!(
-                    "paid:{}:{}:{}",
-                    config.name,
-                    config.default_model,
-                    digest(&config.base_url)
-                ),
-                String::new(),
-                0,
-                format!("付费 · {}", endpoint_hint(&config.base_url)),
-                config.default_model.clone(),
+                format!("付费 · {}", paid_endpoint(&config)?),
+                config.default_model,
             )
         } else {
+            let web = web.ok_or("免费网页模型未启用")?;
             let model = web
                 .resolve(summarizer_model)
                 .ok_or_else(|| format!("总结模型 {summarizer_model} 不可用"))?;
@@ -2409,7 +2550,7 @@ fn summary_payload(
             summarizer_effort: summarizer_effort.map(str::to_string),
             summarizer_search: summarizer_search
                 && web
-                    .resolve(summarizer_model)
+                    .and_then(|web| web.resolve(summarizer_model))
                     .map(|model| model.web_search)
                     .unwrap_or(false),
             resolved_summarizer,
@@ -2425,25 +2566,52 @@ fn summary_payload(
     ))
 }
 
-/// 总结可选模型：付费 profile 清单（当前 live + 各 profile）+ 免费目录由前端复用。
+/// 对比和总结共用已配置的付费模型。当前模型与某个 profile 同一接收方时
+/// 只给一个可添加的席位，避免一次广播重复计费。
 #[derive(Debug, Clone, Serialize)]
 pub struct SummaryModelDto {
     pub value: String,
     pub label: String,
+    pub participant_model: Option<String>,
+}
+
+fn paid_choices(slash: &SlashRegistry) -> Result<Vec<SummaryModelDto>, String> {
+    let current = slash.current_config()?;
+    let mut choices = vec![SummaryModelDto {
+        value: "paid".to_string(),
+        label: format!(
+            "当前 · {}",
+            rclaw_store::redact::safe_display_text(&current.default_model, "付费模型")
+        ),
+        participant_model: (!outbound_text_has_pairing_code(&current.default_model))
+            .then(|| live_participant_id(&current)),
+    }];
+    for (id, label) in SlashRegistry::paid_model_choices() {
+        let Ok((config, _)) = slash.paid_model_config(&id) else {
+            continue;
+        };
+        if config.default_model != id || paid_endpoint(&config).is_err() {
+            continue;
+        }
+        if same_paid_model(&current, &config) {
+            choices[0].participant_model = None;
+        }
+        let value = format!("paid:{id}");
+        choices.push(SummaryModelDto {
+            participant_model: Some(value.clone()),
+            value,
+            label,
+        });
+    }
+    Ok(choices)
 }
 
 #[tauri::command]
 pub async fn multi_chat_summary_models(
     state: State<'_, AppState>,
 ) -> Result<Vec<SummaryModelDto>, String> {
-    let (_, _, _) = components(&state)?;
-    Ok(rclaw_runtime::SlashRegistry::paid_model_choices()
-        .into_iter()
-        .map(|(model, label)| SummaryModelDto {
-            value: format!("paid:{model}"),
-            label: format!("付费 · {label}"),
-        })
-        .collect())
+    let (_, slash) = components(&state)?;
+    paid_choices(&slash)
 }
 
 /// 广播：校验预览票据后立即返回 round_id，所有参与者同时派发。
@@ -2456,12 +2624,11 @@ pub async fn multi_chat_send(
     text: String,
     preview_id: String,
 ) -> Result<MultiSendReceipt, String> {
-    crate::c2_entry::require_entry(&webview)?;
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("消息不能为空".into());
     }
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     // C2：配对码先于 run 登记/预览消费/派发（R12–R19）。旧参与者标签不整名单拒绝：
     // 实际参与席位的标签在预览材料入口已清洗（R3 P1-03）。
     if outbound_text_has_pairing_code(&text) {
@@ -2475,6 +2642,22 @@ pub async fn multi_chat_send(
     }
     if preview.round_id.is_some() {
         return Err("预览已授权其他轮次，请重新确认".into());
+    }
+    // 在残留修复等写操作前验证已授权的网页目标。占槽后还会检查实际名单。
+    let approved: BroadcastPayload =
+        serde_json::from_str(&preview.payload).map_err(|_| "预览数据已损坏，请重新确认")?;
+    if digest(&preview.payload) != preview.fingerprint
+        || approved.chat_id != chat_id
+        || approved.user_text != text
+    {
+        return Err("预览与本次提问不匹配，请重新确认".into());
+    }
+    if approved
+        .participants
+        .iter()
+        .any(|entry| entry.vendor != "paid")
+    {
+        crate::c2_entry::require_entry(&webview)?;
     }
     // 派发前的残留收口（2026-12-09，仅限确认无活动所有者的孤儿数据）：上一轮
     // 的跨进程残留/异常退出不再阻塞新广播。修复失败必须早退，不得在状态未知
@@ -2497,8 +2680,14 @@ pub async fn multi_chat_send(
     // 空 target = 广播。target 失效（席位已移除）时 payload 为空集 → 下方按
     // 「没有可派发的席位」报错，不回落为广播（评审 P04 条件风险）。
     let scope_only: Option<String> = (!preview.target.is_empty()).then(|| preview.target.clone());
-    let mut payload =
-        broadcast_payload(&store, &web, &chat_id, &text, None, scope_only.as_deref())?;
+    let mut payload = broadcast_payload(&store, &slash, &chat_id, &text, scope_only.as_deref())?;
+    if payload
+        .participants
+        .iter()
+        .any(|entry| entry.vendor != "paid")
+    {
+        crate::c2_entry::require_entry(&webview)?;
+    }
     // R15-04/R19-14：预览时已剔除的席位进 needs_confirmation（不整批拒绝）。
     // 逐席结果按 **participant_id** 合并（同席多条原因合并、同名席不串），
     // 文案只在最后渲染。
@@ -2523,12 +2712,7 @@ pub async fn multi_chat_send(
         // 整份一致：最常见路径，全量派发。
     } else {
         // 逐目标比对：只有真正变化的席才需要重新确认（A12）。
-        let approved: Vec<PreviewParticipantEntry> =
-            serde_json::from_str::<serde_json::Value>(&preview.payload)
-                .ok()
-                .and_then(|value| value.get("participants").cloned())
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_default();
+        let approved = approved.participants;
         // 当前名单（判「真实移除」的唯一依据）：读取失败时按「仍在名单」处理
         // （R21-12）——不能把读取错误退化成空集合再误报「已移除」。
         let roster: Option<std::collections::HashSet<String>> = store
@@ -2715,7 +2899,7 @@ pub async fn multi_chat_send(
         spawn_attempt(
             app.clone(),
             store.clone(),
-            web.clone(),
+            slash.clone(),
             chat_id.clone(),
             round_id.clone(),
             entry.clone(),
@@ -2745,8 +2929,7 @@ pub async fn multi_chat_retry(
     round_id: String,
     preview_id: String,
 ) -> Result<MultiSendReceipt, String> {
-    crate::c2_entry::require_entry(&webview)?;
-    let (store, web, _) = components(&state)?;
+    let (store, slash) = components(&state)?;
     let round = store
         .get_round(&round_id)
         .map_err(|e| e.to_string())?
@@ -2780,8 +2963,11 @@ pub async fn multi_chat_retry(
     {
         return Err("该轮历史包含多端同步配对码，已拦截重试".to_string());
     }
+    if original.vendor != "paid" {
+        crate::c2_entry::require_entry(&webview)?;
+    }
     let original_label = sanitize_multi_label(&original.label, &original.vendor, &original.model);
-    let mut entry = attempt_entry(&store, &web, &round, original)?;
+    let mut entry = attempt_entry(&store, &slash, &round, original)?;
 
     let preview = load_preview(&store, &preview_id, &chat_id)?;
     let retry_projection: String;
@@ -2807,6 +2993,10 @@ pub async fn multi_chat_retry(
                 serde_json::to_string(&entry.request_history).map_err(|e| e.to_string())?;
         }
         "send" => {
+            // 付费重试逐次计费，必须使用新的单次确认，不能重放广播票据。
+            if original.vendor == "paid" {
+                return Err("请重新确认付费模型重试".into());
+            }
             // §26.1：重试沿用同一广播票据的同一预检（只核对该参与者条目）。
             if preview.round_id.as_deref() != Some(round_id.as_str()) {
                 return Err("该预览未授权本轮，请重新确认".into());
@@ -2931,7 +3121,7 @@ pub async fn multi_chat_retry(
     spawn_attempt(
         app,
         store,
-        web,
+        slash,
         chat_id.clone(),
         round_id.clone(),
         entry,
@@ -2955,13 +3145,17 @@ pub async fn multi_chat_cancel(
     state: State<'_, AppState>,
     chat_id: String,
     participant_id: Option<String>,
+    active_only: Option<bool>,
 ) -> Result<bool, String> {
-    let (store, _, _) = components(&state)?;
+    let (store, _) = components(&state)?;
     // 取消与提交共用同一运行闸门：在同一 run 身份下先落库（queued/running →
     // cancelled）、再置令牌，之后到达的完成事务无法再写 done；期间也不会串到下一轮。
     // 整会话取消：先原子地判断「有 run / 无 run 登记意图」（codex r8）。
-    // 单席取消不登记意图——避免把「取消一个已收尾席位」误伤下一次派发。
-    if participant_id.is_none() && !state.multi_runs.whole_chat_cancel_or_mark(&chat_id) {
+    // 手动停止只针对当前运行，和单席取消一样不登记下一轮的取消意图。
+    if participant_id.is_none()
+        && !active_only.unwrap_or(false)
+        && !state.multi_runs.whole_chat_cancel_or_mark(&chat_id)
+    {
         // 无 run 可取消（最常见的是派发 IPC 尚未登记）：意图已登记，
         // 紧接着的 begin_chat 会在开跑瞬间撤销本轮。
         return Ok(false);
@@ -3019,11 +3213,22 @@ impl Drop for AttemptLease {
     }
 }
 
+fn paid_request(mut history: Vec<Message>, current: Message, max_tokens: u32) -> ChatRequest {
+    history.push(current);
+    ChatRequest {
+        system: None,
+        messages: history,
+        tools: Vec::new(),
+        max_tokens: max_tokens.min(8_192),
+        stream: true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_attempt(
     app: AppHandle,
     store: FreeMultiStore,
-    web: Arc<WebModels>,
+    slash: Arc<SlashRegistry>,
     chat_id: String,
     round_id: String,
     entry: PreviewParticipantEntry,
@@ -3131,101 +3336,7 @@ fn spawn_attempt(
         }
         emit_state("running", None);
 
-        // 首次上游动作前复核票据：账号指纹、凭据代际、历史投影必须与确认一致。
-        let Some(vendor) = WebVendor::from_id(&attempt.vendor) else {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "unavailable",
-                failure_reason("unavailable"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        };
-        let account = web.account_fingerprint(vendor).unwrap_or_default();
-        let generation = web.generation(vendor);
-        // r2-P0-2（修订 2026-12-09）：有凭据但非可用手机账号才拦——glm::chat 对
-        // 旧网页凭据实际改走游客 token，账号票面授权不得以游客身份外发（票面
-        // 谎报）。纯无凭据（游客）放行：票面指纹两侧同为空，不主张账号身份；
-        // 预览后发生的登录/退出会推进凭据代际，由下方 egress_changed 复核拦下，
-        // 身份一致性仍由「指纹 + 代际」共同保证（评审 P01-G 方案讨论定案）。
-        if vendor == WebVendor::Glm
-            && web.credential(vendor).is_some()
-            && !web.has_app_account(vendor)
-        {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "needs_login",
-                failure_reason("needs_login"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        }
-        let frozen = attempt
-            .projection_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<Vec<(String, String)>>(json).ok());
-        let history = if frozen.is_some() {
-            Vec::new()
-        } else {
-            store
-                .thread_before_round(&chat_id, &attempt.participant_id, &round_id)
-                .unwrap_or_default()
-        };
-        let history_ids: Vec<String> = history.iter().map(|message| message.id.clone()).collect();
-        let identity_ok = if frozen.is_some() {
-            // 冻结投影已由确认票据绑定，只复核账号/代际。
-            true
-        } else {
-            history_ids == entry.history_ids
-        };
-        if account != entry.account_fingerprint
-            || generation != entry.credential_generation
-            || !identity_ok
-        {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "egress_changed",
-                failure_reason("egress_changed"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        }
-
-        let Some(model) = web.resolve(&attempt.model) else {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "unavailable",
-                failure_reason("unavailable"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        };
-        // 档位用入轮快照（预览时已规范化）；目录随后变化不得改变已确认的请求。
-        let effort = attempt.effort.clone();
-        // §20.3：执行前检查过期；已知到期先 refresh（观察本尝试的取消令牌），
-        // 失败按 needs_login 处理（A05）。
-        if let Err(error) = web.ensure_ready_async_with(vendor, &token).await {
-            let code = error_code_of(&error);
+        let fail = |code: &str| {
             finish_attempt(
                 &store,
                 &app,
@@ -3237,119 +3348,51 @@ fn spawn_attempt(
                 failure_reason(code),
             );
             maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        }
-        // 续期/换号可能发生在确认之后：只允许确认时代际执行本次广播。
-        if web.generation(vendor) != entry.credential_generation {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "egress_changed",
-                failure_reason("egress_changed"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        }
-        let (provider, lease) = match web.provider(&model, effort, attempt.search, None) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let code = error_code_of(&error);
-                finish_attempt(
-                    &store,
-                    &app,
-                    &chat_id,
-                    &round_id,
-                    &run_id,
-                    &attempt,
-                    code,
-                    failure_reason(code),
-                );
-                maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-                return;
-            }
         };
-        if lease.generation() != entry.credential_generation {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "egress_changed",
-                failure_reason("egress_changed"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
+        let Ok(target) = ParticipantTarget::resolve(&slash, &attempt.vendor, &attempt.model) else {
+            fail("unavailable");
             return;
-        }
-
-        let projected = match frozen {
-            Some(turns) => turns
-                .into_iter()
-                .map(|(role, content)| {
-                    let role = if role == "assistant" {
-                        Role::Assistant
-                    } else {
-                        Role::User
-                    };
-                    Message::plain(role, content)
-                })
-                .collect::<Vec<_>>(),
-            None => history
-                .into_iter()
-                .map(|message| {
-                    let role = if message.role == "assistant" {
-                        Role::Assistant
-                    } else {
-                        Role::User
-                    };
-                    Message::plain(role, message.content)
-                })
-                .collect::<Vec<_>>(),
         };
-        let current = Message::plain(Role::User, text.clone());
-        let max_input_tokens = model
-            .context_length
-            .saturating_sub(model.max_tokens as usize)
-            .saturating_sub(512);
-        // §26.1：首次上游动作前复核实际投影（预算裁剪后的 history + question）。
-        let preview_projection = rclaw_llm::web::projection::project(WebChatInput {
-            reference: &[],
-            history: &projected,
-            current: &current,
-            media: &[],
-            max_input_tokens,
-            max_prompt_chars: rclaw_llm::web::projection::vendor_prompt_char_cap(model.vendor()),
-        });
-        let projection_ok = preview_projection
-            .map(|prompt| digest(&prompt.envelope_json()) == entry.projection_sha256)
-            .unwrap_or(false);
-        if !projection_ok {
-            finish_attempt(
-                &store,
-                &app,
-                &chat_id,
-                &round_id,
-                &run_id,
-                &attempt,
-                "egress_changed",
-                failure_reason("egress_changed"),
-            );
-            maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
-            return;
-        }
+        let (max_input_tokens, max_prompt_chars) = target.limits();
+        // 两类模型都只使用票据内已确认的历史，派发前按当前预算复核摘要。
+        let projected = entry
+            .request_history
+            .iter()
+            .map(|(role, content)| {
+                let role = if role == "assistant" {
+                    Role::Assistant
+                } else {
+                    Role::User
+                };
+                Message::plain(role, content.clone())
+            })
+            .collect::<Vec<_>>();
+        let current = Message::plain(Role::User, text);
         let input = WebChatInput {
             reference: &[],
             history: &projected,
             current: &current,
             media: &[],
             max_input_tokens,
-            max_prompt_chars: rclaw_llm::web::projection::vendor_prompt_char_cap(model.vendor()),
+            max_prompt_chars,
         };
+        if !rclaw_llm::web::projection::project(input)
+            .is_ok_and(|prompt| digest(&prompt.envelope_json()) == entry.projection_sha256)
+        {
+            fail("egress_changed");
+            return;
+        }
+        let (provider, lease) = match target.admit(&entry, &token).await {
+            Ok(admitted) => admitted,
+            Err(code) => {
+                fail(code);
+                return;
+            }
+        };
+        let lease_token = lease
+            .as_ref()
+            .map(|(_, lease)| lease.cancellation())
+            .unwrap_or_default();
         let app_text = app.clone();
         let (chat_text, round_text, participant_text, attempt_text) = (
             chat_id.clone(),
@@ -3357,7 +3400,7 @@ fn spawn_attempt(
             attempt.participant_id.clone(),
             attempt.id.clone(),
         );
-        let text_gate = lease.cancellation();
+        let text_gate = lease_token.clone();
         let on_text: rclaw_llm::OnText = Arc::new(move |delta: &str| {
             if text_gate.is_cancelled() {
                 return;
@@ -3381,7 +3424,7 @@ fn spawn_attempt(
             attempt.participant_id.clone(),
             attempt.id.clone(),
         );
-        let reason_gate = lease.cancellation();
+        let reason_gate = lease_token.clone();
         let on_reasoning: rclaw_llm::OnReasoning = Arc::new(move |delta: &str| {
             if reason_gate.is_cancelled() {
                 return;
@@ -3399,8 +3442,24 @@ fn spawn_attempt(
             );
         });
 
-        let call = provider.chat_with_view(input, on_text, on_reasoning);
-        let lease_token = lease.cancellation();
+        let call = async {
+            if lease.is_some() {
+                let input = WebChatInput {
+                    reference: &[],
+                    history: &projected,
+                    current: &current,
+                    media: &[],
+                    max_input_tokens,
+                    max_prompt_chars,
+                };
+                provider.chat_web(input, on_text, on_reasoning).await
+            } else {
+                let request = paid_request(projected, current, provider.max_tokens());
+                provider
+                    .chat_stream_reasoning(request, on_text, on_reasoning)
+                    .await
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = token.cancelled() => Err(rclaw_llm::LlmError::StreamAborted("已取消".into())),
@@ -3432,7 +3491,13 @@ fn spawn_attempt(
             maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
             return;
         }
-        if !lease.check() {
+        // 清言游客没有落盘凭据，check() 必然为 false。仍由 commit_with 在
+        // 厂商锁下复核代际，登录/退出或轮换后同样不得提交旧结果。
+        if lease.as_ref().is_some_and(|(web, lease)| {
+            let guest =
+                lease.vendor() == WebVendor::Glm && web.credential(WebVendor::Glm).is_none();
+            !guest && !lease.check()
+        }) {
             finish_attempt(
                 &store,
                 &app,
@@ -3449,10 +3514,11 @@ fn spawn_attempt(
         }
 
         match result {
+            Ok(outcome) if outcome.text.trim().is_empty() => fail("empty_answer"),
             Ok(outcome) => {
                 // 提交：厂商锁（代际）→ run 提交闸门（R19-08）。删除接管在 run 闸门
                 // 内「置令牌 + 撤销落库」，因此迟到答复不可能夹在两者之间写库。
-                let committed = web.commit_with(vendor, lease.generation(), || {
+                let commit = || {
                     let persist = || {
                         store.finish_attempt_with_message(
                             &MultiMessage {
@@ -3479,7 +3545,13 @@ fn spawn_attempt(
                             .commit_within_run(&chat_id, &run_id, persist),
                         None => Some(persist()),
                     }
-                });
+                };
+                let committed = match &lease {
+                    Some((web, lease)) => {
+                        web.commit_with(lease.vendor(), lease.generation(), commit)
+                    }
+                    None => Some(commit()),
+                };
                 match committed {
                     Some(Some(Ok(true))) => emit_state("done", None),
                     Some(Some(Ok(false))) => {}
@@ -3521,19 +3593,8 @@ fn spawn_attempt(
                     ),
                 }
             }
-            Err(error) => {
-                let code = error_code_of(&error);
-                finish_attempt(
-                    &store,
-                    &app,
-                    &chat_id,
-                    &round_id,
-                    &run_id,
-                    &attempt,
-                    code,
-                    failure_reason(code),
-                );
-            }
+            Err(error) if lease.is_none() => fail(paid_error_code(&error)),
+            Err(error) => fail(error_code_of(&error)),
         }
         drop(lease);
         maybe_finish_round(&store, &app, &chat_id, &round_id, &run_id);
@@ -3695,7 +3756,8 @@ pub async fn multi_chat_summarize(
     }
     // R3 P0-02：模板只认四个固定 ID（IPC 字符串不得原样落库）。
     let template = normalize_summary_template(&template).to_string();
-    let (store, web, slash) = components(&state)?;
+    let (store, slash) = components(&state)?;
+    let web = slash.web_models();
     // C2：总结材料来自旧轮原文与备注名，先于占槽/预览/派发检查。轮次必须用
     // **实际将被总结的那一轮**（省略 round_id 时是 latest_round），不能只看
     // 显式参数（R2 P1-03）。
@@ -3729,7 +3791,7 @@ pub async fn multi_chat_summarize(
     }
     let (payload, users) = summary_payload(
         &store,
-        &web,
+        web.as_deref(),
         &slash,
         &chat_id,
         &round,
@@ -3786,7 +3848,8 @@ pub async fn multi_chat_summarize(
     }
     // r7-P1：与预览同一份裁减规则（裁完再对摘要，摘要本就取自裁减后的 prompt）。
     let summarizer_cap = web
-        .resolve(&payload.summarizer_model)
+        .as_ref()
+        .and_then(|web| web.resolve(&payload.summarizer_model))
         .map(|model| rclaw_llm::web::projection::vendor_prompt_char_cap(model.vendor()))
         .unwrap_or(0);
     let (responses, summary_dropped) = fit_responses_to_char_cap(
@@ -3816,39 +3879,23 @@ pub async fn multi_chat_summarize(
     // 免费总结的提交身份在发请求时固化（不随后续目录下架而丢失闸门）。
     let mut summary_gate: Option<(WebVendor, u64)> = None;
     let content = if payload.resolved_summarizer.starts_with("paid:") {
-        let provider: Arc<dyn rclaw_llm::Provider> =
-            if let Some(model) = payload.summarizer_model.strip_prefix("paid:") {
-                let (config, provider) = slash.build_provider_for_model(model)?;
-                let resolved_now = format!(
-                    "paid:{}:{}:{}",
-                    config.name,
-                    config.default_model,
-                    digest(&config.base_url)
-                );
-                if resolved_now != payload.resolved_summarizer {
-                    return Err("付费模型配置已变化，请重新确认总结".to_string());
-                }
-                provider
-            } else {
-                let config = slash.current_config().map_err(|e| e.to_string())?;
-                let resolved_now = format!(
-                    "paid:{}:{}:{}",
-                    config.name,
-                    config.default_model,
-                    digest(&config.base_url)
-                );
-                if resolved_now != payload.resolved_summarizer {
-                    return Err("付费模型已变化，请重新确认总结".to_string());
-                }
-                Arc::from(rclaw_llm::build_provider(config).map_err(|error| error.to_string())?)
-            };
-        let request = ChatRequest {
-            system: None,
-            messages: vec![Message::plain(Role::User, prompt)],
-            tools: Vec::new(),
-            max_tokens: provider.max_tokens().min(8_192),
-            stream: true,
+        let (config, provider): (_, Arc<dyn Provider>) = if let Some(model) =
+            payload.summarizer_model.strip_prefix("paid:")
+        {
+            slash.build_provider_for_model(model)?
+        } else {
+            let config = slash.current_config()?;
+            let provider = rclaw_llm::build_provider(config.clone()).map_err(|e| e.to_string())?;
+            (config, Arc::from(provider))
         };
+        if paid_identity(&config) != payload.account_fingerprint {
+            return Err("付费模型配置已变化，请重新确认总结".to_string());
+        }
+        let request = paid_request(
+            Vec::new(),
+            Message::plain(Role::User, prompt),
+            provider.max_tokens(),
+        );
         let app_delta = app.clone();
         let summary_delta = summary_id.clone();
         let chat_delta = chat_id.clone();
@@ -3875,8 +3922,9 @@ pub async fn multi_chat_summarize(
         };
         result
             .map(|outcome| outcome.text)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| failure_reason(paid_error_code(&error)).to_string())?
     } else {
+        let web = web.as_ref().ok_or("免费网页模型未启用")?;
         let model = web
             .resolve(&payload.summarizer_model)
             .ok_or_else(|| "总结模型不可用".to_string())?;
@@ -3965,7 +4013,8 @@ pub async fn multi_chat_summarize(
         }
         match summary_gate {
             Some((vendor, generation)) => web
-                .commit_with(vendor, generation, || append(&store).is_ok())
+                .as_ref()
+                .and_then(|web| web.commit_with(vendor, generation, || append(&store).is_ok()))
                 .unwrap_or(false),
             None => append(&store).is_ok(),
         }
@@ -3976,3 +4025,6 @@ pub async fn multi_chat_summarize(
     guard.disarm();
     Ok(summary_id)
 }
+
+#[cfg(test)]
+mod tests;
