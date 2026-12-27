@@ -3,11 +3,17 @@ export function normalizeThinkingText(text: string): string {
   return text.replace(/^💭\s*思考中\.\.\.\n?/, "").trim();
 }
 
-/** 折叠条只排版最近一段。成批移除旧字，让流式追加时文字宽度能持续增长、
- *  平滑左移；截点避开 UTF-16 代理对。完整正文始终取自原条目。 */
+/** 预览按段裁剪。优先沿用原文换行，超长段落也按固定位置换行。
+ *  等新段积累了 128 个字符再移除旧段，避免截去开头后末行跳字。 */
 export function thinkingPreview(body: string): string {
-  let start = Math.floor((body.length - 256) / 128) * 128;
-  if (start <= 0) return body.replace(/\s+/g, " ");
-  if (/[\uDC00-\uDFFF]/.test(body[start])) start--;
-  return "…" + body.slice(start).replace(/\s+/g, " ");
+  const boundary = (end: number) => {
+    if (end === 0 || end >= body.length) return Math.min(end, body.length);
+    const newline = body.slice(end - 128, end).lastIndexOf("\n");
+    if (newline >= 0) return end - 128 + newline + 1;
+    return /[\uDC00-\uDFFF]/.test(body[end]) ? end - 1 : end;
+  };
+  const segment = Math.max(0, Math.floor((body.length - 128) / 512)) * 512;
+  const split = boundary(segment + 512);
+  const excerpt = body.slice(boundary(segment), split) + "\n" + body.slice(split);
+  return excerpt.trim().replace(/\s+/g, (space) => /[\r\n]/.test(space) ? "\n" : " ");
 }
