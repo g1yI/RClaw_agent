@@ -1050,6 +1050,12 @@ html.theme-light.theme-salt button:focus-visible {
   }
 }
 
+/* 预览两端的渐隐与行内边距等宽，不遮住短行。 */
+.thinking-preview {
+  -webkit-mask-image: linear-gradient(to right, transparent, black 8px, black calc(100% - 8px), transparent);
+  mask-image: linear-gradient(to right, transparent, black 8px, black calc(100% - 8px), transparent);
+}
+
 /* 展开的思考原文跟随会话字号。 */
 .thinking-body {
   font-size: calc(0.8125rem * var(--chat-font-scale, 1));

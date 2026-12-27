@@ -2,57 +2,106 @@ import { memo, useLayoutEffect, useRef, useState } from "react";
 import { normalizeThinkingText, thinkingPreview } from "../lib/thinking";
 import { ChevronIcon, ThinkingIcon } from "./icons";
 
-/** 预览贴底排版，浏览器按实际宽度换行。收起时逐行看最近几行，直播只滚入新行。 */
+/** 收起时回放最近几行。超宽行横向读到末尾，再上滚到下一行。流式换行只播放最后一步。 */
+function animatePreview(track: HTMLElement, replay: boolean) {
+  const rows = Array.from(track.children) as HTMLElement[];
+  const height = rows[0].offsetHeight;
+  if (!replay) {
+    return [track.animate(
+      [{ transform: `translateY(${height}px)` }, { transform: "translateY(0)" }],
+      { duration: 300, easing: "ease-out" },
+    )];
+  }
+
+  const width = track.clientWidth;
+  const animations: Animation[] = [];
+  const frames: { at: number; transform: string }[] = [];
+  let elapsed = 0;
+  for (const [i, row] of rows.entries()) {
+    const y = (rows.length - i - 1) * height;
+    const transform = `translateY(${y}px)`;
+    frames.push({ at: elapsed, transform });
+    const overflow = row.offsetWidth - width;
+    if (overflow > 0) {
+      const duration = Math.min(6000, overflow * 1000 / 80);
+      elapsed += 400;
+      animations.push(row.animate(
+        [{ transform: `translateX(${overflow}px)` }, { transform: "translateX(0)" }],
+        { delay: elapsed, duration, fill: "backwards" },
+      ));
+      elapsed += duration;
+    }
+    if (i + 1 < rows.length) {
+      elapsed += 1300;
+      frames.push({ at: elapsed, transform });
+      elapsed += 300;
+    }
+  }
+  if (rows.length > 1) {
+    animations.push(track.animate(
+      frames.map(({ at, transform }) => ({ transform, offset: at / elapsed, easing: "ease-out" })),
+      elapsed,
+    ));
+  }
+  return animations;
+}
+
+/** 每行最小宽度等于视口，右端对齐。短行从左开始，超宽时自然跟随末尾。 */
 function ThinkingPreview({ body }: { body: string }) {
-  const textRef = useRef<HTMLSpanElement>(null);
-  const replay = useRef<Animation>();
-  // 同一行内追加文字不会触发 ResizeObserver，也要及时结束收起时的回放。
+  const lines = thinkingPreview(body);
+  const current = lines[lines.length - 1].start;
+  const trackRef = useRef<HTMLSpanElement>(null);
+  const previous = useRef(current);
+  const stopReplay = useRef<() => void>();
+
+  // 同行追加立即跟随最新文字，不打断正在进行的换行动画。
   useLayoutEffect(() => {
-    replay.current?.cancel();
-    replay.current = undefined;
+    stopReplay.current?.();
   }, [body]);
 
   useLayoutEffect(() => {
-    const text = textRef.current;
-    if (!text || typeof ResizeObserver === "undefined") return;
-    let previous: DOMRectReadOnly | undefined;
-    let animation: Animation | undefined;
-    const observer = new ResizeObserver(([{ contentRect }]) => {
-      animation?.cancel();
-      const before = previous;
-      previous = contentRect;
-      const { width, height } = contentRect;
-      // 改变窗口宽度、截去旧内容时直接对齐末行，避免倒滚。
-      if (before && (width !== before.width || height <= before.height)) return;
-      const line = parseFloat(getComputedStyle(text).lineHeight);
-      const steps = Math.min(before ? 1 : 3, Math.round(height / line) - 1);
-      if (steps < 1 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const track = trackRef.current;
+    if (!track || typeof ResizeObserver === "undefined") return;
+    const last = previous.current;
+    previous.current = current;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    if (motion.matches || current < last) return;
 
-      const frames: Keyframe[] = [];
-      for (let i = 0; i < steps; i++) {
-        const transform = `translateY(${(steps - i) * line}px)`;
-        frames.push({ transform, offset: i / steps, easing: "ease-out" });
-        // 静态预览每行停留片刻，流式追加不等待。
-        if (!before) frames.push({ transform, offset: (i + 0.85) / steps, easing: "ease-out" });
-      }
-      frames.push({ transform: "translateY(0)" });
-      animation = text.animate(frames, before ? 240 : steps * 1600);
-      if (!before) replay.current = animation;
-    });
-    observer.observe(text);
-    return () => {
-      observer.disconnect();
-      animation?.cancel();
+    // 这个 effect 只依赖行首位置，相等意味着刚挂载（包括手动收起）。
+    const replay = current === last;
+    const animations = animatePreview(track, replay);
+    if (!animations.length) return;
+    let observer: ResizeObserver | undefined;
+    const stop = () => {
+      observer?.disconnect();
+      motion.removeListener(stop);
+      animations.forEach(animation => animation.cancel());
+      stopReplay.current = undefined;
     };
-  }, []);
+    if (replay) {
+      stopReplay.current = stop;
+      const width = track.clientWidth;
+      observer = new ResizeObserver(() => {
+        if (track.clientWidth !== width) stop();
+      });
+      observer.observe(track);
+    }
+    motion.addListener(stop); // 兼容旧版 Android WebView。
+    animations[animations.length - 1].onfinish = stop;
+    return stop;
+  }, [current]);
 
   return (
     <span aria-hidden="true" className="thinking-preview relative h-5 min-w-0 flex-1 overflow-hidden">
-      <span
-        ref={textRef}
-        className="absolute inset-x-0 bottom-0 whitespace-pre-line px-1 leading-5 [overflow-wrap:anywhere] motion-reduce:!transform-none"
-      >
-        {thinkingPreview(body)}
+      <span ref={trackRef} className="absolute inset-x-0 bottom-0 flex flex-col items-end">
+        {lines.map(line => (
+          <span
+            key={line.start}
+            className="w-max min-w-full whitespace-nowrap px-2 leading-5"
+          >
+            {line.text}
+          </span>
+        ))}
       </span>
     </span>
   );

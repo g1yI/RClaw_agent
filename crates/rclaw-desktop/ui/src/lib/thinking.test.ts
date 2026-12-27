@@ -8,28 +8,39 @@ test("直播快照、历史思考正文一致，只有预览合并空白", () =>
   const live = normalizeThinkingText("💭 思考中...\n" + body + "\n");
   assert.equal(live, normalizeThinkingText(body));
   assert.equal(live, body);
-  assert.equal(thinkingPreview(live), "检查变更\n运行测试 → 通过");
+  assert.deepEqual(thinkingPreview(live).map(line => line.text), ["检查变更", "运行测试 → 通过"]);
   assert.equal(normalizeThinkingText("💭 思考中...\n  "), "");
   assert.equal(normalizeThinkingText("保留 💭 思考中..."), "保留 💭 思考中...");
 });
 
-test("预览保留整行分隔，跳过空行和缩进", () => {
-  assert.equal(thinkingPreview("第一行  \r\n \t\r\n 第二行\r第三行"), "第一行\n第二行\n第三行");
-  assert.equal(thinkingPreview("set   up\t  tests"), "set up tests");
+test("只在出现下一条非空行时切换，兼容 CRLF、CR 和空白行", () => {
+  const first = "第一行  \r\n \t\r\n ";
+  assert.deepEqual(thinkingPreview(first), [{ start: 0, text: "第一行" }]);
+  assert.deepEqual(thinkingPreview(first + "第二行\rset   up\t  tests"), [
+    { start: 0, text: "第一行" },
+    { start: first.length - 1, text: "第二行" },
+    { start: first.length + 4, text: "set up tests" },
+  ]);
+  assert.deepEqual(thinkingPreview(" \r\n "), []);
 });
 
-test("预览按原有段落裁剪，移除旧段时保留末行起点", () => {
-  const body = "旧".repeat(485) + "\n" + "新".repeat(153);
-  assert.equal(thinkingPreview(body), body);
-  assert.equal(thinkingPreview(body + "字"), "新".repeat(153) + "字");
+test("只预览最近四行，文本重复或旧行移出时仍能区分每一行", () => {
+  const body = "甲\n乙\n丙\n丁";
+  const before = thinkingPreview(body);
+  const after = thinkingPreview(body + "\n丁");
+  assert.deepEqual(after, [...before.slice(1), { start: body.length + 1, text: "丁" }]);
 });
 
-test("连续长文在固定位置换行，不切开表情，预览长度有上限", () => {
-  const old = "旧".repeat(511);
-  const next = "💡" + "新".repeat(126);
-  assert.equal(thinkingPreview(old + next), old + "\n" + next);
-  assert.equal(thinkingPreview(old + next + "字"), next + "字");
-  const long = thinkingPreview("x".repeat(100_000) + "\n最后一步");
-  assert.ok(long.length < 400);
-  assert.ok(long.endsWith("\n最后一步"));
+test("超长单行只裁剪左端，不制造换行或切开表情，追加时行标识不变", () => {
+  const old = "旧".repeat(127);
+  const next = "💡" + "新".repeat(255);
+  assert.deepEqual(thinkingPreview(old + next), [{ start: 0, text: "…" + next }]);
+  const long = "前一行\n" + "x".repeat(100_000);
+  for (const suffix of ["", "继续", "增加".repeat(100)]) {
+    const lines = thinkingPreview(long + suffix);
+    assert.equal(lines.length, 2);
+    assert.equal(lines[1].start, 4);
+    assert.ok(lines[1].text.length < 400);
+    assert.ok(lines[1].text.endsWith(suffix));
+  }
 });
