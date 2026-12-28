@@ -18,17 +18,17 @@ enum RuntimeCommand {
     Sync,
 }
 
-/// 是否是会把新目标写入 kv 并继续进入 turn 的 `/goal <目标>` 替换命令
+/// 提取会把新目标写入 kv 并继续进入 turn 的 `/goal <目标>` 命令正文
 /// （与命令分发共用 canonical parser：支持 `/GOAL`、`/ GOAL` 等大小写/空白变体）。
-pub(super) fn is_goal_replacement_command(content: &str) -> bool {
+pub(super) fn goal_replacement_objective(content: &str) -> Option<&str> {
     let trimmed = content.trim();
     if RuntimeCommand::parse(trimmed) != Some(RuntimeCommand::Goal) {
-        return false;
+        return None;
     }
-    matches!(
-        super::parse_goal_command(trimmed),
-        super::GoalCommand::Set(objective) if objective.chars().count() <= 2000
-    )
+    match super::parse_goal_command(trimmed) {
+        super::GoalCommand::Set(objective) if objective.chars().count() <= 2000 => Some(objective),
+        _ => None,
+    }
 }
 
 /// 是否是运行时认识的**本地控制命令**（`/cancel`、`/context`、`/compact`…）。
@@ -66,7 +66,10 @@ pub fn classify_command(content: &str) -> CommandClass {
         return match command {
             RuntimeCommand::Compact => CommandClass::Compact,
             RuntimeCommand::Goal => match super::parse_goal_command(trimmed) {
-                super::GoalCommand::Show | super::GoalCommand::Clear => CommandClass::LocalOnly,
+                super::GoalCommand::Show
+                | super::GoalCommand::Clear
+                | super::GoalCommand::Pause
+                | super::GoalCommand::Resume => CommandClass::LocalOnly,
                 // 超长目标在运行时只回执（`handle_goal`），不进入 turn。
                 super::GoalCommand::Set(objective) if objective.chars().count() > 2000 => {
                     CommandClass::LocalOnly
@@ -848,6 +851,11 @@ mod tests {
         // /goal：查询/清除/超长只回执；合法目标写入后才是 starts_turn。
         assert_eq!(classify_command("/goal"), CommandClass::LocalOnly);
         assert_eq!(classify_command("/goal clear"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/ GOAL PaUse"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal resume"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal 暂停"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal 恢复"), CommandClass::LocalOnly);
+        assert_eq!(classify_command("/goal 暂停服务"), CommandClass::StartsTurn);
         assert_eq!(classify_command("/goal 完成迁移"), CommandClass::StartsTurn);
         let too_long = format!("/goal {}", "长".repeat(2001));
         assert_eq!(classify_command(&too_long), CommandClass::LocalOnly);

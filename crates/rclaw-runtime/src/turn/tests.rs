@@ -10906,6 +10906,22 @@ fn goal_command_expansion_is_gate_neutral() {
 
 #[tokio::test]
 async fn route_goal_during_active_turn_interjects_into_same_turn() {
+    check_goal_interjection(None).await;
+}
+
+#[tokio::test]
+async fn changing_an_interjected_goal_keeps_the_user_follow_up() {
+    use rclaw_store::session::GoalAction;
+    for action in [
+        GoalAction::Pause,
+        GoalAction::Edit("迁移并通过测试".into()),
+        GoalAction::Clear,
+    ] {
+        check_goal_interjection(Some(action)).await;
+    }
+}
+
+async fn check_goal_interjection(change: Option<rclaw_store::session::GoalAction>) {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
     let session = SessionStore::new(layout.clone());
@@ -10979,6 +10995,38 @@ async fn route_goal_during_active_turn_interjects_into_same_turn() {
         .expect("目标应已落库");
     assert_eq!(stored["objective"], "完成迁移并通过测试");
 
+    let changed = change.is_some();
+    let mut edited = None;
+    if let Some(action) = change {
+        mgr.route(BusMessage::new(CHANNEL_CLI, "console", "只汇报现状"))
+            .await;
+        let journal = session.journal();
+        let goal = journal
+            .session_goal(CHANNEL_CLI, "console")
+            .unwrap()
+            .unwrap();
+        let updated = journal
+            .update_session_goal(CHANNEL_CLI, "console", &goal, action)
+            .unwrap();
+        if let Some(new_goal) = updated.filter(|new_goal| new_goal.generation != goal.generation) {
+            // 编辑后改回同名目标。旧设定已失效，后交的确认要求只属于新代次。
+            edited = journal
+                .update_session_goal(
+                    CHANNEL_CLI,
+                    "console",
+                    &new_goal,
+                    rclaw_store::session::GoalAction::Edit(goal.objective),
+                )
+                .unwrap();
+            mgr.route(BusMessage::new(
+                CHANNEL_CLI,
+                "console",
+                "当前目标每阶段都等我确认",
+            ))
+            .await;
+        }
+    }
+
     // 放行首轮：候选在安全点 C 发现插队 → 丢弃旧候选、带展开文重算，不新开 turn。
     release.notify_one();
     let final_reply = loop {
@@ -11023,7 +11071,7 @@ async fn route_goal_during_active_turn_interjects_into_same_turn() {
         }),
         "重算请求不应包含 raw /goal 原文"
     );
-    assert!(
+    assert_eq!(
         reqs[1].messages.iter().any(|message| {
             message.content.iter().any(|block| {
                 block
@@ -11031,8 +11079,14 @@ async fn route_goal_during_active_turn_interjects_into_same_turn() {
                     .is_some_and(|text| text.contains("[Session goal]"))
             })
         }),
-        "重算请求尾部应包含目标提醒"
+        !changed
     );
+    if changed {
+        assert!(reqs[1].messages.iter().any(|message| message
+            .content
+            .iter()
+            .any(|block| block.as_text() == Some("只汇报现状"))));
+    }
 
     // 历史：raw /goal 作为补充 user 落盘；旧候选不落盘，assistant 只有最终回复。
     let history = session
@@ -11043,7 +11097,21 @@ async fn route_goal_during_active_turn_interjects_into_same_turn() {
         .iter()
         .filter(|m| m.role == Role::Assistant)
         .collect();
-    assert_eq!(users.len(), 2, "{history:?}");
+    assert_eq!(
+        users.len(),
+        2 + usize::from(changed) + usize::from(edited.is_some()),
+        "{history:?}"
+    );
+    if let Some(goal) = edited {
+        assert_eq!(
+            mgr.goal_confirmation_policy_persisted(
+                &GoalSnapshot::from(goal),
+                CHANNEL_CLI,
+                "console"
+            ),
+            Ok(Some(true))
+        );
+    }
     assert_eq!(users[0].content[0].as_text().unwrap(), "长任务");
     assert_eq!(
         users[1].content[0].as_text().unwrap(),
@@ -11065,6 +11133,15 @@ async fn route_goal_during_active_turn_interjects_into_same_turn() {
 
 #[tokio::test]
 async fn route_goal_set_starts_turn_with_expanded_prompt() {
+    check_expanded_goal_route(false).await;
+}
+
+#[tokio::test]
+async fn deferred_goal_after_edit_cannot_bind_to_new_objective() {
+    check_expanded_goal_route(true).await;
+}
+
+async fn check_expanded_goal_route(deferred: bool) {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
     let session = SessionStore::new(layout.clone());
@@ -11094,12 +11171,28 @@ async fn route_goal_set_starts_turn_with_expanded_prompt() {
         None,
     ));
 
-    mgr.route(BusMessage::new(
-        CHANNEL_CLI,
-        "console",
-        "/goal 完成迁移并通过测试",
-    ))
-    .await;
+    let command = BusMessage::new(CHANNEL_CLI, "console", "/goal 完成迁移并通过测试");
+    if deferred {
+        // 延期重投时正文已展开，目标栏已把原目标改为另一项任务。
+        mgr.handle_goal(CHANNEL_CLI, "console", "/goal 迁移并通过测试", None)
+            .await;
+        mgr.route(
+            command.expand_model_content(TurnManager::goal_command_expansion("完成迁移并通过测试")),
+        )
+        .await;
+        let _ = next_non_intermediate(&mut outbound_rx, &mut Vec::new()).await;
+        wait_idle(&mgr).await;
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0]
+            .messages
+            .iter()
+            .any(|message| message.content.iter().any(|block| block
+                .as_text()
+                .is_some_and(|s| s.contains("[Session goal]")))));
+        return;
+    }
+    mgr.route(command).await;
 
     // 回执必须先到且强制 intermediate：turn 还没启动，普通消息会提前解除桌面忙碌态。
     // 用带超时的 recv：turn 回归到「不产生任何回复」时测试应失败而不是挂起。
@@ -11228,6 +11321,35 @@ async fn route_goal_query_and_clear_do_not_start_turns() {
     let show = recv_outbound(&mut outbound_rx).await;
     assert!(!show.is_intermediate());
     assert!(show.content.contains("未设定"), "{}", show.content);
+
+    // 暂停/恢复只控制提醒和阶段推进，保留原目标身份，不触发新的模型请求。
+    let journal = session.journal();
+    journal
+        .kv_set(
+            &key,
+            &serde_json::json!({"objective": "旧目标", "created_at": 42}),
+        )
+        .unwrap();
+    let active = || TurnManager::goal_snapshot_at(&journal, CHANNEL_CLI, "console");
+    let before = active().unwrap();
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal pause"))
+        .await;
+    assert!(recv_outbound(&mut outbound_rx)
+        .await
+        .content
+        .contains("已暂停"));
+    assert!(active().is_none());
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal"))
+        .await;
+    let status = recv_outbound(&mut outbound_rx).await;
+    assert!(status.content.contains("已暂停") && status.content.contains("旧目标"));
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal 恢复"))
+        .await;
+    assert!(recv_outbound(&mut outbound_rx)
+        .await
+        .content
+        .contains("已恢复"));
+    assert_eq!(active().unwrap(), before);
 
     // 清除：只回执、不进入 turn（先直接写 kv，避免用 /goal 设定本身开 turn）。
     session
@@ -11651,6 +11773,18 @@ async fn next_non_intermediate(
 
 #[tokio::test]
 async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
+    check_goal_stage_continuation(None).await;
+}
+
+#[tokio::test]
+async fn pause_during_continuation_preserves_user_takeover_and_stage_confirmation() {
+    let confirm = "当前目标每阶段都等我确认";
+    check_goal_stage_continuation(Some([confirm, "/goal pause"])).await;
+    check_goal_stage_continuation(Some(["/goal pause", confirm])).await;
+}
+
+async fn check_goal_stage_continuation(inputs: Option<[&str; 2]>) {
+    let takeover = inputs.is_some();
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
     let session = SessionStore::new(layout.clone());
@@ -11659,7 +11793,11 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         vec![
             stage_tool_call("a1", "A"),
             stage_text("阶段 A 结果：已整理会议记录。"),
-            stage_tool_call("b1", "B"),
+            if takeover {
+                probe_outcome(&[("b1", "block_before_skill")])
+            } else {
+                stage_tool_call("b1", "B")
+            },
             stage_text("阶段 B 结果：已撰写纪要。"),
             stage_tool_call("c1", "C"),
             stage_text("阶段 C 结果：已列出待办。已核对待办。"),
@@ -11674,6 +11812,14 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
     tools.register(Box::new(StageProbeTool {
         calls: calls.clone(),
     }));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    if takeover {
+        tools.register(Box::new(BlockingOrdinaryTool {
+            started: started.clone(),
+            release: release.clone(),
+        }));
+    }
     let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
     let mgr = Arc::new(TurnManager::new(
         provider.clone(),
@@ -11704,6 +11850,16 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         "/goal 先整理会议记录，再撰写纪要，最后核对并列出待办",
     ))
     .await;
+    if let Some(inputs) = inputs {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        for text in inputs {
+            mgr.route(BusMessage::new(CHANNEL_CLI, "console", text))
+                .await;
+        }
+        release.notify_one();
+    }
     let mut intermediates = Vec::new();
     let final_reply = next_non_intermediate(&mut outbound_rx, &mut intermediates).await;
     wait_idle(&mgr).await;
@@ -11713,6 +11869,30 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
         .content
         .contains("阶段 A 结果：已整理会议记录。"));
     assert!(final_reply.content.contains("阶段 B 结果：已撰写纪要。"));
+    if takeover {
+        let snapshot = session
+            .journal()
+            .session_goal(CHANNEL_CLI, "console")
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.paused_at.is_some());
+        assert_eq!(
+            mgr.goal_confirmation_policy_persisted(
+                &GoalSnapshot::from(snapshot),
+                CHANNEL_CLI,
+                "console"
+            ),
+            Ok(Some(true))
+        );
+        let normal = provider.normal_requests.lock().unwrap();
+        assert_eq!(normal.len(), 4);
+        assert!(normal[3].messages.iter().any(|m| m
+            .content
+            .iter()
+            .any(|b| b.as_text() == Some("当前目标每阶段都等我确认"))));
+        assert_eq!(provider.audit_requests.lock().unwrap().len(), 1);
+        return;
+    }
     assert!(final_reply.content.contains("阶段 C 结果：已列出待办。"));
     assert!(
         session
@@ -11762,6 +11942,121 @@ async fn goal_stage_continuation_runs_all_stages_without_second_user_input() {
 }
 
 #[tokio::test]
+async fn goal_controls_during_tool_keep_receipts_bound_to_original_goal() {
+    use rclaw_store::session::GoalAction;
+    for action in [
+        GoalAction::Pause,
+        GoalAction::Edit("新任务".into()),
+        GoalAction::Clear,
+    ] {
+        check_goal_control_during_tool(action).await;
+    }
+}
+
+async fn check_goal_control_during_tool(action: rclaw_store::session::GoalAction) {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let session = SessionStore::new(layout.clone());
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(BlockingOrdinaryTool {
+        started: started.clone(),
+        release: release.clone(),
+    }));
+    tools.register(Box::new(StageProbeTool {
+        calls: Arc::new(StdMutex::new(Vec::new())),
+    }));
+    let provider = Arc::new(GoalStageProvider::new(
+        vec![
+            probe_outcome(&[("gate", "block_before_skill")]),
+            stage_tool_call("second", "旧任务的后续工具"),
+            stage_text("收到。"),
+        ],
+        vec![],
+    ));
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+    let mgr = Arc::new(TurnManager::new(
+        provider.clone(),
+        None,
+        session.clone(),
+        MemoryStore::new(layout.clone()),
+        layout,
+        Arc::new(tools),
+        AgentOptions {
+            stream_enabled: false,
+            send_working_status: false,
+            ..AgentOptions::default()
+        },
+        outbound_tx,
+        None,
+        RuntimeChannelInfo::default(),
+        empty_bot_registry(),
+        None,
+    ));
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal 评估方案"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let journal = session.journal();
+    let goal = journal
+        .session_goal(CHANNEL_CLI, "console")
+        .unwrap()
+        .unwrap();
+    // 模型返回前到达的确认指令也可能在旧轮退出后才重新路由。
+    let Interjection::AppendMessage(delayed) = mgr.interjection(&BusMessage::new(
+        CHANNEL_CLI,
+        "console",
+        "当前目标每阶段都等我确认",
+    ));
+    let updated = journal
+        .update_session_goal(CHANNEL_CLI, "console", &goal, action)
+        .unwrap();
+    let delayed_goal = GoalSnapshot::for_message(updated.clone(), &delayed);
+    if updated.as_ref().is_some_and(|g| g.paused_at.is_some()) {
+        assert_eq!(delayed_goal, Some(GoalSnapshot::from(goal.clone())));
+    } else {
+        assert!(delayed_goal.is_none());
+    }
+    let edited = updated.as_ref().filter(|g| g.generation != goal.generation);
+    if edited.is_some() {
+        mgr.route(BusMessage::new(
+            CHANNEL_CLI,
+            "console",
+            "当前目标每阶段都等我确认",
+        ))
+        .await;
+    }
+    release.notify_one();
+    let _ = next_non_intermediate(&mut outbound_rx, &mut Vec::new()).await;
+    wait_idle(&mgr).await;
+    if let Some(new_goal) = edited {
+        assert_eq!(
+            mgr.goal_confirmation_policy_persisted(
+                &GoalSnapshot::from(new_goal.clone()),
+                CHANNEL_CLI,
+                "console"
+            ),
+            Ok(Some(true))
+        );
+    }
+    assert_eq!(
+        mgr.ledger_seed(CHANNEL_CLI, "console", Some(goal.generation))
+            .len(),
+        2
+    );
+    let generation = updated.map(|g| g.generation);
+    if generation != Some(goal.generation) {
+        assert!(mgr
+            .ledger_seed(CHANNEL_CLI, "console", generation)
+            .is_empty());
+    }
+    assert!(provider.audit_requests.lock().unwrap().is_empty());
+    assert_eq!(provider.normal_requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn goal_budget_stops_and_next_user_continuation_receives_only_a_hint() {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());
@@ -11771,6 +12066,8 @@ async fn goal_budget_stops_and_next_user_continuation_receives_only_a_hint() {
         vec![
             stage_tool_call("a1", "A"),
             stage_text("阶段 A 结果：已整理会议记录。"),
+            stage_text("正在等待下一步。"),
+            stage_text("已记住确认要求。"),
             stage_text("撰写纪要需要你选择方案。"),
         ],
         vec![
@@ -11814,13 +12111,52 @@ async fn goal_budget_stops_and_next_user_continuation_receives_only_a_hint() {
     wait_idle(&mgr).await;
     assert!(reply.content.contains("迭代上限"), "{}", reply.content);
     assert_eq!(provider.normal_requests.lock().unwrap().len(), 2);
+    // 暂停时即使用户说「继续」，也不注入目标、检查点或审计。恢复后仍可读取阶段记录。
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal pause"))
+        .await;
+    let _ = recv_outbound(&mut outbound_rx).await;
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "继续"))
+        .await;
+    let _ = next_non_intermediate(&mut outbound_rx, &mut Vec::new()).await;
+    wait_idle(&mgr).await;
+    assert_eq!(provider.audit_requests.lock().unwrap().len(), 1);
+    assert!(provider.normal_requests.lock().unwrap()[2]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .all(|b| b
+            .as_text()
+            .is_none_or(|s| !s.contains("[Session goal]") && !s.contains("[Goal checkpoint]"))));
+    mgr.route(BusMessage::new(
+        CHANNEL_CLI,
+        "console",
+        "当前目标每阶段都等我确认",
+    ))
+    .await;
+    let _ = next_non_intermediate(&mut outbound_rx, &mut Vec::new()).await;
+    wait_idle(&mgr).await;
+    let paused = session
+        .journal()
+        .session_goal(CHANNEL_CLI, "console")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mgr.goal_confirmation_policy_persisted(&GoalSnapshot::from(paused), CHANNEL_CLI, "console"),
+        Ok(Some(true))
+    );
+    assert_eq!(provider.audit_requests.lock().unwrap().len(), 1);
+    mgr.route(BusMessage::new(CHANNEL_CLI, "console", "/goal resume"))
+        .await;
+    let _ = recv_outbound(&mut outbound_rx).await;
     mgr.route(BusMessage::new(CHANNEL_CLI, "console", "继续"))
         .await;
     let _ = next_non_intermediate(&mut outbound_rx, &mut Vec::new()).await;
     wait_idle(&mgr).await;
     let reqs = provider.normal_requests.lock().unwrap();
-    assert_eq!(reqs.len(), 3);
-    assert!(reqs[2].messages.last().unwrap().content.iter().any(|b| {
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs[4].messages.last().unwrap().content.iter().any(|b| {
         b.as_text()
             .is_some_and(|s| s.contains("[Goal checkpoint]") && s.contains("撰写纪要"))
     }));

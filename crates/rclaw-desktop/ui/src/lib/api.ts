@@ -71,6 +71,15 @@ export interface CronEntry {
   message: string;
 }
 
+export interface ChatGoal {
+  record_id: number | null;
+  objective: string;
+  created_at: number;
+  generation: number;
+  paused_at: number | null;
+  paused_ms: number;
+}
+
 export interface ChatMeta {
   chat_id: string;
   /** `session.id` 行主键：同 chat_id 重建后变化（删除前置校验）。 */
@@ -2053,6 +2062,14 @@ export const api = {
   chatRecordId: (chatId: string) =>
     invoke<number | null>("chat_record_id", { chatId }),
 
+  chatGoal: (chatId: string) => invoke<ChatGoal | null>("chat_goal", { chatId }),
+  updateChatGoal: (
+    chatId: string,
+    expected: ChatGoal,
+    action: "pause" | "resume" | "edit" | "clear",
+    objective?: string,
+  ) => invoke<ChatGoal | null>("update_chat_goal", { chatId, expected, change: { action, objective } }),
+
   /** 置顶 / 取消置顶会话；置顶的会话在侧栏列表最前（pinned 跟着会话同步）。
    *  行主键必传：本地空占位不可置顶，同键重建时后端拒绝旧确认。 */
   chatPin: (chatId: string, pinned: boolean, expectedRecordId: number) =>
@@ -2194,7 +2211,9 @@ export const api = {
 
   usageSnapshot: (chatId: string) => invoke<UsageSnapshot>("usage_snapshot", { chatId }),
 
-  toolsList: () => invoke<ToolEntry[]>("tools_list"),
+  toolsList: (chatId?: string) => invoke<ToolEntry[]>("tools_list", { chatId }),
+  slashSkills: () =>
+    invoke<{ name: string; title: string; description: string; path: string }[]>("slash_skills"),
 
   setToolEnabled: (name: string, enabled: boolean) =>
     invoke<void>("set_tool_enabled", { name, enabled }),

@@ -20,6 +20,8 @@ import {
 import { useCompactLayout } from "../lib/compactLayout";
 import { useBackClose } from "../lib/backNav";
 import { useRecording } from "./useRecording";
+import GoalBar from "./GoalBar";
+import { useSlashPicker } from "./SlashPicker";
 import PhotoEditor, { type PhotoDraft, type PhotoEditorHandle } from "./PhotoEditor";
 import { normalizeThinkingText } from "../lib/thinking";
 import MediaPreviews, { mentionsPath, parseMediaItems } from "./MediaPreviews";
@@ -1942,7 +1944,7 @@ export default function Chat({
       activeSessionRef.current !== sessionKey ||
       recordEpochRef.current !== epochAtClick;
     let pendingPhoto: string | undefined;
-    const dispatch = async (sendTicket?: string, sendId?: string) => {
+    const dispatch = async (sendTicket?: string, sendId?: string, immediate = false) => {
       if (audioRel) {
         if (busyRef.current) {
           onError?.("会话正在执行任务，本次录音未发送");
@@ -2000,7 +2002,7 @@ export default function Chat({
         onPhotoClose(image.rel);
       }
       if (!standalone) setHistoryIndex(null);
-      if (busyRef.current) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
+      if (busyRef.current && !immediate) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
       else onSend(text, structured, expected, sendTicket, sendId);
       scrollListToBottom();
     };
@@ -2064,7 +2066,9 @@ export default function Chat({
           return;
         }
         // 免票入口：`send_message` 只信自己对原文的复核（这里不是审批）。
-        await dispatch(undefined, undefined);
+        // 暂停等目标控制必须在当前任务收尾之前生效。设定新目标仍按正常消息签票。
+        const goalControl = commandClass === "local_only" && /^\/\s*goal(?:\s|$)/i.test(text);
+        await dispatch(undefined, undefined, goalControl);
         return;
       }
       if (mediaSha.some((sha) => !/^[0-9a-fA-F]{64}$/.test(sha))) {
@@ -2300,7 +2304,26 @@ export default function Chat({
     }
   };
 
+  const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
+  const webOnly = !!llmState?.model.models.some((m) =>
+    m.tier === "free" && m.model === llmState.model.model && m.provider === llmState.model.provider
+  );
+  const slash = useSlashPicker(
+    inputRef,
+    draft,
+    (text) => {
+      setHistoryIndex(null);
+      onDraftChange(text);
+    },
+    `${sessionKey}:${recordEpoch}`,
+    // 引用会在正文前添加 Markdown 前缀，后端不再将这条消息识别为命令。
+    suspended || sending || recorder.active || !!activePhoto || !!quote,
+    sessionKey,
+    webOnly,
+  );
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slash.onKeyDown(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       // 安卓 App：Enter 一律换行不发送（软键盘没有 Shift，回车换行才符合
       // 手机输入习惯；发送走右侧发送钮）。外接硬件键盘用 Ctrl/⌘+Enter 发送。
@@ -3280,9 +3303,8 @@ export default function Chat({
   const toolH = isMobile ? "h-10" : "h-8";
   const toolW = isMobile ? "w-10" : "w-8";
   const toolIcon = isMobile ? 18 : 16;
-  // 模型 + 思考强度选择器：所有会话（含 bot/grp）都按 chat 独立选择；
-  // 桌面显示完整名称，安卓窄屏显示缩写。
-  const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
+  const immediateGoal = !quote && !attachments.length && !activePhoto &&
+    /^\/\s*goal(?:\s+(?:pause|resume|clear|done|暂停|恢复|完成|清除))?$/i.test(draft.trim());
   // 待恢复草稿（R19-12/R20-09）：通知到达时编辑器忙则**逐条**保留任务（多条
   // 通知不互相覆盖），空闲 tick 按 FIFO 重试；任务绑定到达时的会话与记录代次。
   const pendingRestoreRef = useRef<
@@ -4277,13 +4299,25 @@ export default function Chat({
         )}
         </div>
         {recorder.bar}
+        <GoalBar
+          key={`${sessionKey}:${recordEpoch}`}
+          chatId={sessionKey}
+          recordId={recordId}
+          busy={busy}
+          suspended={suspended || recorder.active || !!activePhoto}
+          webOnly={webOnly}
+          refreshKey={entries.length}
+        />
         {/* 输入卡片：输入框独占整行；底排左侧为权限/附件工具钮，右侧为圆形
             发送/停止钮（同排右下角，主流 IM 布局，不再悬在卡片外）。 */}
-        <div className="chat-composer min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
+        <div className="chat-composer relative min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
+          {slash.menu}
           <textarea
+            {...slash.inputProps}
             ref={inputRef}
             value={draft}
             onChange={(e) => {
+              slash.onInput(e.target.value);
               onDraftChange(e.target.value);
               // 手动编辑草稿即退出历史浏览，↑↓ 恢复文本框默认的光标移动语义。
               if (
@@ -4516,10 +4550,10 @@ export default function Chat({
             {busy && !uploading && !sending && (draft.trim() || attachments.length > 0 || quote || activePhoto) && (
               <button
                 onClick={() => void send()}
-                title="排队发送（任务结束后自动发出，可点「立即」插队）"
+                title={immediateGoal ? "立即执行目标命令" : "排队发送（任务结束后自动发出，可点「立即」插队）"}
                 className={`flex ${toolH} shrink-0 items-center whitespace-nowrap rounded-lg px-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/15`}
               >
-                排队
+                {immediateGoal ? "立即" : "排队"}
               </button>
             )}
             {/* 窄窗放不下时右侧整组换行，避免挤掉发送 / 停止按钮。 */}

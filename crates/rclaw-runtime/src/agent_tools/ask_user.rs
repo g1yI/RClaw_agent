@@ -51,11 +51,11 @@ const ASK_UNANSWERED_REPLACEMENT_CAP: usize = 128;
 /// 提问登记时的目标快照（channel/chat 维度）：取代关系只在同一目标代次内成立
 /// （codex R8 #34）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct AskGoalScope {
-    objective: String,
-    created_at: i64,
+pub(crate) struct AskGoalScope {
+    pub(crate) objective: String,
+    pub(crate) created_at: i64,
     #[serde(deserialize_with = "deserialize_goal_generation")]
-    generation: i64,
+    pub(crate) generation: i64,
 }
 
 fn deserialize_goal_generation<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i64, D::Error> {
@@ -154,17 +154,18 @@ fn current_ask_goal_scope(
     channel: &str,
     chat_id: &str,
 ) -> Option<AskGoalScope> {
-    let goal_key = rclaw_store::session::session_goal_key(channel, chat_id);
-    let gen_key = rclaw_store::session::session_goal_generation_key(channel, chat_id);
-    let (goal, generation_value) = journal.kv_get_two(&goal_key, &gen_key).ok()?;
-    let goal = goal?;
+    // 同一个问题和它产生的待办必须归属同一代目标，包括明确无目标的普通轮次。
+    if let Ok(bound) = ASK_TURN_GOAL.try_with(Clone::clone) {
+        return bound;
+    }
+    let goal = journal.session_goal(channel, chat_id).ok()??;
+    if goal.paused_at.is_some() {
+        return None;
+    }
     Some(AskGoalScope {
-        objective: goal.get("objective")?.as_str()?.to_string(),
-        created_at: goal.get("created_at")?.as_i64()?,
-        generation: match generation_value {
-            Some(value) => value.as_i64().filter(|n| *n >= 0)?,
-            None => 0,
-        },
+        objective: goal.objective,
+        created_at: goal.created_at,
+        generation: goal.generation,
     })
 }
 
@@ -540,6 +541,7 @@ tokio::task_local! {
     /// （同键新会话无法应答旧代问题）。用 Cell 支持准入后的回填；轮内一旦
     /// 绑定即固定（中途换代也不会漂移到新行）。
     static ASK_CHAT_RECORD_ID: std::cell::Cell<Option<i64>>;
+    pub(crate) static ASK_TURN_GOAL: Option<AskGoalScope>;
 }
 
 /// 在给定会话行身份作用域内执行一轮（turn.rs 包住工具执行 future）。
@@ -2176,6 +2178,32 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         reader.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn question_follows_turn_ledger_even_if_goal_changed_during_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal =
+            rclaw_store::JournalStore::open(&rclaw_store::Layout::new(dir.path().join("agent")))
+                .unwrap();
+        let key = rclaw_store::session::session_goal_key("desktop", "chat");
+        journal
+            .kv_set(&key, &json!({"objective":"新目标", "created_at":2}))
+            .unwrap();
+        let current = || current_ask_goal_scope(&journal, "desktop", "chat");
+        let old = AskGoalScope {
+            objective: "原目标".into(),
+            created_at: 1,
+            generation: 1,
+        };
+        assert_eq!(
+            ASK_TURN_GOAL
+                .scope(Some(old.clone()), async { current() })
+                .await,
+            Some(old)
+        );
+        assert_eq!(ASK_TURN_GOAL.scope(None, async { current() }).await, None);
+        assert_eq!(current().unwrap().objective, "新目标");
     }
 
     #[test]

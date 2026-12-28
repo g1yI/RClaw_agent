@@ -3375,6 +3375,7 @@ ${event.payload.command}
           );
         }
       }
+      const localCommand = payload.client_ref != null && localCommands.current.delete(payload.client_ref);
       // 迟到回执不写转录（P1-3）：提交所属代次已换代（升格/删除/重建）的
       // 关联回执，不再把旧行的文本写进同键新行的转录。无登记（普通回复 /
       // 非关联提示）维持原行为。
@@ -3469,12 +3470,11 @@ ${event.payload.command}
           },
         ]);
       }
-      // 命令的唯一回执可能是 intermediate（运行中/cron 活跃时）：它就是该命令
-      // 提交的终态。busy 归属匹配时结算（命令不启动 turn → 无 turn_ended 事件，
-      // 回执是唯一收口点）。
+      // 本地命令没有 turn_ended，空闲时收到普通回执，任务运行中收到 intermediate。
+      // 只结算本次提交，不能让插队的命令提前解除原任务的忙碌态。
       if (
-        payload.intermediate &&
         payload.client_ref != null &&
+        (localCommand || payload.intermediate) &&
         payload.client_ref === busyOwnerRef.current.get(payload.chat_id)
       ) {
         setBusyByChat((prev) => ({ ...prev, [payload.chat_id]: false }));
@@ -3978,6 +3978,7 @@ ${event.payload.command}
    *  结算忙碌/工具（r8 P1）——cron 等无关联终态、换代后的旧终态、同代独立
    *  发送的终态都不再误清别人占下的忙碌态。 */
   const busyOwnerRef = useRef<Map<string, string>>(new Map());
+  const localCommands = useRef(new Set<string>());
   /** 每会话「当前提交」的关联标识：sendTo 提交时生成并随消息带给运行时；拒绝回执
    *  原样带回——前端只在标识与当前提交匹配时才解除忙碌态/结算工具（被拒的旧提交
    *  不清后到提交的状态）。 */
@@ -4338,6 +4339,7 @@ ${event.payload.command}
           // 条目被消费（归属提交成功/移除/换目标重建）后自然停止携带，改走派生。
           // 本地控制命令（ticketFree）不开 turn 也不建行，不携带（纯读快照，无竞态）。
           const workspaceHint = ticketFree ? undefined : workspaceHintFor(chatId);
+          if (ticketFree) localCommands.current.add(clientRef);
           await api.send(
             chatId,
             content,
@@ -4352,6 +4354,7 @@ ${event.payload.command}
             workspaceHint?.version,
           );
           accepted = true;
+          if (ticketFree) return;
           // IPC 成功后补登记归属（r12 快扫 P1）：B 越过 A 最后安全点被重路由成
           // 独立 turn 时，busy 已由 A 的结束清空、B 开始时无事件补登记——在此
           // 确认「busy 为真但无归属」的窗口补上，防队首 C 提前出队。
@@ -4379,6 +4382,7 @@ ${event.payload.command}
               : `发送失败：${message}`;
           failPendingSend(chatId, userEntry.id, note, seq, epochAtSend);
         } finally {
+          if (!accepted) localCommands.current.delete(clientRef);
           pendingSends.current.delete(pending);
           settle(accepted);
         }

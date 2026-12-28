@@ -805,7 +805,11 @@ impl JournalStore {
                 Some(text) => serde_json::from_str::<i64>(&text).ok(),
                 None => Some(0),
             };
-            if current_gen != Some(expected_gen) {
+            // 审计结束到最终提交之间用户仍可暂停，此时保留目标和已核实的进度。
+            if current_gen != Some(expected_gen)
+                || crate::session::goal::Pause::read(tx, channel, chat_id, expected_gen)?
+                    .is_some_and(|state| state.paused_at.is_some())
+            {
                 return Ok(false);
             }
             let deleted = tx.execute(

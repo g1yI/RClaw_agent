@@ -10,6 +10,103 @@ fn store() -> (tempfile::TempDir, SessionStore) {
 }
 
 #[test]
+fn goal_pause_is_durable_and_blocks_stale_edits_and_completion() {
+    let (_dir, s) = store();
+    let (channel, chat) = ("desktop", "goal");
+    raw_insert_msg(&s, channel, chat, &Message::plain(Role::User, "start"));
+    let j = s.journal();
+    let key = session_goal_key(channel, chat);
+    let gen = session_goal_generation_key(channel, chat);
+    let value = json!({"objective": "原目标", "created_at": 42});
+    j.kv_set_and_increment(&key, &value, &gen).unwrap();
+    let original = j.session_goal(channel, chat).unwrap().unwrap();
+    let update =
+        |expected: &SessionGoal, action| j.update_session_goal(channel, chat, expected, action);
+    let paused = update(&original, GoalAction::Pause).unwrap().unwrap();
+    assert!(paused.paused_at.is_some());
+    assert_eq!(paused.generation, original.generation);
+    assert_eq!(j.kv_get(&key).unwrap(), Some(value.clone()));
+    assert_eq!(
+        JournalStore::open(&s.layout)
+            .unwrap()
+            .session_goal(channel, chat)
+            .unwrap()
+            .as_ref(),
+        Some(&paused)
+    );
+    assert!(!j
+        .kv_delete_if_session_goal(
+            &key,
+            &value,
+            channel,
+            chat,
+            original.record_id,
+            &gen,
+            original.generation
+        )
+        .unwrap());
+    assert!(update(&original, GoalAction::Clear).is_err());
+    for text in [
+        "  ".to_owned(),
+        "字".repeat(2001),
+        format!("检查配对 rclaw-pair-v1.{}", "A".repeat(80)),
+    ] {
+        assert!(update(&paused, GoalAction::Edit(text)).is_err());
+    }
+    assert_eq!(
+        j.session_goal(channel, chat).unwrap().as_ref(),
+        Some(&paused)
+    );
+    let edited = update(&paused, GoalAction::Edit("  新目标  ".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.objective, "新目标");
+    assert_eq!(edited.paused_at, paused.paused_at);
+    assert!(edited.generation > paused.generation);
+    assert!(update(&paused, GoalAction::Resume).is_err());
+    let resumed = update(&edited, GoalAction::Resume).unwrap().unwrap();
+    assert!(resumed.paused_at.is_none());
+    assert!(update(&resumed, GoalAction::Clear).unwrap().is_none());
+    assert!(j.session_goal(channel, chat).unwrap().is_none());
+    assert!(j
+        .kv_get(&session_goal_pause_key(channel, chat))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn goal_pause_does_not_leak_to_replacements_or_recreated_sessions() {
+    let (_dir, s) = store();
+    let (channel, chat) = ("desktop", "goal");
+    let j = s.journal();
+    let set = || {
+        raw_insert_msg(&s, channel, chat, &Message::plain(Role::User, "start"));
+        j.kv_set_and_increment(
+            &session_goal_key(channel, chat),
+            &json!({"objective": "目标", "created_at": 42}),
+            &session_goal_generation_key(channel, chat),
+        )
+        .unwrap();
+        j.session_goal(channel, chat).unwrap().unwrap()
+    };
+    let first = set();
+    j.update_session_goal(channel, chat, &first, GoalAction::Pause)
+        .unwrap();
+    assert!(set().paused_at.is_none());
+    s.delete_session(channel, chat).unwrap();
+    assert!(j
+        .kv_get(&session_goal_pause_key(channel, chat))
+        .unwrap()
+        .is_none());
+    let next = set();
+    assert_ne!(first.record_id, next.record_id);
+    assert_eq!(first.generation, next.generation);
+    assert!(j
+        .update_session_goal(channel, chat, &first, GoalAction::Clear)
+        .is_err());
+}
+
+#[test]
 fn retry_first_message_returns_same_record_as_commit_ledger() {
     let (_dir, s) = store();
     // 让会话行号和消息行号不同，防止两者被误换。

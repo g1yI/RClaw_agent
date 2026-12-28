@@ -144,6 +144,10 @@ pub fn session_goal_generation_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal-gen/{channel}/{chat_id}")
 }
 
+pub fn session_goal_pause_key(channel: &str, chat_id: &str) -> String {
+    format!("session-goal-pause/{channel}/{chat_id}")
+}
+
 /// Last verified stage, scoped to the local session record and goal generation.
 pub fn session_goal_checkpoint_key(channel: &str, chat_id: &str) -> String {
     format!("session-goal-checkpoint/{channel}/{chat_id}")
@@ -2936,6 +2940,7 @@ impl SessionStore {
             // journal 与其 kv 不属会话，保留。
             tx.execute(
                 "DELETE FROM kv WHERE key LIKE 'session-goal/%' OR key LIKE 'session-goal-gen/%' \
+                 OR key LIKE 'session-goal-pause/%' \
                  OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-goal-pending/%' \
                  OR key LIKE 'session-goal-pending-uncertain/%' OR key LIKE 'session-goal-checkpoint/%' \
                  OR key LIKE 'session-fork/%' \
@@ -4800,7 +4805,9 @@ pub fn clear_session(store: &SessionStore, channel: &str, chat_id: &str) -> Resu
     store.delete_session(channel, chat_id).map(|_| ())
 }
 
+pub(crate) mod goal;
 pub mod raw;
+pub use goal::{GoalAction, SessionGoal};
 pub use raw::{
     session_title_key, BulkOutcome, BulkPinGuard, MessageOrigin, RawMessageRow, SessionDeleteSync,
 };

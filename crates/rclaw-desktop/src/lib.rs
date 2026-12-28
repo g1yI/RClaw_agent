@@ -46,6 +46,8 @@ pub mod multi_chat;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod permissions;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
+mod slash_skills;
+#[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod state;
 #[cfg(any(not(target_os = "android"), feature = "apk-host"))]
 mod sync_host;
@@ -333,6 +335,8 @@ pub fn run() {
             commands::session_revive_lifecycle,
             commands::chat_rename,
             commands::chat_record_id,
+            commands::chat_goal,
+            commands::update_chat_goal,
             commands::chat_pin,
             commands::project_list,
             commands::pick_dir,
@@ -358,6 +362,7 @@ pub fn run() {
             commands::tools_list,
             commands::set_tool_enabled,
             commands::skills_list,
+            slash_skills::slash_skills,
             commands::skill_set_enabled,
             commands::evolution_info,
             commands::evolution_memory_save,

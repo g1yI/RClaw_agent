@@ -138,6 +138,8 @@ pub struct BusMessage {
     submit_revision: Option<u64>,
     /// 提交时的会话记录主键（会话被删除/重建后该值变化，R7）。
     submit_record: Option<i64>,
+    /// 插队时的目标代次。None 表示尚未插队，Some(None) 表示当时没有活动目标。
+    interjected_goal: Option<Option<i64>>,
     /// 提交时要求「会话还不存在」（首条消息）：与 `submit_record=None`（未提供身份）
     /// 是两种不同语义，写入时必须区分（R7/B8）。
     submit_record_absent: bool,
@@ -219,6 +221,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -285,6 +288,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -330,6 +334,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -372,6 +377,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -419,6 +425,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -461,6 +468,7 @@ impl BusMessage {
             route_tag: None,
             submit_revision: None,
             submit_record: None,
+            interjected_goal: None,
             submit_record_absent: false,
             replayed: false,
             intermediate: false,
@@ -585,6 +593,15 @@ impl BusMessage {
 
     pub fn route_tag(&self) -> Option<&str> {
         self.route_tag.as_deref()
+    }
+
+    pub fn with_interjected_goal(mut self, generation: Option<i64>) -> Self {
+        self.interjected_goal.get_or_insert(generation);
+        self
+    }
+
+    pub fn interjected_goal(&self) -> Option<Option<i64>> {
+        self.interjected_goal
     }
 
     /// 绑定提交时的会话身份（选择版本 + 记录主键）：付费插队/延期入口据此核对。

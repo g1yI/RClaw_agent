@@ -106,10 +106,11 @@ pub(super) fn remove_stale(journal: &JournalStore, channel: &str, chat_id: &str)
     let Ok(Some(data)) = journal.kv_get(&key) else {
         return;
     };
-    let Ok(current) = TurnManager::goal_snapshot_at_checked(journal, channel, chat_id) else {
+    let Ok(current) = journal.session_goal(channel, chat_id) else {
         return;
     };
     if !current
+        .map(GoalSnapshot::from)
         .as_ref()
         .is_some_and(|s| TurnManager::goal_pending_value_matches_snapshot(&data, s))
     {

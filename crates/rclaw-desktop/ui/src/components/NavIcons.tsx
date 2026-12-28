@@ -263,13 +263,13 @@ export function PencilIcon() {
   );
 }
 
-/** 删除（项目菜单「删除项目」，红色态由调用方着色）。 */
+/** 会话目标栏的删除按钮。 */
 export function TrashIcon() {
   return (
-    <svg {...base}>
-      <path d="M3 4.2h10" />
-      <path d="M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3" />
-      <path d="M4.6 4.2l.5 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.5-8.2" />
+    <svg {...base} strokeWidth={1} aria-hidden>
+      <path d="M3 4.5h10M6 4.5v-1a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1" />
+      <path d="M3.8 4.5l.75 7.5a1.1 1.1 0 0 0 1.1 1h4.7a1.1 1.1 0 0 0 1.1-1l.75-7.5" />
+      <path d="M6.75 7v3.25M9.25 7v3.25" />
     </svg>
   );
 }

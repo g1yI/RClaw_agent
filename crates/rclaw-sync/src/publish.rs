@@ -255,15 +255,12 @@ fn write_local_attr(
             }
         }
         _ => {
-            let key = session_goal_key(channel, chat_id);
-            rclaw_store::journal::increment_goal_generation_tx(
+            rclaw_store::session::SessionGoal::apply_synced(
                 conn,
-                &rclaw_store::session::session_goal_generation_key(channel, chat_id),
+                channel,
+                chat_id,
+                attrs.goal.as_ref(),
             )?;
-            match &attrs.goal {
-                Some(goal) => sync_db::kv_put(conn, &key, &goal.to_string())?,
-                None => sync_db::kv_del(conn, &key)?,
-            }
         }
     }
     Ok(())
@@ -1360,6 +1357,39 @@ mod tests {
             Ok(out)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn synced_goal_edit_preserves_local_pause_until_replacement() {
+        let (_guard, ctx, _) = setup();
+        let journal = ctx.env.sessions.journal();
+        let sync = |created_at: i64, objective: &str| {
+            db::write(ctx.db(), |tx| {
+                let goal = serde_json::json!({ "objective": objective, "created_at": created_at });
+                let attrs = Attrs {
+                    goal: Some(goal),
+                    ..Attrs::default()
+                };
+                write_local_attr(tx, "desktop", "c1", "goal", &attrs)
+            })
+            .unwrap();
+            journal.session_goal("desktop", "c1").unwrap().unwrap()
+        };
+        let first = sync(42, "原目标");
+        let paused = journal
+            .update_session_goal(
+                "desktop",
+                "c1",
+                &first,
+                rclaw_store::session::GoalAction::Pause,
+            )
+            .unwrap()
+            .unwrap();
+        let edited = sync(42, "远端修改");
+        assert_eq!(edited.objective, "远端修改");
+        assert_eq!(edited.paused_at, paused.paused_at);
+        assert!(edited.generation > paused.generation);
+        assert!(sync(43, "替换目标").paused_at.is_none());
     }
 
     #[test]

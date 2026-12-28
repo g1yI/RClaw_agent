@@ -1297,10 +1297,11 @@ fn delete_session_tx(
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。
     tx.execute(
-        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             session_goal_key(channel, chat_id),
             session_goal_generation_key(channel, chat_id),
+            super::session_goal_pause_key(channel, chat_id),
             session_goal_confirm_key(channel, chat_id),
             session_goal_checkpoint_key(channel, chat_id),
             session_goal_pending_key(channel, chat_id),

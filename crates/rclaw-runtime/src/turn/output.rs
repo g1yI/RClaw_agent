@@ -86,16 +86,10 @@ impl InterjectWitness<'_> {
 }
 
 pub(super) struct DrainedInterjections {
-    pub appended: Vec<String>,
+    pub appended: Vec<BusMessage>,
     /// 真实用户接管：即使插队消息未能落库（或预算耗尽被延后），旧候选与已验证
     /// 媒体也必须作废；非用户消息（Agent 交接/heartbeat 等）不触发接管。
     pub deferred_user_takeover: bool,
-}
-
-/// `/goal <目标>` 设定命令的显示文本判定（命令分发已把新目标落库并展开成
-/// StartTurn 消息；续轮期间这类输入必须整条延后给新 turn，不能并入旧轮）。
-fn is_goal_set_command_text(text: &str) -> bool {
-    super::commands::is_goal_replacement_command(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,7 +107,10 @@ pub(super) async fn drain_append_interjections(
     let mut deferred_user_takeover = false;
     while let Ok(Interjection::AppendMessage(extra)) = event_rx.try_recv() {
         let is_real_user = extra.source() == MessageSource::User;
-        if defer_goal_command && is_real_user && is_goal_set_command_text(extra.display_content()) {
+        if defer_goal_command
+            && is_real_user
+            && super::commands::goal_replacement_objective(extra.display_content()).is_some()
+        {
             // 续轮期间替换/重设目标：目标 kv 已在命令分发时变更，旧续轮不得把它
             // 消费进本轮上下文；该命令与其后所有插队按原顺序整体延后，绝不把
             // 后续消息越过替换命令并进旧轮。当前轮收尾后由路由层重新路由。
@@ -148,7 +145,7 @@ pub(super) async fn drain_append_interjections(
             .unwrap_or(true);
         if is_real_user && extra.web_send_id().is_none() && same_route && identity_ok {
             if persist_and_push_user(session, messages, &extra, witness).await {
-                appended.push(extra.display_content().to_string());
+                appended.push(extra);
             } else {
                 // 真实用户消息落库失败：不能静默丢掉用户意图（例如“不要发了”），
                 // 按接管作废旧交付/已验证媒体；失败消息之后的剩余插队一并按原顺序

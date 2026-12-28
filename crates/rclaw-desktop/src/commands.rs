@@ -5,6 +5,7 @@
 //! 多会话以 chat_id 区分（同一 desktop 通道，TurnManager 按 (channel, chat_id)
 //! 各自维护活动 turn）；归档 = `state.sqlite` 里的 `archived_at` 标记（消息不动）。
 
+use rclaw_store::session::{GoalAction, SessionGoal};
 use rclaw_tools::files::is_dos_device_name;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -2749,6 +2750,50 @@ fn attach_creation_receipts(
     if let Some(last) = before {
         created.retain(|&id, _| id > last);
     }
+}
+
+#[tauri::command]
+pub async fn chat_goal(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<Option<SessionGoal>, String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("查询会话目标", move || {
+        session
+            .journal()
+            .session_goal(CHANNEL_DESKTOP, &chat_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// 只变更已存在的目标，不发送消息或启动模型请求。
+#[tauri::command]
+pub async fn update_chat_goal(
+    state: State<'_, AppState>,
+    chat_id: String,
+    expected: SessionGoal,
+    change: GoalAction,
+) -> Result<Option<SessionGoal>, String> {
+    if !is_valid_chat_id(&chat_id) {
+        return Err(format!("非法会话 id: {chat_id}"));
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    let sync = matches!(change, GoalAction::Clear | GoalAction::Edit(_));
+    let result = run_blocking("更新会话目标", move || {
+        session
+            .journal()
+            .update_session_goal(CHANNEL_DESKTOP, &chat_id, &expected, change)
+            .map_err(|e| e.to_string())
+    })
+    .await?;
+    if sync {
+        notify_sync_local_change(&state);
+    }
+    Ok(result)
 }
 
 /// 重命名会话（双击 / 右键菜单触发行内编辑）。标题去空白后为空 = 恢复自动派生标题。
@@ -6313,10 +6358,33 @@ pub struct ToolDto {
 }
 
 #[tauri::command]
-pub async fn tools_list(state: State<'_, AppState>) -> Result<Vec<ToolDto>, String> {
+pub async fn tools_list(
+    state: State<'_, AppState>,
+    chat_id: Option<String>,
+) -> Result<Vec<ToolDto>, String> {
     let tools = state.tools().ok_or("agent 尚未启动")?;
-    Ok(tools
-        .schemas()
+    // 设置页需要完整注册表，输入框只列出对应会话能用的工具。
+    let filtered;
+    let schemas = if let Some(chat) = chat_id {
+        if !is_valid_chat_id(&chat) {
+            return Err(format!("非法会话 id: {chat}"));
+        }
+        let slash = state.slash().ok_or("agent 尚未启动")?;
+        let persona = state
+            .bot_components()
+            .and_then(|(bots, _, _)| bots.persona_for_chat(CHANNEL_DESKTOP, &chat));
+        filtered = rclaw_runtime::turn::slash_tool_schemas(
+            &tools,
+            &slash,
+            persona.as_deref(),
+            CHANNEL_DESKTOP,
+            &chat,
+        );
+        &filtered[..]
+    } else {
+        tools.schemas()
+    };
+    Ok(schemas
         .iter()
         .map(|s| ToolDto {
             name: s.name.clone(),
