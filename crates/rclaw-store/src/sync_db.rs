@@ -354,6 +354,37 @@ fn branch_chain(conn: &Connection, session_id: i64, upto: i64) -> Result<String>
     Ok(chain)
 }
 
+/// 墓碑线程的属性仍会写入快照。按 HLC 倒序撤回本会话还没封段的改动；
+/// 已被其他分支或远端改写的属性不再匹配待发 HLC，不能回滚。
+pub(crate) fn withdraw_pending_attrs(conn: &Connection, session_id: i64, sid: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT key,hash,hlc,value FROM sync_state WHERE scope='attr-undo'
+         AND key IN (SELECT hlc FROM sync_outbox WHERE session_id=?1) ORDER BY key DESC",
+    )?;
+    let previous = stmt.query_map([session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (pending, key, old_hlc, old_value) in previous {
+        conn.execute(
+            "UPDATE sync_state SET hlc=?3,value=?4 WHERE scope='attr' AND key=?1 AND hlc=?2",
+            params![key, pending, old_hlc, old_value],
+        )?;
+        conn.execute("DELETE FROM sync_state WHERE scope='attr-undo' AND key=?1", [pending])?;
+    }
+    // 首次写入的属性没有旧值，撤回后应当不存在。
+    conn.execute(
+        "DELETE FROM sync_state WHERE scope='attr' AND key GLOB ?2
+         AND hlc IN (SELECT hlc FROM sync_outbox WHERE session_id=?1)",
+        params![session_id, format!("{sid}|*")],
+    )?;
+    Ok(())
+}
+
 /// 删除会话时的同步侧处理，必须和删除本身在同一个事务里（§7.5）：
 ///
 /// 1. 这个会话还在待发队列里的 op 全部清掉——消息 op 引用的行马上就不存在了，这些 op
@@ -395,6 +426,7 @@ pub fn on_session_delete(
     let Some((sid, sealed)) = mapped else {
         return Ok(());
     };
+    withdraw_pending_attrs(conn, session_id, &sid)?;
     conn.execute(
         "DELETE FROM sync_outbox WHERE session_id = ?1",
         params![session_id],
@@ -404,6 +436,7 @@ pub fn on_session_delete(
         "summary",
         "bot-summary",
         "session-model",
+        "session-search",
         "bot-model",
         "message-edit",
         "bot-edit",

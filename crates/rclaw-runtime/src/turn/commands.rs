@@ -626,7 +626,7 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                     // 目标已落库：先发强制 intermediate 的回执（turn 还没启动，非
                     // intermediate 会提前解除桌面忙碌态、放行排队消息），再把同一条
                     // 消息展开成交给 turn 的指令继续路由。原文保留在 display_content。
-                    GoalCommandOutcome::Set { receipt, objective } => {
+                    GoalCommandOutcome::Set { receipt, objective, generation } => {
                         manager
                             .send_goal_receipt(&msg.channel, &msg.chat_id, receipt)
                             .await;
@@ -636,12 +636,13 @@ pub(super) async fn dispatch(manager: &Arc<TurnManager>, msg: &BusMessage) -> Di
                             objective_chars = objective.chars().count(),
                             "/goal 已写入，作为 turn 输入继续路由"
                         );
-                        return DispatchOutcome::StartTurn(Box::new(
-                            msg.clone()
-                                .expand_model_content(TurnManager::goal_command_expansion(
-                                    &objective,
-                                )),
-                        ));
+                        let mut expanded = msg.clone().expand_model_content(
+                            TurnManager::goal_command_expansion(&objective),
+                        );
+                        if generation.is_some() {
+                            expanded = expanded.with_interjected_goal(generation);
+                        }
+                        return DispatchOutcome::StartTurn(Box::new(expanded));
                     }
                 }
             }

@@ -323,7 +323,22 @@ fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
         return Ok(());
     }
     let seed = crate::ids::random_hex::<16>();
+    // 新版多会话只复制分组与总结。独立会话仍由原分组标识和序号定位。
+    let copy = chat.starts_with("ms-").then(|| {
+        let original = rclaw_store::web_store::FreeMultiStore::session_group_origin(chat);
+        format!("{original}_copy_{seed}")
+    });
     let remap = |kind: &str, id: &str| {
+        if let Some(group) = &copy {
+            if kind == "mc" {
+                return group.clone();
+            }
+            if kind == "mp" {
+                if let Some(index) = id.strip_prefix(chat).and_then(|s| s.strip_prefix('-')) {
+                    return format!("{group}-{index}");
+                }
+            }
+        }
         format!(
             "{kind}-{}",
             &crate::crypto::sha256_hex(format!("{seed}/{kind}/{id}").as_bytes())[..32]
@@ -428,6 +443,60 @@ mod tests {
     use super::*;
     use crate::testing::Device;
     use records::exchange;
+
+    #[test]
+    fn synced_followup_supersedes_the_previous_local_answer() {
+        use rclaw_core::{Message, Role};
+        use rclaw_store::web_store::{FreeMultiStore, MessageMeta};
+        let (a, b) = (Device::new(), Device::new());
+        let store = FreeMultiStore::new(a.ctx.env.sessions.clone());
+        store.create_session_group("ms-1-abcdef", "比较", 2, 1).unwrap();
+        let member = "ms-1-abcdef-1";
+        for (role, text, meta) in [
+            (Role::User, "旧问题", MessageMeta::user_chat()),
+            (Role::Assistant, "旧回答", MessageMeta::assistant_chat()),
+        ] {
+            a.sessions().append_with_meta("desktop", member, &Message::plain(role, text), &meta).unwrap();
+        }
+        exchange(&a, &b);
+        assert!(store.latest_group_answer(member).unwrap().is_some());
+        b.sessions().append_with_meta("desktop", member, &Message::plain(Role::User, "异地追问"), &MessageMeta::user_chat()).unwrap();
+        exchange(&b, &a);
+        assert!(store.latest_group_answer(member).unwrap().is_none());
+    }
+
+    #[test]
+    fn offline_summary_keeps_the_session_group_after_remote_deletion() {
+        use rclaw_store::web_store::{FreeMultiStore, MultiSummary};
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.comparisons = true;
+        b.settings.scopes.comparisons = true;
+        let left = FreeMultiStore::new(a.ctx.env.sessions.clone());
+        let right = FreeMultiStore::new(b.ctx.env.sessions.clone());
+        let id = "ms-123-abcdef";
+        left.create_session_group(id, "比较", 2, 1).unwrap();
+        exchange(&a, &b);
+        left.delete_chat(id).unwrap();
+        right.append_summary(&MultiSummary {
+            id: "summary-1".into(), chat_id: id.into(), round_id: None,
+            summarizer: "local".into(), template: "standard".into(),
+            content: "离线总结".into(), ts: 9,
+        }).unwrap();
+        exchange(&a, &b);
+        exchange(&b, &a);
+        for store in [left, right] {
+            let groups = store.list_chat_briefs().unwrap();
+            assert_eq!(groups.len(), 1);
+            let copy = &groups[0].id;
+            assert!(copy.starts_with("ms-123-abcdef_copy_"), "{copy}");
+            assert_eq!(store.summaries(copy).unwrap()[0].content, "离线总结");
+            let members = store.participants(copy).unwrap();
+            assert_eq!(members.len(), 2);
+            for (i, member) in members.iter().enumerate() {
+                assert_eq!(member.id, format!("{copy}-{}", i + 1));
+            }
+        }
+    }
 
     #[test]
     fn completed_comparison_and_followups_travel_without_send_tickets() {

@@ -2378,6 +2378,17 @@ pub fn web_login_sweep_clear() -> bool {
             .is_ok_and(|pending| pending.is_empty())
 }
 
+/// 旧宿主可能写完撤销标记却来不及发广播；已注册接收器的窗口不会再读取该标记。
+/// 仍有存活 PID 时允许重发，同时避免每次 100ms 轮询都发广播。
+#[cfg(any(target_os = "android", test))]
+fn foreign_abort_due(marker: &std::path::Path, now: std::time::SystemTime) -> bool {
+    std::fs::metadata(marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|written| now.duration_since(written).ok())
+        .is_none_or(|age| age >= std::time::Duration::from_secs(1))
+}
+
 /// 外来旧会话的就地重判（R30-03/R30-04）：持握手锁读**一次**内容并分类处置。
 /// 返回 true = 仍阻塞（存活进程/不可判定/清理失败）；false = 已清净或无需
 /// 阻塞（登记可移除）。取锁与各分支的磁盘操作共用**绝对截止**（R31-07/
@@ -2437,7 +2448,7 @@ fn judge_foreign_session_with_deadline(session: &str, deadline: std::time::Insta
             // 通知退出，注册广播前的窗口则通过 abort 文件观察取消。仍须等
             // PID 真正退出后才能清目录，不能用「已发送取消」代替退出确认。
             if let Some(marker) = abort_marker_path(session) {
-                if !marker.exists() && std::time::Instant::now() < deadline {
+                if foreign_abort_due(&marker, std::time::SystemTime::now()) && std::time::Instant::now() < deadline {
                     let _ = std::fs::write(marker, "abort=1\n");
                     drop(_lock);
                     if std::time::Instant::now() < deadline {
@@ -5198,6 +5209,18 @@ pub mod jni_bridge {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn web_login_cold_start_retries_stale_abort_but_not_every_poll() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("weblogin-old.abort");
+        assert!(foreign_abort_due(&marker, SystemTime::now()));
+        fs::write(&marker, "abort=1\n").unwrap();
+        let written = fs::metadata(&marker).unwrap().modified().unwrap();
+        assert!(!foreign_abort_due(&marker, written + Duration::from_millis(100)));
+        assert!(foreign_abort_due(&marker, written + Duration::from_secs(1)));
+    }
 
     #[test]
     fn web_login_cold_start_distinguishes_reused_pid_from_live_or_unverified_login() {

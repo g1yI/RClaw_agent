@@ -3229,6 +3229,24 @@ impl SlashRegistry {
             .collect()
     }
 
+    /// 子代理点名模型时，同厂商沿用发起轮账户；点名账户时从当前配置重新读取。
+    pub(crate) fn agent_provider(
+        &self,
+        name: &str,
+        owner: Option<&ProviderConfig>,
+    ) -> Result<Arc<dyn rclaw_llm::Provider>, String> {
+        let Some(profile) = MODEL_PROFILES.iter().find(|p| p.model.eq_ignore_ascii_case(name)) else {
+            return self.bot_provider(name, None, None);
+        };
+        self.check_session_window(profile)?;
+        if let Some(config) = owner.filter(|cfg| {
+            cfg.flavor == profile_flavor(profile) && same_origin_official(&cfg.base_url, profile)
+        }) {
+            return self.bot_provider(&config.name, Some(profile.model), None);
+        }
+        self.build_provider_for_model(profile.model).map(|(_, provider)| provider)
+    }
+
     /// 按模型 profile 构造一个**不落盘**的付费 provider（多模型对比的总结用）。
     pub fn build_provider_for_model(
         &self,

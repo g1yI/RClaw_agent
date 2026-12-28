@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useBackClose } from "../lib/backNav";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import { useWebLogin } from "../lib/useWebLogin";
 
@@ -37,6 +38,7 @@ export default function WebLoginDialog({
     void login.cancel();
     onClose();
   };
+  useBackClose(true, cancel);
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">

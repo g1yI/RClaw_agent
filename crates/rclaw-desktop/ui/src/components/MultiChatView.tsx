@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type ChatMeta, type LlmState, type MultiChatBrief, type MultiChatDto,
   type SendExpectation, type SummaryPreview } from "../lib/api";
-import { groupTargets } from "../lib/multiSession";
+import { groupOf, groupTargets, readGroup } from "../lib/multiSession";
 import { useBackClose } from "../lib/backNav";
 import type { Entry } from "./Chat";
 import { AssistantMarkdown } from "./Markdown";
@@ -56,6 +56,7 @@ export default function MultiChatView({
   const [summarizer, setSummarizer] = useState("paid");
   const [template, setTemplate] = useState("standard");
   const [preview, setPreview] = useState<SummaryPreview>();
+  const previewRequest = useRef(0);
   const [login, setLogin] = useState<{ vendor: string; label: string }>();
   const [phone, setPhone] = useState(false);
   const [pending, setPending] = useState(false);
@@ -74,8 +75,10 @@ export default function MultiChatView({
   const back = () => {
     if (confirm) setConfirm(undefined);
     else if (preview) setPreview(undefined);
-    else if (summarize) setSummarize(false);
-    else if (history) setHistory(false);
+    else if (summarize) {
+      previewRequest.current++;
+      setSummarize(false);
+    } else if (history) setHistory(false);
     else onClose();
   };
   useBackClose(!suspendBack && !login && !phone, back);
@@ -85,20 +88,19 @@ export default function MultiChatView({
   }, []);
 
   useEffect(() => {
-    if (!groupId) return;
+    if (!groupId || !reload) return;
     let cancelled = false;
     void (async () => {
-      const group = await api.multiChatGet(groupId);
-      const states = await Promise.all(group.members.map(async ({ id }) =>
-        [id, await api.chatLlmState(id)] as const));
+      const { group, models: states } = await readGroup(groupId, api);
       if (cancelled) return;
       setDetail(group);
-      setModels((current) => Object.fromEntries(states.map(([id, state]) =>
+      setModels((current) => Object.fromEntries(Object.entries(states).map(([id, state]) =>
         [id, current[id]?.revision > state.revision ? current[id] : state])));
       setLoadError("");
     })().catch((error) => {
       if (cancelled) return;
       setDetail(undefined);
+      previewRequest.current++;
       setPreview(undefined);
       setConfirm(undefined);
       setLoadError(String(error));
@@ -107,18 +109,33 @@ export default function MultiChatView({
   }, [groupId, reload, busyIds, briefs]);
 
   useEffect(() => {
+    if (!groupId) return;
+    let active = true;
+    const parent = groupId.split("_copy_", 1)[0];
     const pending = api.onLlmStateChanged(({ chat_id, state }) => {
-      setModels((prev) => prev[chat_id] && prev[chat_id].revision <= state.revision
-        ? { ...prev, [chat_id]: state } : prev);
+      if (!active || groupOf(chat_id) !== parent) return;
+      setModels((prev) => prev[chat_id]?.revision > state.revision
+        ? prev : { ...prev, [chat_id]: state });
     });
     const sync = api.onSync((event) => {
-      if (event.kind === "reload" && event.what === "session_models") setReload((n) => n + 1);
+      if (!active) return;
+      if (event.kind === "reload" && event.what === "session_models") refresh();
+      if (event.kind === "sessions" && (event.list || event.chats.some((c) =>
+        c.channel === "desktop" && groupOf(c.chat_id) === parent))) refresh();
     });
+    const web = api.onWebEvent((event) => {
+      if (active && (event.kind === "catalog_updated" || event.kind === "credential_changed")) refresh();
+    });
+    // 首读等订阅就绪，读期间的模型变更也按版本合并。
+    const listeners = Promise.allSettled([pending, sync, web]);
+    void listeners.then(() => { if (active) refresh(); });
     return () => {
-      void pending.then((unlisten) => unlisten());
-      void sync.then((unlisten) => unlisten());
+      active = false;
+      void listeners.then((results) => {
+        for (const result of results) if (result.status === "fulfilled") result.value();
+      });
     };
-  }, []);
+  }, [groupId]);
 
   async function run(action: () => Promise<void>) {
     if (lock.current) return;
@@ -171,11 +188,12 @@ export default function MultiChatView({
     setConfirm({ body, rows: confirmations, accept: async () => {
       setConfirm(undefined);
       if (!groupId) return;
-      const live = await api.multiChatGet(groupId);
       // 会话列表读取还会消费首发建行回执，必须由 App 统一处理。
-      const current = groupTargets(live.members, await onRefresh(), models);
+      const rows = await onRefresh();
+      const live = await readGroup(groupId, api);
+      const current = groupTargets(live.group.members, rows, live.models);
       if (JSON.stringify(current) !== JSON.stringify(targets)) {
-        throw new Error("分组成员或会话记录已变化，请重新发送");
+        throw new Error("分组成员、模型或会话记录已变化，请重新发送");
       }
       if (!alive.current) return;
       await settleAll(ready.map(async ({ id, ticket, approval }) => {
@@ -197,7 +215,9 @@ export default function MultiChatView({
   async function summary() {
     if (!groupId) return;
     if (!preview) {
-      setPreview(await api.multiChatPreview(groupId, summarizer, template));
+      const request = ++previewRequest.current;
+      const result = await api.multiChatPreview(groupId, summarizer, template);
+      if (alive.current && request === previewRequest.current) setPreview(result);
       return;
     }
     try {
@@ -220,7 +240,7 @@ export default function MultiChatView({
         <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">
           {history ? "历史分组" : summarize ? "总结会话" : groupId ? title : "新建多会话"}
         </h2>
-        {!history && !summarize && <button className={button} onClick={() => { setHistory(true); void onRefresh().catch((error) => onError(String(error))); }}>历史</button>}
+        {!history && !summarize && <button className={button} disabled={pending} onClick={() => { setHistory(true); void onRefresh().catch((error) => onError(String(error))); }}>历史</button>}
         {history && <button className={button} onClick={() => { setHistory(false); onOpen(null); }}>＋ 新建</button>}
         {!history && !summarize && members.length > 0 &&
           <button className={primary} disabled={busy} onClick={() => setSummarize(true)}>总结</button>}
@@ -254,13 +274,13 @@ export default function MultiChatView({
               <details><summary>查看完整发送内容</summary><pre className="whitespace-pre-wrap break-words text-xs">{preview.prompt}</pre></details>
             </> : <>
               <p className="text-sm">汇总每个会话最近一组已完成的本机问答。单独追问后以最新回答为准。</p>
-              <select className={field} aria-label="总结模型" value={summarizer} onChange={(e) => setSummarizer(e.target.value)}>
+              <select className={field} aria-label="总结模型" disabled={pending} value={summarizer} onChange={(e) => setSummarizer(e.target.value)}>
                 <option value="paid">当前默认付费模型</option>
                 {options.map((m) => <option key={m.model} value={m.tier === "free" ? m.model : "paid:" + m.model}>
                   {m.tier === "free" ? "网页" : "付费"} · {m.label}
                 </option>)}
               </select>
-              <select className={field} aria-label="总结方式" value={template} onChange={(e) => setTemplate(e.target.value)}>
+              <select className={field} aria-label="总结方式" disabled={pending} value={template} onChange={(e) => setTemplate(e.target.value)}>
                 {templates.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
               </select>
             </>}
@@ -288,7 +308,7 @@ export default function MultiChatView({
               const snippet = preview && !failedSend && !unsaved ? preview : latest?.content?.slice(0, 140);
               const update = (request: () => Promise<LlmState>) => run(async () => {
                 const next = await request();
-                setModels((prev) => ({ ...prev, [id]: next }));
+                setModels((prev) => prev[id]?.revision > next.revision ? prev : { ...prev, [id]: next });
               });
               return <article key={id} className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-3">
                 <button className="block w-full text-left" disabled={missing} onClick={() => onMember(id)}>

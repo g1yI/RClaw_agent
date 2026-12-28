@@ -11044,7 +11044,7 @@ pub async fn groups_list(state: State<'_, AppState>) -> Result<Vec<GroupDto>, St
     Ok(rclaw_store::GroupStore::new(&layout.base)
         .list()
         .into_iter()
-        .map(GroupDto::from)
+        .map(|room| GroupDto::from(state.group_runs.room_for_display(room)))
         .collect())
 }
 
@@ -11180,7 +11180,7 @@ pub async fn group_history(state: State<'_, AppState>, id: String) -> Result<Gro
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let store = rclaw_store::GroupStore::new(&layout.base);
     let room = store.get(&id).map_err(|e| e.to_string())?;
-    Ok(GroupDto::from_room_with_history(&store, room))
+    Ok(GroupDto::from_room_with_history(&store, state.group_runs.room_for_display(room)))
 }
 
 /// 群聊历史向前翻页：返回 `before_seq` 之前的归档旧发言（升序）与新的分页元信息。

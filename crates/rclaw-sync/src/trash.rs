@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use rclaw_store::session::{raw, session_goal_key, session_model_key};
+use rclaw_store::session::{raw, session_goal_key, session_model_key, GoalPause, SessionGoal};
 use rclaw_store::sync_db;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -72,7 +72,9 @@ struct RestoreInfo {
     project_uid: Option<String>,
     summary: String,
     model: Option<String>,
+    search: Option<String>,
     goal: Option<String>,
+    goal_pause: Option<GoalPause>,
 }
 
 pub(crate) fn remove_summary(ctx: &Ctx, channel: &str, chat: &str) {
@@ -139,10 +141,17 @@ pub fn stash_checked(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let goal = sync_db::kv_get(conn, &session_goal_key(channel, chat_id))?;
         Ok(RestoreInfo {
             project,
             model: sync_db::kv_get(conn, &session_model_key(channel, chat_id))?,
-            goal: sync_db::kv_get(conn, &session_goal_key(channel, chat_id))?,
+            search: sync_db::kv_get(conn, &format!("session-search/{channel}/{chat_id}"))?,
+            goal_pause: if goal.is_some() {
+                GoalPause::current(conn, channel, chat_id)?
+            } else {
+                None
+            },
+            goal,
             ..RestoreInfo::default()
         })
     })?;
@@ -522,11 +531,14 @@ pub(crate) fn restore_with(
             }
             for (key, value) in [
                 (session_model_key(channel, chat), &info.model),
-                (session_goal_key(channel, chat), &info.goal),
+                (format!("session-search/{channel}/{chat}"), &info.search),
             ] {
                 if let Some(value) = value {
                     sync_db::kv_put(tx, &key, value)?;
                 }
+            }
+            if let Some(goal) = &info.goal {
+                SessionGoal::restore_local(tx, channel, chat, goal, info.goal_pause)?;
             }
             Ok(())
         },
@@ -884,6 +896,52 @@ mod tests {
         assert_eq!(restored.messages, 2);
         assert!(list(&ctx.paths).is_empty());
         assert!(restore(&ctx, &id).is_err());
+    }
+
+    #[test]
+    fn restore_keeps_local_search_and_pause_but_drops_execution_state() {
+        use rclaw_store::session::{
+            session_goal_confirm_key, session_goal_generation_key, session_goal_pause_key,
+            session_goal_pending_key,
+        };
+        use serde_json::json;
+
+        let (_g, ctx) = crate::testing::ctx();
+        let settings = crate::testing::settings(&ctx);
+        let (channel, chat) = ("desktop", "paused");
+        let sessions = &ctx.env.sessions;
+        sessions.append(channel, chat, &Message::plain(Role::User, "hello")).unwrap();
+        let j = sessions.journal();
+        let gen_key = session_goal_generation_key(channel, chat);
+        let goal = json!({"objective":"保留目标", "created_at":123});
+        j.kv_set(&gen_key, &json!(8)).unwrap();
+        j.kv_set(&session_goal_key(channel, chat), &goal).unwrap();
+        j.kv_set(&session_goal_pause_key(channel, chat), &json!({
+            "generation":8,"paused_at":1000,"paused_ms":500
+        })).unwrap();
+        j.kv_set(&session_goal_confirm_key(channel, chat), &json!(true)).unwrap();
+        j.kv_set(&session_goal_pending_key(channel, chat), &json!("old")).unwrap();
+        let key = "session-search/desktop/paused";
+        j.kv_set(key, &json!(false)).unwrap();
+
+        let id = stash(&ctx, channel, chat).unwrap().unwrap();
+        let local = std::fs::read(item_path(&ctx.paths, &id).unwrap()).unwrap();
+        let shared = portable_copy(&ctx, &settings, "trash", &local).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(shared.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert!(header.get("local_restore").is_none());
+        sessions.delete_session(channel, chat).unwrap();
+        assert!(j.kv_get(key).unwrap().is_none());
+        let imported = restore(&ctx, &id).unwrap();
+        let chat = &imported.chat_id;
+        assert_eq!(j.kv_get(&format!("session-search/{channel}/{chat}")).unwrap(), Some(json!(false)));
+        let restored = j.session_goal(channel, chat).unwrap().unwrap();
+        assert_eq!(restored.record_id, Some(imported.session_id));
+        assert_eq!(restored.objective, "保留目标");
+        assert_eq!(restored.generation, 1);
+        assert_eq!(restored.paused_at, Some(1000));
+        assert_eq!(restored.paused_ms, 500);
+        assert!(j.kv_get(&session_goal_confirm_key(channel, chat)).unwrap().is_none());
+        assert!(j.kv_get(&session_goal_pending_key(channel, chat)).unwrap().is_none());
     }
 
     #[test]

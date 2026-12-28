@@ -592,16 +592,18 @@ pub(crate) fn cross_device_note(origins: &[rclaw_store::MessageOrigin]) -> Optio
     Some(note)
 }
 
+pub(crate) const DIRECT_SEARCH_TOOLS: &[(&str, BackendId)] = &[
+    ("tavily_search", BackendId::Tavily),
+    ("tavily_extract", BackendId::Tavily),
+    ("zhipu_search", BackendId::Zhipu),
+    ("deepseek_search", BackendId::DeepSeek),
+    ("doubao_custom_search", BackendId::DoubaoCustom),
+    ("doubao_global_search", BackendId::DoubaoGlobal),
+];
+
 /// 搜索直连工具名 → 所属 backend（turn 组装工具面时做 `/search dis` 联动剔除）。
 pub(crate) fn search_tool_backend(tool: &str) -> Option<BackendId> {
-    match tool {
-        "tavily_search" | "tavily_extract" => Some(BackendId::Tavily),
-        "zhipu_search" => Some(BackendId::Zhipu),
-        "deepseek_search" => Some(BackendId::DeepSeek),
-        "doubao_custom_search" => Some(BackendId::DoubaoCustom),
-        "doubao_global_search" => Some(BackendId::DoubaoGlobal),
-        _ => None,
-    }
+    DIRECT_SEARCH_TOOLS.iter().find_map(|&(name, backend)| (name == tool).then_some(backend))
 }
 
 /// 读取最新的 USER/memory/daily/skills 与运行元数据，生成一次推理专用的动态尾部上下文。

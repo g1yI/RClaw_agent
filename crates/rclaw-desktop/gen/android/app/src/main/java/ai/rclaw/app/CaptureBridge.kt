@@ -444,6 +444,8 @@ object CaptureBridge {
     @Synchronized
     fun recordStart(keepOriginal: Boolean): String {
         val activity = activity ?: return "error:Activity 未就绪"
+        // JNI 请求可能在 onPause 已经取消录音后才到达，此时 WebView 的计时器也会暂停。
+        if (!NativeBridge.isAppForeground()) return "error:请回到前台后重新录音"
         if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             // 授权弹窗会打断长按；授权后由用户重新按下，不能在松手后自动开录。
@@ -459,7 +461,11 @@ object CaptureBridge {
         dir.mkdirs()
         val target = File(dir, "record-${System.currentTimeMillis()}.m4a")
         var rec: MediaRecorder? = null
+        var created = false
         return try {
+            // 避免系统时间回拨或同名文件使原有录音被截断，失败时也只清理本次创建的文件。
+            created = target.createNewFile()
+            if (!created) return "error:录音文件已存在，请重试"
             rec = if (Build.VERSION.SDK_INT >= 31) {
                 MediaRecorder(activity)
             } else {
@@ -479,7 +485,7 @@ object CaptureBridge {
             "ok"
         } catch (e: Exception) {
             try { rec?.release() } catch (_: Exception) {}
-            target.delete()
+            if (created) target.delete()
             AppConfig.trace(activity, "record-start-error ${e.message}")
             "error:${e.message}"
         }

@@ -1,4 +1,4 @@
-import { groupOf } from "./lib/multiSession";
+import { activeMemberGroup } from "./lib/multiSession";
 import { watchPreferences } from "./lib/syncPreferences";
 import {
   useCallback,
@@ -974,8 +974,6 @@ export default function App() {
     [readerId],
   );
   const [multiTarget, setMultiTarget] = useState<string | null>(null);
-  const multiTargetRef = useRef<string | null>(null);
-  multiTargetRef.current = multiTarget;
   /** 前景导航代次（codex r2 P2）：所有**显式**前景入口（侧栏会话/Bot 行、
    *  新建对话、群聊、对比会话/新建对比）各 +1。异步回执（Bot revive、
    *  仅本机落库）据此判断「发起后用户是否已有更新的导航意图」——有则放弃
@@ -1004,6 +1002,8 @@ export default function App() {
   const returnGroupRef = useRef<string | null>(null);
   const openMultiChatSession = useCallback((id: string | null) => {
     returnGroupRef.current = null;
+    setSettings(null);
+    setDocBrowserOpen(false);
     setActivity(null);
     fgEpochRef.current += 1;
     setRoomId(null);
@@ -1019,7 +1019,7 @@ export default function App() {
     setGroupDelete(null);
     try {
       await api.multiChatDelete(id);
-      if (multiTargetRef.current === id) setMultiTarget(null);
+      setMultiTarget((current) => current === id ? null : current);
       await loadMultiChats();
     } catch (error) {
       setErrorToast(String(error));
@@ -1702,7 +1702,7 @@ ${event.payload.command}
   // 多会话状态（提升到 App：切页 / 切会话不丢历史）。
   const [chats, setChats] = useState<ChatMeta[]>([]);
   const [activeId, setActiveId] = useState<string>(DEFAULT_CHAT);
-  const activeGroup = multiChats.find((g) => g.id === groupOf(activeId));
+  const activeGroup = activeMemberGroup(activeId, multiChats, returnGroupRef.current);
   useEffect(() => {
     if (activeGroup?.id !== returnGroupRef.current) returnGroupRef.current = null;
   }, [activeId, activeGroup?.id]);
@@ -7839,6 +7839,7 @@ ${event.payload.command}
     const activeBusy = busyFor(activeId);
     const activeEntries = entriesByChat.get(activeId) ?? [];
     const useDrawer = compactLayout || multiOpen;
+    const multiEpoch = fgEpochRef.current;
     body = (
       <div className="flex h-full">
         {useDrawer && drawerOpen && <DrawerScrim onClose={closeDrawer} />}
@@ -8158,9 +8159,7 @@ ${event.payload.command}
                   // 成功后 refreshRooms 即更新，开着的视图标题即时跟随，不必
                   // 为一个标题重拉整份历史（codex 评审）。
                   nameOverride={rooms.find((room) => room.id === roomId)?.name}
-                  onError={(msg) => {
-                    if (msg) setErrorToast(msg);
-                  }}
+                  onError={setErrorToast}
                   onClose={() => setRoomId(null)}
                 />
               </div>
@@ -8175,7 +8174,10 @@ ${event.payload.command}
                 isBusy={(id) => isBusyTrue(busyByChat, id)}
                 onClose={() => setMultiOpen(false)}
                 onError={setErrorToast}
-                onOpen={openMultiChatSession}
+                onOpen={(id) => {
+                  // 新建分组的回执不能关闭等待期间打开的设置或文档。
+                  if (fgEpochRef.current === multiEpoch) openMultiChatSession(id);
+                }}
                 onDelete={deleteMultiChat}
                 onMember={(id) => {
                   openChatChecked(id, { returnToGroup: multiTarget });

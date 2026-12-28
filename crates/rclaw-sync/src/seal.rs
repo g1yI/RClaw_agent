@@ -633,6 +633,13 @@ fn try_seal(ctx: &Ctx, opts: &SealOptions<'_>) -> Result<Attempt> {
             return Ok(false);
         }
         for item in &ready {
+            if item.row.is_none() && item.open_session.is_none() {
+                tx.execute(
+                    "DELETE FROM sync_state WHERE scope='attr-undo'
+                     AND key=(SELECT hlc FROM sync_outbox WHERE id=?1)",
+                    params![item.outbox_id],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM sync_outbox WHERE id = ?1",
                 params![item.outbox_id],

@@ -1219,6 +1219,13 @@ impl FreeMultiStore {
         FreeMultiStore { store }
     }
 
+    /// 分组被删除时，冲突副本只换分组标识，成员会话本身没有被删除或复制。
+    pub fn session_group_origin(id: &str) -> &str {
+        id.split_once("_copy_")
+            .filter(|(_, suffix)| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map_or(id, |(original, _)| original)
+    }
+
     /// A group owns only its membership and summaries. Each member has a normal
     /// desktop session from creation, including before its first message.
     pub fn create_session_group(
@@ -1260,6 +1267,7 @@ impl FreeMultiStore {
             let Some(sid) = crate::session::session_id(db, "desktop", member)? else {
                 return Ok(None);
             };
+            // 跨端追问没有本机 message_meta。它不能作为外发材料，也不能越过它取旧回答。
             let pair = db.query_row(
                 "SELECT q.data, a.data, COALESCE(model.model,'') FROM message q \
                  JOIN message_meta qm ON qm.message_id=q.id AND qm.source='user' AND qm.turn_kind='normal_chat' \
@@ -1268,6 +1276,8 @@ impl FreeMultiStore {
                  LEFT JOIN message_model_meta model ON model.message_id=a.id \
                  WHERE q.session_id=?1 AND q.id=(SELECT MAX(message_id) FROM message_meta \
                    WHERE session_id=?1 AND source='user' AND turn_kind='normal_chat') \
+                   AND NOT EXISTS (SELECT 1 FROM message next WHERE next.session_id=?1 \
+                     AND next.id>a.id AND next.role='user' AND next.meta IS NULL) \
                    AND EXISTS (SELECT 1 FROM session WHERE id=?1 AND archived_at IS NULL) \
                  ORDER BY a.id DESC LIMIT 1",
                 [sid],
@@ -1326,7 +1336,9 @@ impl FreeMultiStore {
             let mut stmt = conn.prepare(
                 "SELECT c.id, c.title, MAX(c.updated_ts, \
                         COALESCE((SELECT MAX(s.updated_at) / 1000 FROM free_multi_participants p \
-                          JOIN session s ON s.channel='desktop' AND s.chat_id=p.id \
+                          JOIN session s ON s.channel='desktop' AND s.chat_id=CASE \
+                            WHEN instr(c.id,'_copy_')>0 THEN substr(c.id,1,instr(c.id,'_copy_')-1)||'-'||p.position \
+                            ELSE p.id END \
                           WHERE p.chat_id=c.id AND p.vendor='session'), 0), \
                         COALESCE((SELECT MAX(m.ts) FROM free_multi_summaries m WHERE m.chat_id=c.id), 0)) AS last_ts, \
                         (SELECT COUNT(*) FROM free_multi_participants p WHERE p.chat_id = c.id) \

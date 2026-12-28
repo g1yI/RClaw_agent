@@ -39,13 +39,29 @@ struct Objective {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Pause {
+pub struct Pause {
     generation: i64,
     pub(crate) paused_at: Option<i64>,
     paused_ms: i64,
 }
 
+fn generation(conn: &Connection, channel: &str, chat_id: &str) -> Result<i64> {
+    let generation = kv_get(conn, &session_goal_generation_key(channel, chat_id))?
+        .map(|raw| serde_json::from_str::<i64>(&raw))
+        .transpose()?
+        .unwrap_or(0);
+    if generation < 0 {
+        return Err(StoreError::Other("目标代次无效".into()));
+    }
+    Ok(generation)
+}
+
 impl Pause {
+    /// 本机回收站只保留仍绑定当前目标的计时。
+    pub fn current(conn: &Connection, channel: &str, chat_id: &str) -> Result<Option<Self>> {
+        Self::read(conn, channel, chat_id, generation(conn, channel, chat_id)?)
+    }
+
     pub(crate) fn read(
         conn: &Connection,
         channel: &str,
@@ -60,6 +76,26 @@ impl Pause {
 }
 
 impl SessionGoal {
+    /// 在导入的新会话中重建目标并重新绑定本机计时，不继承执行授权。
+    pub fn restore_local(
+        conn: &Connection,
+        channel: &str,
+        chat_id: &str,
+        goal: &str,
+        pause: Option<Pause>,
+    ) -> Result<()> {
+        let generation =
+            increment_goal_generation_tx(conn, &session_goal_generation_key(channel, chat_id))?;
+        kv_put(conn, &session_goal_key(channel, chat_id), goal)?;
+        let key = session_goal_pause_key(channel, chat_id);
+        if let Some(mut pause) = pause {
+            pause.generation = generation;
+            kv_put(conn, &key, &serde_json::to_string(&pause)?)
+        } else {
+            kv_del(conn, &key)
+        }
+    }
+
     /// 远端编辑保留创建时间，只迁移本机已存在的暂停和计时。新建或删除则重置。
     pub fn apply_synced(
         conn: &Connection,
@@ -95,13 +131,7 @@ impl SessionGoal {
             return Ok(None);
         };
         let goal: Objective = serde_json::from_str(&raw)?;
-        let generation = kv_get(conn, &session_goal_generation_key(channel, chat_id))?
-            .map(|raw| serde_json::from_str::<i64>(&raw))
-            .transpose()?
-            .unwrap_or(0);
-        if generation < 0 {
-            return Err(StoreError::Other("目标代次无效".into()));
-        }
+        let generation = generation(conn, channel, chat_id)?;
         let pause = Pause::read(conn, channel, chat_id, generation)?;
         Ok(Some(Self {
             record_id: session_id(conn, channel, chat_id)?,

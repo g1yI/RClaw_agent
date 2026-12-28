@@ -8998,7 +8998,11 @@ enum GoalCommandOutcome {
     /// 查询 / 清除 / 超长 / 写库失败：只回执，不进入 LLM。
     Reply(String),
     /// 目标已成功写入 kv：回执要求调用方先投递，再让消息继续进入 turn。
-    Set { receipt: String, objective: String },
+    Set {
+        receipt: String,
+        objective: String,
+        generation: Option<i64>,
+    },
 }
 
 /// Web 首发 `/goal Set` 的完整提交见证（R8 P1-01）：写目标事务必须与票面冻结的
@@ -11780,6 +11784,7 @@ impl TurnManager {
                 });
                 let (expected, absent) = record_witness(witness);
                 let gen_key = Self::goal_generation_key(channel, chat_id);
+                let mut generation = None;
                 let outcome = if let Some(goal) = web_goal {
                     // Web 首发：同票事务（pending + 用户行会话 + 有效期 + 账号/凭据/
                     // 选择见证 + 持久命令正文 + 写入 + 代次递增 + 执行结果）。重复交付返回
@@ -11800,32 +11805,23 @@ impl TurnManager {
                             &gen_key,
                         )
                         .unwrap_or(rclaw_store::web_store::GoalTicketWrite::Rejected)
-                } else if matches!(witness, commands::RecordWitness::Any) {
-                    if journal
-                        .kv_set_and_increment(&key, &payload, &gen_key)
-                        .is_ok()
-                    {
+                } else {
+                    // 回执发送和 turn 准入之间可能发生同名重设，必须携带写入事务返回的代次。
+                    generation = if matches!(witness, commands::RecordWitness::Any) {
+                        journal.kv_set_and_increment(&key, &payload, &gen_key).ok()
+                    } else {
+                        journal
+                            .kv_set_if_session_and_increment(
+                                &key, &payload, channel, chat_id, expected, absent, &gen_key,
+                            )
+                            .ok()
+                            .flatten()
+                    };
+                    if generation.is_some() {
                         rclaw_store::web_store::GoalTicketWrite::Applied
                     } else {
                         rclaw_store::web_store::GoalTicketWrite::Rejected
                     }
-                } else if journal
-                    .kv_set_if_session_and_increment(
-                        &key,
-                        &payload,
-                        channel,
-                        chat_id,
-                        expected,
-                        absent,
-                        &gen_key,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    rclaw_store::web_store::GoalTicketWrite::Applied
-                } else {
-                    rclaw_store::web_store::GoalTicketWrite::Rejected
                 };
                 match outcome {
                     rclaw_store::web_store::GoalTicketWrite::Applied => {
@@ -11857,6 +11853,7 @@ impl TurnManager {
                         GoalCommandOutcome::Set {
                             receipt,
                             objective: objective.to_string(),
+                            generation,
                         }
                     }
                     rclaw_store::web_store::GoalTicketWrite::AlreadyApplied => {
@@ -11864,6 +11861,7 @@ impl TurnManager {
                             receipt: "🎯 该发送已处理过目标设定（重复投递未改写目标）。"
                                 .to_string(),
                             objective: objective.to_string(),
+                            generation,
                         }
                     }
                     rclaw_store::web_store::GoalTicketWrite::Rejected => {

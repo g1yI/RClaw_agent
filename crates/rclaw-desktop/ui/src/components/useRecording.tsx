@@ -38,7 +38,14 @@ export function useRecording({
     inFlight.current = true;
     owner.current = { sessionKey, recordEpoch };
     // 在原生启动之前就接收松手/取消，防止启动回执晚到导致一直录音。
-    const release = new Promise<boolean>((resolve) => { finish.current = resolve; });
+    // 原生停止回执到达前仍显示取消按钮。松手已完成的 Promise 无法再撤销，另记取消。
+    let cancelled = false;
+    const release = new Promise<void>((resolve) => {
+      finish.current = (submit) => {
+        if (!submit) cancelled = true;
+        resolve();
+      };
+    });
     try {
       const status = await api.recordStart(settings.keepOriginal);
       if (status !== "ok") {
@@ -55,14 +62,15 @@ export function useRecording({
       });
       const submit = await Promise.race([release, limit]);
       window.clearTimeout(timeout!);
-      if (submit === false) {
+      if (cancelled) {
         await api.recordCancel();
         return;
       }
       const rel = await api.recordStop();
       if (!rel) throw new Error("录音失败或时长过短");
       // 到时先停止采集，直发仍须等用户松手或确认；这期间依然可以取消。
-      if (submit === null && !(await release)) {
+      if (submit === null) await release;
+      if (cancelled) {
         await api.discardCapture(rel);
         return;
       }

@@ -1995,7 +1995,10 @@ async fn run_workflow_ask(
     let run_id = &shared.run_id;
     // AgentResume 只能从执行快照恢复发起会话及 Bot 身份。
     let (source_channel, origin_chat_id) = shared.inherited.chat().unwrap_or_default();
-    let spec = AgentTaskSpec {
+    // 重放已在上层返回。真正发起 ask 时才核对接收方，兼容没有绑定表的旧工作流。
+    let config = shared.store.get_run(run_id)?
+        .ok_or("工作流记录不存在")?.execution_config();
+    let mut spec = AgentTaskSpec {
         name: sanitize_agent_name(&format!("{run_id}-{actor}")),
         role: String::new(),
         task: question.to_string(),
@@ -2033,6 +2036,7 @@ async fn run_workflow_ask(
         let description = format!("workflow {run_id} · {actor}");
         let linkage = Some((ask_cancel.clone(), done.clone()));
         let mut inherited = shared.inherited.clone();
+        inherited.provider = Some(runtime.bind_workflow_ask(&mut spec, &config)?);
         inherited.workflow = Some(Arc::new(super::workflow_service::WorkflowAskContext {
             run_id: run_id.clone(),
             exec_generation: shared.exec_generation,

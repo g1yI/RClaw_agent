@@ -75,10 +75,27 @@ class ReportHandoffTests(unittest.TestCase):
 
     def test_incomplete_and_unreadable_markdown_is_rejected(self) -> None:
         end = "<!-- report-end -->"
-        for body in ["结论", "正文\n<!-- report-next -->\n", f"开头\n{end}\n", "字" * 90_000 + "\n"]:
+        for body in ["结论", "正文\n<!-- report-next -->\n", f"开头\n{end}\n", "字" * 90_000 + "\n",
+                     ("字" * 50_000 + "\r") * 2 + "\n"]:
             self.chat.write_bytes((body + end).encode())
             with self.assertRaisesRegex(ValueError, "webchat_summary.md"):
                 validate_report.validate_report(self.directory)
+
+    def test_conflicting_duplicate_kpi_is_rejected(self) -> None:
+        text = json.dumps(valid_meta(), ensure_ascii=False)
+        self.meta.write_text('{"现价": 99,' + text[1:], encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "现价"):
+            validate_report.validate_report(self.directory)
+
+    def test_json_whitespace_matches_renderer_with_bom(self) -> None:
+        text = json.dumps(valid_meta(), ensure_ascii=False)
+        self.meta.write_text(" \t" + text + "\n", encoding="utf-8-sig")
+        validate_report.validate_report(self.directory)
+        for space in ("\u3000", "\u00a0", "\f"):
+            with self.subTest(space=space):
+                self.meta.write_text(space + text, encoding="utf-8-sig")
+                with self.assertRaises(json.JSONDecodeError):
+                    validate_report.validate_report(self.directory)
 
     def test_market_must_come_from_fetch_summary(self) -> None:
         (self.directory / "summary.json").write_text("{}", encoding="utf-8")

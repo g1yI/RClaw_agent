@@ -8,6 +8,7 @@ import math
 import re
 import sys
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 
 
@@ -214,6 +215,15 @@ def validate_meta_with_issues(parsed, expected_currency):
     return meta, not issues, issues
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"meta.json 包含重复字段 {key}")
+        fields[key] = value
+    return fields
+
+
 def validate_report(directory: Path) -> dict:
     files = {}
     data = {}
@@ -222,12 +232,17 @@ def validate_report(directory: Path) -> dict:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"缺少常规文件 {name}")
         raw = path.read_bytes()
-        text = raw.decode("utf-8-sig").strip()
+        text = raw.decode("utf-8-sig")
+        # read 按 LF 分行，单独的 CR 不能把超长行拆成多个可回读的窗口。
+        if name != "summary.json" and any(len(line) > 256 * 1024 for line in BytesIO(raw)):
+            raise ValueError(f"{name} 包含无法完整回读的超长行，请分行")
         if name.endswith(".json"):
-            data[name] = json.loads(text)
+            # JSON 由解析器识别合法空白，与渲染脚本保持一致。
+            data[name] = json.loads(text, object_pairs_hook=_unique_fields if name == "meta.json" else None)
             if not isinstance(data[name], dict):
                 raise ValueError(f"{name} 必须是 JSON 对象")
         else:
+            text = text.strip()
             end = "<!-- report-end -->"
             if (
                 not text.endswith("\n" + end)
@@ -236,9 +251,6 @@ def validate_report(directory: Path) -> dict:
                 or not text[:-len(end)].strip()
             ):
                 raise ValueError(f"{name} 为空、写入未完成或结束标记重复")
-            # 与 read 的行分页上限一致，防止单行截断后下个 offset 跳过剩余正文。
-            if any(len(line) > 256 * 1024 for line in raw.splitlines(keepends=True)):
-                raise ValueError(f"{name} 包含无法完整回读的超长行，请分行")
         if name != "summary.json":
             files[name] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
     currency = data["summary.json"].get("currency")

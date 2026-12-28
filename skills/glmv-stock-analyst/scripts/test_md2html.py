@@ -105,6 +105,18 @@ class Md2HtmlTests(unittest.TestCase):
         names = md2html.report_attachment_names(str(report))
         self.assertTrue(all(name.startswith("股票_00700_") for name in names))
 
+    def test_render_preserves_validated_utf8_bom_report_and_kpis(self):
+        report = self.root / "report.md"
+        report.write_text("# 研报\n<!-- report-end -->", encoding="utf-8-sig")
+        meta = self.root / "meta.json"
+        meta.write_text('{"币种":"CNY"}', encoding="utf-8-sig")
+        argv = ["md2html", str(self.root / "report.html"), "-i", str(report), "--meta", str(meta)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(md2html, "convert", return_value="html") as render:
+            md2html.main()
+        self.assertEqual(render.call_args.kwargs["meta"], {"币种": "CNY"})
+        self.assertTrue(render.call_args.args[0].startswith("# 研报"))
+
     def test_default_timestamp_comes_from_report_mtime(self):
         report = self.make_report(
             "00700_20260723_2018",

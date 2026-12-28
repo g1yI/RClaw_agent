@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
+import { useBackClose } from "../lib/backNav";
 
 /** 固定错误码 → 用户文案（Rust 侧不回传上游原文/手机号/验证码）。 */
 const ERROR_TEXT: Record<string, string> = {
@@ -143,6 +144,9 @@ export default function GlmPhoneLoginDialog({
   // 仍会落库（后端保存凭据），「点了取消却登录成功」的语义不可撤销；
   // 提交有 30s 上限，结束（成功关闭 / 失败复位）后恢复交互。
   const submitting = busy === "login";
+  useBackClose(true, () => {
+    if (busyRef.current !== "login") onClose();
+  });
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">

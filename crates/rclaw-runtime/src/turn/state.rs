@@ -92,15 +92,11 @@ impl TurnState {
 
     /// 同时收窄声明和执行，防止模型从历史消息里复用已关闭的搜索工具。
     pub(crate) fn disable_search(&mut self, schemas: &mut Vec<ToolSchema>) {
-        schemas.retain(|schema| {
-            if schema.name == "web_search"
-                || crate::context::search_tool_backend(&schema.name).is_some()
-            {
-                self.denied_tools.insert(schema.name.clone());
-                return false;
-            }
-            true
-        });
+        self.denied_tools.insert("web_search".into());
+        for &(name, _) in crate::context::DIRECT_SEARCH_TOOLS {
+            self.denied_tools.insert(name.into());
+        }
+        schemas.retain(|schema| !self.denied_tools.contains(&schema.name));
     }
 
     pub(crate) fn plan_hint(&self) -> Option<String> {

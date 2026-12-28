@@ -55,12 +55,10 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
                 return Ok(());
             }
             let key = session_model_key(channel, chat);
+            // 无法发布的旧模型记录只跳过模型合并，不能阻断独立的搜索设置。
             let local = match db::kv_json::<Value>(tx, &key)? {
-                Some(raw) => match selection(&raw) {
-                    Some(v) => v,
-                    None => return Ok(()),
-                },
-                None => Value::Null,
+                Some(raw) => selection(&raw),
+                None => Some(Value::Null),
             };
             let mut table = records::Table {
                 conn: tx,
@@ -73,19 +71,21 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
                 reload: Reload::SessionModels,
                 report,
             };
-            table.session(&session, local, |v| {
-                if v.is_null() {
-                    sync_db::kv_del(tx, &key)?;
-                } else {
-                    let mut value = v.clone();
-                    if value["kind"] == "paid" {
-                        value["use_local_endpoint"] = true.into();
+            if let Some(local) = local {
+                table.session(&session, local, |v| {
+                    if v.is_null() {
+                        sync_db::kv_del(tx, &key)?;
+                    } else {
+                        let mut value = v.clone();
+                        if value["kind"] == "paid" {
+                            value["use_local_endpoint"] = true.into();
+                        }
+                        db::kv_put_json(tx, &key, &value)?;
                     }
-                    db::kv_put_json(tx, &key, &value)?;
-                }
-                changed = true;
-                Ok(true)
-            })?;
+                    changed = true;
+                    Ok(true)
+                })?;
+            }
 
             // 付费搜索独立于模型，未选模型、切到网页模型时也保留。与普通会话
             // 共用分支锚点和「仅本机」检查，旧客户端会忽略不认识的记录域。
@@ -382,6 +382,56 @@ mod tests {
         db::write(a.ctx.db(), |tx| Ok(sync_db::kv_del(tx, key)?)).unwrap();
         records::exchange(&a, &b);
         assert_eq!(get(&b, key), None);
+    }
+
+    #[test]
+    fn legacy_paid_model_does_not_block_independent_search_sync() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.preferences = true;
+        b.settings.scopes.preferences = true;
+        let key = "session-search/desktop/old";
+        let model = session_model_key("desktop", "old");
+        // 旧版付费模型没有 kind，运行时可以读取，但不能发布该记录。
+        let old = json!({
+            "provider": "local", "model": "example", "profile": false,
+            "base_url": "https://local.invalid", "effort": null
+        });
+        db::write(a.ctx.db(), |tx| {
+            rclaw_store::session::raw::create_session(tx, "desktop", "old", 123)?;
+            db::kv_put_json(tx, &model, &old)?;
+            db::kv_put_json(tx, key, &false)
+        }).unwrap();
+        records::exchange(&a, &b);
+        assert_eq!(db::read(b.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(), Some(false));
+        assert_eq!(db::read(b.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(), None);
+        db::write(b.ctx.db(), |tx| db::kv_put_json(tx, key, &true)).unwrap();
+        records::exchange(&b, &a);
+        assert_eq!(db::read(a.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(), Some(true));
+        assert_eq!(db::read(a.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(), Some(old));
+    }
+
+    #[test]
+    fn deleting_before_seal_withdraws_search_from_snapshots() {
+        let mut d = Device::new();
+        d.settings.scopes.preferences = true;
+        let sessions = &d.ctx.env.sessions;
+        db::write(d.ctx.db(), |tx| {
+            rclaw_store::session::raw::create_session(tx, "desktop", "empty", 123)?;
+            Ok(())
+        }).unwrap();
+        sessions.append("desktop", "chat", &Message::plain(Role::User, "hello")).unwrap();
+        for chat in ["empty", "chat"] {
+            sessions.journal().kv_set(&format!("session-search/desktop/{chat}"), &json!(false)).unwrap();
+        }
+        crate::publish::scan_sessions(&d.ctx, &d.settings, true).unwrap();
+        reconcile(&d.ctx, &d.settings, &mut FilesReport::default()).unwrap();
+        let count = || db::read(d.ctx.db(), |tx| records::keys(tx, "session-search")).unwrap().len();
+        assert_eq!(count(), 4);
+        sessions.delete_session("desktop", "empty").unwrap();
+        assert_eq!(count(), 2);
+        // /clear 会批量清除尚未封段的会话，也必须从快照撤回其记录。
+        sessions.clear_all_sessions().unwrap();
+        assert_eq!(count(), 0);
     }
 
     #[test]

@@ -139,8 +139,10 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
-    if (CaptureBridge.activity === this) CaptureBridge.recordCancel()
-    NativeBridge.setForeground(false)
+    if (CaptureBridge.activity === this) {
+      NativeBridge.setForeground(false)
+      CaptureBridge.recordCancel()
+    }
     super.onPause()
   }
 

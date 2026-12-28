@@ -77,6 +77,13 @@ struct GroupRun {
     commit: Arc<Mutex<()>>,
 }
 
+impl GroupRun {
+    fn reply_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.commit.lock().ok()?;
+        (!self.token.is_cancelled()).then_some(guard)
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct GroupRuns {
     inner: Arc<Mutex<HashMap<String, GroupRun>>>,
@@ -89,32 +96,27 @@ impl GroupRuns {
         Self::default()
     }
 
-    fn try_begin(&self, group_id: &str) -> Option<(CancellationToken, Arc<Mutex<()>>)> {
+    /// 崩溃后磁盘可能仍标为运行中，界面会禁用下一次发送，导致无法自愈。
+    /// 只修正展示快照，读历史不能改写另一个进程正在使用的房间版本。
+    pub fn room_for_display(&self, mut room: GroupRoom) -> GroupRoom {
+        if room.running && self.inner.lock().is_ok_and(|runs| !runs.contains_key(&room.id)) {
+            room.running = false;
+            room.run_marker.clear();
+        }
+        room
+    }
+
+    fn try_begin(&self, group_id: &str) -> Option<GroupRun> {
         let mut map = self.inner.lock().expect("GroupRuns 锁未被毒化");
         if map.contains_key(group_id) {
             return None;
         }
-        let token = CancellationToken::new();
-        let commit = Arc::new(Mutex::new(()));
-        map.insert(
-            group_id.to_string(),
-            GroupRun {
-                token: token.clone(),
-                commit: commit.clone(),
-            },
-        );
-        Some((token, commit))
-    }
-
-    fn is_cancelled(&self, group_id: &str) -> bool {
-        self.inner
-            .lock()
-            .map(|map| {
-                map.get(group_id)
-                    .map(|run| run.token.is_cancelled())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        let run = GroupRun {
+            token: CancellationToken::new(),
+            commit: Arc::new(Mutex::new(())),
+        };
+        map.insert(group_id.to_string(), run.clone());
+        Some(run)
     }
 
     fn end(&self, group_id: &str) {
@@ -193,6 +195,7 @@ impl GroupRuns {
 
 /// 编排登记守卫：panic / 早退也释放槽位（running 文件标志由下一次 group_send 自愈）。
 struct RunSlot<'a> {
+    app: &'a tauri::AppHandle,
     runs: &'a GroupRuns,
     id: String,
 }
@@ -200,6 +203,8 @@ struct RunSlot<'a> {
 impl Drop for RunSlot<'_> {
     fn drop(&mut self) {
         self.runs.end(&self.id);
+        // 收尾落盘可能失败，释放登记后再刷新才能让界面识别残留的 running。
+        emit_room(self.app, &self.id);
     }
 }
 
@@ -254,7 +259,7 @@ pub fn group_send(
         return Err("消息不能为空".into());
     }
     // 先抢登记表（进程内互斥的权威来源）：try_begin 失败 = 真有进行中的编排。
-    let Some((token, _)) = runs.try_begin(group_id) else {
+    let Some(run) = runs.try_begin(group_id) else {
         return Err("该群聊已有进行中的编排，请等待收敛或取消".into());
     };
     let mut room = groups.get(group_id).map_err(|e| {
@@ -275,6 +280,7 @@ pub fn group_send(
     let run_marker = format!("run:{:x}", rand::random::<u64>());
     room.push_line("user", text, now_ts());
     room.push_activity("queued", "", Some(run_marker.clone()), now_ts());
+    room.run_marker = run_marker.clone();
     room.running = true;
     // 追加前再核对内容版本，外部改写后不能继续从旧材料派发。
     let write = groups
@@ -312,7 +318,7 @@ pub fn group_send(
             committed_digest,
             committed_version,
             run_marker,
-            token,
+            run,
         )
         .await;
     });
@@ -383,11 +389,13 @@ async fn orchestrate(
     expected_version: u64,
     // 本轮 queued 活动的唯一标记（R9 P2-01）：快照失配时只清自己的半提交状态。
     run_marker: String,
-    cancel: CancellationToken,
+    run: GroupRun,
 ) {
+    let cancel = &run.token;
     // Drop 守卫：编排任务 panic 时登记表也必然清理（running 文件标志由下一次
     // group_send 的自愈路径恢复），否则该群会被「已有进行中的编排」永久拒绝。
     let _run_guard = RunSlot {
+        app,
         runs,
         id: group_id.to_string(),
     };
@@ -411,8 +419,9 @@ async fn orchestrate(
             .rev()
             .find(|activity| activity.kind == "queued")
             .is_some_and(|activity| activity.detail.as_deref() == Some(run_marker.as_str()));
-        if ours && room.running {
+        if ours && room.running && room.run_marker == run_marker {
             room.running = false;
+            room.run_marker.clear();
             room.push_activity(
                 "failed",
                 "",
@@ -423,8 +432,6 @@ async fn orchestrate(
                 Ok(current) if room_snapshot_digest(&current) == loaded_digest => {
                     if let Err(error) = groups.save(&mut room) {
                         tracing::warn!("群聊编排：清理半提交状态失败 ({group_id}): {error}");
-                    } else {
-                        emit_room(app, group_id);
                     }
                 }
                 _ => {
@@ -468,7 +475,7 @@ async fn orchestrate(
                     groups,
                     &mut room,
                     member,
-                    cancel.clone(),
+                    &run,
                 )
                 .await
             } else {
@@ -521,7 +528,7 @@ async fn orchestrate(
                         groups,
                         &mut room,
                         member,
-                        cancel.clone(),
+                        &run,
                     )
                     .await
                 } else {
@@ -544,10 +551,10 @@ async fn orchestrate(
     };
     room.push_activity(kind, "", None, now_ts());
     room.running = false;
+    room.run_marker.clear();
     persist_room(groups, &mut room);
     clear_persist_abort(group_id);
-    emit_room(app, group_id);
-    // 登记表由 _run_guard 的 Drop 统一清理。
+    // _run_guard 统一释放登记并推送收尾事件。
 }
 
 /// 房间旧行/材料是否带配对码（R6 P0-02 同口径）：聊天正文规则 + 文件名式嵌入
@@ -629,7 +636,6 @@ fn group_summary_material(room: &GroupRoom, label: &str) -> Result<String, Strin
 /// 只清理**自己这一次运行**：`run_marker` 不匹配（新一次总结/编排已接管）时不动。
 struct SummarizeGuard<'a> {
     groups: &'a GroupStore,
-    app: tauri::AppHandle,
     room_id: String,
     marker: String,
     /// 本次运行所属的房间实例（删除重建后不得清掉新实例的 running）。
@@ -646,8 +652,6 @@ impl Drop for SummarizeGuard<'_> {
                 room.running = false;
                 room.run_marker.clear();
                 let _ = persist_room(self.groups, &mut room);
-                // 清掉运行标志后再推送，避免页面停在「运行中」。
-                emit_room(&self.app, &self.room_id);
             }
         }
     }
@@ -666,12 +670,13 @@ pub async fn group_summarize(
     // 入口命令分类所用的房间快照摘要（R8 P0-02）：总结材料必须来自同一版本。
     expected_digest: &str,
 ) -> Result<(), String> {
-    let Some((token, summarize_gate)) = runs.try_begin(group_id) else {
+    let Some(run) = runs.try_begin(group_id) else {
         return Err("该群聊已有进行中的编排，请等待收敛或取消".into());
     };
     // 本次运行开始时清掉上一次失败的局部终态（按群 ID 隔离）。
     clear_persist_abort(group_id);
     let _guard = RunSlot {
+        app: &app,
         runs,
         id: group_id.to_string(),
     };
@@ -684,6 +689,9 @@ pub async fn group_summarize(
     if !room.members.iter().any(|member| member == name) || registry.get(name).is_none() {
         return Err("总结成员必须是本群已注册的智能体".into());
     }
+    // 旧客户端也可传裸名；日志和已读水位一律使用可信来源的完整成员 ID。
+    let member_id = format!("bot:{name}");
+    let member_id = member_id.as_str();
     let prompt = group_summary_material(&room, name)?;
     let marker = format!("summary:{:x}", rand::random::<u64>());
     room.run_marker = marker.clone();
@@ -698,7 +706,6 @@ pub async fn group_summarize(
     // 只有成功落盘「本次运行」后才启用收尾守卫：提前启用会清掉别人的 running。
     let _summarize_guard = SummarizeGuard {
         groups,
-        app: app.clone(),
         room_id: group_id.to_string(),
         marker,
         instance_id: run_instance,
@@ -708,6 +715,9 @@ pub async fn group_summarize(
     let chat = rclaw_runtime::group_member_chat_id(&room.id, name);
     let sender = format!("group:{}", room.id);
     let display = format!("群聊「{}」", room.name);
+    if run.token.is_cancelled() {
+        return Err("已取消".into());
+    }
     runs.set_current_chat(group_id, Some(chat.clone()));
     let handle = router
         .dispatch(name, &chat, &sender, &display, Vec::new(), &prompt)
@@ -715,10 +725,10 @@ pub async fn group_summarize(
         .map_err(|e| e.to_string())?;
     let handoff_id = handle.handoff_id;
     let rx = handle.receiver;
-    room.advance_watermark(&format!("bot:{name}"));
+    room.advance_watermark(member_id);
     let reply = tokio::select! {
         biased;
-        _ = token.cancelled() => {
+        _ = run.token.cancelled() => {
             // 编排取消时只停这一次已派发的交接，避免后台继续生成。
             let _ = router.cancel_handoff(&chat, handoff_id).await;
             return Err("已取消".into());
@@ -764,12 +774,7 @@ pub async fn group_summarize(
     }
     // 取消与最终写入在同一把锁内结算。
     {
-        let _gate = summarize_gate
-            .lock()
-            .map_err(|_| "运行闸门损坏".to_string())?;
-        if runs.is_cancelled(group_id) {
-            return Err("已取消：总结未保存".to_string());
-        }
+        let _gate = run.reply_guard().ok_or("已取消：总结未保存")?;
         room.push_line(member_id, &text, now_ts());
         room.advance_watermark(member_id);
         room.push_activity("summarized", member_id, None, now_ts());
@@ -802,7 +807,7 @@ async fn run_member_turn(
     groups: &GroupStore,
     room: &mut GroupRoom,
     member: &str,
-    cancel: CancellationToken,
+    run: &GroupRun,
 ) -> MemberTurn {
     // 本席所有变更都「先落盘再采用」（R17 P1-06）：保存失败时把 room 回退到
     // 最近一次成功落盘的快照，收尾的 persist_room 就不会顺带写入失败候选的
@@ -855,6 +860,9 @@ async fn run_member_turn(
     let chat = rclaw_runtime::group_member_chat_id(&room.id, member);
     let sender = format!("group:{}", room.id);
     let display = format!("群聊「{}」", room.name);
+    if run.token.is_cancelled() {
+        return MemberTurn::Skipped;
+    }
     runs.set_current_chat(&room.id, Some(chat.clone()));
     let dispatch = router
         .dispatch(member, &chat, &sender, &display, Vec::new(), &prompt)
@@ -874,7 +882,7 @@ async fn run_member_turn(
     room.advance_watermark(&member_id);
     let outcome = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
+        _ = run.token.cancelled() => {
             // 编排取消：只停这一次已派发的交接，避免后台继续生成。
             let _ = router.cancel_handoff(&chat, handoff_id).await;
             None
@@ -927,29 +935,25 @@ async fn run_member_turn(
         }
     };
 
-    if is_pass(&reply) {
-        runs.set_current_chat(&room.id, None);
+    runs.set_current_chat(&room.id, None);
+    // select! 选中回复后仍可能收到取消，最终写入必须和取消共用提交锁。
+    let Some(gate) = run.reply_guard() else {
+        return MemberTurn::Skipped;
+    };
+    let outcome = if is_pass(&reply) {
         room.push_activity("passed", &member_id, None, now_ts());
-        // 落盘失败同样不得报告 Passed（R17 P1-06）：房间已回退到上次成功快照。
-        if !save_room(groups, room, &mut last_persisted) {
-            emit_room(app, &room.id);
-            return MemberTurn::Skipped;
-        }
-        emit_room(app, &room.id);
         MemberTurn::Passed
     } else {
-        room.push_line(&format!("bot:{member}"), &reply, now_ts());
+        room.push_line(&member_id, &reply, now_ts());
         // 推进到含自己的发言：下一轮不会把自己的话当未读。
         room.advance_watermark(&member_id);
-        runs.set_current_chat(&room.id, None);
-        // 回复/水位未落盘不得报告 Replied（否则后续轮次会从冲突快照继续）。
-        if !save_room(groups, room, &mut last_persisted) {
-            emit_room(app, &room.id);
-            return MemberTurn::Skipped;
-        }
-        emit_room(app, &room.id);
         MemberTurn::Replied
-    }
+    };
+    // 落盘失败已回退到上次成功快照，不得报告 Replied 或 Passed（R17 P1-06）。
+    let saved = save_room(groups, room, &mut last_persisted);
+    drop(gate);
+    emit_room(app, &room.id);
+    if saved { outcome } else { MemberTurn::Skipped }
 }
 
 /// 房间增量的有界化（对齐 Hermes 的 24 行窗口 + 字节适配；本地收窄到字符口径，
@@ -1239,6 +1243,39 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cancellation_before_reply_commit_prevents_late_member_and_summary_writes() {
+        let runs = GroupRuns::new();
+        let run = runs.try_begin("abcd1234").unwrap();
+        let gate = run.reply_guard().unwrap();
+        assert!(run.commit.try_lock().is_err());
+        drop(gate);
+        assert!(runs.cancel("abcd1234"));
+        assert!(run.reply_guard().is_none());
+    }
+
+    #[test]
+    fn reopening_interrupted_group_recovers_without_stopping_live_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = GroupStore::new(dir.path());
+        let runs = GroupRuns::new();
+        let mut r = room(vec!["a", "b"]);
+        r.push_line("user", "保留历史", 1);
+        r.running = true;
+        r.run_marker = "summary:42".into();
+        groups.create(&mut r).unwrap();
+        let _live = runs.try_begin(&r.id).unwrap();
+        assert!(runs.room_for_display(groups.get(&r.id).unwrap()).running);
+        assert_eq!(groups.get(&r.id).unwrap().version, r.version);
+
+        runs.end(&r.id);
+        let recovered = runs.room_for_display(groups.get(&r.id).unwrap());
+        assert!(!recovered.running);
+        assert!(recovered.run_marker.is_empty());
+        assert_eq!(recovered.lines[0].text, "保留历史");
+        assert_eq!(groups.get(&r.id).unwrap().version, recovered.version);
     }
 
     #[test]

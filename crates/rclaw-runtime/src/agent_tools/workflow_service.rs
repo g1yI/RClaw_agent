@@ -568,6 +568,19 @@ impl WorkflowService {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            // 装配失败或超时后不能绕过模型目录，以全局账户执行原会话的任务。
+            if !service.inner.runtime.registry_ready() {
+                let result = service.inner.store.get_run(&run_id).and_then(|row| {
+                    if let Some(row) = row {
+                        service.finish_queued_aborted(&row, "会话模型和工具初始化超时")?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    tracing::warn!("工作流 {run_id} 初始化超时后中断失败: {error}");
+                }
+                return;
+            }
             service.start_driver(&run_id, generation, predecessor.as_deref());
         });
     }
@@ -634,8 +647,9 @@ impl WorkflowService {
             "requires_fresh_auth": requires_fresh_auth as i64,
             "detail": detail,
         });
-        self.terminal_transaction(
+        self.terminal_transaction_if(
             row,
+            Some(STATUS_QUEUED),
             STATUS_STOPPED,
             &event,
             Some(STOP_INTERRUPTED),
@@ -644,6 +658,7 @@ impl WorkflowService {
             None,
             Some(detail),
         )
+        .map(|_| ())
     }
 
     fn mark_stopping_interrupted(&self, row: &RunRow) -> Result<(), String> {
@@ -730,11 +745,15 @@ impl WorkflowService {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or("workflow"),
         );
-        let allowed_models = self.allowed_models(&prepared.script, input.subagent_model.as_deref());
+        let owner = self.inner.runtime
+            .workflow_owner(&input.channel, &input.chat_id)
+            .map_err(WorkflowError::invalid_state)?;
+        let allowed_models = Self::allowed_models(owner.name().into(), &prepared.script, input.subagent_model.as_deref());
         let execution_config = json!({
             "args": source.args,
             "max_parallel_asks": max_parallel_asks,
             "subagent_model": input.subagent_model,
+            "model_bindings": self.inner.runtime.workflow_bindings(owner.as_ref(), &allowed_models),
             "allowed_models": allowed_models,
             "max_run_secs": max_run_secs,
             "type_check": type_check,
@@ -1253,17 +1272,8 @@ impl WorkflowService {
                 }
             }
             if let Some(model) = &subagent_model {
-                config["subagent_model"] = json!(model);
-                if let Some(model) = model {
-                    if let Some(models) = config
-                        .get_mut("allowed_models")
-                        .and_then(Value::as_array_mut)
-                    {
-                        if !models.iter().any(|value| value.as_str() == Some(model)) {
-                            models.push(json!(model));
-                        }
-                    }
-                }
+                self.inner.runtime.retune_workflow_model(&mut config, model)
+                    .map_err(WorkflowError::invalid_state)?;
             }
             let event = json!({
                 "event": "run_retuned",
@@ -1360,7 +1370,8 @@ impl WorkflowService {
         };
         config["max_parallel_asks"] = json!(limit);
         if let Some(model) = &subagent_model {
-            config["subagent_model"] = json!(model);
+            self.inner.runtime.retune_workflow_model(&mut config, model)
+                .map_err(WorkflowError::invalid_state)?;
         }
         config["source_kind"] = json!("amend");
         config["import_replay_from"] = json!(run_id);
@@ -4092,9 +4103,8 @@ impl WorkflowService {
         Ok(())
     }
 
-    fn allowed_models(&self, script: &str, subagent_model: Option<&str>) -> Vec<String> {
-        let mut models: Vec<String> = Vec::new();
-        models.push(self.inner.runtime.provider_name());
+    fn allowed_models(default_provider: String, script: &str, subagent_model: Option<&str>) -> Vec<String> {
+        let mut models = vec![default_provider];
         if let Some(model) = subagent_model {
             models.push(model.to_string());
         }
@@ -4680,10 +4690,13 @@ impl WorkflowService {
         let name = point.as_ref().map_or("已导入工作流".to_owned(), |p| {
             format!("导入 {}", super::team::sanitize_agent_name(&p.label))
         });
+        let provider = &self.inner.runtime.provider;
+        let default_provider = provider.current_identity().map(|(name, _)| name)
+            .unwrap_or_else(|| provider.name().to_string());
         let cfg = json!({
             "args":point.as_ref().map(|p|&p.args),
             "max_parallel_asks":DEFAULT_MAX_PARALLEL_ASKS,"max_run_secs":DEFAULT_MAX_RUN_SECS,
-            "allowed_models":self.allowed_models(&prepared.script,None),
+            "allowed_models":Self::allowed_models(default_provider,&prepared.script,None),
             "tool_access":"sandboxed","source_kind":"inline","type_check":true,"facade_version":5,
             "channel":"desktop","chat_id":"console","background_mode":self.inner.opts.background
         });

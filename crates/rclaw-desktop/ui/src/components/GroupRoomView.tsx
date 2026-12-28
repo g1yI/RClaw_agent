@@ -79,7 +79,7 @@ export default function GroupRoomView({
    *  App 刷新 rooms 快照，本 prop 随即带上新名——顶栏即时跟随，不为一个
    *  标题重拉整份历史。App 尚未列出该房间时回落本页自己的快照名。 */
   nameOverride?: string;
-  onError: (msg: string | null) => void;
+  onError: (msg: string) => void;
   onClose: () => void;
 }) {
   const [room, setRoom] = useState<GroupRoom | null>(null);
@@ -164,16 +164,19 @@ export default function GroupRoomView({
   }, [id, onError, acceptRoomSnapshot]);
 
   useEffect(() => {
-    void refresh();
+    let active = true;
     const sync = api.onSync((event) => {
-      if (event.kind === "reload" && event.what === "groups") void refresh();
+      if (active && event.kind === "reload" && event.what === "groups") void refresh();
     });
     const un = api.onGroup((payload) => {
-      if (payload.id === id) void refresh();
+      if (active && payload.id === id) void refresh();
     });
+    // 订阅生效后再读首份快照，避免漏掉最后一条完成事件而一直显示运行中。
+    void Promise.allSettled([sync, un]).then(() => { if (active) void refresh(); });
     return () => {
-      void un.then((fn) => fn());
-      void sync.then((fn) => fn());
+      active = false;
+      void un.then((fn) => fn(), () => {});
+      void sync.then((fn) => fn(), () => {});
     };
   }, [id, refresh]);
 
@@ -419,17 +422,15 @@ export default function GroupRoomView({
         applyLlm(memberChatId, payload.state);
       }
     });
-    // 订阅完成后再补读一次：首读与订阅建立之间的提交不会漏收。
-    void pending.then((unlisten) => {
-      if (!active) {
-        unlisten();
-        return;
-      }
-      void refreshLlm();
+    const sync = api.onSync((event) => {
+      if (active && event.kind === "reload" && event.what === "session_models") refreshLlm();
     });
+    // 订阅完成后再补读一次：首读与订阅建立之间的提交不会漏收。
+    void Promise.allSettled([pending, sync]).then(() => { if (active) refreshLlm(); });
     return () => {
       active = false;
-      void pending.then((unlisten) => unlisten());
+      void pending.then((unlisten) => unlisten(), () => {});
+      void sync.then((unlisten) => unlisten(), () => {});
     };
   }, [applyLlm, memberChatId, refreshLlm]);
 

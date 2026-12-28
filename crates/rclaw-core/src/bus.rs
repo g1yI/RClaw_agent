@@ -138,7 +138,7 @@ pub struct BusMessage {
     submit_revision: Option<u64>,
     /// 提交时的会话记录主键（会话被删除/重建后该值变化，R7）。
     submit_record: Option<i64>,
-    /// 插队时的目标代次。None 表示尚未插队，Some(None) 表示当时没有活动目标。
+    /// 目标命令写入或插队时的代次。None 表示尚未绑定，Some(None) 表示当时没有目标。
     interjected_goal: Option<Option<i64>>,
     /// 提交时要求「会话还不存在」（首条消息）：与 `submit_record=None`（未提供身份）
     /// 是两种不同语义，写入时必须区分（R7/B8）。

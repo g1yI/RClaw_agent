@@ -25,6 +25,69 @@ fn reasoning_only_summary_is_not_a_completed_answer() {
 }
 
 #[test]
+fn summary_preview_and_prompt_share_safe_source_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
+    let store = FreeMultiStore::new(sessions.clone());
+    let slash = registry(&dir, ProviderConfig::deepseek("test-key".to_string().into()));
+    store.create_session_group("ms-test", "test", 2, 1).unwrap();
+    let secret = "rclaw-pair-v1.abcdefghijklmnopqrstuvwxyz";
+    for (id, model) in [
+        ("ms-test-1", format!("{}{secret}", "X".repeat(105))),
+        ("ms-test-2", "<model>\nB".to_string()),
+    ] {
+        sessions.append_with_meta(
+            "desktop", id, &Message::plain(Role::User, "问题"), &MessageMeta::user_chat(),
+        ).unwrap();
+        sessions.append_with_meta_and_model(
+            "desktop", id, &Message::plain(Role::Assistant, "回答"), &MessageMeta::assistant_chat(),
+            Some(&rclaw_store::session::ModelMetaRecord {
+                provider: "web".into(), model, effort: None, web_search: false,
+            }),
+        ).unwrap();
+    }
+    let (payload, prompt) = summary_payload(&store, None, &slash, "ms-test", "standard", "paid").unwrap();
+    assert!(!canonical_json(&payload).unwrap().contains(secret));
+    assert_eq!(payload.sources[0].label, "会话 1 · 未知模型");
+    assert_eq!(payload.sources[1].label, "会话 2 · modelB");
+    for source in payload.sources {
+        assert!(prompt.contains(&source.label));
+    }
+}
+
+#[test]
+fn expired_web_credential_cannot_authorize_a_summary() {
+    use rclaw_llm::{MemoryWebCredentialStore, WebCredential, WebCredentialStore};
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
+    let store = FreeMultiStore::new(sessions.clone());
+    let slash = registry(&dir, ProviderConfig::deepseek("test-key".to_string().into()));
+    store.create_session_group("ms-test", "test", 2, 1).unwrap();
+    sessions.append_with_meta(
+        "desktop", "ms-test-1", &Message::plain(Role::User, "问题"), &MessageMeta::user_chat(),
+    ).unwrap();
+    sessions.append_with_meta(
+        "desktop", "ms-test-1", &Message::plain(Role::Assistant, "回答"), &MessageMeta::assistant_chat(),
+    ).unwrap();
+    let vendor = WebVendor::Kimi;
+    let mut credential = WebCredential::new(vendor, [
+        ("token".into(), "token".into()),
+        ("user_id".into(), "user".into()),
+        ("refresh_token".into(), "refresh".into()),
+    ].into());
+    let payload = |credential: &WebCredential| {
+        let credentials = Arc::new(MemoryWebCredentialStore::ephemeral());
+        credentials.save(vendor, credential).unwrap();
+        let web = WebModels::new(credentials);
+        let model = web.models(vendor).remove(0);
+        summary_payload(&store, Some(&web), &slash, "ms-test", "standard", &model.canonical)
+    };
+    assert!(payload(&credential).is_ok());
+    credential.expires_at = Some(now() - 1);
+    assert!(payload(&credential).is_err());
+}
+
+#[test]
 fn independent_members_and_summary_follow_latest_answers() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
@@ -80,6 +143,15 @@ fn independent_members_and_summary_follow_latest_answers() {
         .session_row_id("desktop", &ids[0])
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn offline_group_uses_the_original_independent_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FreeMultiStore::new(SessionStore::new(Layout::new(dir.path().join("agent"))));
+    let copy = "ms-123-abcdef_copy_0123456789abcdef0123456789abcdef";
+    store.create_session_group(copy, "离线副本", 2, 1).unwrap();
+    assert_eq!(members(&store, copy).unwrap(), ["ms-123-abcdef-1", "ms-123-abcdef-2"]);
 }
 
 #[test]

@@ -2561,7 +2561,7 @@ async fn model_factory_resolves_per_spec_providers() {
     let (runtime, _layout, _registry) = test_runtime_with_provider(Arc::new(NoopProvider));
     // 未注入 factory：任何名字都不可解析。
     assert!(!runtime.has_model_provider("analyst"));
-    let resolved_main = runtime.resolve_model_provider("analyst");
+    let resolved_main = runtime.resolve_model_provider("analyst", runtime.provider.as_ref());
     assert!(resolved_main.is_none());
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2574,12 +2574,12 @@ async fn model_factory_resolves_per_spec_providers() {
     assert!(runtime.has_model_provider("analyst"));
     assert!(!runtime.has_model_provider("unknown-model"));
     let first = runtime
-        .resolve_model_provider("analyst")
+        .resolve_model_provider("analyst", runtime.provider.as_ref())
         .expect("analyst 可解析");
     let second = runtime
-        .resolve_model_provider("analyst")
+        .resolve_model_provider("analyst", runtime.provider.as_ref())
         .expect("analyst 可解析");
-    assert!(runtime.resolve_model_provider("unknown-model").is_none());
+    assert!(runtime.resolve_model_provider("unknown-model", runtime.provider.as_ref()).is_none());
     // 入参校验 + 两次运行期解析只构建一次，同名复用同一实例；未命中不进缓存、每次都问 factory。
     assert!(Arc::ptr_eq(&first, &second), "同名 model 应复用缓存实例");
     assert_eq!(
@@ -2645,6 +2645,124 @@ async fn agent_resume_preserves_source_model_and_rejects_changed_credentials() {
     std::fs::write(&path, "origin-key").unwrap();
     sessions.journal().kv_delete(&key).unwrap();
     assert!(runtime.resume_provider(&spec).is_err());
+}
+
+#[tokio::test]
+async fn workflow_default_ask_uses_the_session_model_and_rejects_account_changes() {
+    use crate::slash::SlashRegistry;
+    use rclaw_llm::{ProviderConfig, SwappableProvider};
+
+    let main = Arc::new(
+        SwappableProvider::new(ProviderConfig::deepseek("main".to_string().into())).unwrap(),
+    );
+    let (runtime, layout, _registry) = test_runtime_with_provider(main.clone());
+    let path = layout.base.join("rclaw.toml");
+    std::fs::write(&path, "origin-key").unwrap();
+    let sessions = rclaw_store::SessionStore::open(layout).unwrap();
+    let key = rclaw_store::session::session_model_key("desktop", "origin");
+    sessions.journal().kv_set(&key, &json!({
+        "provider": "research", "model": "deepseek-v4-flash",
+        "base_url": "https://api.deepseek.com/v1", "profile": false
+    })).unwrap();
+    let slash = Arc::new(
+        SlashRegistry::new(main, path.clone(), "deepseek".into())
+            .with_provider_factory(Arc::new(|name, key, profile| {
+                let key = if name == "other" { "fixed" } else { key };
+                let mut cfg = ProviderConfig::deepseek(key.to_string().into());
+                cfg.name = name.into();
+                if let Some(profile) = profile {
+                    cfg.default_model = profile.model.into();
+                }
+                Ok(cfg)
+            }))
+            .with_session_store(sessions.clone()),
+    );
+    runtime.set_model_registry(&slash);
+    let origin = slash.session_provider("desktop", "origin").unwrap();
+    let owner = TURN_PROVIDER.scope(Some(origin), async {
+        runtime.workflow_owner("desktop", "origin").unwrap()
+    }).await;
+    assert_eq!(owner.name(), "research");
+    let allowed = vec!["research".into(), "other".into()];
+    let mut config = json!({
+        "channel": "desktop", "chat_id": "origin", "allowed_models": allowed,
+        "model_bindings": runtime.workflow_bindings(owner.as_ref(), &allowed)
+    });
+    let ask = |config: &Value, model: Option<&str>| {
+        let mut spec = test_spec("collect evidence");
+        spec.source_channel = "desktop".into();
+        spec.origin_chat_id = "origin".into();
+        spec.model = model.map(str::to_owned);
+        let owner = runtime.bind_workflow_ask(&mut spec, config)?;
+        runtime.task_model(&spec, &owner).map(|(provider, _)| provider.name().to_string())
+    };
+    assert_eq!(ask(&config, None).unwrap(), "research");
+    assert_eq!(ask(&json!({}), None).unwrap(), "research"); // 旧快照无绑定表
+    let retune = Some("deepseek-flash".to_string());
+    assert!(ask(&config, retune.as_deref()).is_err());
+    runtime.retune_workflow_model(&mut config, &retune).unwrap();
+    assert_eq!(ask(&config, retune.as_deref()).unwrap(), "research");
+    assert!(!config.to_string().contains("origin-key"));
+    std::fs::write(&path, "rotated-key").unwrap();
+    runtime.retune_workflow_model(&mut config, &retune).unwrap();
+    assert!(ask(&config, None).is_err());
+    assert!(ask(&config, retune.as_deref()).is_err());
+    assert_eq!(ask(&config, Some("other")).unwrap(), "other");
+    sessions.journal().kv_set(&key, &json!({"kind": "web"})).unwrap();
+    assert!(ask(&config, None).is_err());
+}
+
+#[tokio::test]
+async fn explicit_subagent_model_uses_the_originating_account_and_rechecks_it_on_resume() {
+    use crate::slash::SlashRegistry;
+    use rclaw_llm::{ProviderConfig, SwappableProvider};
+
+    let main = Arc::new(
+        SwappableProvider::new(ProviderConfig::deepseek("main".to_string().into())).unwrap(),
+    );
+    let (runtime, layout, _registry) = test_runtime_with_provider(main.clone());
+    let path = layout.base.join("rclaw.toml");
+    std::fs::write(&path, "account-key").unwrap();
+    let sessions = rclaw_store::SessionStore::open(layout).unwrap();
+    sessions.journal().kv_set(
+        &rclaw_store::session::session_model_key("desktop", "origin"),
+        &json!({
+            "provider": "research", "model": "deepseek-v4-pro",
+            "base_url": "https://api.deepseek.com/v1", "profile": false
+        }),
+    ).unwrap();
+    let slash = Arc::new(
+        SlashRegistry::new(main, path.clone(), "deepseek".into())
+            .with_provider_factory(Arc::new(|name, key, profile| {
+                let mut config = ProviderConfig::deepseek(key.to_string().into());
+                config.name = name.to_string();
+                if let Some(profile) = profile {
+                    config.default_model = profile.model.to_string();
+                }
+                Ok(config)
+            }))
+            .with_session_store(sessions),
+    );
+    runtime.set_model_registry(&slash);
+    let owner = slash.session_provider("desktop", "origin").unwrap();
+    let mut spec = test_spec("review");
+    spec.source_channel = "desktop".into();
+    spec.origin_chat_id = "origin".into();
+    for model in ["deepseek-flash", "research"] {
+        spec.model = Some(model.into());
+        spec.model_binding = None;
+        let (selected, binding) = runtime.task_model(&spec, &owner).unwrap();
+        let config = selected.config_snapshot().unwrap();
+        assert_eq!(config.name, "research");
+        if model == "deepseek-flash" {
+            assert_eq!(config.default_model, model);
+        }
+        spec.model_binding = binding;
+        assert!(runtime.resume_provider(&spec).is_ok());
+        std::fs::write(&path, "rotated").unwrap();
+        assert!(runtime.resume_provider(&spec).is_err());
+        std::fs::write(&path, "account-key").unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2769,6 +2887,24 @@ async fn background_agent_preserves_the_parent_search_switch() {
         let tools = &seen.last().unwrap().tools;
         assert_eq!(tools.iter().any(|s| s.name == "web_search"), !disabled);
     }
+}
+
+#[tokio::test]
+async fn subagent_output_respects_disabled_artifact_storage() {
+    let (runtime, layout, _registry) = test_runtime_with_provider_and_options(
+        Arc::new(StaticTextProvider { text: "只在本轮返回".repeat(500) }),
+        AgentOptions {
+            tool_result_artifact_enabled: false,
+            ..AgentOptions::default()
+        },
+    );
+    let mut spec = test_spec("review chart");
+    spec.max_output_chars = 1_000;
+    let result = runtime.run_task(spec, None, None).await;
+    assert!(!result.is_error);
+    assert!(result.content.ends_with(OUTPUT_TRUNCATED_MARKER));
+    assert!(result.handoff.artifacts.is_empty());
+    assert!(!layout.base.join("artifacts").exists());
 }
 
 #[tokio::test]

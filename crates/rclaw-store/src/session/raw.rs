@@ -1106,14 +1106,27 @@ impl SessionStore {
     }
 }
 
-/// `clear_all_sessions` 的同步侧清理：会话全清后，待发队列里引用会话行的 op 都成了悬空
-/// 引用。不带 `session_id` 的 op（已登记的删除、属性等）保留，照常发出。
+/// 在级联删除会话映射之前撤回待发属性与附属记录。已经登记的删除不带 session_id，照常发出。
 pub(super) fn on_clear_all_sessions(conn: &Connection) -> Result<()> {
     if sync_db::sync_tables_exist(conn)? {
-        conn.execute("DELETE FROM sync_outbox WHERE session_id IS NOT NULL", [])?;
-        // 以会话行 id 为键的登记随会话一起删（行 id 会被新会话重用）。
+        let mut pending = conn.prepare(
+            "SELECT session_id,sid FROM sync_session
+             WHERE session_id IN (SELECT session_id FROM sync_outbox WHERE session_id IS NOT NULL)",
+        )?;
+        let rows = pending.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, sid) = row?;
+            sync_db::withdraw_pending_attrs(conn, id, &sid)?;
+        }
         conn.execute(
-            "DELETE FROM sync_state WHERE scope IN ('branch', 'landed', 'pub-halt')",
+            "DELETE FROM sync_state WHERE scope IN ('record','record-base')
+             AND hlc IN (SELECT hlc FROM sync_outbox WHERE session_id IS NOT NULL)",
+            [],
+        )?;
+        conn.execute("DELETE FROM sync_outbox WHERE session_id IS NOT NULL", [])?;
+        // 待发属性的原值与以会话行 id 为键的登记随会话一起删。
+        conn.execute(
+            "DELETE FROM sync_state WHERE scope IN ('branch', 'landed', 'pub-halt', 'attr-undo')",
             [],
         )?;
     }

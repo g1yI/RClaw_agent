@@ -306,6 +306,29 @@ pub fn record_attr(
     )
 }
 
+/// 同一锚点连续编辑会覆盖上一次的值。仅在排队期间按新 HLC 记下原值，
+/// 以便撤回时还原仍对并发分支有效的公开属性。这些记录不进快照。
+fn record_local_attr(
+    conn: &Connection,
+    session: &SessionMap,
+    field: &str,
+    hlc: &str,
+    value: &serde_json::Value,
+    queued: bool,
+) -> Result<()> {
+    let at = session.tip.as_deref();
+    if queued {
+        conn.execute(
+            "INSERT INTO sync_state(scope,key,hlc,hash,value)
+             SELECT 'attr-undo',?1,hlc,key,value FROM sync_state
+             WHERE scope='attr' AND key=?2 AND hlc<?1",
+            params![hlc, attr_key(&session.sid, at, field)],
+        )?;
+    }
+    record_attr(conn, &session.sid, at, field, hlc, value)?;
+    Ok(())
+}
+
 /// 把本机改过的属性记进分支属性表；`publish` 为真时同时登记成 `session.set` 发出去。
 /// 不发布的会话（通道不在同步名单里、`session.open` 还没排队）也要记：合入远端的设置时
 /// 按 HLC 比较，本机刚改的值不该被更早的远端值盖掉。返回 (登记发出的条数, 修复基线时
@@ -428,14 +451,7 @@ pub fn publish_attrs(
                     Some(hlc) => hlc,
                     None => sync_db::hlc_tick(conn, device)?,
                 };
-                record_attr(
-                    conn,
-                    &session.sid,
-                    session.tip.as_deref(),
-                    "pinned",
-                    &hlc,
-                    &value,
-                )?;
+                record_local_attr(conn, session, "pinned", &hlc, &value, publish)?;
                 if current.pinned != pinned {
                     write_local_attr(
                         conn,
@@ -552,14 +568,7 @@ pub fn publish_attrs(
         } else {
             sync_db::hlc_tick(conn, device)?
         };
-        record_attr(
-            conn,
-            &session.sid,
-            session.tip.as_deref(),
-            field,
-            &hlc,
-            &value,
-        )?;
+        record_local_attr(conn, session, field, &hlc, &value, publish)?;
         published.set(field, &value);
         if field == "title" {
             // 用户自己起了名字：继承来的「某设备的分支」之类的标注不再显示。

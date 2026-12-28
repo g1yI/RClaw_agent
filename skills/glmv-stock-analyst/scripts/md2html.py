@@ -498,7 +498,7 @@ def report_attachment_names(report_path: str, generated_at=None):
     summary_path = os.path.join(report_dir, "summary.json")
     summary = {}
     try:
-        with open(summary_path, "r", encoding="utf-8") as f:
+        with open(summary_path, "r", encoding="utf-8-sig") as f:
             loaded = json.load(f)
         if isinstance(loaded, dict):
             summary = loaded
@@ -509,7 +509,7 @@ def report_attachment_names(report_path: str, generated_at=None):
     stock_code = str(summary.get("stock_code") or "").strip()
     if not stock_name or not stock_code:
         try:
-            with open(report_path, "r", encoding="utf-8") as f:
+            with open(report_path, "r", encoding="utf-8-sig") as f:
                 heading_text = f.read(4096)
             heading = re.search(
                 r"(?m)^#\s+(.+?)\s*[（(]([^()（）]+)[）)]", heading_text
@@ -689,7 +689,7 @@ def main():
 
     # 读取输入
     if args.input and os.path.exists(args.input):
-        with open(args.input, "r", encoding="utf-8") as f:
+        with open(args.input, "r", encoding="utf-8-sig") as f:
             md_text = f.read()
     else:
         md_text = sys.stdin.read()
@@ -714,7 +714,7 @@ def main():
             print(f"⚠ meta.json 不存在，跳过 KPI 条: {args.meta}", file=sys.stderr)
         else:
             try:
-                with open(args.meta, "r", encoding="utf-8") as f:
+                with open(args.meta, "r", encoding="utf-8-sig") as f:
                     loaded_meta = json.load(f)
                 if isinstance(loaded_meta, dict):
                     meta = loaded_meta

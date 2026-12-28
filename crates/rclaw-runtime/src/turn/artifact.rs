@@ -125,7 +125,12 @@ pub(crate) fn store_agent_output(
     chat_id: &str,
     text: &str,
 ) -> rclaw_store::Result<Vec<String>> {
-    let dir = artifacts_dir(&absolute_base(base), &sanitize_chat_key(channel, chat_id));
+    // 内联计划步骤的规格不含会话键，沿用父轮身份才能随会话删除完整输出。
+    let key = match (chat_id, super::rewind::current_chat()) {
+        ("", Some((channel, chat))) => sanitize_chat_key(&channel, &chat),
+        _ => sanitize_chat_key(channel, chat_id),
+    };
+    let dir = artifacts_dir(&absolute_base(base), &key);
     let path = dir.join(artifact_file_name("Agent"));
     let content = rclaw_store::redact_sensitive_text(text);
     rclaw_store::fs::atomic_write_private(&path, content.as_bytes())?;
@@ -401,6 +406,23 @@ mod tests {
             enabled: true,
             threshold_bytes: threshold,
         }
+    }
+
+    #[tokio::test]
+    async fn inline_plan_output_is_removed_with_the_originating_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = rclaw_store::Layout::new(dir.path());
+        let session = rclaw_store::SessionStore::open(layout).unwrap();
+        session.append("desktop", "source", &rclaw_core::Message::plain(rclaw_core::Role::User, "review")).unwrap();
+        let paths = crate::turn::rewind::CURRENT_CHAT
+            .scope(Some(("desktop".into(), "source".into())), async {
+                store_agent_output(dir.path(), "", "", "plan result").unwrap()
+            })
+            .await;
+        let path = Path::new(&paths[0]);
+        assert!(path.exists());
+        assert!(session.delete_session("desktop", "source").unwrap());
+        assert!(!path.exists());
     }
 
     #[test]

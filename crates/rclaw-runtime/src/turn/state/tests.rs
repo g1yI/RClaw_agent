@@ -27,6 +27,8 @@ fn disabling_search_also_blocks_calls_from_history() {
     for name in ["web_search", "zhipu_search", "tavily_extract"] {
         assert!(state.denied_tools.contains(name));
     }
+    // 全局开关在轮内重新开启时，原本未声明的直连工具也不能绕过会话禁用。
+    assert!(state.denied_tools.contains("deepseek_search"));
     assert!(!state.denied_tools.contains("shell"));
 }
 

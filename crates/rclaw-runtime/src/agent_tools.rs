@@ -674,23 +674,11 @@ impl AgentToolRuntime {
             })
     }
 
-    /// 按名字解析子代理独立模型；未配置 factory 或名字未命中 → None。
-    /// 命中缓存直接复用；未命中时在锁外调用 factory（可能构建 HTTP 客户端），并发首建
-    /// 以先入缓存者为准。
-    pub(crate) fn resolve_model_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
-        // 具体模型优先；读取最新配置，不复用旧凭据，也不在失败时切到同名 provider。
+    fn resolve_model_provider(&self, name: &str, owner: &dyn Provider) -> Option<Arc<dyn Provider>> {
         if let Some(registry) = self.model_registry.get() {
-            if crate::slash::SlashRegistry::paid_model_choices()
-                .iter()
-                .any(|(model, _)| model.eq_ignore_ascii_case(name))
-            {
-                return registry
-                    .upgrade()?
-                    .build_provider_for_model(name)
-                    .ok()
-                    .map(|(_, p)| p);
-            }
+            return registry.upgrade()?.agent_provider(name, owner.config_snapshot().as_ref()).ok();
         }
+        // 仅未接入会话模型目录的嵌入方沿用静态 factory 缓存。
         if let Some(provider) = self
             .model_cache
             .lock()
@@ -710,7 +698,8 @@ impl AgentToolRuntime {
 
     /// 工具入参校验用：具体模型或旧版 provider 名是否可解析。
     pub(crate) fn has_model_provider(&self, name: &str) -> bool {
-        self.resolve_model_provider(name).is_some()
+        let owner = TURN_PROVIDER.try_with(Clone::clone).ok().flatten();
+        self.resolve_model_provider(name, owner.as_deref().unwrap_or(self.provider.as_ref())).is_some()
     }
 
     /// 冻结实际接收任务的模型。只持久化摘要，密钥和完整端点不进入执行日志。
@@ -719,32 +708,20 @@ impl AgentToolRuntime {
         spec: &AgentTaskSpec,
         owner: &Arc<dyn Provider>,
     ) -> Result<(Arc<dyn Provider>, Option<String>), String> {
-        use secrecy::ExposeSecret;
-        use sha2::{Digest, Sha256};
         let selected = match spec
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(name) => self.resolve_model_provider(name).ok_or_else(|| {
+            Some(name) => self.resolve_model_provider(name, owner.as_ref()).ok_or_else(|| {
                 format!("指定的子代理模型「{name}」不可用，请检查模型和对应服务商的配置")
             })?,
             None => owner.clone(),
         };
         let provider = selected.snapshot().unwrap_or(selected);
         let verify = self.opts.verify_candidate_patches && spec.isolation == "candidate_patch";
-        let binding = provider.config_snapshot().map(|config| {
-            let mut digest = Sha256::new();
-            // 补丁复核也会把任务正文交给发起方模型，必须一并核对。
-            let verifier = verify.then(|| owner.config_snapshot()).flatten();
-            for cfg in std::iter::once(config).chain(verifier) {
-                digest.update(cfg.route_key());
-                digest.update(format!("{:?}/{:?}", cfg.auth, cfg.reasoning));
-                digest.update(Sha256::digest(cfg.api_key.expose_secret().as_bytes()));
-            }
-            format!("{:x}", digest.finalize())
-        });
+        let binding = Self::model_binding(provider.as_ref(), verify.then_some(owner.as_ref()));
         if spec.model_binding.is_some() && binding != spec.model_binding {
             return Err(
                 "原任务的模型、服务地址或凭据已变化，未发送。请确认后重新发起任务。".into(),
@@ -753,29 +730,51 @@ impl AgentToolRuntime {
         Ok((provider, binding))
     }
 
+    fn model_binding(provider: &dyn Provider, verifier: Option<&dyn Provider>) -> Option<String> {
+        use secrecy::ExposeSecret;
+        use sha2::{Digest, Sha256};
+        provider.config_snapshot().map(|config| {
+            let mut digest = Sha256::new();
+            // 补丁复核也会把任务正文交给发起方模型，必须一并核对。
+            let verifier = verifier.and_then(|owner| owner.config_snapshot());
+            for cfg in std::iter::once(config).chain(verifier) {
+                digest.update(cfg.route_key());
+                digest.update(format!("{:?}/{:?}", cfg.auth, cfg.reasoning));
+                digest.update(Sha256::digest(cfg.api_key.expose_secret().as_bytes()));
+            }
+            format!("{:x}", digest.finalize())
+        })
+    }
+
+    /// 工作流 driver 与 AgentResume 均脱离发起轮，只能从原会话重建模型。
+    fn source_provider(&self, channel: &str, chat_id: &str) -> Result<Arc<dyn Provider>, String> {
+        let mut owner = self.provider.clone();
+        if !channel.is_empty() && !chat_id.is_empty() {
+            if let Some(registry) = self.model_registry.get() {
+                let registry = registry.upgrade().ok_or("会话模型尚未就绪，未启动任务")?;
+                match registry.session_route(channel, chat_id)? {
+                    crate::slash::SessionRoute::Paid { provider, .. } => owner = provider,
+                    crate::slash::SessionRoute::Default => {}
+                    crate::slash::SessionRoute::Web { .. } => {
+                        return Err("原会话已切换到网页模型，未启动任务".into())
+                    }
+                }
+            } else if let Some(provider) = self.bots.as_ref()
+                .and_then(|bots| bots.persona_for_chat(channel, chat_id))
+                .and_then(|persona| persona.provider.clone())
+            {
+                owner = provider;
+            }
+        }
+        Ok(owner.snapshot().unwrap_or(owner))
+    }
+
     /// 恢复只读原会话，不能继承点击恢复的会话。校验失败时保留可恢复状态。
     fn resume_provider(&self, spec: &AgentTaskSpec) -> Result<Option<Arc<dyn Provider>>, String> {
         if spec.model_binding.is_none() {
             return Ok(None);
         }
-        let mut owner = self.provider.clone();
-        let verify = self.opts.verify_candidate_patches && spec.isolation == "candidate_patch";
-        if (spec.model.is_none() || verify)
-            && !spec.source_channel.is_empty()
-            && !spec.origin_chat_id.is_empty()
-        {
-            if let Some(registry) = self.model_registry.get() {
-                let registry = registry.upgrade().ok_or("会话模型尚未就绪，未恢复任务")?;
-                match registry.session_route(&spec.source_channel, &spec.origin_chat_id)? {
-                    crate::slash::SessionRoute::Paid { provider, .. } => owner = provider,
-                    crate::slash::SessionRoute::Default => {}
-                    crate::slash::SessionRoute::Web { .. } => {
-                        return Err("原会话已切换到网页模型，未恢复任务".into())
-                    }
-                }
-            }
-        }
-        let owner = owner.snapshot().unwrap_or(owner);
+        let owner = self.source_provider(&spec.source_channel, &spec.origin_chat_id)?;
         self.task_model(spec, &owner)?;
         Ok(Some(owner))
     }
@@ -790,15 +789,61 @@ impl AgentToolRuntime {
         &self.journal
     }
 
-    /// 主 provider 名（execution_config.allowed_models 的默认项）。
-    ///
-    /// 优先取 live 身份：模型选择器跨 provider 切换后，工作流的允许清单要立即跟着变，
-    /// 不能停在启动时的 `Provider::name()`。
-    pub(crate) fn provider_name(&self) -> String {
-        self.provider
-            .current_identity()
-            .map(|(name, _)| name)
-            .unwrap_or_else(|| self.provider.name().to_string())
+    /// 工作流默认模型以发起轮快照为准。没有发起轮的入口按原会话取值。
+    fn workflow_owner(&self, channel: &str, chat_id: &str) -> Result<Arc<dyn Provider>, String> {
+        match TURN_PROVIDER.try_with(Clone::clone).ok().flatten() {
+            Some(owner) => Ok(owner),
+            None => self.source_provider(channel, chat_id),
+        }
+    }
+
+    /// 空键是默认模型。显式型号也可能依赖来源账号，按真实接收方分别绑定。
+    fn workflow_bindings(&self, owner: &dyn Provider, allowed: &[String]) -> BTreeMap<String, String> {
+        let mut bindings = BTreeMap::new();
+        if let Some(binding) = Self::model_binding(owner, None) {
+            bindings.insert(String::new(), binding);
+        }
+        for name in allowed.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+            if let Some(binding) = self.resolve_model_provider(name, owner)
+                .and_then(|provider| Self::model_binding(provider.as_ref(), None))
+            {
+                bindings.insert(name.to_string(), binding);
+            }
+        }
+        bindings
+    }
+
+    fn bind_workflow_ask(&self, spec: &mut AgentTaskSpec, config: &Value) -> Result<Arc<dyn Provider>, String> {
+        let key = spec.model.as_deref().unwrap_or_default().trim();
+        spec.model_binding = config["model_bindings"][key].as_str().map(str::to_owned);
+        if config["model_bindings"][""].is_string() && spec.model_binding.is_none() {
+            return Err("该型号在工作流创建时不可用，请先确认账户并重新调参".into());
+        }
+        self.source_provider(&spec.source_channel, &spec.origin_chat_id)
+    }
+
+    /// 调参只补新型号，不能把旧型号悄悄重绑到新账户。
+    fn retune_workflow_model(&self, config: &mut Value, model: &Option<String>) -> Result<(), String> {
+        config["subagent_model"] = json!(model);
+        let Some(name) = model else { return Ok(()) };
+        if let Some(models) = config["allowed_models"].as_array_mut() {
+            if !models.iter().any(|value| value.as_str() == Some(name)) {
+                models.push(json!(name));
+            }
+        }
+        let key = name.trim();
+        if !key.is_empty() && config["model_bindings"][key].is_null() {
+            let owner = self.source_provider(
+                config["channel"].as_str().unwrap_or_default(),
+                config["chat_id"].as_str().unwrap_or_default(),
+            )?;
+            if let Some(binding) = self.resolve_model_provider(key, owner.as_ref())
+                .and_then(|provider| Self::model_binding(provider.as_ref(), None))
+            {
+                config["model_bindings"][key] = json!(binding);
+            }
+        }
+        Ok(())
     }
 
     /// 后台 driver 的发起方上下文：权限 + 会话键（来自 execution_config 的持久化快照）。
@@ -2017,7 +2062,7 @@ impl AgentToolRuntime {
                 let mut is_error = false;
                 // 自动转后台后父代理只能拿到 handoff（summary 的预算只有一半）。
                 // 先存全文再裁剪，让运行时生成的路径在预览首部也可见。
-                if !complete || handoff_source.len() != text.len() {
+                if self.opts.tool_result_artifact_enabled && (!complete || handoff_source.len() != text.len()) {
                     match crate::turn::artifact::store_agent_output(
                         &self.layout.base,
                         &spec.source_channel,

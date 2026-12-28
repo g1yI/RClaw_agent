@@ -2929,6 +2929,7 @@ impl SessionStore {
                 rows
             };
             raw::pending_clear_generation_bump_tx(tx)?;
+            raw::on_clear_all_sessions(tx)?;
             tx.execute_batch(
                 "DELETE FROM tool_call_meta; DELETE FROM file_checkpoint; DELETE FROM message; \
                  DELETE FROM session; DELETE FROM usage_anchor; DELETE FROM project_member; \
@@ -3033,7 +3034,7 @@ impl SessionStore {
                     }
                 }
             }
-            raw::on_clear_all_sessions(tx)
+            Ok(())
         })?;
         if let Err(e) = self.db.vacuum() {
             tracing::warn!("state.sqlite VACUUM 失败（数据已删除，仅文件体积未回收）: {e}");
@@ -4807,7 +4808,7 @@ pub fn clear_session(store: &SessionStore, channel: &str, chat_id: &str) -> Resu
 
 pub(crate) mod goal;
 pub mod raw;
-pub use goal::{GoalAction, SessionGoal};
+pub use goal::{GoalAction, Pause as GoalPause, SessionGoal};
 pub use raw::{
     session_title_key, BulkOutcome, BulkPinGuard, MessageOrigin, RawMessageRow, SessionDeleteSync,
 };

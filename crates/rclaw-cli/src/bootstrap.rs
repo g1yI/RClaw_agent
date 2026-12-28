@@ -1573,7 +1573,6 @@ pub async fn assemble_core_with(
     bots.set_tool_schemas(tools.schemas().to_vec());
 
     let tools = Arc::new(tools);
-    let _ = agent_tools_registry.set(tools.clone());
 
     // 压缩 token 预算派生：context_length / threshold / tail 未显式配置时按模型窗口派生。
     let (derived_threshold, derived_tail) =
@@ -1708,6 +1707,8 @@ pub async fn assemble_core_with(
     bots.reload(web_search_control.as_deref());
 
     agent_runtime_handle.set_model_registry(&slash);
+    // 重启恢复的工作流以工具注册表回填为就绪信号。原会话和 bot 模型必须先可解析。
+    let _ = agent_tools_registry.set(tools.clone());
     let derived_summary_ceiling = rclaw_runtime::options::derive_summary_token_ceiling(
         cfg.selected_context_length(),
         cfg.agent.compression_summary_max_tokens as usize,
