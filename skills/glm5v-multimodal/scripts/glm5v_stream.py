@@ -1,8 +1,4 @@
-"""Shared GLM-5V-Turbo streaming client for RClaw GLM-V skills.
-
-Adapted from the retry and SSE handling in
-skills/glmv-stock-analyst/scripts/glm5v_report.py.
-"""
+"""Shared GLM-5V-Turbo streaming client for RClaw GLM-V skills."""
 
 import json
 import time

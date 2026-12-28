@@ -246,6 +246,7 @@ pub enum Reload {
     Bots,
     Cron,
     Projects,
+    SessionModels,
     Comparisons,
     Groups,
     Documents,

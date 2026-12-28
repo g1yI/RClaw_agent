@@ -613,7 +613,8 @@ impl Tool for ClaudeAgentTool {
                 "description": {"type": "string"},
                 "prompt": {"type": "string"},
                 "subagent_type": {"type": "string"},
-                "model": {"type": "string"},
+                "model": {"type": "string", "description": "Optional exact model ID from the paid model picker (e.g. glm-5.3-flash or glm-5.4), or a configured provider name. Omit to inherit this conversation's model."},
+                "require_multimodal": {"type": "boolean", "description": "Require image input and tool support for tasks that must read charts or photos."},
                 "run_in_background": {"type": "boolean"},
                 "name": {"type": "string"},
                 "team_name": {"type": "string"},
@@ -634,7 +635,7 @@ impl Tool for ClaudeAgentTool {
             Ok(spec) => spec,
             Err(e) => return ToolResult::err(e),
         };
-        // Layer 2b：model 名在入参校验期把关（运行期解析失败回落主 provider，不静默换模型）。
+        // 启动前拒绝不可用模型，恢复或配置改变时运行期再次核验。
         if let Some(model) = spec
             .model
             .as_deref()
@@ -643,7 +644,7 @@ impl Tool for ClaudeAgentTool {
         {
             if !self.runtime.has_model_provider(model) {
                 return ToolResult::err(format!(
-                    "unknown model '{model}': 未在 [[llm.providers]] 中配置同名 provider；可用名称见会话底部「模型」选择器或 rclaw.toml。"
+                    "unknown model '{model}': 付费模型 ID 或 provider 不可用，请检查模型选择器及对应服务商的配置。"
                 ));
             }
         }
@@ -766,17 +767,19 @@ impl Tool for ClaudeAgentTool {
 
 impl ClaudeAgentTool {
     /// 前台结果的统一渲染（竞速正常完成与 auto_background=0 旧路径共用）。
-    fn render_foreground(result: AgentTaskResult) -> ToolResult {
+    pub(super) fn render_foreground(result: AgentTaskResult) -> ToolResult {
         let rendered = format!(
             "status: {}\n\n{}",
-            if result.is_error {
+            if result.cancelled {
+                "cancelled"
+            } else if result.is_error {
                 "failed"
             } else {
                 "completed"
             },
             render_foreground_result(&result)
         );
-        if result.is_error {
+        if result.cancelled || result.is_error {
             ToolResult::err(rendered)
         } else {
             ToolResult::ok(rendered)

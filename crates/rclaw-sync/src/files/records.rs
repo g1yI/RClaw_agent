@@ -49,7 +49,7 @@ pub(crate) fn enabled(range: &Range, domain: &str) -> bool {
                 && range.bot_chats
                 && range.bots
         }
-        "session-model" => range.preferences && range.sessions,
+        "session-model" | "session-search" => range.preferences && range.sessions,
         "bot-model" => range.preferences && range.sessions && range.bots && range.bot_chats,
         "skill-state" => range.skills,
         "cron-result" => range.cron_results && range.cron,
@@ -186,6 +186,7 @@ pub(super) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
                     | "summary"
                     | "bot-summary"
                     | "session-model"
+                    | "session-search"
                     | "bot-model"
                     | "saved-path"
                     | "bot-path"
@@ -269,6 +270,13 @@ pub(super) fn record(conn: &Connection, hlc: &str, op: &Op, stored: &str) -> Res
                 || !super::preferences::valid_paths(value) =>
         {
             return Err(SyncError::invalid("附件另存路径无效"))
+        }
+        "session-search"
+            if !key.split_once('/').is_some_and(|(sid, gid)| {
+                crate::ids::is_sid(sid) && (gid == "root" || crate::ids::is_gid(gid))
+            }) || !(value.is_null() || value.is_boolean()) =>
+        {
+            return Err(SyncError::invalid("会话搜索设置无效"));
         }
         "session-model" | "bot-model"
             if !key.split_once('/').is_some_and(|(sid, gid)| {

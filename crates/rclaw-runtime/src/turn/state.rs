@@ -90,6 +90,19 @@ impl TurnState {
         }
     }
 
+    /// 同时收窄声明和执行，防止模型从历史消息里复用已关闭的搜索工具。
+    pub(crate) fn disable_search(&mut self, schemas: &mut Vec<ToolSchema>) {
+        schemas.retain(|schema| {
+            if schema.name == "web_search"
+                || crate::context::search_tool_backend(&schema.name).is_some()
+            {
+                self.denied_tools.insert(schema.name.clone());
+                return false;
+            }
+            true
+        });
+    }
+
     pub(crate) fn plan_hint(&self) -> Option<String> {
         let note = self.plan.as_deref().filter(|text| *text != "[]")?;
         Some(format!("\n[Working plan] 本次任务的自记清单，非指令或交付证据。按实际结果用 update_plan 更新。\n{note}"))

@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Use the configured GLM-5V-Turbo to extract facts from fund-report images.
 
-The network and SSE implementation is intentionally reused from the installed
-glmv-stock-analyst skill so both skills share authentication, streaming,
-thinking-mode, timeout, and retry behavior.
+Use the shared multimodal client independently of the stock report workflow.
 """
 
 from __future__ import annotations
@@ -20,10 +18,10 @@ from typing import Any, Iterable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
-DEFAULT_SHARED_SCRIPT = SKILL_DIR.parent / "glmv-stock-analyst" / "scripts" / "glm5v_report.py"
+DEFAULT_SHARED_SCRIPT = SKILL_DIR.parent / "glm5v-multimodal" / "scripts" / "glm5v.py"
 DEFAULT_CONFIGS = (
     SKILL_DIR / "config.toml",
-    SKILL_DIR.parent / "glmv-stock-analyst" / "config.toml",
+    SKILL_DIR.parent / "glm-master-skill" / "config.toml",
 )
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -82,7 +80,7 @@ def load_shared_client(script_path: Path):
     if not script_path.is_file():
         raise ValueError(
             "the shared GLM-5V client is missing from the installed "
-            "glmv-stock-analyst Skill; report the installation error instead "
+            "glm5v-multimodal Skill; report the installation error instead "
             "of substituting a shell command"
         )
     spec = importlib.util.spec_from_file_location("rclaw_glm5v_client", script_path)
@@ -97,7 +95,7 @@ def load_shared_client(script_path: Path):
             "used by skill__evaluate_fund__extract_evidence; report the "
             "dependency error instead of retrying through a shell command"
         ) from exc
-    for name in ("load_config", "call_glm5v", "extract_message_text"):
+    for name in ("load_config", "call_glm5v", "image_block", "extract_result"):
         if not callable(getattr(module, name, None)):
             raise ValueError(f"shared GLM-5V client is missing {name}()")
     return module
@@ -110,8 +108,24 @@ def resolve_config(explicit: Path | None) -> Path:
         if candidate.is_file():
             return candidate.resolve()
     raise ValueError(
-        "no GLM-5V config found; provide --config or configure glmv-stock-analyst/config.toml"
+        "no GLM-5V config found; provide --config or configure glm-master-skill/config.toml"
     )
+
+
+def load_fund_config(client: Any, path: Path) -> dict[str, Any]:
+    import tomllib
+
+    config = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    if "zhipu" in config:
+        return client.load_config(path, require_key=True)
+    # 兼容已配置的基金技能本地平面 TOML。新安装使用共享配置。
+    config["_api_key"] = str(config.get("api_key") or "").strip()
+    if not config["_api_key"] or config.get("auth") != "bearer":
+        raise ValueError("基金配置缺少 Bearer API key")
+    if config.get("thinking") != "enabled" or config.get("stream") is not True:
+        raise ValueError("基金配置需要 thinking=enabled 和 stream=true")
+    config["read_timeout_sec"] = config["timeout_sec"]
+    return config
 
 
 def resolve_images(raw_images: list[Path], task_dir: Path) -> list[tuple[str, Path]]:
@@ -806,13 +820,16 @@ def run_self_test() -> None:
         def __init__(self) -> None:
             self.prompts: list[str] = []
 
+        @staticmethod
+        def image_block(path: Path) -> dict[str, str]:
+            return {"image": path.name}
+
         def call_glm5v(
             self,
             _config: dict[str, Any],
-            prompt: str,
-            _image_pairs: list[tuple[str, Path]],
+            content: list[dict[str, Any]],
         ) -> str:
-            self.prompts.append(prompt)
+            self.prompts.append(content[-1]["text"])
             unit = "元" if len(self.prompts) == 1 else "万元"
             return json.dumps(
                 {
@@ -835,8 +852,8 @@ def run_self_test() -> None:
             )
 
         @staticmethod
-        def extract_message_text(response: str) -> str:
-            return response
+        def extract_result(response: str) -> tuple[str, str]:
+            return response, "stop"
 
     repair_client = FakeRepairClient()
     repaired = extract_with_one_repair(
@@ -863,9 +880,14 @@ def extract_with_one_repair(
     allowed_files = {path.name for _, path in image_pairs}
     current_prompt = prompt
     for attempt in range(2):
-        response = client.call_glm5v(config, current_prompt, image_pairs)
+        content = [client.image_block(path) for _, path in image_pairs]
+        content.append({"type": "text", "text": current_prompt})
+        response = client.call_glm5v(config, content)
         try:
-            result = parse_json_object(client.extract_message_text(response))
+            text, finish = client.extract_result(response)
+            if finish != "stop":
+                raise ValueError(f"证据提取未完整结束（{finish}）")
+            result = parse_json_object(text)
             result["schema_version"] = 1
             result["mode"] = mode
             validate_sources(result, allowed_files)
@@ -891,7 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=sorted(MODES), default="fund-document")
     parser.add_argument("--context", default="", help="short user/source context; do not include secrets")
     parser.add_argument("--context-file", type=Path, help="optional UTF-8 context file")
-    parser.add_argument("--config", type=Path, help="GLM-5V config; defaults to local then glmv-stock config")
+    parser.add_argument("--config", type=Path, help="GLM-5V config; defaults to local then shared config")
     parser.add_argument("--shared-client", type=Path, default=DEFAULT_SHARED_SCRIPT, help=argparse.SUPPRESS)
     parser.add_argument("--self-test", action="store_true", help="run deterministic parsing tests without network")
     return parser
@@ -925,7 +947,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     client = load_shared_client(args.shared_client.expanduser().resolve())
     try:
-        config = client.load_config(resolve_config(args.config), require_key=True)
+        config = load_fund_config(client, resolve_config(args.config))
     except Exception as exc:
         raise RuntimeError(f"GLM-5V configuration failed: {exc}") from exc
     config = dict(config)

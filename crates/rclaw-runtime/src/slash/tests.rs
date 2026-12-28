@@ -29,6 +29,179 @@ fn apply_profile(
 }
 
 #[test]
+fn bot_model_and_effort_follow_the_exact_account_in_private_and_group_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = rclaw_store::Layout::new(dir.path());
+    let path = dir.path().join("rclaw.toml");
+    std::fs::write(
+        &path,
+        "[[llm.providers]]\nname='deepseek'\napi_key='secret'\nbase_url='https://api.deepseek.com/v1'\nmodel='deepseek-v4-pro'",
+    )
+    .unwrap();
+    let store = rclaw_store::BotStore::new(dir.path());
+    let mut def = rclaw_store::BotDef {
+        title: "研究员".into(),
+        description: String::new(),
+        persona: "分析资料".into(),
+        provider: Some("glm-alt".into()),
+        model: Some("glm-5.4".into()),
+        effort: Some("low".into()),
+        denied_tools: vec![],
+    };
+    store.save("analyst", def.clone()).unwrap();
+    let bots = Arc::new(crate::BotRegistry::new(
+        &layout,
+        Arc::new(|_| None),
+        None,
+        2200,
+        1375,
+    ));
+    let hot = Arc::new(SwappableProvider::new(deepseek_fixture()).unwrap());
+    let sessions = rclaw_store::SessionStore::open(layout.clone()).unwrap();
+    let slash = Arc::new(
+        SlashRegistry::new(hot, path, "deepseek".into())
+            .with_bot_registry(&bots)
+            .with_session_store(sessions.clone())
+            .with_provider_factory(Arc::new(|name, _, over| {
+                if name == "deepseek" {
+                    return Ok(apply_profile(deepseek_fixture(), over));
+                }
+                if name != "glm-alt" {
+                    return Err("未知账户".into());
+                }
+                let mut config = apply_profile(zhipu_fixture(), over);
+                config.name = name.into();
+                Ok(config)
+            })),
+    );
+    bots.set_model_registry(slash.clone());
+    bots.reload(None);
+    let options = slash.bot_models(&slash.provider_config_for("glm-alt").unwrap());
+    assert!(options
+        .iter()
+        .all(|item| item.provider == "glm-alt" && item.tier == "paid"));
+    for id in ["glm-5.3-flash", "glm-5.4"] {
+        assert!(options.iter().any(|item| item.model == id));
+    }
+    assert!(slash
+        .bot_provider("glm-alt", Some("glm-5.4"), Some("disabled"))
+        .is_err());
+    assert!(slash
+        .bot_provider("glm-alt", Some("deepseek-flash"), None)
+        .is_err());
+    for chat in ["bot-analyst", "grp-abcdef01-analyst"] {
+        let SessionRoute::Paid { config, .. } = slash.session_route("desktop", chat).unwrap()
+        else {
+            panic!("智能体模型未生效");
+        };
+        assert_eq!(config.name, "glm-alt");
+        assert_eq!(config.default_model, "glm-5.4");
+        assert_eq!(config.reasoning.effort.as_deref(), Some("low"));
+        let state = slash.session_llm_state("desktop", chat, Some(&deepseek_fixture()));
+        assert_eq!(state.model.provider, "glm-alt");
+        assert_eq!(state.model.model, "glm-5.4");
+        assert_eq!(state.thinking.current.as_deref(), Some("low"));
+        assert_eq!(
+            slash.current_route_tag("desktop", chat),
+            Some(config.paid_route_tag())
+        );
+    }
+    def.model = Some("glm-5.3-flash".into());
+    store.save("analyst", def.clone()).unwrap();
+    bots.reload(None);
+    let SessionRoute::Paid { config, .. } = slash.session_route("desktop", "bot-analyst").unwrap()
+    else {
+        panic!("编辑后未加载固定模型");
+    };
+    assert_eq!(config.default_model, "glm-5.3-flash");
+    // 失效的群成员覆盖即使有可用的智能体默认账户也不能自动回落。
+    let group = "grp-abcdef01-analyst";
+    let override_key = rclaw_store::session::session_model_key("desktop", group);
+    let invalid = serde_json::json!({
+        "kind": "paid", "provider": "deleted", "model": "deepseek-flash",
+        "base_url": "https://api.deepseek.com/v1", "profile": true,
+    });
+    sessions.journal().kv_set(&override_key, &invalid).unwrap();
+    assert!(slash.bot_session_override("desktop", group).is_err());
+    let state = slash.session_llm_state("desktop", group, None);
+    assert_eq!(state.model.provider, "deleted");
+    assert_eq!(state.model.model, "deepseek-flash");
+    assert!(!state.thinking.supported);
+    assert!(slash
+        .set_session_thinking_at("desktop", group, "high", None, None, None, None)
+        .is_err());
+    assert_eq!(
+        sessions.journal().kv_get(&override_key).unwrap(),
+        Some(invalid)
+    );
+    slash.forget_session_model("desktop", group);
+    assert!(slash
+        .bot_session_override("desktop", group)
+        .unwrap()
+        .is_none());
+    def.provider = Some("missing-account".into());
+    store.save("analyst", def).unwrap();
+    bots.reload(None);
+    assert!(slash.session_route("desktop", "bot-analyst").is_err());
+    for chat in ["bot-analyst", "grp-abcdef01-analyst"] {
+        let main = deepseek_fixture();
+        let state = slash.session_llm_state("desktop", chat, Some(&main));
+        assert_eq!(state.model.provider, "missing-account");
+        assert_eq!(state.model.model, "glm-5.3-flash");
+        assert_eq!(
+            state.model.unavailable_reason.as_deref(),
+            Some("invalid_selection")
+        );
+        assert!(!state.thinking.supported);
+        assert!(slash
+            .set_session_thinking_at(
+                "desktop",
+                chat,
+                "high",
+                Some(&main.name),
+                Some(&main.default_model),
+                Some(state.revision),
+                Some(&main),
+            )
+            .is_err());
+        assert!(slash
+            .load_session_selection("desktop", chat)
+            .unwrap()
+            .is_none());
+        assert!(slash.session_route("desktop", chat).is_err());
+        let switched = slash
+            .set_session_model_at(
+                "desktop",
+                chat,
+                "deepseek-flash",
+                Some(&state.model.provider),
+                Some(&state.model.model),
+                Some(state.revision),
+                None,
+            )
+            .unwrap();
+        assert_eq!(switched.model.provider, "deepseek");
+        assert!(switched.model.unavailable_reason.is_none());
+        assert!(matches!(
+            slash.session_route("desktop", chat),
+            Ok(SessionRoute::Paid { .. })
+        ));
+        let provider = slash
+            .bot_session_override("desktop", chat)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            provider.config_snapshot().unwrap().default_model,
+            "deepseek-flash"
+        );
+    }
+    assert!(matches!(
+        slash.session_route("desktop", "main"),
+        Ok(SessionRoute::Default)
+    ));
+}
+
+#[test]
 fn resolves_only_supported_models_case_insensitively() {
     let flash = resolve_model_spec(" glm-5.3-flash ").expect("glm-5.3-flash");
     assert_eq!(flash.model, "glm-5.3-flash");
@@ -214,6 +387,48 @@ fn model_state_lists_three_models_and_current() {
 }
 
 #[test]
+fn paid_search_is_per_session_and_rejects_stale_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = rclaw_store::SessionStore::open(rclaw_store::Layout::new(dir.path())).unwrap();
+    let make = || {
+        SlashRegistry::new(
+            Arc::new(SwappableProvider::new(zhipu_fixture()).unwrap()),
+            dir.path().join("rclaw.toml"),
+            "zhipu".into(),
+        )
+        .with_session_store(session.clone())
+        .with_web_search_control(search_control())
+    };
+    let reg = make();
+    let cfg = zhipu_fixture();
+    let get = |id| reg.session_llm_state("desktop", id, Some(&cfg));
+    let before = get("a");
+    assert!(before.search.supported && before.search.current);
+    let set = |enable| {
+        reg.set_session_web_search_at(
+            "desktop",
+            "a",
+            enable,
+            Some(&before.model.provider),
+            Some(&before.model.model),
+            Some(before.revision),
+            Some(&cfg),
+        )
+    };
+    assert!(!set(false).unwrap().search.current);
+    assert!(set(true).is_err());
+    assert!(get("b").search.current);
+    assert!(
+        !make()
+            .session_llm_state("desktop", "a", Some(&cfg))
+            .search
+            .current
+    );
+    reg.forget_session_model("desktop", "a");
+    assert!(get("a").search.current);
+}
+
+#[test]
 fn session_models_are_isolated_and_persisted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rclaw.toml");
@@ -244,6 +459,49 @@ api_key = "secret"
     let fallback = provider.current_config().unwrap();
     let before = reg.session_llm_state("desktop", "chat-a", Some(&fallback));
     assert_eq!(before.model.model, "glm-5.3");
+
+    // 同步到没有原账户的设备时应明确显示失效，并允许重新选择同名模型。
+    let member = "ms-123-abcdef-1";
+    let remote = serde_json::json!({
+        "kind": "paid", "provider": "remote", "model": "glm-5.4", "effort": "low",
+        "profile": true, "use_local_endpoint": true,
+    });
+    session
+        .journal()
+        .kv_set(
+            &rclaw_store::session::session_model_key("desktop", member),
+            &remote,
+        )
+        .unwrap();
+    let unavailable = reg.session_llm_state("desktop", member, Some(&fallback));
+    assert_eq!(unavailable.model.provider, "remote");
+    assert_eq!(unavailable.model.model, "glm-5.4");
+    assert_eq!(
+        unavailable.model.unavailable_reason.as_deref(),
+        Some("invalid_selection")
+    );
+    assert!(!unavailable.thinking.supported);
+    assert!(reg.session_route("desktop", member).is_err());
+    assert!(reg
+        .set_session_thinking_at("desktop", member, "high", None, None, None, Some(&fallback))
+        .is_err());
+    let local = reg
+        .set_session_model_at(
+            "desktop",
+            member,
+            "glm-5.4",
+            Some(&unavailable.model.provider),
+            Some(&unavailable.model.model),
+            Some(unavailable.revision),
+            Some(&fallback),
+        )
+        .unwrap();
+    assert_eq!(local.model.provider, "zhipu");
+    assert!(local.model.unavailable_reason.is_none());
+    assert!(matches!(
+        reg.session_route("desktop", member),
+        Ok(SessionRoute::Paid { .. })
+    ));
 
     let changed = reg
         .set_session_model_at(

@@ -3,11 +3,11 @@
 股票数据一键获取 + 图表生成 + 报告模板生成 v28.0
 
 数据源三路冗余：akshare → 东方财富原始接口 → yfinance
-输出：data.json + PNG 图表 + 数据摘要 JSON（供 glm5v_report.py 调用配置 LLM 分析）
+输出：data.json + PNG 图表 + 数据摘要 JSON（供研报子智能体分析）
 
 工作模式：
   脚本只负责数据采集和图表生成，不生成报告文本。
-  报告由 glm5v_report.py 调用 skill 配置的多模态 LLM 读取 data.json 和图片后生成。
+  报告由研报子智能体读取 data.json 和图片后生成。
 
 用法: python3 fetch_all.py 0700.HK [--adr TCEHY]
 """
@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import traceback
 import urllib.parse
 import urllib.request
@@ -1921,6 +1922,16 @@ def _draw_period_kline(nid, klt, save_path, label=""):
         return None
 
 
+def _new_output_directory(output_base, pure):
+    # 多会话可能同时分析同一股票。每次原子创建专属目录，不复用先前的校验标记或研报。
+    if not pure or any(char in pure for char in "/\\:\r\n"):
+        raise ValueError("股票代码不能包含路径或换行")
+    root = os.path.abspath(os.path.join(output_base, "stock_data_output"))
+    os.makedirs(root, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return tempfile.mkdtemp(prefix=f"{pure}_{ts}_", dir=root)
+
+
 def main():
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1934,14 +1945,7 @@ def main():
 
     code = args.stock
     market, pure = _detect_market(code)
-    ts = datetime.now().strftime("%Y%m%d_%H%M")
-    # 输出目录：--output-dir 参数 > os.getcwd()
-    if args.output_dir:
-        output_base = args.output_dir
-    else:
-        output_base = os.getcwd()
-    out = os.path.abspath(os.path.join(output_base, f"stock_data_output/{pure}_{ts}"))
-    os.makedirs(out, exist_ok=True)
+    out = _new_output_directory(args.output_dir or os.getcwd(), pure)
 
     TOTAL_TIMEOUT = 60  # 秒，留30秒给图表生成+写文件
 
@@ -2179,7 +2183,7 @@ def main():
             img_paths[f"ir_{i+1}"] = p
 
     print(f"  📸 图片: {len(img_paths)} 张（在任务目录 {out} 中）")
-    # 构建数据摘要（输出到 stdout，供 RClaw 和 glm5v_report.py 读取）
+    # 构建数据摘要（输出到 stdout，供 RClaw 和研报子智能体读取）
     # ── 文本折线图（Webchat 内嵌展示用）──
     _tc = {}
     if (
@@ -2260,12 +2264,12 @@ def main():
     if total == 0:
         print("  ⚠ 未生成任何图表")
 
-    # 输出摘要 JSON 到 stdout（RClaw 和 glm5v_report.py 可解析）
+    # 输出摘要 JSON 到 stdout（RClaw 和研报子智能体可解析）
     print("\n__SUMMARY_BEGIN__")
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     print("__SUMMARY_END__")
 
-    # HTML 报告由 glm5v_report.py 生成 report.md 后，再通过 md2html.py 写入 {out}/report.html
+    # 研报子智能体生成 report.md 后，再通过 md2html.py 写入 {out}/report.html
     # 脚本只负责数据采集+画图，不生成报告
 
 
@@ -2502,10 +2506,10 @@ def _generate_data_html(summary, html_path):
 
     # 提示 + footer
     w(
-        '<div class="hint"><strong>💡 下一步：</strong>调用 Manifest 专用工具 '
-        '<code>skill__glmv_stock_analyst__generate_report</code>，由配置的多模态 LLM 基于以上数据和图片，<br>'
+        '<div class="hint"><strong>💡 下一步：</strong>调用 '
+        '<code>Agent</code>，由选定的多模态模型基于以上数据和图片，<br>'
     )
-    w("生成聊天窗口完整报告（webchat_summary），并写入 report.md。<br>")
+    w("生成 webchat_summary.md、meta.json 和 report.md。<br>")
     w("外部通道启用附件投递时，将随回复发送 <strong>HTML + Markdown</strong> 报告；如需 PDF/DOCX，请明确回复\"导出 PDF\"或\"导出 DOCX\"。</div>\n")
     w(
         '<div class="footer">数据由 stock-analyst skill 自动采集 · '

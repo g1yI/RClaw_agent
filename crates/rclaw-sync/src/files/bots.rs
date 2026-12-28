@@ -821,6 +821,8 @@ mod tests {
             description: "负责检索".into(),
             persona: persona.into(),
             provider: None,
+            model: None,
+            effort: None,
             denied_tools: denied.iter().map(|tool| tool.to_string()).collect(),
         }
     }

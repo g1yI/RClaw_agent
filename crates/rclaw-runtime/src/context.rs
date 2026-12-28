@@ -1188,6 +1188,8 @@ mod tests {
             description: "负责行业研究".into(),
             persona: "严谨、注重数据来源。".into(),
             provider: None,
+            model: None,
+            effort: None,
             denied_tools: Vec::new(),
         };
 
@@ -1346,6 +1348,8 @@ mod tests {
             description: "负责检索与取证".into(),
             persona: "你是一名严谨的行业研究员，结论必须带来源。".into(),
             provider: None,
+            model: None,
+            effort: None,
             denied_tools: vec![],
         };
         let roster = "- `@RClaw` — 主控：与用户直接对话的默认智能体\n- `@researcher` — 研究员：负责检索与取证\n";

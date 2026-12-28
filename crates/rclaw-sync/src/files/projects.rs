@@ -235,6 +235,8 @@ mod tests {
                     description: "写作".into(),
                     persona: "写作".into(),
                     provider: None,
+                    model: None,
+                    effort: None,
                     denied_tools: vec![],
                 },
             )

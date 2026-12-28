@@ -630,7 +630,7 @@ public final class RClawService extends Service {
     }
 
     /** 合成前台通知：native 就绪且 Rust 推送过状态 → 动态文案（busy turn =
-     *  绿色 accent + 不定进度动画）；否则回退服务生命周期文案（启动中/恢复
+     *  不定进度动画）；否则回退服务生命周期文案（启动中/恢复
      *  中/失败，静态）。文案合并放主线程（JNI 线程与生命周期路径并发写）。 */
     private void renderForegroundNotification() {
         boolean dynamic = nativeStarted && runtimeStatusText != null;
@@ -658,8 +658,7 @@ public final class RClawService extends Service {
                 stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_rclaw)
+        Notification.Builder builder = AppNotifications.builder(this, CHANNEL_ID)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(bigText))
@@ -671,9 +670,6 @@ public final class RClawService extends Service {
                         getString(R.string.stop),
                         stopIntent).build());
         if (busy) {
-            // 任务执行中：绿色 accent + 不定进度条（下拉通知栏动画；AOD 熄屏
-            // 由系统统一灰度静态渲染图标，动态/着色是平台限制）。
-            builder.setColor(0xFF2E9E44);
             builder.setProgress(0, 0, true);
         }
         Notification notification = builder.build();

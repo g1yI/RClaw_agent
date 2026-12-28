@@ -150,7 +150,7 @@ export interface SidebarProps {
   onOpenBotChat: (name: string) => void;
   onOpenGroupCreate: () => void;
   onOpenMultiChat: () => void;
-  /** 多模型对比会话摘要（侧栏分组行；App 持有并刷新）。 */
+  /** 多会话分组摘要（侧栏分组行；App 持有并刷新）。 */
   multiChats: MultiChatBrief[];
   /** 打开某个已存对比会话（App 设目标并拉起对比页）。 */
   onOpenMultiChatSession: (id: string) => void;
@@ -562,7 +562,7 @@ export default function Sidebar({
   const query = search.trim().toLowerCase();
   const match = (text: string) => !query || text.toLowerCase().includes(query);
   const bySearch = (c: ChatMeta) => match(c.title || c.chat_id) || match(c.chat_id);
-  // 多模型对比行：搜索时按标题/ID 过滤（与普通会话同一 match 口径）。
+  // 多会话行：搜索时按标题/ID 过滤（与普通会话同一 match 口径）。
   const visibleMulti = multiChats.filter(
     (item) => match(item.title) || match(item.id),
   );
@@ -696,7 +696,8 @@ export default function Sidebar({
     projectView = false,
     sourceProjectId: number | null = null,
   ) => {
-    const title = syncTitle(chat.title || chat.chat_id, syncMarks[chat.chat_id]);
+    const member = /^ms-\d+-[a-f0-9]+-(\d+)$/.exec(chat.chat_id);
+    const title = syncTitle(chat.title || (member ? "会话 " + member[1] : chat.chat_id), syncMarks[chat.chat_id]);
     const busy = isBusy(chat.chat_id);
     return (
       <div
@@ -735,6 +736,7 @@ export default function Sidebar({
           />
         )}
         {renamingId !== chat.chat_id && <SessionStatusIndicator busy={busy} />}
+        {member && <span title="多会话成员" className="shrink-0 text-xs text-indigo-300">▥ {member[1]}</span>}
         {pendingAskChats.includes(chat.chat_id) && (
           <span
             title="有提问等待你的应答（进入会话在输入框上方作答）"
@@ -930,10 +932,10 @@ export default function Sidebar({
     </div>
   );
 
-  /** 多模型对比会话行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
+  /** 多会话分组行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
   const multiRow = (item: MultiChatBrief) => (
     <div key={item.id} className={rowClass(false)}>
-      <span title="多模型对比" className="ml-3 shrink-0 text-gray-500">
+      <span title="多会话" className="ml-3 shrink-0 text-gray-500">
         <svg
           width={14}
           height={14}
@@ -967,7 +969,7 @@ export default function Sidebar({
             }
           }}
           onBlur={() => void commitKindedRename()}
-          placeholder={item.title || "多模型对比"}
+          placeholder={item.title || "多会话"}
           className="min-w-0 flex-1 rounded-md border border-indigo-500/50 bg-[#161a22] px-2 py-1 text-xs text-gray-200 outline-none"
         />
       ) : (
@@ -976,11 +978,11 @@ export default function Sidebar({
           onFocus={() => setFocusedRow(`multi:${item.id}`)}
           onBlur={() => setFocusedRow(null)}
           className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
-          title={`${item.title || "多模型对比"}（${item.participants} 个模型，✎ 可重命名）`}
+          title={`${item.title || "多会话"}（${item.participants} 个会话，✎ 可重命名）`}
         >
           <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
             <ScrollingTitle
-              text={item.title || "多模型对比"}
+              text={item.title || "多会话"}
               enabled={titleScroll}
               active={false}
               engaged={focusedRow === `multi:${item.id}`}
@@ -992,20 +994,20 @@ export default function Sidebar({
       <button
         onClick={(e) => {
           e.stopPropagation();
-          const initial = item.title || "多模型对比";
+          const initial = item.title || "多会话";
           kindedEditSeqRef.current += 1;
           renameSeq.current += 1;
           setKindedRename({ kind: "multi", id: item.id, initial });
           setKindedDraft(initial);
         }}
-        title="重命名此对比会话"
+        title="重命名此分组"
         className="shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-gray-200"
       >
         ✎
       </button>
       <button
-        onClick={() => onDeleteMultiChat(item.id, item.title || "多模型对比")}
-        title="删除此对比会话"
+        onClick={() => onDeleteMultiChat(item.id, item.title || "多会话")}
+        title="删除此分组"
         className="mr-1 shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
       >
         ×
@@ -1186,7 +1188,7 @@ export default function Sidebar({
             onOpenMultiChat();
           }}
         >
-          多模型对比…
+          多会话…
         </button>
         {onOpenDocuments && (
           <button
@@ -1368,11 +1370,11 @@ export default function Sidebar({
           >
             <ImportIcon />
           </button>
-          {/* 多模型对比（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
+          {/* 多会话（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
           <button
             onClick={onOpenMultiChat}
-            title="多模型对比（同时提问免费网页模型和付费模型，汇总回答）"
-            aria-label="多模型对比"
+            title="多会话（向多个独立会话同时提问并总结回答）"
+            aria-label="多会话"
             className={actionClass}
           >
             <svg
@@ -1631,7 +1633,7 @@ export default function Sidebar({
         )}
         {showMulti && (
           <>
-            {groupHeader("multi", "多模型对比", visibleMulti.length)}
+            {groupHeader("multi", "多会话", visibleMulti.length)}
             {!collapsedGroups.multi || query ? (
               <div className="space-y-0.5">{visibleMulti.map(multiRow)}</div>
             ) : null}

@@ -477,6 +477,8 @@ pub struct AskQuestion {
     pub allow_free_text: bool,
     #[serde(default, rename = "multiSelect")]
     pub multi_select: bool,
+    #[serde(default)]
+    pub dialog: bool,
 }
 
 /// 单题应答：`selected` 是选项 value（多选可多个、去重）；`other` 是自由文本
@@ -1214,6 +1216,7 @@ fn parse_questions(input: &Value) -> Result<Vec<AskQuestion>, String> {
                 .collect(),
             allow_free_text: question.allow_free_text,
             multi_select: question.multi_select,
+            dialog: question.dialog,
         });
     }
     Ok(questions)
@@ -1373,7 +1376,8 @@ impl Tool for AskUserTool {
                                 }
                             },
                             "allowFreeText": {"type": "boolean", "description": "允许自由文本（Other）输入；options 为空时必须为 true。"},
-                            "multiSelect": {"type": "boolean", "description": "多选。"}
+                            "multiSelect": {"type": "boolean", "description": "多选。"},
+                            "dialog": {"type": "boolean", "description": "单题选模时可请求弹窗显示，默认显示普通问答卡片。"}
                         },
                         "required": ["header", "question"]
                     }
@@ -1712,6 +1716,7 @@ mod tests {
                 .collect(),
             allow_free_text,
             multi_select: false,
+            dialog: false,
         }
     }
 
@@ -1724,6 +1729,18 @@ mod tests {
             selected: selected.iter().map(|value| (*value).to_string()).collect(),
             other: other.map(|value| value.to_string()),
         }
+    }
+
+    #[test]
+    fn model_question_requests_a_dialog_without_changing_other_questions() {
+        let mut input = json!({"questions": [{
+            "header":"研报模型", "question":"用哪个模型看图？",
+            "options":[{"value":"glm-5.3-flash","label":"GLM-5.3-Flash"}]
+        }]});
+        assert!(!parse_questions(&input).unwrap()[0].dialog);
+        input["questions"][0]["dialog"] = json!(true);
+        let parsed = parse_questions(&input).unwrap();
+        assert_eq!(serde_json::to_value(&parsed[0]).unwrap()["dialog"], true);
     }
 
     #[test]
@@ -1925,6 +1942,7 @@ mod tests {
             options: vec![],
             allow_free_text: true,
             multi_select: false,
+            dialog: false,
         };
         let (id, _, _, _) = reg
             .register("desktop", "chat-1", vec![big_question])

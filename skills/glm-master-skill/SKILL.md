@@ -31,7 +31,7 @@ description: |
 - RClaw `shell` 的当前目录是 agent workspace。不要添加 `agent/` 前缀，也不要切换到 skill 目录。
 - 所有 skill 脚本必须通过读取相应 `SKILL.md` 后由 Manifest 激活的 `skill__...` 专用工具调用；不要翻译、拼接或猜测上游脚本命令。
 - 新增的智谱 skill 统一读取 `skills/glm-master-skill/config.toml`；API Key、模型、端点、超时、重试和模型生成参数都不读取环境变量。不要把 Key 写入 `SKILL.md`、命令参数、输出、日志或提交记录。
-- `glmv-stock-analyst` 保留自己的 `skills/glmv-stock-analyst/config.toml`；其它 GLM skill 共用上述配置。动态工具不开放配置路径参数，需要调整时直接维护对应 TOML。
+- `glmv-stock-analyst` 使用应用内选定的子智能体模型，技能内配置只用于可选行情数据源；其它 GLM skill 共用上述配置。动态工具不开放配置路径参数，需要调整时直接维护对应 TOML。
 - 本地输入和输出必须位于 workspace；动态工具会解析相对路径并拒绝越界绝对路径和父目录跳转。
 - 宿主 Agent 使用的 LLM 与 GLM-5V-Turbo 相互独立。所有 `glmv-*` 视觉或文档感知都必须调用对应动态工具；宿主 Agent 只读取工具返回的纯文本/JSON，不得假定自己能直接看懂二进制媒体。
 - 没有专用 API 客户端的工作流统一读取 `skills/glm5v-multimodal/SKILL.md`，并调用对应的
@@ -73,7 +73,7 @@ description: |
 | 简历批量筛选、评分、排序 | `glmv-resume-screen` |
 | PDF 转 PowerPoint（`.pptx`） | `glmv-pdf-to-ppt` |
 | PDF 转网页 | `glmv-pdf-to-web` |
-| 股票研究与 GLM-5V 图表分析 | `glmv-stock-analyst` |
+| 股票研究与多模态子智能体图表分析 | `glmv-stock-analyst` |
 | 通用 OCR 与版面解析 | `glmocr` |
 | 表格 OCR | `glmocr-table` |
 | 公式 OCR | `glmocr-formula` |

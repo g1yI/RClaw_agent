@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { isAndroidDevice } from "../lib/useIsMobile";
 import { useWebLogin } from "../lib/useWebLogin";
 
 /**
@@ -19,13 +20,18 @@ export default function WebLoginDialog({
   onDone: () => void;
 }) {
   const login = useWebLogin(onDone);
-  const { note, error } = login;
+  const { note, error, begin, session } = login;
 
   useEffect(() => {
-    void login.begin(vendor);
-    // 只在厂商变化时重新拉起；单飞由 hook 内部保证。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vendor]);
+    // 跳过 StrictMode 首次挂载的同步清理，避免第一个废弃请求占住登录槽。
+    let mounted = true;
+    queueMicrotask(() => {
+      if (mounted) void begin(vendor);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [begin, vendor]);
 
   const cancel = () => {
     void login.cancel();
@@ -51,13 +57,15 @@ export default function WebLoginDialog({
             ✕
           </button>
         </div>
-        <p className="mb-3 text-xs leading-relaxed text-gray-400">
-          已打开独立登录窗口，请在其中完成扫码/短信/验证码。完成后会自动提取登录态并关闭窗口。
-        </p>
+        {session && (
+          <p className="mb-3 text-xs leading-relaxed text-gray-400">
+            请在独立登录窗口中完成验证。成功后会自动保存登录状态并关闭窗口。
+          </p>
+        )}
         {!error && (
           <div className="mb-3 flex items-center gap-2 text-xs text-indigo-300">
             <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
-            等待登录…
+            {session ? "等待登录…" : "正在打开登录窗口…"}
           </div>
         )}
         {note && (
@@ -66,13 +74,22 @@ export default function WebLoginDialog({
         {error && (
           <p className="mb-2 break-all text-[11px] text-red-400">{error}</p>
         )}
-        {error && (
+        {error && !isAndroidDevice() && (
           <p className="mb-2 text-[11px] text-gray-500">
-            若窗口没有出现，请重试；连续失败时请确认系统 WebView2
+            若窗口没有出现，请重试。连续失败时请确认系统 WebView2
             运行时可用（Windows 10/11 通常已自带）。
           </p>
         )}
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          {error && (
+            <button
+              type="button"
+              onClick={() => void begin(vendor)}
+              className="rounded-md border border-indigo-400/40 px-3 py-1.5 text-xs text-indigo-200 hover:bg-indigo-500/10"
+            >
+              重试登录
+            </button>
+          )}
           <button
             type="button"
             onClick={cancel}

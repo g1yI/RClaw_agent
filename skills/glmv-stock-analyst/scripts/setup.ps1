@@ -23,7 +23,7 @@ function Show-Usage {
     Write-Host ""
     Write-Host "Fetch stock data: skill__glmv_stock_analyst__fetch_data"
     Write-Host "Fetch IR documents: skill__glmv_stock_analyst__fetch_ir"
-    Write-Host "Generate the report: skill__glmv_stock_analyst__generate_report"
+    Write-Host "Validate the sub-agent report: skill__glmv_stock_analyst__validate_report"
     Write-Host "Do not write or run Skill script commands."
 }
 

@@ -1219,6 +1219,69 @@ impl FreeMultiStore {
         FreeMultiStore { store }
     }
 
+    /// A group owns only its membership and summaries. Each member has a normal
+    /// desktop session from creation, including before its first message.
+    pub fn create_session_group(
+        &self,
+        id: &str,
+        title: &str,
+        count: usize,
+        now: i64,
+    ) -> Result<()> {
+        if !(2..=8).contains(&count) {
+            return Err(crate::StoreError::Other("请选择 2–8 个会话".into()));
+        }
+        self.store.db().transaction(|tx| {
+            tx.execute(
+                "INSERT INTO free_multi_chats(id,title,created_ts,updated_ts) VALUES (?1,?2,?3,?3)",
+                params![id, title, now],
+            )?;
+            for index in 1..=count {
+                let member = format!("{id}-{index}");
+                if crate::session::session_id(tx, "desktop", &member)?.is_some() {
+                    return Err(crate::StoreError::Other("会话已存在，请重新创建".into()));
+                }
+                ensure_session(tx, "desktop", &member)?;
+                tx.execute(
+                    "INSERT INTO free_multi_participants(id,chat_id,vendor,model,label,position,created_ts) \
+                     VALUES (?1,?2,'session','',?3,?4,?5)",
+                    params![member, id, format!("会话 {index}"), index as i64, now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Read only final user-facing text. Never forward tool output, reasoning,
+    /// imported history or the previous answer after an unanswered follow-up.
+    /// Tool results and media also use Role::User but have no user_chat provenance.
+    pub fn latest_group_answer(&self, member: &str) -> Result<Option<(String, String, String)>> {
+        self.store.db().read_snapshot(|db| {
+            let Some(sid) = crate::session::session_id(db, "desktop", member)? else {
+                return Ok(None);
+            };
+            let pair = db.query_row(
+                "SELECT q.data, a.data, COALESCE(model.model,'') FROM message q \
+                 JOIN message_meta qm ON qm.message_id=q.id AND qm.source='user' AND qm.turn_kind='normal_chat' \
+                 JOIN message a ON a.session_id=q.session_id AND a.id>q.id AND a.role='assistant' \
+                 JOIN message_meta am ON am.message_id=a.id AND am.source='assistant' AND am.turn_kind='normal_chat' \
+                 LEFT JOIN message_model_meta model ON model.message_id=a.id \
+                 WHERE q.session_id=?1 AND q.id=(SELECT MAX(message_id) FROM message_meta \
+                   WHERE session_id=?1 AND source='user' AND turn_kind='normal_chat') \
+                   AND EXISTS (SELECT 1 FROM session WHERE id=?1 AND archived_at IS NULL) \
+                 ORDER BY a.id DESC LIMIT 1",
+                [sid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            ).optional()?;
+            let Some((question, answer, model)) = pair else { return Ok(None) };
+            let text = |raw: &str| -> Result<String> {
+                let msg: Message = serde_json::from_str(raw)?;
+                Ok(msg.content.iter().filter_map(|block| block.as_text()).collect::<Vec<_>>().join("\n"))
+            };
+            Ok(Some((text(&question)?, text(&answer)?, model)))
+        })
+    }
+
     pub fn create_chat(&self, id: &str, title: &str, now: i64) -> Result<MultiChat> {
         self.store.db().transaction(|tx| {
             tx.execute(
@@ -1261,9 +1324,13 @@ impl FreeMultiStore {
     pub fn list_chat_briefs(&self) -> Result<Vec<MultiChatBriefRow>> {
         self.store.db().read_snapshot(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT c.id, c.title, c.updated_ts, \
+                "SELECT c.id, c.title, MAX(c.updated_ts, \
+                        COALESCE((SELECT MAX(s.updated_at) / 1000 FROM free_multi_participants p \
+                          JOIN session s ON s.channel='desktop' AND s.chat_id=p.id \
+                          WHERE p.chat_id=c.id AND p.vendor='session'), 0), \
+                        COALESCE((SELECT MAX(m.ts) FROM free_multi_summaries m WHERE m.chat_id=c.id), 0)) AS last_ts, \
                         (SELECT COUNT(*) FROM free_multi_participants p WHERE p.chat_id = c.id) \
-                 FROM free_multi_chats c ORDER BY c.updated_ts DESC",
+                 FROM free_multi_chats c ORDER BY last_ts DESC, c.rowid DESC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok(MultiChatBriefRow {

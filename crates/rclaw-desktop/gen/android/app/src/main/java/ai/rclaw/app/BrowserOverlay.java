@@ -603,8 +603,7 @@ final class BrowserOverlay {
                 text = url + "\n" + text;
             }
             android.app.Notification notification =
-                    new android.app.Notification.Builder(ctx, CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_stat_rclaw)
+                    AppNotifications.builder(ctx, CHANNEL_ID)
                             .setContentTitle(ctx.getString(R.string.browser_captcha_title))
                             .setContentText(text)
                             .setStyle(new android.app.Notification.BigTextStyle().bigText(text))

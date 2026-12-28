@@ -5,15 +5,17 @@
  *  五态中的 pending 在此组件内表达；answered/timed_out/cancelled/aborted 由
  *  Settled 事件移除条目（历史回放走转录工具行，不进本组件）。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { AskAnswer, AskQuestion } from "../lib/api.ts";
+import { useBackClose } from "../lib/backNav";
 
 export interface AskUserCardProps {
   questionId: string;
   chatId: string;
   questions: AskQuestion[];
   deadlineEpochMs: number;
+  allowDialog: boolean;
   /** 提交（App 层转 api.askUserResolve；成功后由事件/快照移除条目）。 */
   onSubmit: (questionId: string, chatId: string, answers: AskAnswer[]) => Promise<void>;
 }
@@ -158,6 +160,7 @@ export default function AskUserCard({
   chatId,
   questions,
   deadlineEpochMs,
+  allowDialog,
   onSubmit,
 }: AskUserCardProps) {
   // 草稿/确认的变更统一入口：改选项或自由文本即清本题空集确认（R4-P3-01：
@@ -193,6 +196,22 @@ export default function AskUserCard({
     return () => window.clearInterval(timer);
   }, []);
   const expired = isExpired(deadlineEpochMs);
+  const [showDialog, setShowDialog] = useState(
+    () => questions.length === 1 && questions[0].dialog === true && !expired,
+  );
+  const dialog = useRef<HTMLDialogElement>(null);
+  const modal = showDialog && allowDialog && !expired;
+  useBackClose(modal, () => setShowDialog(false));
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    if (!node.showModal) {
+      setShowDialog(false);
+      return;
+    }
+    node.showModal();
+    return () => node.close();
+  }, [modal]);
   const allAnswered = drafts.every((draft, index) => {
     const question = questions[index];
     if (draft === undefined) return false;
@@ -227,7 +246,7 @@ export default function AskUserCard({
     }
   };
 
-  return (
+  const card = (
     <div
       data-ask-user-card
       className="rounded-xl border border-indigo-500/40 bg-[#141821] p-3 shadow-lg"
@@ -272,6 +291,25 @@ export default function AskUserCard({
       >
         {submitting ? "提交中…" : "提交应答"}
       </button>
+      {modal && (
+        <button
+          className="mt-1 w-full py-1.5 text-xs text-gray-400"
+          onClick={() => setShowDialog(false)}
+        >
+          稍后在会话中选择
+        </button>
+      )}
     </div>
+  );
+  if (!modal) return card;
+  return (
+    <dialog
+      ref={dialog}
+      aria-label={questions[0].header}
+      className="m-auto w-[min(26rem,92vw)] rounded-xl bg-transparent p-0 backdrop:bg-black/50"
+      onCancel={() => setShowDialog(false)}
+    >
+      {card}
+    </dialog>
   );
 }

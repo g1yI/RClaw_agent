@@ -26,7 +26,7 @@ print_usage() {
     echo "━━━ 后续使用方式 ━━━"
     echo "  获取股票数据：skill__glmv_stock_analyst__fetch_data"
     echo "  获取 IR 文档：skill__glmv_stock_analyst__fetch_ir"
-    echo "  生成报告：skill__glmv_stock_analyst__generate_report"
+    echo "  子智能体写入报告后校验：skill__glmv_stock_analyst__validate_report"
     echo "  不要手写或运行 Skill 脚本命令。"
 }
 

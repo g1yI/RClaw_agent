@@ -1,13 +1,13 @@
 /**
 * Bot Mode 面板（ADR-0006）：bot 花名册 + 编辑器 + 群聊房间。
  *
- * - 花名册：新建 / 编辑 / 删除 bot（persona、固定 provider、工具面收窄），
+ * - 花名册：新建 / 编辑 / 删除 bot（persona、模型与思考档位、工具面收窄），
  *   「打开会话」进入该 bot 的专属聊天（普通会话，chat_id = bot-<name>）。
  * - 群聊：选择 2-6 个 bot 建群；房间视图 = 转录 + 活动流 + 输入框（@mention 芯片）。
  *   一条消息触发后端串行轮转编排（3 轮 / 10 条 / 补轮 2 次上限），增量经 group 事件刷新。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type BotEntry, type GroupRoom } from "../lib/api";
+import { api, type BotEntry, type BotProvider, type GroupRoom } from "../lib/api";
 import { useCompactLayout } from "../lib/compactLayout";
 import BotMemoryPanel from "./BotMemoryPanel";
 import GroupCreateDialog from "./GroupCreateDialog";
@@ -34,6 +34,8 @@ interface BotDraft {
   description: string;
   persona: string;
   provider: string;
+  model: string;
+  effort: string;
   denied_tools: string;
 }
 
@@ -44,6 +46,8 @@ const EMPTY_DRAFT: BotDraft = {
   description: "",
   persona: "",
   provider: "",
+  model: "",
+  effort: "",
   denied_tools: "",
 };
 
@@ -55,6 +59,8 @@ function draftOf(bot: BotEntry): BotDraft {
     description: bot.description,
     persona: bot.persona,
     provider: bot.provider ?? "",
+    model: bot.model ?? "",
+    effort: bot.effort ?? "",
     denied_tools: bot.denied_tools.join(", "),
   };
 }
@@ -84,13 +90,21 @@ export default function BotsPanel({
 }) {
   const compact = useCompactLayout();
   const [bots, setBots] = useState<BotEntry[]>([]);
-  const [providers, setProviders] = useState<string[]>([]);
+  const [providers, setProviders] = useState<BotProvider[]>([]);
   const [draft, setDraft] = useState<BotDraft | null>(null);
   const [templates, setTemplates] = useState(new Map<string, string>());
   const [orphans, setOrphans] = useState(new Map<string, string>());
   const [memoryBot, setMemoryBot] = useState<BotEntry | null>(null);
   const [pending, setPending] = useState<BotConfirmation | null>(null);
   const [busy, setBusy] = useState(false);
+  const provider = providers.find((entry) => entry.name === draft?.provider);
+  const model = provider?.models.find((entry) => entry.model === draft?.model);
+  const efforts = (draft?.model ? model?.efforts : provider?.efforts) ?? [];
+  const unavailable = !!draft?.provider && (
+    !provider ||
+    (!!draft.model && !model) ||
+    (!!draft.effort && !efforts.some((option) => option.value === draft.effort))
+  );
   const active = draft?.existing ? bots.find((b) => b.name === draft.name) : undefined;
   const duplicate = draft && !draft.existing && bots.some((b) => b.name === draft.name.trim());
   const missing = [...templates].filter(([name]) => !bots.some((b) => b.name === name));
@@ -133,7 +147,7 @@ export default function BotsPanel({
     void api
       .botProviders()
       .then(setProviders)
-      .catch(() => {});
+      .catch((e) => setError(String(e)));
   }, [agentReady, refresh]);
 
   const saveBot = useCallback(async () => {
@@ -146,7 +160,9 @@ export default function BotsPanel({
         title: draft.title,
         description: draft.description,
         persona: draft.persona,
-        provider: draft.provider.trim() === "" ? null : draft.provider.trim(),
+        provider: draft.provider || null,
+        model: draft.model || null,
+        effort: draft.effort || null,
         deniedTools: draft.denied_tools
           .split(/[,\s]+/)
           .map((s) => s.trim())
@@ -306,7 +322,7 @@ export default function BotsPanel({
                       <span className="ml-1 text-gray-500">@{b.name}</span>
                     </div>
                     <div className="truncate text-[11px] text-gray-500">
-                      {b.description || (b.provider ? `模型：${b.provider}` : "未设置职责")}
+                      {b.description || (b.provider ? `模型：${b.model || b.provider}` : "未设置职责")}
                     </div>
                   </button>
                   {/* 触屏无 hover：编辑/删除改为常显（桌面保持 hover 出现）。 */}
@@ -468,17 +484,52 @@ export default function BotsPanel({
                 />
               </label>
               <label className="flex flex-col gap-1 text-[11px] text-gray-400">
-                固定 provider（可选）
+                模型服务（provider）
                 <select
                   className={INPUT}
                   value={draft.provider}
-                  onChange={(e) => setDraft({ ...draft, provider: e.target.value })}
+                  onChange={(e) => setDraft({ ...draft, provider: e.target.value, model: "", effort: "" })}
                 >
                   <option value="">跟随主控</option>
+                  {draft.provider && !provider && (
+                    <option value={draft.provider}>{draft.provider}（不可用）</option>
+                  )}
                   {providers.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
+                    <option key={p.name} value={p.name}>{p.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-gray-400">
+                模型
+                <select
+                  className={INPUT}
+                  disabled={!provider}
+                  value={draft.model}
+                  onChange={(e) => setDraft({ ...draft, model: e.target.value, effort: "" })}
+                >
+                  <option value="">{provider ? "默认 · " + provider.default_model : "跟随主控"}</option>
+                  {draft.model && !model && (
+                    <option value={draft.model}>{draft.model}（不可用）</option>
+                  )}
+                  {provider?.models.map((entry) => (
+                    <option key={entry.model} value={entry.model}>{entry.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-gray-400">
+                思考档位
+                <select
+                  className={INPUT}
+                  disabled={efforts.length === 0 && !draft.effort}
+                  value={draft.effort}
+                  onChange={(e) => setDraft({ ...draft, effort: e.target.value })}
+                >
+                  <option value="">{provider && !efforts.length ? "该模型不支持调节" : "默认"}</option>
+                  {draft.effort && !efforts.some((option) => option.value === draft.effort) && (
+                    <option value={draft.effort}>{draft.effort}（不可用）</option>
+                  )}
+                  {efforts.map((option) => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
                   ))}
                 </select>
               </label>
@@ -492,6 +543,16 @@ export default function BotsPanel({
                 />
               </label>
             </div>
+            <p className="mt-2 text-[11px] text-gray-500">
+              {providers.length
+                ? "仅列出已配置的 API 服务。已在私聊或群聊中单独选择的模型优先。"
+                : "要固定模型，请先在模型设置中配置 API 服务。"}
+            </p>
+            {unavailable && (
+              <div role="alert" className="mt-2 text-xs text-red-400">
+                该智能体的模型或思考档位在本机不可用，请重新选择或检查服务配置。
+              </div>
+            )}
             {error && <div className="mt-2 text-xs text-red-400">{error}</div>}
             <div className="mt-3 flex flex-wrap justify-end gap-2">
               {active && templates.has(active.name) && (
@@ -510,7 +571,7 @@ export default function BotsPanel({
               <button
                 className={BTN_PRIMARY}
                 disabled={
-                  busy || !!duplicate ||
+                  busy || !!duplicate || unavailable ||
                   draft.name.trim() === "" ||
                   draft.title.trim() === "" ||
                   draft.persona.trim() === ""

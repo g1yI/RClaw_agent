@@ -6,7 +6,7 @@ RClaw 提供四个层次的多智能体能力：临时**子代理**（`Agent` �
 
 ## `Agent`：子代理委派
 
-- 参数：`description`、`prompt`、`split_reason` 必填；可选 `subagent_type`、`model`（填 `[[llm.providers]].name`）、`run_in_background`、`name`、`team_name`、`max_tool_iter`（默认 / 硬顶 256）、`max_output_chars`（默认 48000，范围 1000–120000）。`Task` 是同义工具。
+- 必填参数为 `description`、`prompt`、`split_reason`。可选参数包括 `subagent_type`、`model`（具体模型 ID 或已配置的服务商名称，缺省沿用主控本轮模型）、`require_multimodal`（设为 `true` 时，模型须能识图并调用工具）、`run_in_background`、`name`、`team_name`、`max_tool_iter`（默认 / 硬顶 256）、`max_output_chars`（默认 48000，范围 1000–120000）。`Task` 是同义工具。
 - **拆分理由门控**：只允许因「新反馈」「独立证据」「并行外部执行」三类理由拆分，否则拒绝——防止无意义的委派。
 - 子代理继承父工具集后做减法：禁止递归 `Agent` / `Task` 与 `AgentStatus` / `AgentWait` / `AgentCancel` / `AgentResume`、团队创建删除、`PlanRun`、工作流、bot 交接、cron；复杂编码任务进一步限制为读取、搜索与返回候选补丁（`candidate_patch`）。权限继承发起会话的快照（见 [安全设计](security.md#权限单向链)）。
 - 运行特性：非流式推理，模型请求默认错峰 2 秒；团队成员若仍有未完成的自有任务，完成闸门拒绝收尾。
@@ -74,10 +74,10 @@ RClaw 提供四个层次的多智能体能力：临时**子代理**（`Agent` �
 
 **bot** 是有持久身份的成员智能体，区别于 turn 内的临时子代理。
 
-- 定义文件 `agent/bots/<name>.toml`：`title`、`description`、`persona`、`provider`（固定 provider，缺省跟随主 provider）、`denied_tools`（工具面收窄）。独立记忆在 `agent/bots/<name>/`，收件箱会话为 `desktop/bot-<name>`：用户直聊与队友交接都落在这里，交接消息作为 bot 的下一轮执行，绝不打断进行中的 turn。
+- 定义文件 `agent/bots/<name>.toml`：`title`、`description`、`persona`、`provider`、`model`、`effort`（服务商、具体模型和思考档位，缺省跟随默认配置）、`denied_tools`（工具面收窄）。独立记忆在 `agent/bots/<name>/`，收件箱会话为 `desktop/bot-<name>`：用户直聊与队友交接都落在这里，交接消息作为 bot 的下一轮执行，绝不打断进行中的 turn。
 - **`message_agent` 交接**：发送方以工具结果同步等待目标回复（正文 ≤ 16000 字，等待超时 600 秒）；交接链由运行时随消息携带、工具参数不能伪造；深度上限 3，拒绝自交、链上环路，以及目标正在等待另一交接的情况。
 - **群聊房间**：2–6 个 bot 的有界协调面板。一条用户消息触发至多 3 个串行主轮 / 10 条成员发言 / 2 次补轮；成员以 `(pass)` 弃权，整轮无实质回复即收敛；单成员轮超时 600 秒。成员只见增量（水位线，单次最多 24 行 / 12000 字）。房间日志、水位线与活动流持久化在 `agent/bots/groups/`。
-- 图形界面「智能体」页可新建 / 编辑 / 删除 bot、选 provider、禁用工具、打开专属会话；建群、查看转录与活动流、@点名、发送任务、取消编排、删除群。
+- 图形界面「智能体」页可新建 / 编辑 / 删除 bot、选择服务商、模型和思考档位、禁用工具、打开专属会话；建群、查看转录与活动流、@点名、发送任务、取消编排、删除群。
 
 ### AI Berkshire 四大师
 

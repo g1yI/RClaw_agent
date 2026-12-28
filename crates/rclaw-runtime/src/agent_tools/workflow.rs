@@ -2006,6 +2006,9 @@ async fn run_workflow_ask(
         source_channel: source_channel.to_string(),
         origin_chat_id: origin_chat_id.to_string(),
         model: model.map(str::to_string),
+        model_binding: None,
+        require_multimodal: false,
+        search_disabled: runtime.session_search_disabled(source_channel, origin_chat_id),
         plan_id: None,
         step_id: None,
         // 固定 shared_cas：candidate_patch 模式下子代理被禁止改共享工作区、只把补丁放进

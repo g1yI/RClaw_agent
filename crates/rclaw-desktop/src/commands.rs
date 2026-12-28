@@ -511,28 +511,6 @@ struct SessionLlmStateEvent {
     state: rclaw_runtime::LlmState,
 }
 
-/// 当前 chat 的默认配置：bot 固定 provider 优先，否则主 provider。
-fn session_default_config(
-    state: &AppState,
-    slash: &rclaw_runtime::SlashRegistry,
-    chat_id: &str,
-) -> Option<rclaw_llm::ProviderConfig> {
-    if let Some((bots, _, _)) = state.bot_components() {
-        if let Some(persona) = bots.persona_for_chat("desktop", chat_id) {
-            // 与请求使用同一个 live provider 快照，避免「界面显示磁盘新模型、
-            // 实际请求仍用启动时 provider」的分叉。
-            if let Some(config) = persona
-                .provider
-                .as_ref()
-                .and_then(|provider| provider.config_snapshot())
-            {
-                return Some(config);
-            }
-        }
-    }
-    slash.current_config().ok()
-}
-
 /// 会话页「模型 + 思考强度」当前状态。agent 未启动时返回 unsupported（前端隐藏控件）。
 #[tauri::command]
 pub async fn chat_llm_state(
@@ -540,10 +518,7 @@ pub async fn chat_llm_state(
     chat_id: String,
 ) -> Result<rclaw_runtime::LlmState, String> {
     match state.slash() {
-        Some(slash) => {
-            let fallback = session_default_config(&state, &slash, &chat_id);
-            Ok(slash.session_llm_state("desktop", &chat_id, fallback.as_ref()))
-        }
+        Some(slash) => Ok(slash.session_llm_state("desktop", &chat_id, None)),
         None => Ok(rclaw_runtime::LlmState {
             revision: 0,
             model: rclaw_runtime::ModelState {
@@ -585,7 +560,6 @@ pub async fn chat_set_model(
     let Some(expected_revision) = expected_revision else {
         return Err("缺少预期状态版本（expected revision），请刷新后重试".into());
     };
-    let fallback = session_default_config(&state, &slash, &chat_id);
     let event_chat = chat_id.clone();
     let next = run_blocking("切换模型", move || {
         slash.set_session_model_at(
@@ -595,7 +569,7 @@ pub async fn chat_set_model(
             expected_provider.as_deref(),
             expected_model.as_deref(),
             Some(expected_revision),
-            fallback.as_ref(),
+            None,
         )
     })
     .await?;
@@ -631,7 +605,6 @@ pub async fn chat_set_thinking(
     let Some(expected_revision) = expected_revision else {
         return Err("缺少预期状态版本（expected revision），请刷新后重试".into());
     };
-    let fallback = session_default_config(&state, &slash, &chat_id);
     let event_chat = chat_id.clone();
     let next = run_blocking("切换思考强度", move || {
         slash.set_session_thinking_at(
@@ -641,7 +614,7 @@ pub async fn chat_set_thinking(
             expected_provider.as_deref(),
             expected_model.as_deref(),
             Some(expected_revision),
-            fallback.as_ref(),
+            None,
         )
     })
     .await?;
@@ -8410,6 +8383,42 @@ mod tests {
     }
 
     #[test]
+    fn group_create_only_accepts_registered_agents_and_defaults_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = rclaw_store::Layout::new(dir.path());
+        rclaw_store::BotStore::new(dir.path())
+            .seed_berkshire_bots()
+            .unwrap();
+        let registry = rclaw_runtime::BotRegistry::new(
+            &layout,
+            std::sync::Arc::new(|_| None),
+            None,
+            2200,
+            1375,
+        );
+        let create = |members, web| {
+            super::new_agent_room(&registry, "abcd1234", String::new(), members, web)
+        };
+        let members = vec!["duan".to_string(), "buffett".to_string()];
+        let mut room = create(members.clone(), None).unwrap();
+        assert_eq!(room.name, "段永平、巴菲特");
+        assert!(room.web_members.is_empty());
+        let store = rclaw_store::GroupStore::new(dir.path());
+        store.create(&mut room).unwrap();
+        assert_eq!(store.get("abcd1234").unwrap().members, members);
+        assert!(create(vec!["duan".into(), "deepseek".into()], None).is_err());
+        assert!(create(vec!["duan".into(), "duan".into()], None).is_err());
+        let model = rclaw_store::WebMember {
+            vendor: "glm-web".into(),
+            model: "glm-web/test".into(),
+            label: "网页模型".into(),
+            effort: None,
+            search: false,
+        };
+        assert!(create(members, Some(vec![model])).is_err());
+    }
+
+    #[test]
     fn bot_memory_change_matches_frontend_json() {
         let cases = [
             r#"{"action":"add","target":"memory","content":"喜欢中文"}"#,
@@ -10270,6 +10279,8 @@ pub struct BotDto {
     pub description: String,
     pub persona: String,
     pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub denied_tools: Vec<String>,
 }
 
@@ -10377,6 +10388,8 @@ pub async fn bots_list(state: State<'_, AppState>) -> Result<Vec<BotDto>, String
             description: p.def.description.clone(),
             persona: p.def.persona.clone(),
             provider: p.def.provider.clone(),
+            model: p.def.model.clone(),
+            effort: p.def.effort.clone(),
             denied_tools: p.def.denied_tools.clone(),
         })
         .collect())
@@ -10685,24 +10698,46 @@ pub async fn bot_memory_update(
     }
 }
 
-/// 可选 provider 名列表（bot 编辑器「固定模型」下拉）。
+/// 智能体编辑器只提供能装配的 API 账户，不传密钥和端点。
+#[derive(Serialize)]
+pub struct BotProviderDto {
+    name: String,
+    default_model: String,
+    efforts: Vec<rclaw_runtime::ThinkingOption>,
+    models: Vec<rclaw_runtime::ModelOption>,
+}
+
 #[tauri::command]
-pub async fn bot_providers(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let (_, _, providers) = state
-        .bot_components()
-        .ok_or_else(|| "agent 尚未启动".to_string())?;
-    Ok(providers)
+pub async fn bot_providers(state: State<'_, AppState>) -> Result<Vec<BotProviderDto>, String> {
+    let (_, _, providers) = state.bot_components().ok_or("agent 尚未启动")?;
+    let slash = state.slash().ok_or("agent 尚未启动")?;
+    Ok(providers
+        .into_iter()
+        .filter_map(|name| {
+            let config = slash.provider_config_for(name.trim()).ok()?;
+            Some(BotProviderDto {
+                efforts: rclaw_runtime::thinking::options_for(&config),
+                models: slash.bot_models(&config),
+                name: config.name,
+                default_model: config.default_model,
+            })
+        })
+        .collect())
 }
 
 /// 创建 / 覆盖保存 bot 定义并热重载注册表（下一个 turn 生效）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn bot_save(
+    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
     title: String,
     description: String,
     persona: String,
     provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     denied_tools: Vec<String>,
 ) -> Result<(), String> {
     let (registry, _) = bot_components(&state)?;
@@ -10713,10 +10748,26 @@ pub async fn bot_save(
         description,
         persona,
         provider: provider.filter(|p| !p.trim().is_empty()),
+        model,
+        effort,
         denied_tools,
     };
+    let slash = state.slash().ok_or("agent 尚未启动")?;
+    if let Some(provider) = def.provider.as_deref() {
+        slash.bot_provider(provider, def.model.as_deref(), def.effort.as_deref())?;
+    }
     store.save(&name, def).map_err(|e| e.to_string())?;
     registry.reload(state.web_search().as_deref());
+    // 设置覆盖层保留下方的私聊；更新它显示和签票使用的模型，尊重已有会话覆盖。
+    let chat_id = rclaw_runtime::bot_inbox_chat_id(&name);
+    let next = slash.session_llm_state(CHANNEL_DESKTOP, &chat_id, None);
+    let _ = app.emit(
+        "llm_state_changed",
+        &SessionLlmStateEvent {
+            chat_id,
+            state: next,
+        },
+    );
     Ok(())
 }
 
@@ -10772,57 +10823,40 @@ pub async fn group_create(
             break;
         }
     }
-    let mut web_members = web_members.unwrap_or_default();
-    // 免费模型成员必须在当前目录里，且档位/搜索按目录能力校验（不要求已登录）。
-    if let Some(web) = state.slash().and_then(|slash| slash.web_models()) {
-        for member in &mut web_members {
-            let entry = web.resolve(&member.model).ok_or_else(|| {
-                format!(
-                    "免费模型「{}」不在当前目录",
-                    rclaw_store::redact::safe_display_text(&member.label, "未知模型")
-                )
-            })?;
-            if let Some(effort) = member
-                .effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                if !entry.accepts_effort(effort) {
-                    return Err(format!(
-                        "{} 不支持档位 {}",
-                        rclaw_store::redact::safe_display_text(&entry.label, "未知模型"),
-                        rclaw_store::redact::safe_display_text(effort, "未知档位")
-                    ));
-                }
-            }
-            if member.search && !entry.web_search {
-                return Err(format!(
-                    "{} 未声明联网搜索能力",
-                    rclaw_store::redact::safe_display_text(&entry.label, "未知模型")
-                ));
-            }
-            member.effort = entry.normalize_effort(member.effort.as_deref());
-            member.search = member.search && entry.web_search;
-        }
-    } else if !web_members.is_empty() {
-        return Err("免费网页模型未启用".to_string());
-    }
-    let mut room = rclaw_store::GroupRoom::new_with_web(
-        &id,
-        &name,
-        members,
-        web_members,
-        chrono::Utc::now().timestamp(),
-    )
-    .map_err(|e| e.to_string())?;
-    for member in &room.members {
-        if registry.get(member).is_none() {
-            return Err(format!("成员 {member} 不是已注册的 bot"));
-        }
-    }
+    let mut room = new_agent_room(&registry, &id, name, members, web_members)?;
     store.create(&mut room).map_err(|e| e.to_string())?;
     Ok(GroupDto::from_room_with_history(&store, room))
+}
+
+fn new_agent_room(
+    registry: &rclaw_runtime::BotRegistry,
+    id: &str,
+    name: String,
+    members: Vec<String>,
+    web_members: Option<Vec<rclaw_store::WebMember>>,
+) -> Result<rclaw_store::GroupRoom, String> {
+    // 拒绝旧客户端的直接模型成员；同步来的旧房间仍可读取历史。
+    if web_members.is_some_and(|members| !members.is_empty()) {
+        return Err("群聊只能添加智能体，请先在设置中创建智能体并配置模型".into());
+    }
+    let mut titles = Vec::new();
+    for member in &members {
+        let bot = registry
+            .get(member.trim())
+            .ok_or_else(|| format!("智能体 {member} 未注册或已被删除"))?;
+        titles.push(bot.def.title.clone());
+    }
+    let name = if name.trim().is_empty() {
+        titles.join("、").chars().take(40).collect()
+    } else {
+        name
+    };
+    let room = rclaw_store::GroupRoom::new(id, &name, members, chrono::Utc::now().timestamp())
+        .map_err(|e| e.to_string())?;
+    if group_room_names_have_pairing_code(&room) {
+        return Err("群聊名或成员名包含多端同步配对码，请更换名称".into());
+    }
+    Ok(room)
 }
 
 /// 删除群聊（进行中的编排先拒绝）。以进程内登记为权威：崩溃残留的文件
@@ -10843,9 +10877,7 @@ pub async fn group_delete(state: State<'_, AppState>, id: String) -> Result<(), 
 /// 重命名群聊（2026-12-09 问题 1）。与删除同一互斥：持登记槽位期间新编排
 /// 无法启动；在途编排会被槽位占用拒绝——崩溃残留的文件 running 标志不阻塞
 /// 改名（进程内登记才是权威，同 group_delete）。名称校验与 `GroupRoom::new`
-/// 的 `validate_room_header` 对齐（trim 后 1..=40 字符）；配对码校验前置——
-/// `group_create` 不查名字，但改名把房间变成发送/总结必然拒绝的状态没有意义，
-/// 在改名时拦下并说明。
+/// 的名称长度与配对码校验对齐。
 #[tauri::command]
 pub async fn group_rename(
     state: State<'_, AppState>,
@@ -10929,12 +10961,11 @@ pub async fn group_history_before(
     })
 }
 
-/// C2：房间名称/席位名不能带配对码——群发送/总结/预览会把它们拼进提示词，
+/// C2：房间名称/席位名不能带配对码——群发送和总结会把它们拼进提示词，
 /// 旧记录无法自动清洗，按拒绝处理（设计 §4.1）。名称是任意文本（没有词边界保证），
 /// 用去空白、不要求前置边界的文件名口径（R6 P0-03）。
 ///
-/// 旧**行**文本不在这里拒绝：它们由 `summarize_transcript`/`web_room_projected_view`
-/// 从材料中过滤（已有含码行只过滤、不阻塞整个房间）。
+/// 历史行中的配对码在构造成员增量和总结材料时过滤。
 fn group_room_names_have_pairing_code(room: &rclaw_store::GroupRoom) -> bool {
     rclaw_store::redact::contains_pairing_code_in_filename(&room.name)
         || room
@@ -10981,114 +11012,16 @@ pub async fn group_send(
     }
     // R8 P0-02：分类所用快照摘要随提交下传；内部受理与编排都必须消费同一版本。
     let snapshot_digest = crate::groups::room_snapshot_digest(&room);
-    let slash = state.slash();
-    let web = slash.as_ref().and_then(|slash| slash.web_models());
     crate::groups::group_send(
         app,
         &state.group_runs,
         &registry,
         &router,
         &groups,
-        web,
-        slash,
         &id,
         &text,
         &snapshot_digest,
     )
-}
-
-/// 更新群聊里某个免费模型成员的档位/搜索/显示名（§22.4「成员设置」）。
-#[tauri::command]
-pub async fn group_update_web_member(
-    state: State<'_, AppState>,
-    id: String,
-    model: String,
-    effort: Option<String>,
-    search: Option<bool>,
-    label: Option<String>,
-) -> Result<GroupDto, String> {
-    let layout = state.layout().ok_or("agent 尚未启动")?;
-    let store = rclaw_store::GroupStore::new(&layout.base);
-    // 与编排/总结写房间共用登记槽：有进行中的编排时拒绝（避免收尾覆盖刚保存的设置）。
-    let _guard = state
-        .group_runs
-        .try_delete_guard(&id)
-        .ok_or_else(|| "该群有进行中的编排，请等待完成后再修改成员".to_string())?;
-    let mut room = store.get(&id).map_err(|e| e.to_string())?;
-    let web = state.slash().and_then(|slash| slash.web_models());
-    if web.is_none() && !room.web_members.is_empty() {
-        return Err("免费网页模型未启用，无法修改免费模型成员".to_string());
-    }
-
-    let Some(index) = room
-        .web_members
-        .iter()
-        .position(|member| member.model == model)
-    else {
-        return Err("免费模型成员不存在".to_string());
-    };
-
-    // 档位/搜索：按当前目录校验并规范化（能力撤销时拒绝开启）。
-    let mut next_effort: Option<Option<String>> = None;
-    let mut next_search: Option<bool> = None;
-    if let Some(web) = web {
-        let entry = web.resolve(&model).ok_or_else(|| {
-            format!(
-                "模型 {} 不在当前目录",
-                rclaw_store::redact::safe_display_text(&model, "未知模型")
-            )
-        })?;
-        if let Some(effort) = effort.as_deref() {
-            next_effort = Some(entry.normalize_effort(Some(effort)));
-        }
-        if let Some(search) = search {
-            if search && !entry.web_search {
-                return Err(format!(
-                    "{} 未声明联网搜索能力",
-                    rclaw_store::redact::safe_display_text(&entry.label, "未知模型")
-                ));
-            }
-            next_search = Some(search && entry.web_search);
-        }
-    }
-    // 显示名：1..=20 字符，房内唯一（bot 名与其它 web 成员都不重复）。
-    let next_label = match label {
-        Some(label) => {
-            let label = label.trim().to_string();
-            if label.is_empty() || label.chars().count() > 20 {
-                return Err("显示名须为 1..=20 字符".to_string());
-            }
-            let lower = label.to_lowercase();
-            let duplicate = room
-                .members
-                .iter()
-                .any(|member| member.to_lowercase() == lower)
-                || room
-                    .web_members
-                    .iter()
-                    .enumerate()
-                    .any(|(i, member)| i != index && member.label.to_lowercase() == lower);
-            if duplicate {
-                return Err(format!("显示名「{label}」在房内重复"));
-            }
-            Some(label)
-        }
-        None => None,
-    };
-
-    if let Some(member) = room.web_members.get_mut(index) {
-        if let Some(effort) = next_effort {
-            member.effort = effort;
-        }
-        if let Some(search) = next_search {
-            member.search = search;
-        }
-        if let Some(label) = next_label {
-            member.label = label;
-        }
-    }
-    store.save(&mut room).map_err(|e| e.to_string())?;
-    Ok(GroupDto::from_room_with_history(&store, room))
 }
 
 /// 「让某成员总结」：指定成员对房间讨论做一次总结发言（§20.4）。
@@ -11122,31 +11055,17 @@ pub async fn group_summarize(
     }
     // R8 P0-02：总结材料必须来自分类时的同一份房间快照。
     let snapshot_digest = crate::groups::room_snapshot_digest(&room);
-    let slash = state.slash();
-    let web = slash.as_ref().and_then(|slash| slash.web_models());
     crate::groups::group_summarize(
         app,
         &state.group_runs,
         &registry,
         &router,
         &groups,
-        web,
-        slash,
         &id,
         &member_id,
         &snapshot_digest,
     )
     .await
-}
-
-/// 群聊外发预览（§21.4/§27.6）：绑定房间、厂商、实际投影范围与账号代际。
-#[derive(Debug, Clone, Serialize)]
-pub struct GroupEgressPreviewDto {
-    pub preview_id: String,
-    pub vendor: String,
-    pub vendor_label: String,
-    pub messages: usize,
-    pub chars: usize,
 }
 
 #[allow(dead_code)]
@@ -11189,464 +11108,6 @@ fn group_latest_question(room: &rclaw_store::GroupRoom) -> String {
         .find(|line| line.who == "user")
         .map(|line| line.text.clone())
         .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn group_egress_preview(
-    state: State<'_, AppState>,
-    webview: tauri::Webview,
-    proof: String,
-    id: String,
-    vendor: String,
-    purpose: Option<String>,
-    draft: Option<String>,
-    // 总结目标席位（R3 P1-02）：与确认/派发传同一个冻结 id。
-    member_id: Option<String>,
-) -> Result<GroupEgressPreviewDto, String> {
-    crate::c2_entry::require_entry(&webview)?;
-    crate::web_commands::require_proof(&webview, &proof)?;
-    let slash = state.slash().ok_or("agent 尚未启动")?;
-    let web = slash
-        .web_models()
-        .ok_or_else(|| "免费网页模型未启用".to_string())?;
-    let vendor = rclaw_llm::web::WebVendor::from_id(&vendor).ok_or("未知厂商")?;
-    let layout = state.layout().ok_or("agent 尚未启动")?;
-    let groups = rclaw_store::GroupStore::new(&layout.base);
-    let room = groups.get(&id).map_err(|e| e.to_string())?;
-    // C2：配对码先于预览写入（设计 v20 §4.1）：拟发正文与房间材料（名称/席位名/
-    // 历史行会进入提示词）。
-    if group_room_names_have_pairing_code(&room)
-        || draft
-            .as_deref()
-            .is_some_and(rclaw_store::redact::contains_pairing_code_in_chat_text)
-    {
-        return Err(
-            "消息或房间名称包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用"
-                .to_string(),
-        );
-    }
-    let summary = purpose.as_deref() == Some("summary");
-    let summary_member = if summary {
-        Some(
-            member_id
-                .clone()
-                .ok_or_else(|| "缺少总结席位".to_string())?,
-        )
-    } else {
-        None
-    };
-    let scope = if let Some(member_id) = summary_member.as_deref() {
-        format!("{id}/summary/{member_id}/{}", vendor.id())
-    } else {
-        format!("{id}/{}", vendor.id())
-    };
-    // 成员轮与总结各用实际投影：成员=房间 40 条视图；总结=完整提示词（含房间名与
-    // 目标标签，R3 P1-02）。
-    let (history, question, messages, chars) = if let Some(member_id) = summary_member.as_deref() {
-        let (lines, transcript, prompt) = crate::groups::group_summary_material(&room, member_id)?;
-        (Vec::new(), prompt, lines, transcript.chars().count())
-    } else {
-        // 确认范围必须与真实首发一致：拟发正文在发送前追加为用户行、随后被投影
-        // 排除。R6 P1-01：在房间副本上模拟这次追加（含 500 行裁剪），确认/预览
-        // 与实际派发共用同一份「追加后」视图，避免确认一份注定被裁掉的最老行。
-        let draft = draft.unwrap_or_default();
-        let draft = draft.trim().to_string();
-        if draft.is_empty() {
-            return Err("请先输入要发送的内容".to_string());
-        }
-        let Some((history, _)) = crate::groups::web_room_projected_view(&room, &draft) else {
-            return Err("房间还没有需要确认的历史".to_string());
-        };
-        let chars: usize = history
-            .iter()
-            .map(|message| {
-                message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        rclaw_core::ContentBlock::Text { text } => Some(text.chars().count()),
-                        _ => None,
-                    })
-                    .sum::<usize>()
-            })
-            .sum();
-        let count = history.len();
-        // r8-P2/r10-P2：展示计数按**各席真实投影**——current 用该席的真实指令
-        // （房间名 + @标签 + 群聊规则，与派发一致），预算用该席模型；确认是
-        // 外发同意书，展示各席范围的**最大值**（上界，覆盖任何一席的实际
-        // 外发）。确认摘要链仍按完整房间视图（与派发核对一致），此处只影响
-        // 展示。
-        let mut max_count: Option<usize> = None;
-        let mut max_chars: Option<usize> = None;
-        let mut seats_seen = 0usize;
-        for member in room.web_members.iter().filter(|m| m.vendor == vendor.id()) {
-            seats_seen += 1;
-            let Some(model) = web.resolve(&member.model) else {
-                continue;
-            };
-            let seat_current = rclaw_core::Message::plain(
-                rclaw_core::Role::User,
-                crate::groups::web_member_current_text(&room.name, &member.label, &draft),
-            );
-            let projected =
-                rclaw_llm::web::projection::project(rclaw_llm::web::projection::WebChatInput {
-                    reference: &[],
-                    history: &history,
-                    current: &seat_current,
-                    media: &[],
-                    max_input_tokens: model
-                        .context_length
-                        .saturating_sub(model.max_tokens as usize)
-                        .saturating_sub(512),
-                    max_prompt_chars: rclaw_llm::web::projection::vendor_prompt_char_cap(vendor),
-                });
-            match projected {
-                Ok(prompt) => {
-                    max_count = Some(max_count.unwrap_or(0).max(prompt.history.len()));
-                    max_chars = Some(
-                        max_chars
-                            .unwrap_or(0)
-                            .max(prompt.plain_text().chars().count()),
-                    );
-                }
-                // 任一席位投影失败（超限）：该席发不了——给具体原因，
-                // 不再回退展示原始条数（那会「预览两条、实发一条」）。
-                Err(error) => return Err(format!("无法计算外发范围：{error}；请精简讨论后重试")),
-            }
-        }
-        match (max_count, max_chars) {
-            (Some(c), Some(ch)) => (history, draft, c, ch),
-            // 有席位但全部形成不了投影（模型下架等）→ 明确原因，不回退展示
-            // 原始条数（r9-P2）。
-            _ if seats_seen > 0 => {
-                return Err(
-                    "该厂商的席位无法形成可发送的投影（模型缺失或超出输入上限），请检查席位模型"
-                        .to_string(),
-                );
-            }
-            // 无席位（确认流程要求席位存在，理论不可达）→ 原计数。
-            _ => (history, draft, count, chars),
-        }
-    };
-    let history_digest = rclaw_llm::web::web_history_digest(&history);
-    // 拟发正文的摘要：确认与派发绑定的就是这段字节。
-    let question_digest = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(question.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    // 每席投影（R6）：同一厂商可能有多席，群聊规则里带各自 @label，摘要逐席冻结。
-    let seats: Vec<(String, String)> = if summary {
-        Vec::new()
-    } else {
-        room.web_members
-            .iter()
-            .filter(|member| member.vendor == vendor.id())
-            .map(|member| {
-                (
-                    member.member_id(),
-                    rclaw_llm::web::web_payload_digest(
-                        &history_digest,
-                        &crate::groups::web_member_current_text(
-                            &room.name,
-                            &member.label,
-                            &question,
-                        ),
-                        &[],
-                    ),
-                )
-            })
-            .collect()
-    };
-    // 拟发正文将占用的行序号（群聊内不可复用，确认与派发都钉这一个）。
-    let next_seq = if summary {
-        None
-    } else {
-        Some(room.next_seq as i64)
-    };
-    let payload = rclaw_llm::web::web_payload_digest(&history_digest, &question, &[]);
-    let fingerprint = web.account_fingerprint(vendor).unwrap_or_default();
-    if fingerprint.is_empty() {
-        // 空指纹无法证明「还是同一个人」：历史外发不得建立在未知身份上（R17-03）。
-        return Err(format!(
-            "{} 的账号身份无法确认，请重新登录后再试",
-            vendor.label()
-        ));
-    }
-    // r2-P0-2：群聊保持账号语义；清言旧网页凭据的账号指纹非空，但 glm::chat
-    // 会按 login_source 实际改走游客 token——账号票面授权不得以游客身份外发。
-    // 账号作用域要求手机凭据可用，旧网页凭据在外发预览前拒绝。
-    if vendor == rclaw_llm::web::WebVendor::Glm && !web.has_app_account(vendor) {
-        return Err(format!(
-            "{} 的账号身份无法确认，请重新登录后再试",
-            vendor.label()
-        ));
-    }
-    let generation = web.generation(vendor);
-    let preview_id = format!(
-        "gp-{}-{}",
-        chrono::Utc::now().timestamp_millis(),
-        rand::random::<u32>()
-    );
-    slash
-        .set_egress_preview(
-            "group",
-            &scope,
-            &serde_json::json!({
-                "preview_id": preview_id,
-                "vendor": vendor.id(),
-                "fingerprint": fingerprint,
-                "generation": generation,
-                "history_digest": history_digest,
-                "history_len": history.len(),
-                "history_seq": history
-                    .iter()
-                    .map(|message| message.id)
-                    .collect::<Vec<_>>(),
-                "question_seq": next_seq,
-                "draft_digest": question_digest,
-                "seats": seats.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-                "payload_digest": payload,
-                "member_id": summary_member.clone().unwrap_or_default(),
-                "created_at": chrono::Utc::now().timestamp(),
-            }),
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(GroupEgressPreviewDto {
-        preview_id,
-        vendor: vendor.id().to_string(),
-        vendor_label: vendor.label().to_string(),
-        messages,
-        chars,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-/// 确认向某厂商发送房间历史（首次派发 web 成员前的一次性确认）。
-#[tauri::command]
-pub async fn group_confirm_web_egress(
-    state: State<'_, AppState>,
-    webview: tauri::Webview,
-    proof: String,
-    id: String,
-    vendor: String,
-    preview_id: String,
-    purpose: Option<String>,
-    draft: Option<String>,
-    // 总结目标席位（R3 P1-02）：必须与预览时同一个冻结 id。
-    member_id: Option<String>,
-) -> Result<(), String> {
-    crate::c2_entry::require_entry(&webview)?;
-    crate::web_commands::require_proof(&webview, &proof)?;
-    let slash = state.slash().ok_or("agent 尚未启动")?;
-    let web = slash
-        .web_models()
-        .ok_or_else(|| "免费网页模型未启用".to_string())?;
-    let vendor = rclaw_llm::web::WebVendor::from_id(&vendor).ok_or("未知厂商")?;
-    let summary = purpose.as_deref() == Some("summary");
-    let summary_member = if summary {
-        Some(
-            member_id
-                .clone()
-                .ok_or_else(|| "缺少总结席位".to_string())?,
-        )
-    } else {
-        None
-    };
-    let scope = if let Some(member_id) = summary_member.as_deref() {
-        format!("{id}/summary/{member_id}/{}", vendor.id())
-    } else {
-        format!("{id}/{}", vendor.id())
-    };
-    // C2：确认（消费预览）之前先检查实际正文与房间材料（设计 v20 §4.1）。放在
-    // `take_egress_preview` 之前，命中时预览仍可重新确认，且零外发绑定写入。
-    let layout = state.layout().ok_or("agent 尚未启动")?;
-    let groups = rclaw_store::GroupStore::new(&layout.base);
-    let room = groups.get(&id).map_err(|e| e.to_string())?;
-    if group_room_names_have_pairing_code(&room)
-        || draft
-            .as_deref()
-            .is_some_and(rclaw_store::redact::contains_pairing_code_in_chat_text)
-    {
-        return Err(
-            "消息或房间名称包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用"
-                .to_string(),
-        );
-    }
-    let Some(preview) = slash.take_egress_preview("group", &scope, &preview_id) else {
-        return Err("房间外发预览已失效，请重新确认".to_string());
-    };
-    if preview.get("preview_id").and_then(|value| value.as_str()) != Some(preview_id.as_str()) {
-        return Err("房间外发预览不匹配，请重新确认".to_string());
-    }
-    let created_at = preview
-        .get("created_at")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(0);
-    if chrono::Utc::now().timestamp() - created_at > 600 {
-        return Err("房间外发预览已过期，请重新确认".to_string());
-    }
-    let draft = draft.unwrap_or_default();
-    let draft = draft.trim().to_string();
-    let (history, question) = if let Some(member_id) = summary_member.as_deref() {
-        // 与预览/派发同一份完整提示词（房间名 + 目标标签 + 转录）。
-        let (_, _, prompt) = crate::groups::group_summary_material(&room, member_id)?;
-        (Vec::new(), prompt)
-    } else {
-        if draft.is_empty() {
-            return Err("请先输入要发送的内容".to_string());
-        }
-        (
-            // R6 P1-01：与预览同一份「模拟追加后」视图。
-            crate::groups::web_room_projected_view(&room, &draft)
-                .map(|(history, _)| history)
-                .ok_or_else(|| "房间还没有需要确认的历史".to_string())?,
-            draft,
-        )
-    };
-    let history_digest = rclaw_llm::web::web_history_digest(&history);
-    let payload = rclaw_llm::web::web_payload_digest(&history_digest, &question, &[]);
-    let draft_digest = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(question.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    // 每席投影必须与预览时逐席一致（成员被增删/换模型都意味着重新确认）。
-    let seats: Vec<(String, String)> = if summary {
-        Vec::new()
-    } else {
-        room.web_members
-            .iter()
-            .filter(|member| member.vendor == vendor.id())
-            .map(|member| {
-                (
-                    member.member_id(),
-                    rclaw_llm::web::web_payload_digest(
-                        &history_digest,
-                        &crate::groups::web_member_current_text(
-                            &room.name,
-                            &member.label,
-                            &question,
-                        ),
-                        &[],
-                    ),
-                )
-            })
-            .collect()
-    };
-    let seats_bound: Option<std::collections::BTreeMap<String, String>> = preview
-        .get("seats")
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
-    // 账号/代际/发布身份取同一份快照（R19-03）：确认写入发布身份，跨重启
-    // 接管历史授权时用它证明仍是同一份持久凭据。
-    let Some((credential_snapshot, generation)) = web.credential_snapshot(vendor) else {
-        return Err("登录态已变化，请重新确认".to_string());
-    };
-    let fingerprint = rclaw_llm::web::catalog::account_fingerprint(vendor, &credential_snapshot);
-    if fingerprint.is_empty() {
-        return Err(format!(
-            "{} 的账号身份无法确认，请重新登录后再试",
-            vendor.label()
-        ));
-    }
-    // r2-P0-2：同预览——清言账号作用域要求手机凭据可用（旧网页凭据实际
-    // 以游客 token 发送）。
-    if vendor == rclaw_llm::web::WebVendor::Glm && !web.has_app_account(vendor) {
-        return Err(format!(
-            "{} 的账号身份无法确认，请重新登录后再试",
-            vendor.label()
-        ));
-    }
-    let publish_id = rclaw_runtime::web_models::credential_publish_id(vendor, &credential_snapshot);
-    let same = |field: &str, expected: &str| {
-        preview
-            .get(field)
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            == expected
-    };
-    let next_seq = if summary {
-        None
-    } else {
-        Some(room.next_seq as i64)
-    };
-    let order_ok = summary
-        || (preview.get("question_seq").and_then(|value| value.as_i64()) == next_seq
-            && preview.get("draft_digest").and_then(|value| value.as_str())
-                == Some(draft_digest.as_str()));
-    let seats_ok = summary || seats_bound.as_ref() == Some(&seats.iter().cloned().collect());
-    let member_ok = summary_member
-        .as_deref()
-        .map(|member_id| same("member_id", member_id))
-        .unwrap_or(true);
-    if !same("vendor", vendor.id())
-        || !same("fingerprint", &fingerprint)
-        || !same("history_digest", &history_digest)
-        || !same("payload_digest", &payload)
-        || preview.get("generation").and_then(|value| value.as_u64()) != Some(generation)
-        || !order_ok
-        || !seats_ok
-        || !member_ok
-    {
-        return Err("预览后房间内容或账号已变化，请重新确认".to_string());
-    }
-    // 绑定键：成员={room}，总结={room}/summary/{member_id}（confirm 内部再拼 vendor）。
-    // 目标席位进入键：同厂商的另一个席位不能共用这次确认（R3 P1-02）。
-    let binding_scope = if summary {
-        format!(
-            "{id}/summary/{}",
-            summary_member.as_deref().unwrap_or_default()
-        )
-    } else {
-        id.clone()
-    };
-    // 绑定写入走**同一厂商闸门**（R20-03）：确认与入轮/派发共享代际，
-    // 期间换号/轮换/进屏障即拒绝（不留下与入轮快照不一致的绑定）。
-    let write = web.commit_with(vendor, generation, || {
-        slash.confirm_web_egress_full(
-            "group",
-            &binding_scope,
-            vendor,
-            &preview_id,
-            &fingerprint,
-            generation,
-            &history_digest,
-            history.len(),
-            &payload,
-            // 群聊的确认暂不共享「单轮投影摘要」（R6 单独处理）；空串表示未绑定。
-            "",
-            preview
-                .get("history_seq")
-                .and_then(|value| value.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_i64())
-                        .collect::<Vec<_>>()
-                })
-                .as_deref(),
-            next_seq,
-            &draft_digest,
-            Some(seats.as_slice()),
-            // 群聊按席位/序号/正文绑定，不按票据 send_id（B06 单聊语义）。
-            "",
-            &publish_id,
-            // 总结席位：同一个厂商的另一个席位不能共用这次确认（R3 P1-02）。
-            summary_member.as_deref().unwrap_or(""),
-            // 群聊席位没有单聊预览的会话行身份。
-            None,
-        )
-    });
-    match write {
-        Some(result) => result?,
-        None => return Err("登录态已变化，请重新确认".to_string()),
-    }
-    Ok(())
 }
 
 /// 取消进行中的群聊编排：置取消令牌（轮间检查）+ 向正在执行的成员轮会话

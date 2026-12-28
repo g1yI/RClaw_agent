@@ -1571,7 +1571,6 @@ pub async fn assemble_core_with(
     // 全部工具注册完毕：回填终态注册快照并重建 bot persona（按注册差异裁剪的
     // 提示文案从此与实际工具面一致）。
     bots.set_tool_schemas(tools.schemas().to_vec());
-    bots.reload(web_search_control.as_deref());
 
     let tools = Arc::new(tools);
     let _ = agent_tools_registry.set(tools.clone());
@@ -1668,6 +1667,7 @@ pub async fn assemble_core_with(
             slash_config_path,
             cfg.effective_provider_name().to_string(),
         )
+        .with_bot_registry(&bots)
         .with_session_store(session.clone())
         .with_session_budget(effective_threshold, effective_tail)
         .with_optional_web_models(web_models)
@@ -1704,7 +1704,10 @@ pub async fn assemble_core_with(
             None => reg,
         }
     });
+    bots.set_model_registry(slash.clone());
+    bots.reload(web_search_control.as_deref());
 
+    agent_runtime_handle.set_model_registry(&slash);
     let derived_summary_ceiling = rclaw_runtime::options::derive_summary_token_ceiling(
         cfg.selected_context_length(),
         cfg.agent.compression_summary_max_tokens as usize,

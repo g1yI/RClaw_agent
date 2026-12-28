@@ -84,14 +84,11 @@ minimum = 36
 maximum = 600
 
 [[entrypoints]]
-name = "generate-report"
-description = "让配置的 GLM-5V-Turbo 读取股票数据与图表，并生成协议化报告、摘要和元数据。"
+name = "validate-report"
+description = "只读核验子智能体写入的报告、聊天正文及 KPI，成功时返回三个文件的字节数与 SHA-256。"
 runtime = "python"
-script = "scripts/glm5v_report.py"
+script = "scripts/validate_report.py"
 python_venv = "skills/glmv-stock-analyst/scripts/venv"
-# 思考模式下健康的一次完整生成实测需要 10-25 分钟（数千行 reasoning 先行），
-# 25 分钟会把正常的慢生成连同尚未产出的报告一起强杀，故放宽到 55 分钟。
-timeout_ms = 3300000
 
 [[entrypoints.arguments]]
 name = "output_dir"
@@ -100,31 +97,6 @@ description = "fetch-data 返回的实际任务输出目录。"
 required = true
 position = 0
 must_exist = true
-
-[[entrypoints.arguments]]
-name = "user_request"
-type = "string"
-description = "用户原始需求。"
-flag = "--user-request"
-
-[[entrypoints.arguments]]
-name = "extra_context"
-type = "string"
-description = "来源登记和补充证据文本。"
-flag = "--extra-context"
-
-[[entrypoints.arguments]]
-name = "extra_context_file"
-type = "path"
-description = "较长来源登记和补充证据的 UTF-8 文件。"
-flag = "--extra-context-file"
-must_exist = true
-
-[[entrypoints.arguments]]
-name = "dry_run"
-type = "boolean"
-description = "只校验输入并打印请求摘要，不调用 API。"
-flag = "--dry-run"
 
 [[entrypoints]]
 name = "render-report"

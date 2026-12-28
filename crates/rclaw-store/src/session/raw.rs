@@ -1297,7 +1297,7 @@ fn delete_session_tx(
     // 活不过它的会话；血缘/标题/置顶留着会让 chat_id 复用时「新会话被当成旧分叉 /
     // 顶着旧标题 / 顶着旧置顶」。
     tx.execute(
-        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "DELETE FROM kv WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             session_goal_key(channel, chat_id),
             session_goal_generation_key(channel, chat_id),
@@ -1308,6 +1308,7 @@ fn delete_session_tx(
             fork_lineage_key(channel, chat_id),
             session_title_key(channel, chat_id),
             session_model_key(channel, chat_id),
+            format!("session-search/{channel}/{chat_id}"),
             session_pin_key(channel, chat_id),
             session_pin_pending_key(channel, chat_id),
             // codex R8 #34：提问未决/取代记录是会话级状态，不随重建会话继承。

@@ -94,7 +94,7 @@ description: 以中国境内公募基金为默认范围，系统评估一只或�
 
 这是本 Skill 唯一的持仓识图入口。入口脚本和参数映射以同目录 `skill.toml` 为唯一事实源；不要另写临时 API/OCR 脚本，不要猜测脚本名、Python 路径或配置结构，也不要把任务误路由到通用 `glm5v-multimodal`。专用工具失败时按其真实错误修正结构化参数；不得退回 shell 手写脚本命令。
 
-结构化字段 `mode` 可选 `portfolio-screenshot`、`fund-document`、`fund-chart`。工具复用股票分析 Skill 的 GLM-5V-Turbo 请求实现，包括 Bearer 鉴权、`stream=true`、`thinking=enabled`、SSE 聚合与重试；默认先找本 skill 的 `config.toml`，再找 `skills/glmv-stock-analyst/config.toml`。API Key 只从所选配置文件读取，不读取环境变量；不得读取/打印配置中的 Key，不得把 Key 写进命令、脚本或产物。抽取任务把补充上下文限制为 20,000 字符、模型输出限制为 16,000 tokens。动态入口超时为 `1500000` 毫秒。
+结构化字段 `mode` 可选 `portfolio-screenshot`、`fund-document`、`fund-chart`。工具复用 glm5v-multimodal 的 GLM-5V-Turbo 请求实现，包括 Bearer 鉴权、`stream=true`、`thinking=enabled`、SSE 聚合与重试；默认先找本 skill 的 `config.toml`，再找 `skills/glm-master-skill/config.toml`。API Key 只从所选配置文件读取，不读取环境变量；不得读取/打印配置中的 Key，不得把 Key 写进命令、脚本或产物。抽取任务把补充上下文限制为 20,000 字符、模型输出限制为 16,000 tokens。动态入口超时为 `1500000` 毫秒。
 
 脚本在写文件前对整批图片和所有 observation/unreadable/warning 预检并汇总问题。`raw_value` 保留原文和原单位；单位只在同字段表头/标签中出现时，用 `unit_source` 逐字记录来源。只有单一百分比可填写 `normalized_decimal`，脚本会复算核对；区间、金额、股数及其它单位必须为 `null`，`currency_or_unit` 必须完整保留万/亿等数量级。持仓截图中，单条数值的单位既不在 `raw_value` 也无 `unit_source` 证据时，仅清除该条单位/归一化值并降为低置信度，不丢弃其它可用持仓；其余预检错误只允许模型按错误清单修复一次，仍失败就停止。识图 JSON 只是转录辅助，不是独立来源。重大金额、比例、代码、报告期和持仓回看原图并尽量用官方文本复核；低置信度或不可辨认内容保留为缺口。GLM 配置/依赖不可用时继续使用已取得的结构化证据，并明确图片未能解析，不编造。
 

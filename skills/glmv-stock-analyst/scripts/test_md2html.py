@@ -100,6 +100,11 @@ class Md2HtmlTests(unittest.TestCase):
         for name in names:
             self.assertNotRegex(name, r'[<>:"/\\|?*\]\s]')
 
+    def test_report_directory_with_unique_suffix_keeps_stock_code(self):
+        report = self.make_report("00700_20260723_201855_u_8yrpt0", {})
+        names = md2html.report_attachment_names(str(report))
+        self.assertTrue(all(name.startswith("股票_00700_") for name in names))
+
     def test_default_timestamp_comes_from_report_mtime(self):
         report = self.make_report(
             "00700_20260723_2018",

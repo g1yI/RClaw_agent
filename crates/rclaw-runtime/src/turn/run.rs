@@ -1966,7 +1966,7 @@ impl AgentStatus {
         }
         // 过程验证：声明完成时，未解决的副作用工具错误必须已被后续成功调用清除，
         // 或由运行时披露块随交付正文公开（unresolved_auto_disclosed 只能由
-        // evaluate_final_gate 在确实附加披露后置真，见 render_unresolved_error_disclosure）。
+        // evaluate_final_gate 在确实附加披露后置真，见 unresolved_note）。
         // 披露由运行时生成而非解析模型正文（codex 方案评审）：回执号引用通道不区分
         // 报告与掩饰语境——「提示已写入 MEMORY.md（失败回执 E）；配置已保存（成功
         // 回执 S）」两句都归 write_or_update，S 满足 result、引用 E 又满足 process，
@@ -2018,11 +2018,7 @@ impl AgentStatus {
         report
     }
 
-    /// 运行时自动披露块：仍未解决的副作用工具错误的固定说明，由
-    /// [`Run::evaluate_final_gate`] 附加到实际交付正文末尾。只含工具名、回执号与
-    /// 错误类别，不含工具结果原文——错误摘要可能带敏感内容，不投递到用户通道。
-    /// 「已披露」不等于「已解决」：条目保留在 [`Self::unresolved_effect_errors`]
-    /// 中，后续成功调用仍按原语义清除。无未解决错误时返回空串（交付正文原样）。
+    /// 仅用于父代理的结构化交接。用户正文不携带内部回执号和错误类别。
     fn render_unresolved_error_disclosure(&self) -> String {
         if self.unresolved_effect_errors.is_empty() {
             return String::new();
@@ -2148,7 +2144,7 @@ impl AgentStatus {
                 // 结构化 Evidence 试点（write/edit 先行）：模型可在最终回复中引用
                 // 回执号，完成闸门据此精确核对声明（回执存在且成功 = 事实受支持）。
                 format!(
-                    "- {}\n- 可在最终回复中引用回执号（如 r2-1-1a2b3c4d）核实对应声明",
+                    "- {}\n- 这些回执只供内部核对。最终回复只说明实际结果和影响，勿复制回执号或错误类别。",
                     receipts.join("\n- ")
                 )
             }
@@ -2865,6 +2861,25 @@ impl<A: RunAdapter> Run<A> {
         self.status.render_unresolved_error_disclosure()
     }
 
+    /// 用户只需知道哪些操作未确认。按操作去重，不直接输出参数、错误或回执。
+    pub(crate) fn unresolved_note(&self) -> String {
+        let mut operations = std::collections::BTreeSet::new();
+        for receipt in self.status.unresolved_effect_errors.values() {
+            operations.insert(match receipt.tool.as_str() {
+                "write" | "edit" => "文件修改",
+                "memory" => "记忆更新",
+                "shell" | "shell_poll" => "命令执行",
+                "SendMessage" => "消息发送",
+                _ => "外部操作",
+            });
+        }
+        if operations.is_empty() {
+            return String::new();
+        }
+        let operations = operations.into_iter().collect::<Vec<_>>().join("、");
+        format!("以下操作未能确认成功：{operations}。")
+    }
+
     /// 完成闸门接受后的附加检查（委托适配器）。
     pub(crate) async fn extra_completion_gates(&self) -> Option<String> {
         self.adapter.extra_completion_gates().await
@@ -2917,6 +2932,14 @@ impl<A: RunAdapter> Run<A> {
         // 完成」，账本已清空时照抄块更是运行时并不主张的过时警告。第 4 / 5 步两条交付
         // 路径同一处理（第 4 步的候选在预算耗尽时同样会投递）。
         let body = super::artifact::strip_runtime_disclosure_blocks(&finalized_reply);
+        if body.trim().is_empty() {
+            return (
+                String::new(),
+                self.status
+                    .reject_completion("回复只有内部回执，请说明实际结果。".to_string()),
+            );
+        }
+        let model_body = super::artifact::strip_runtime_disclosure_blocks(&model_body);
         // 4) 声称交付数 > 已验证数，且媒体参与可判定（通道支持 / 本 turn 发起过发布 /
         //    文本含媒体控制行）→ 拒绝：不得夸大发送数量。预算耗尽时该候选会随警告
         //    交付（turn.rs 方案 B），未解决错误披露必须随行——媒体失败不得掩盖过程
@@ -2928,8 +2951,8 @@ impl<A: RunAdapter> Run<A> {
                 || media_attempted
                 || text.lines().any(is_media_control_line));
         if unverified_media_claim {
-            let disclosure = self.status.render_unresolved_error_disclosure();
-            let deliver_text = compose_delivery_text(finalized_reply, body, disclosure);
+            let disclosure = self.unresolved_note();
+            let deliver_text = compose_delivery_text(body, disclosure);
             return (
                 deliver_text,
                 self.status.reject_completion(format!(
@@ -2948,7 +2971,7 @@ impl<A: RunAdapter> Run<A> {
         //    r9-1-….md）不得参与回执号解析——cited_ids 非空会收窄 result 通道为只认
         //    被引用回执，制造误拒（codex 第 2 轮 #2）；空正文不因披露块变「非空」，
         //    纯媒体交付（正文只有控制行）的空检查已由第 3 步对交付物核过。
-        let disclosure = self.status.render_unresolved_error_disclosure();
+        let disclosure = self.unresolved_note();
         let auto_disclosed = !disclosure.is_empty();
         let gate = match reasoning {
             Some(reasoning) if !reasoning.trim().is_empty() => self
@@ -2958,26 +2981,16 @@ impl<A: RunAdapter> Run<A> {
                 .status
                 .evaluate_completion_impl(&model_body, None, auto_disclosed, false),
         };
-        let deliver_text = compose_delivery_text(finalized_reply, body, disclosure);
+        let deliver_text = compose_delivery_text(body, disclosure);
         (deliver_text, gate)
     }
 }
 
-/// 交付文本组装：`body` 是剥掉照抄披露块后的交付正文，`disclosure` 是运行时自动披露
-/// （可为空）。有披露时附在正文之后，正文剥空则只交付披露；无披露而正文剥空（整段只有
-/// 照抄块）时原样交付 `finalized_reply`——胜过空回复。
-fn compose_delivery_text(finalized_reply: String, body: String, disclosure: String) -> String {
-    let body_empty = body.trim().is_empty();
-    if disclosure.is_empty() {
-        if body_empty {
-            finalized_reply
-        } else {
-            body
-        }
-    } else if body_empty {
-        disclosure
+fn compose_delivery_text(body: String, note: String) -> String {
+    if note.is_empty() || body.trim_end().ends_with(&note) {
+        body
     } else {
-        format!("{body}\n\n{disclosure}")
+        format!("{body}\n\n{note}")
     }
 }
 

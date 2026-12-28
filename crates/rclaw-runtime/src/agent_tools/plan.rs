@@ -2880,6 +2880,11 @@ fn plan_step_spec(
         source_channel: String::new(),
         origin_chat_id: String::new(),
         model: None,
+        model_binding: None,
+        require_multimodal: false,
+        search_disabled: super::TURN_SEARCH_DISABLED
+            .try_with(|value| *value)
+            .unwrap_or(false),
         plan_id: Some(plan_id),
         step_id: Some(step.id.clone()),
         isolation: if !is_verifier && looks_like_complex_coding_task(&step.task) {

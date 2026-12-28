@@ -902,6 +902,8 @@ mod tests {
                     description: "写作".into(),
                     persona: "负责写作".into(),
                     provider: None,
+                    model: None,
+                    effort: None,
                     denied_tools: Vec::new(),
                 },
             )

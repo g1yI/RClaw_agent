@@ -117,6 +117,32 @@ fn artifacts_dir(base: &Path, chat_key: &str) -> PathBuf {
     base.join("artifacts").join(chat_key)
 }
 
+/// 子代理交接会在普通工具结果落盘之前被裁剪。这里先保存原文，保留 JSON 和
+/// Markdown 的行结构，供前台与自动转后台两种结果共用同一份文件。
+pub(crate) fn store_agent_output(
+    base: &Path,
+    channel: &str,
+    chat_id: &str,
+    text: &str,
+) -> rclaw_store::Result<Vec<String>> {
+    let dir = artifacts_dir(&absolute_base(base), &sanitize_chat_key(channel, chat_id));
+    let path = dir.join(artifact_file_name("Agent"));
+    let content = rclaw_store::redact_sensitive_text(text);
+    rclaw_store::fs::atomic_write_private(&path, content.as_bytes())?;
+    let mut paths = vec![path.to_string_lossy().into_owned()];
+    // read 按行翻页，单行超过 256 KiB 时无法读取后半段。原文件保持不变，
+    // 另外提供折行阅读版，避免单行 JSON / 长段落中间的文本无法取回。
+    if content
+        .split_inclusive('\n')
+        .any(|line| line.len() > 256 * 1024)
+    {
+        let pages = path.with_extension("pages.txt");
+        rclaw_store::fs::atomic_write_private(&pages, fold_long_lines(&content).as_bytes())?;
+        paths.push(pages.to_string_lossy().into_owned());
+    }
+    Ok(paths)
+}
+
 /// 这次调用是不是在【取回 artifact】（`read` 工具、path 落在本 agent 根的 artifacts/ 下）。
 /// 取回结果不再二次落盘：否则模型按句柄分页读中段，一页超过预算就又生成一个 artifact
 /// 套一个句柄——取回永远到不了内容本身。`read` 自身的 256KB 输出上限兜住单页体积。

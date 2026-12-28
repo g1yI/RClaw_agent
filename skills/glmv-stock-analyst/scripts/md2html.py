@@ -523,7 +523,7 @@ def report_attachment_names(report_path: str, generated_at=None):
     stock_name = stock_name or "股票"
     if not stock_code:
         parent = os.path.basename(report_dir)
-        match = re.match(r"(.+?)_\d{8}_\d{4}(?:\d{2})?$", parent)
+        match = re.fullmatch(r"(.+?)_\d{8}_\d{4}(?:\d{2})?(?:_[a-z0-9_]+)?", parent)
         stock_code = match.group(1) if match else "未知代码"
 
     if generated_at is None:

@@ -36,7 +36,7 @@ pub(super) fn selection(value: &Value) -> Option<Value> {
 }
 
 pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Result<()> {
-    if !s.scopes.sessions {
+    if !s.scopes.sessions || !s.scopes.preferences {
         return Ok(());
     }
     let sessions = db::read(ctx.db(), map::all_sessions)?;
@@ -70,7 +70,7 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
                 } else {
                     "session-model"
                 },
-                reload: Reload::Projects,
+                reload: Reload::SessionModels,
                 report,
             };
             table.session(&session, local, |v| {
@@ -85,7 +85,35 @@ pub(super) fn reconcile(ctx: &Ctx, s: &Settings, report: &mut FilesReport) -> Re
                 }
                 changed = true;
                 Ok(true)
-            })
+            })?;
+
+            // 付费搜索独立于模型，未选模型、切到网页模型时也保留。与普通会话
+            // 共用分支锚点和「仅本机」检查，旧客户端会忽略不认识的记录域。
+            if matches!(channel.as_str(), "desktop" | "cli")
+                && !["bot-", "grp-", "cron-", "heartbeat"]
+                    .iter()
+                    .any(|prefix| chat.starts_with(*prefix))
+            {
+                let key = format!("session-search/{channel}/{chat}");
+                let local = match sync_db::kv_get(tx, &key)? {
+                    None => Value::Null,
+                    Some(raw) => match serde_json::from_str::<bool>(&raw) {
+                        Ok(enabled) => Value::Bool(enabled),
+                        Err(_) => return Ok(()),
+                    },
+                };
+                table.domain = "session-search";
+                table.session(&session, local, |value| {
+                    if value.is_null() {
+                        sync_db::kv_del(tx, &key)?;
+                    } else {
+                        db::kv_put_json(tx, &key, value)?;
+                    }
+                    changed = true;
+                    Ok(true)
+                })?;
+            }
+            Ok(())
         })?;
         if changed {
             ctx.gate.model_changed(channel, chat);
@@ -314,6 +342,71 @@ mod tests {
     use super::*;
     use crate::testing::Device;
     use rclaw_core::{Message, Role};
+
+    #[test]
+    fn paid_search_syncs_without_a_model_override_and_respects_private_sessions() {
+        let (mut a, mut b, no_prefs) = (Device::new(), Device::new(), Device::new());
+        a.settings.scopes.preferences = true;
+        b.settings.scopes.preferences = true;
+        let key = "session-search/desktop/ms-1-abcdef-1";
+        let get =
+            |d: &Device, key: &str| db::read(d.ctx.db(), |c| db::kv_json::<bool>(c, key)).unwrap();
+        db::write(a.ctx.db(), |tx| {
+            for chat in ["ms-1-abcdef-1", "private"] {
+                rclaw_store::session::raw::create_session(tx, "desktop", chat, 123)?;
+                db::kv_put_json(tx, &format!("session-search/desktop/{chat}"), &false)?;
+            }
+            sync_db::kv_put(tx, &db::local_only_key("desktop", "private"), "true")?;
+            Ok(())
+        })
+        .unwrap();
+        records::exchange(&a, &b);
+        assert_eq!(get(&b, key), Some(false));
+        assert_eq!(get(&b, "session-search/desktop/private"), None);
+        assert_eq!(
+            db::read(a.ctx.db(), |tx| records::keys(tx, "session-search"))
+                .unwrap()
+                .len(),
+            2, // 唯一公开会话的寄存器与基线
+        );
+        records::exchange(&a, &no_prefs);
+        assert_eq!(get(&no_prefs, key), None);
+        assert!(
+            db::read(no_prefs.ctx.db(), |tx| records::keys(tx, "session-search"))
+                .unwrap()
+                .is_empty()
+        );
+        db::write(b.ctx.db(), |tx| db::kv_put_json(tx, key, &true)).unwrap();
+        records::exchange(&b, &a);
+        assert_eq!(get(&a, key), Some(true));
+        db::write(a.ctx.db(), |tx| Ok(sync_db::kv_del(tx, key)?)).unwrap();
+        records::exchange(&a, &b);
+        assert_eq!(get(&b, key), None);
+    }
+
+    #[test]
+    fn paid_search_rejects_invalid_branches_and_non_boolean_values() {
+        let d = Device::new();
+        db::write(d.ctx.db(), |tx| {
+            for (key, value) in [
+                (format!("{}/root", "a".repeat(24)), json!("false")),
+                (format!("{}/bad", "a".repeat(24)), json!(true)),
+                ("bad/root".into(), Value::Null),
+            ] {
+                let op = crate::op::Op::RecordSet {
+                    domain: "session-search".into(),
+                    seen: vec![],
+                    key,
+                    value,
+                };
+                assert!(
+                    records::record(tx, "1763438400000-0001-0123456789abcdef", &op, "{}").is_err()
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn sidebar_toggles_follow_project_identity_across_devices() {

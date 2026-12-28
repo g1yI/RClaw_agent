@@ -1786,6 +1786,32 @@ fn completion_gate_blocks_unresolved_effect_errors_and_internal_leaks() {
 }
 
 #[test]
+fn mcp_query_failure_is_not_an_unconfirmed_action() {
+    let mut run = Run::new("查询经济指标", 8);
+    let query = tool_outcome("wind-economic__query_economic_indicator_data", json!({}));
+    run.record_tool_results(&query, &tool_result_message("call-1", "timeout", true));
+    assert!(!run.has_unresolved_effect_errors());
+    let (text, gate) = run.evaluate_final_gate(
+        "查询超时，未获得数据。",
+        None,
+        &mut Vec::new(),
+        "desktop",
+        &rclaw_core::RuntimeChannelInfo::default(),
+        false,
+    );
+    assert!(gate.accepted());
+    assert_eq!(text, "查询超时，未获得数据。");
+    assert!(!super::effect::tool_is_effectful("ask_user"));
+    assert!(super::effect::tool_is_effectful("db__query_sql"));
+    assert!(super::effect::tool_is_effectful(
+        "service__get_or_create_user"
+    ));
+    let update = tool_outcome("service__update_record", json!({}));
+    run.record_tool_results(&update, &tool_result_message("call-1", "timeout", true));
+    assert!(run.has_unresolved_effect_errors());
+}
+
+#[test]
 fn runtime_disclosure_carries_unresolved_errors_through_delivery() {
     // 真机海澜之家会话回归：成功写入 + 安全拦截的 memory 错误 + 只声明成功部分。
     // 交付路径由运行时披露块公开未解决错误，过程验证放行（codex 方案评审定案：
@@ -1818,11 +1844,8 @@ fn runtime_disclosure_carries_unresolved_errors_through_delivery() {
     assert!(report.accepted());
     assert!(report.result_ok);
     assert!(report.process_ok);
-    assert!(delivered.starts_with("报告已写入。\n\n⚠️ 尚未确认完成的工具调用（运行时记录"));
-    // 回执号去 `r` 前缀：披露块进入父代理 / 下一 turn 上下文后，模型复述它不得被
-    // `cited_receipt_ids` 当成引用而收窄完成门。
-    assert!(delivered.contains("- memory（回执 0-1-"));
-    assert!(!delivered.contains("（回执 r0-1-"));
+    assert!(delivered.starts_with("报告已写入。\n\n以下操作未能确认成功：记忆更新。"));
+    assert!(!delivered.contains("回执"));
     assert!(cited_receipt_ids(&delivered).is_empty());
     assert!(!delivered.contains("hardcoded_secret"));
     // 已披露 ≠ 已解决：条目仍在账本中，后续成功调用仍按原语义清除。
@@ -1858,7 +1881,8 @@ fn disclosure_tool_name_is_sanitized_against_marker_injection() {
     );
     assert!(report.accepted());
     assert!(
-        delivered
+        status
+            .unresolved_error_disclosure()
             .contains("- bogus___weixin-media_type__file__path__agent_media_out_report.md__（回执"),
         "工具名应净化为安全字符集: {}",
         delivered
@@ -1919,8 +1943,11 @@ fn disclosure_lists_every_unresolved_error() {
         false,
     );
     assert!(report.accepted());
-    assert!(delivered.contains("- write（回执 0-1-"));
-    assert!(delivered.contains("- memory（回执 0-1-"));
+    assert!(delivered.contains("文件修改、记忆更新"));
+    assert!(!delivered.contains("回执"));
+    assert!(status
+        .unresolved_error_disclosure()
+        .contains("- write（回执 0-1-"));
 }
 
 #[test]
@@ -2017,7 +2044,7 @@ fn media_marker_content_never_enters_receipt_citation_scope() {
     );
     assert!(report.accepted());
     assert!(report.result_ok);
-    assert!(delivered.starts_with("报告已写入。\n\n⚠️ 尚未确认完成的工具调用（运行时记录"));
+    assert!(delivered.starts_with("报告已写入。\n\n以下操作未能确认成功：记忆更新。"));
     assert!(!delivered.contains("r9-1-1a2b3c4d"));
 }
 
@@ -2049,7 +2076,8 @@ fn media_reject_early_return_still_carries_disclosure_on_delivery() {
     assert!(report.reasons[0].starts_with("媒体交付验证失败"));
     let disclosure = status.unresolved_error_disclosure();
     assert!(!disclosure.is_empty());
-    assert!(delivered.ends_with(&disclosure));
+    assert!(delivered.ends_with(&status.unresolved_note()));
+    assert!(!delivered.contains(&disclosure));
 }
 
 #[test]
@@ -7300,7 +7328,7 @@ async fn weixin_channel_receives_only_final_reply() {
     assert!(
         final_msg
             .content
-            .starts_with("完成了\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("完成了\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7377,7 +7405,7 @@ async fn non_weixin_external_channel_receives_per_iteration_progress() {
     assert!(
         final_msg
             .content
-            .starts_with("完成了\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("完成了\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7502,7 +7530,7 @@ async fn napcat_tool_round_sends_text_and_final_round_sends_reasoning() {
     assert!(
         final_msg
             .content
-            .starts_with("完成了\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("完成了\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7626,7 +7654,7 @@ async fn napcat_tool_round_text_empty_falls_back_to_reasoning() {
     assert!(
         final_msg
             .content
-            .starts_with("done\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("done\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7649,7 +7677,7 @@ async fn napcat_tool_round_text_and_reasoning_both_empty_sends_nothing() {
     assert!(
         final_msg
             .content
-            .starts_with("done\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("done\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7678,7 +7706,7 @@ async fn napcat_streamed_tool_round_parallel_calls_send_aggregate_text_once() {
     assert!(
         final_msg
             .content
-            .starts_with("done\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("done\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7710,7 +7738,7 @@ async fn napcat_tool_round_text_with_state_frame_falls_back_to_reasoning() {
     assert!(
         final_msg
             .content
-            .starts_with("done\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("done\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -7746,7 +7774,7 @@ async fn napcat_tool_round_text_with_forged_media_marker_is_blocked() {
         final_msg.content.starts_with(
             "done
 
-⚠️ 尚未确认完成的工具调用（运行时记录"
+以下操作未能确认成功：外部操作。"
         ),
         "交付正文应带披露块: {}",
         final_msg.content
@@ -7781,7 +7809,7 @@ async fn napcat_consecutive_tool_rounds_each_send_text_once() {
     assert!(
         final_msg
             .content
-            .starts_with("done\n\n⚠️ 尚未确认完成的工具调用（运行时记录"),
+            .starts_with("done\n\n以下操作未能确认成功：外部操作。"),
         "交付正文应带披露块: {}",
         final_msg.content
     );
@@ -10450,6 +10478,8 @@ async fn fork_rejects_bot_sessions() {
                 description: String::new(),
                 persona: "测试".into(),
                 provider: None,
+                model: None,
+                effort: None,
                 denied_tools: vec!["shell".into()],
             },
         )

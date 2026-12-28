@@ -363,6 +363,7 @@ pub(crate) fn session_record(domain: &str) -> bool {
         "summary"
             | "bot-summary"
             | "session-model"
+            | "session-search"
             | "bot-model"
             | "message-edit"
             | "bot-edit"

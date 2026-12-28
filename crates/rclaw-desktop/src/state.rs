@@ -212,7 +212,7 @@ pub struct AppState {
     pub pending_sends: std::sync::Arc<PendingSends>,
     /// 全自动登录窗口（厂商 → 独立 CDP 会话）。
     pub web_login: Arc<crate::web_login::WebLoginSessions>,
-    /// 多模型对比的进行中广播登记。
+    /// 多会话总结与分组删除、同步互斥。
     pub multi_runs: crate::multi_chat::MultiRuns,
     /// Z.ai 人机验证窗口。
     pub web_captcha: crate::web_login::WebCaptchaWindows,

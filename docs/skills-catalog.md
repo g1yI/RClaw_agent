@@ -9,7 +9,7 @@
 | 标记 | 文件 | 说明 |
 |---|---|---|
 | KZ | `skills/glm-master-skill/config.toml` | `[zhipu].api_key`，GLM 技能族共用（`glmv-stock-analyst` 除外，见 KS） |
-| KS | `skills/glmv-stock-analyst/config.toml` | `api_key` + `tushare_token` |
+| KS | `skills/glmv-stock-analyst/config.toml` | `tushare_token`，模型由应用配置 |
 | KA | `skills/ark_key.toml` | 火山方舟 `[ark].api_key` |
 | KH | `skills/happyhorse_key.toml` | 阿里百炼 `[happyhorse].api_key` |
 | KM | `rclaw.toml` 的 ZCode 金融 MCP 条目 | 可选，见 [MCP 扩展](mcp.md) |

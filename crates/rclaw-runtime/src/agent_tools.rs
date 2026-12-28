@@ -301,7 +301,14 @@ impl EventLog {
     }
 }
 
-/// 发起方 turn 的 task-local 上下文快照：工具沙箱权限 / 当前会话键 / Bot Mode 上下文。
+tokio::task_local! {
+    /// 发起轮已经冻结的会话模型。不能用进程默认 provider 代替会话级选择。
+    pub(crate) static TURN_PROVIDER: Option<Arc<dyn Provider>>;
+    /// 在派发处写入子任务规格，转后台、恢复时仍沿用发起轮的限制。
+    pub(crate) static TURN_SEARCH_DISABLED: bool;
+}
+
+/// 发起方 turn 的 task-local 上下文快照：模型 / 工具沙箱权限 / 当前会话键 / Bot Mode 上下文。
 ///
 /// 前台子代理内联运行在父 turn 的 task 里，天然继承这些值；后台 spawn 会丢掉它们。
 /// 不带过去就会出现「同一个子代理前台 Unrestricted、自动转后台后变 Sandboxed」
@@ -315,6 +322,7 @@ impl EventLog {
 /// 见 [`InheritedTurnContext::for_recovered`]，不继承「谁来 resume 谁的权限」。
 #[derive(Clone)]
 pub(crate) struct InheritedTurnContext {
+    provider: Option<Arc<dyn Provider>>,
     access: rclaw_core::ToolAccess,
     chat: Option<(String, String)>,
     bot_ctx: Option<crate::bots::BotTurnCtx>,
@@ -341,6 +349,7 @@ impl InheritedTurnContext {
             None
         };
         InheritedTurnContext {
+            provider: TURN_PROVIDER.try_with(Clone::clone).ok().flatten(),
             access: rclaw_tools::access::current_access(),
             chat: crate::turn::rewind::current_chat(),
             bot_ctx: crate::bots::current_bot_ctx(),
@@ -364,6 +373,7 @@ impl InheritedTurnContext {
         let chat = (!spec.source_channel.is_empty() && !spec.origin_chat_id.is_empty())
             .then(|| (spec.source_channel.clone(), spec.origin_chat_id.clone()));
         InheritedTurnContext {
+            provider: None,
             access,
             chat,
             bot_ctx: None,
@@ -383,7 +393,11 @@ impl InheritedTurnContext {
             .map(|(channel, chat_id)| (channel.as_str(), chat_id.as_str()))
     }
 
-    async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
+    fn run<F: std::future::Future>(mut self, fut: F) -> impl std::future::Future<Output = F::Output> {
+        TURN_PROVIDER.scope(self.provider.take(), self.run_scoped(fut))
+    }
+
+    async fn run_scoped<F: std::future::Future>(self, fut: F) -> F::Output {
         let attachment = self.attachment.clone();
         // 附件作用域与子代理生命周期同域：detach 置位后立即失效（R20-12）。
         let scoped = async move {
@@ -444,6 +458,8 @@ pub struct AgentToolRuntime {
     /// 包一层 Arc：工具注册拿到的是本结构的 clone，回填必须对所有 clone 可见，
     /// 否则在 `set_model_factory` 之前 clone 出去的工具永远解析不到 `model`。
     model_factory: Arc<std::sync::OnceLock<ModelFactory>>,
+    /// 具体模型与会话选择器共享端点、密钥和能力校验。弱引用避免工具注册表循环持有。
+    model_registry: Arc<OnceLock<std::sync::Weak<crate::slash::SlashRegistry>>>,
     /// 按名字缓存已构建的独立模型 provider：factory 每次调用都新建一个带 HTTP 客户端的
     /// provider，而入参校验期与运行期各要解析一次；缓存后每个名字只构建一份，同名子代理
     /// 共用一个实例（与主 provider 被所有 turn 共享是同一口径）。
@@ -514,6 +530,7 @@ impl AgentToolRuntime {
             transcript,
             opts,
             model_factory: Arc::new(std::sync::OnceLock::new()),
+            model_registry: Arc::new(OnceLock::new()),
             model_cache: Arc::new(StdMutex::new(HashMap::new())),
             pending_escalations: Arc::new(StdMutex::new(HashMap::new())),
             attachment_revokers: Arc::new(StdMutex::new(HashMap::new())),
@@ -642,10 +659,38 @@ impl AgentToolRuntime {
         let _ = self.model_factory.set(factory);
     }
 
+    pub fn set_model_registry(&self, registry: &Arc<crate::slash::SlashRegistry>) {
+        let _ = self.model_registry.set(Arc::downgrade(registry));
+    }
+
+    /// 独立工作流和历史快照没有发起轮的 task-local，按原会话读取开关。
+    fn session_search_disabled(&self, channel: &str, chat_id: &str) -> bool {
+        self.model_registry
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|registry| {
+                let search = registry.paid_search_state(channel, chat_id);
+                search.supported && !search.current
+            })
+    }
+
     /// 按名字解析子代理独立模型；未配置 factory 或名字未命中 → None。
     /// 命中缓存直接复用；未命中时在锁外调用 factory（可能构建 HTTP 客户端），并发首建
     /// 以先入缓存者为准。
     pub(crate) fn resolve_model_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        // 具体模型优先；读取最新配置，不复用旧凭据，也不在失败时切到同名 provider。
+        if let Some(registry) = self.model_registry.get() {
+            if crate::slash::SlashRegistry::paid_model_choices()
+                .iter()
+                .any(|(model, _)| model.eq_ignore_ascii_case(name))
+            {
+                return registry
+                    .upgrade()?
+                    .build_provider_for_model(name)
+                    .ok()
+                    .map(|(_, p)| p);
+            }
+        }
         if let Some(provider) = self
             .model_cache
             .lock()
@@ -663,9 +708,76 @@ impl AgentToolRuntime {
         Some(cache.entry(name.to_string()).or_insert(provider).clone())
     }
 
-    /// 工具入参校验用：model 名是否可解析（解析结果进缓存，运行期不再重复构建）。
+    /// 工具入参校验用：具体模型或旧版 provider 名是否可解析。
     pub(crate) fn has_model_provider(&self, name: &str) -> bool {
         self.resolve_model_provider(name).is_some()
+    }
+
+    /// 冻结实际接收任务的模型。只持久化摘要，密钥和完整端点不进入执行日志。
+    fn task_model(
+        &self,
+        spec: &AgentTaskSpec,
+        owner: &Arc<dyn Provider>,
+    ) -> Result<(Arc<dyn Provider>, Option<String>), String> {
+        use secrecy::ExposeSecret;
+        use sha2::{Digest, Sha256};
+        let selected = match spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => self.resolve_model_provider(name).ok_or_else(|| {
+                format!("指定的子代理模型「{name}」不可用，请检查模型和对应服务商的配置")
+            })?,
+            None => owner.clone(),
+        };
+        let provider = selected.snapshot().unwrap_or(selected);
+        let verify = self.opts.verify_candidate_patches && spec.isolation == "candidate_patch";
+        let binding = provider.config_snapshot().map(|config| {
+            let mut digest = Sha256::new();
+            // 补丁复核也会把任务正文交给发起方模型，必须一并核对。
+            let verifier = verify.then(|| owner.config_snapshot()).flatten();
+            for cfg in std::iter::once(config).chain(verifier) {
+                digest.update(cfg.route_key());
+                digest.update(format!("{:?}/{:?}", cfg.auth, cfg.reasoning));
+                digest.update(Sha256::digest(cfg.api_key.expose_secret().as_bytes()));
+            }
+            format!("{:x}", digest.finalize())
+        });
+        if spec.model_binding.is_some() && binding != spec.model_binding {
+            return Err(
+                "原任务的模型、服务地址或凭据已变化，未发送。请确认后重新发起任务。".into(),
+            );
+        }
+        Ok((provider, binding))
+    }
+
+    /// 恢复只读原会话，不能继承点击恢复的会话。校验失败时保留可恢复状态。
+    fn resume_provider(&self, spec: &AgentTaskSpec) -> Result<Option<Arc<dyn Provider>>, String> {
+        if spec.model_binding.is_none() {
+            return Ok(None);
+        }
+        let mut owner = self.provider.clone();
+        let verify = self.opts.verify_candidate_patches && spec.isolation == "candidate_patch";
+        if (spec.model.is_none() || verify)
+            && !spec.source_channel.is_empty()
+            && !spec.origin_chat_id.is_empty()
+        {
+            if let Some(registry) = self.model_registry.get() {
+                let registry = registry.upgrade().ok_or("会话模型尚未就绪，未恢复任务")?;
+                match registry.session_route(&spec.source_channel, &spec.origin_chat_id)? {
+                    crate::slash::SessionRoute::Paid { provider, .. } => owner = provider,
+                    crate::slash::SessionRoute::Default => {}
+                    crate::slash::SessionRoute::Web { .. } => {
+                        return Err("原会话已切换到网页模型，未恢复任务".into())
+                    }
+                }
+            }
+        }
+        let owner = owner.snapshot().unwrap_or(owner);
+        self.task_model(spec, &owner)?;
+        Ok(Some(owner))
     }
 
     /// 后台完成唤醒器句柄（二进制装配期 `attach(inbound_tx)` 用）。
@@ -696,6 +808,7 @@ impl AgentToolRuntime {
         chat: Option<(String, String)>,
     ) -> InheritedTurnContext {
         InheritedTurnContext {
+            provider: None,
             access,
             chat,
             bot_ctx: None,
@@ -1513,7 +1626,17 @@ impl AgentToolRuntime {
         // 此处仍在发起方 turn 的 task 里：权限 / 会话键 / bot 身份都在这里抓；权限随快照
         // 持久化，进程重启后的恢复按它还原沙箱。
         // 只有前台等待阶段（带结果通道）才继承附件作用域；显式后台任务不继承。
-        let inherited = InheritedTurnContext::capture(foreground_result_tx.is_some());
+        let mut inherited = InheritedTurnContext::capture(foreground_result_tx.is_some());
+        let owner = match inherited.provider.take() {
+            Some(provider) => provider,
+            None => self
+                .task_persona(&spec)?
+                .and_then(|bot| bot.provider.clone())
+                .unwrap_or_else(|| self.provider.clone()),
+        };
+        let owner = owner.snapshot().unwrap_or(owner);
+        spec.model_binding = self.task_model(&spec, &owner)?.1;
+        inherited.provider = Some(owner);
         self.insert_queued_execution(
             agent_id.clone(),
             spec.clone(),
@@ -1683,6 +1806,7 @@ impl AgentToolRuntime {
     async fn resume_execution(&self, agent_id: &str) -> Result<Value, String> {
         let skill_activity = begin_skill_activity(&self.layout.skills_dir)?;
         let (spec, access) = self.collaboration.resumable_spec(agent_id).await?;
+        let provider = self.resume_provider(&spec)?;
         let identity = match self.register_agent_member(&spec).await {
             Ok(identity) => identity,
             Err(error) => {
@@ -1709,7 +1833,8 @@ impl AgentToolRuntime {
         // 恢复者的会话 / 权限与原发起方无关：作用域按快照重建（原发起会话 + 持久化的权限），
         // 否则沙箱会话发起的任务会以恢复者的 Unrestricted 跑起来（反之亦然），rewind_files /
         // 会话交接也会指向恢复者的会话。
-        let inherited = InheritedTurnContext::for_recovered(&spec, access);
+        let mut inherited = InheritedTurnContext::for_recovered(&spec, access);
+        inherited.provider = provider;
         tokio::spawn(inherited.run(async move {
             let _skill_activity = skill_activity;
             runtime
@@ -1777,6 +1902,11 @@ impl AgentToolRuntime {
                 }
                 let mut state = TurnState::new(&static_schema);
                 state.apply_persona(persona.as_deref());
+                if spec.search_disabled
+                    || self.session_search_disabled(&spec.source_channel, &spec.origin_chat_id)
+                {
+                    state.disable_search(&mut static_schema);
+                }
                 let plan_context = spec
                     .plan_id
                     .clone()
@@ -1858,7 +1988,7 @@ impl AgentToolRuntime {
             Ok((
                 mut text,
                 completed_steps,
-                validated_media_markers,
+                mut validated_media_markers,
                 media_publish_attempted,
                 unresolved_disclosure,
             )) => {
@@ -1881,16 +2011,47 @@ impl AgentToolRuntime {
                     .split_once("\n\n## Cross-verification (read-only)")
                     .map(|(body, _)| body)
                     .unwrap_or(&text);
-                let handoff =
+                let (mut handoff, complete) =
                     parse_structured_handoff(handoff_source, &spec, spec.max_output_chars);
+                let mut content = truncate_chars(&text, spec.max_output_chars);
+                let mut is_error = false;
+                // 自动转后台后父代理只能拿到 handoff（summary 的预算只有一半）。
+                // 先存全文再裁剪，让运行时生成的路径在预览首部也可见。
+                if !complete || handoff_source.len() != text.len() {
+                    match crate::turn::artifact::store_agent_output(
+                        &self.layout.base,
+                        &spec.source_channel,
+                        &spec.origin_chat_id,
+                        &text,
+                    ) {
+                        Ok(paths) => {
+                            let files = paths.join("\n超长行折行版：");
+                            handoff.summary.insert_str(
+                                0,
+                                &format!(
+                                    "子代理完整输出（read 按 offset/limit 分页读取）：{files}\n"
+                                ),
+                            );
+                            handoff.artifacts.splice(..0, paths);
+                        }
+                        Err(error) => {
+                            content =
+                                format!("子代理交接仅包含部分输出，完整结果保存失败：{error}");
+                            handoff.summary = content.clone();
+                            handoff.artifacts.clear();
+                            validated_media_markers.clear();
+                            is_error = true;
+                        }
+                    }
+                }
                 AgentTaskResult {
                     name: spec.name,
                     role: spec.role,
-                    is_error: false,
+                    is_error,
                     cancelled: false,
                     completed_steps,
                     handoff,
-                    content: truncate_chars(&text, spec.max_output_chars),
+                    content,
                     validated_media_markers,
                     media_publish_attempted,
                     unresolved_disclosure,
@@ -1949,18 +2110,28 @@ impl AgentToolRuntime {
         state: &mut TurnState,
     ) -> Result<(String, usize, Vec<String>, bool, String), RunTaskFailure> {
         let candidate_patch_only = spec.isolation == "candidate_patch";
-        // Layer 2b（ZCode 移植）：子代理可指定独立模型/推理级别——spec.model 经
-        // model_factory 解析；未指定时沿用来源 bot 的固定模型，避免把专属记忆发给主模型。
-        let owner_provider = persona
-            .and_then(|bot| bot.provider.as_ref())
-            .unwrap_or(&self.provider);
-        let provider = spec
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .and_then(|name| self.resolve_model_provider(name))
-            .unwrap_or_else(|| owner_provider.clone());
+        // 无发起轮快照（如重启恢复）时仍优先保留来源 bot 的固定模型。
+        let owner_provider = TURN_PROVIDER
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .or_else(|| persona.and_then(|bot| bot.provider.clone()))
+            .unwrap_or_else(|| self.provider.clone());
+        let (provider, _) =
+            self.task_model(spec, &owner_provider)
+                .map_err(|error| RunTaskFailure::Failed {
+                    error,
+                    completed_steps: 0,
+                    media_publish_attempted: false,
+                })?;
+        if spec.require_multimodal && !(provider.supports_multimodal() && provider.supports_tools())
+        {
+            return Err(RunTaskFailure::Failed {
+                error: "所选子代理模型无法同时识图和调用工具，请选择支持这两项能力的模型。".into(),
+                completed_steps: 0,
+                media_publish_attempted: false,
+            });
+        }
         // skills 目录扫描每任务一次：动态上下文与激活失效共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
         let memory = persona.map(|bot| &bot.memory).unwrap_or(&self.memory);
@@ -2515,7 +2686,7 @@ impl AgentToolRuntime {
                         deliver_text.as_str()
                     } else {
                         deliver_text
-                            .strip_suffix(&unresolved_disclosure)
+                            .strip_suffix(run.unresolved_note().as_str())
                             .map(str::trim_end)
                             .unwrap_or(&deliver_text)
                     };

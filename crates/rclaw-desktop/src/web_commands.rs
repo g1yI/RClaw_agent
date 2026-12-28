@@ -658,9 +658,10 @@ pub async fn web_clear_credential(
         .map_err(|error| error.to_string())
 }
 
-/// 会话的联网搜索开关切换（仅 Web 模型）。
+/// 会话的联网搜索开关（网页模型原生搜索或付费模型的搜索工具）。
 #[tauri::command]
 pub async fn chat_set_web_search(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     chat_id: String,
     enabled: bool,
@@ -672,7 +673,7 @@ pub async fn chat_set_web_search(
         .slash()
         .ok_or_else(|| "agent 尚未启动，无法修改搜索开关".to_string())?;
     let fallback = slash.current_config().ok();
-    slash.set_session_web_search_at(
+    let next = slash.set_session_web_search_at(
         "desktop",
         &chat_id,
         enabled,
@@ -680,12 +681,30 @@ pub async fn chat_set_web_search(
         expected_model.as_deref(),
         expected_revision,
         fallback.as_ref(),
-    )
+    )?;
+    use tauri::Emitter;
+    let _ = app.emit(
+        "llm_state_changed",
+        serde_json::json!({ "chat_id": chat_id, "state": next }),
+    );
+    Ok(next)
 }
 
 /// 启动入口的统一回收（R20-04/R21-03/R22-04）：已退净的关闭记录、仍活动但
 /// 进程已退出的登录会话、已关闭/已死亡的验证码窗口；验证码原发送按取消终结。
 async fn reclaim_stale_auth(state: &State<'_, AppState>) -> Result<(), String> {
+    // nativeInit 已完成初扫、既无外来会话也无本地占用时，无需排队执行
+    // 三次阻塞任务。冷启动时任务池繁忙不应变成「上一轮登录窗口仍在退出」。
+    // 两种开窗命令仍在启动前用 try_claim_web_auth 原子占槽。
+    #[cfg(target_os = "android")]
+    if rclaw_android::web_login_sweep_clear()
+        && state
+            .web_auth_owner
+            .try_lock()
+            .is_ok_and(|owner| owner.is_none())
+    {
+        return Ok(());
+    }
     // 上一轮宿主的 :weblogin 进程仍在退出（R29-02/R30-03）：旧 singleTask 实例
     // 会把新 Intent 投递给旧实例（领取只在 onCreate），新握手永远等不到 PID。
     // 占槽前先补跑冷启动清扫（nativeInit 失败时在这里重试；仍失败 fail-closed

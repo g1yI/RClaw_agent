@@ -31,6 +31,7 @@ tokio-util = { workspace = true }
 rquickjs = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }     # rewind checkpoint 的文件内容 hash（持久化身份需跨 Rust 版本稳定）
+secrecy = { workspace = true }
 rusqlite = { workspace = true }  # 工作流投影表与 journal 同库（workflow_store 直接用事务）
 fs2 = "0.4"                      # 工作流 driver 单实例锁（跨进程）
 globset = "0.4"                  # files.glob（项目根相对、拒绝越界）
@@ -68,4 +69,3 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
-secrecy = { workspace = true }

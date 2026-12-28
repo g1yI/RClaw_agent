@@ -219,6 +219,9 @@ fn cancellation_before_terminal_commit_revokes_media_delivery() {
     assert!(!result.content.contains("已发送"));
     // 与 marker 同口径：取消终态不得携带成功路径的披露（codex 第 4 轮建议）。
     assert!(result.unresolved_disclosure.is_empty());
+    let rendered = ClaudeAgentTool::render_foreground(result);
+    assert!(rendered.is_error);
+    assert!(rendered.content.starts_with("status: cancelled"));
 }
 
 #[async_trait]
@@ -2587,6 +2590,231 @@ async fn model_factory_resolves_per_spec_providers() {
 }
 
 #[tokio::test]
+async fn agent_resume_preserves_source_model_and_rejects_changed_credentials() {
+    use crate::slash::SlashRegistry;
+    use rclaw_llm::{ProviderConfig, SwappableProvider};
+
+    let main = Arc::new(
+        SwappableProvider::new(ProviderConfig::deepseek("main-key".to_string().into())).unwrap(),
+    );
+    let (runtime, layout, _registry) = test_runtime_with_provider(main.clone());
+    let path = layout.base.join("rclaw.toml");
+    std::fs::write(&path, "origin-key").unwrap();
+    let sessions = rclaw_store::SessionStore::open(layout).unwrap();
+    let key = rclaw_store::session::session_model_key("desktop", "origin");
+    sessions
+        .journal()
+        .kv_set(
+            &key,
+            &json!({
+                "provider": "deepseek", "model": "deepseek-v4-flash",
+                "base_url": "https://api.deepseek.com/v1", "profile": false
+            }),
+        )
+        .unwrap();
+    let slash = Arc::new(
+        SlashRegistry::new(main.clone(), path.clone(), "deepseek".into())
+            .with_provider_factory(Arc::new(|_, key, _| {
+                Ok(ProviderConfig::deepseek(key.to_string().into()))
+            }))
+            .with_session_store(sessions.clone()),
+    );
+    runtime.set_model_registry(&slash);
+    let origin = slash.session_provider("desktop", "origin").unwrap();
+    let mut spec = test_spec("resume chart review");
+    spec.source_channel = "desktop".into();
+    spec.origin_chat_id = "origin".into();
+    assert!(runtime.resume_provider(&spec).unwrap().is_none()); // 兼容旧快照
+    spec.model_binding = runtime.task_model(&spec, &origin).unwrap().1;
+    assert!(spec.model_binding.is_some());
+    let saved = serde_json::to_string(&spec).unwrap();
+    assert!(!saved.contains("origin-key") && !saved.contains("api.deepseek.com"));
+    let spec: AgentTaskSpec = serde_json::from_str(&saved).unwrap();
+    // 发起恢复的是另一个会话。模型按原任务身份取，不能用恢复者的 provider。
+    let recovered = TURN_PROVIDER
+        .scope(Some(main), async {
+            runtime.resume_provider(&spec).unwrap().unwrap()
+        })
+        .await;
+    assert_eq!(
+        recovered.config_snapshot().unwrap().default_model,
+        "deepseek-v4-flash"
+    );
+    std::fs::write(&path, "rotated-key").unwrap();
+    assert!(runtime.resume_provider(&spec).is_err());
+    std::fs::write(&path, "origin-key").unwrap();
+    sessions.journal().kv_delete(&key).unwrap();
+    assert!(runtime.resume_provider(&spec).is_err());
+}
+
+#[tokio::test]
+async fn agent_resume_checks_explicit_model_account_after_restart() {
+    use rclaw_llm::{ProviderConfig, SwappableProvider};
+
+    let configured_runtime = |key: &'static str| {
+        let (runtime, _, _) = test_runtime_with_provider(Arc::new(NoopProvider));
+        runtime.set_model_factory(Arc::new(move |name| {
+            (name == "analyst").then(|| {
+                let config = ProviderConfig::deepseek(key.to_string().into());
+                Arc::new(SwappableProvider::new(config).unwrap()) as Arc<dyn Provider>
+            })
+        }));
+        runtime
+    };
+    let original = configured_runtime("account-a");
+    let mut spec = test_spec("explicit analyst");
+    spec.model = Some("analyst".into());
+    spec.model_binding = original.task_model(&spec, &original.provider).unwrap().1;
+    assert!(configured_runtime("account-a")
+        .resume_provider(&spec)
+        .is_ok());
+    assert!(configured_runtime("account-b")
+        .resume_provider(&spec)
+        .is_err());
+}
+
+#[tokio::test]
+async fn agent_tool_inherits_turn_provider_and_honors_model_override() {
+    let (runtime, _layout, _registry) = test_runtime_with_provider_and_options(
+        Arc::new(NoopProvider),
+        AgentOptions {
+            subagent_request_stagger: std::time::Duration::ZERO,
+            ..AgentOptions::default()
+        },
+    );
+    runtime.set_model_factory(Arc::new(|name| {
+        (name == "glm-5.4").then(|| {
+            Arc::new(StaticTextProvider {
+                text: "explicit-model".into(),
+            }) as Arc<dyn Provider>
+        })
+    }));
+    let tool = ClaudeAgentTool::new(runtime, "Agent");
+    let parent: Arc<dyn Provider> = Arc::new(StaticTextProvider {
+        text: "active-chat-model".into(),
+    });
+    TURN_PROVIDER
+        .scope(Some(parent), async {
+            let mut input = json!({
+                "description": "independent chart review",
+                "prompt": "read the evidence",
+                "split_reason": "independent_evidence",
+            });
+            let inherited = tool.execute(input.clone()).await;
+            assert!(
+                inherited.content.contains("active-chat-model"),
+                "{}",
+                inherited.content
+            );
+            input["model"] = json!("glm-5.4");
+            let explicit = tool.execute(input.clone()).await;
+            assert!(
+                explicit.content.contains("explicit-model"),
+                "{}",
+                explicit.content
+            );
+            // 测试 provider 只有文本能力，不能让研报在未能读图时标记成功。
+            input["require_multimodal"] = json!(true);
+            let blocked = tool.execute(input.clone()).await;
+            assert!(blocked.is_error && blocked.content.contains("识图"));
+            input["model"] = json!("missing-model");
+            assert!(tool.execute(input).await.is_error);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn background_agent_preserves_the_parent_search_switch() {
+    struct Search;
+    #[async_trait]
+    impl Tool for Search {
+        fn name(&self) -> &str {
+            "web_search"
+        }
+        fn description(&self) -> &str {
+            "web search"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(&self, _: Value) -> ToolResult {
+            panic!("search must not be executed")
+        }
+    }
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let mut runtime = test_runtime();
+    runtime.provider = Arc::new(CapturingProvider {
+        requests: requests.clone(),
+    });
+    runtime.opts.subagent_request_stagger = std::time::Duration::ZERO;
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(Search));
+    assert!(runtime.registry.set(Arc::new(registry)).is_ok());
+    for disabled in [true, false] {
+        let spec = TURN_SEARCH_DISABLED
+            .scope(disabled, async { test_spec("compare evidence") })
+            .await;
+        // 工作线程和重启恢复都必须从规格中拿到限制，不能依赖父线程仍在运行。
+        let restored = serde_json::from_value(json!(spec)).unwrap();
+        let launched = runtime
+            .launch_background_task(restored, "test".into())
+            .await
+            .unwrap();
+        let payload = runtime
+            .wait_execution(launched["agentId"].as_str().unwrap(), 5_000)
+            .await
+            .unwrap();
+        assert_eq!(payload["execution"]["state"], "succeeded");
+        let seen = requests.lock().unwrap();
+        let tools = &seen.last().unwrap().tools;
+        assert_eq!(tools.iter().any(|s| s.name == "web_search"), !disabled);
+    }
+}
+
+#[tokio::test]
+async fn subagent_long_output_survives_foreground_and_background_handoff() {
+    let full = format!(
+        "{}结尾证据",
+        "多模态报告正文，图表和来源登记。".repeat(10_000)
+    );
+    let (runtime, layout, _registry) =
+        test_runtime_with_provider(Arc::new(StaticTextProvider { text: full.clone() }));
+    let mut spec = test_spec("summarize the chart");
+    spec.max_output_chars = 1_000;
+    spec.source_channel = "desktop".into();
+    spec.origin_chat_id = "report-session".into();
+    let result = runtime.run_task(spec, None, None).await;
+    assert!(!result.is_error, "{}", result.content);
+    let path = &result.handoff.artifacts[0];
+    assert!(Path::new(path).starts_with(layout.base.join("artifacts")));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), full);
+    let pages = std::fs::read_to_string(&result.handoff.artifacts[1]).unwrap();
+    assert_eq!(pages.replace('\n', ""), full);
+    assert!(result.content.ends_with(OUTPUT_TRUNCATED_MARKER));
+    assert!(render_foreground_result(&result).contains(path.as_str()));
+    assert!(render_single_result(&result).contains(path.as_str()));
+}
+
+#[tokio::test]
+async fn background_handoff_retains_extra_json_fields_even_under_budget() {
+    let full = json!({"summary": "摘要", "data": {"rows": [1, 2, 3]}}).to_string();
+    let (runtime, _layout, _registry) =
+        test_runtime_with_provider(Arc::new(StaticTextProvider { text: full.clone() }));
+    let launched = runtime
+        .launch_background_task(test_spec("compare data"), "test".into())
+        .await
+        .unwrap();
+    let payload = runtime
+        .wait_execution(launched["agentId"].as_str().unwrap(), 5_000)
+        .await
+        .unwrap();
+    let handoff = &payload["execution"]["handoff"];
+    let path = handoff["artifacts"][0].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), full);
+    assert!(handoff["summary"].as_str().unwrap().contains(path));
+}
+
+#[tokio::test]
 async fn agent_tool_racing_completes_within_budget_and_returns_full_result() {
     let (runtime, _layout, registry) = test_runtime_with_provider(Arc::new(NoopProvider));
     let _ = registry;
@@ -4936,6 +5164,8 @@ async fn recovered_bot_worker_keeps_memory_and_tool_boundaries() {
                 description: String::new(),
                 persona: "研究助手".into(),
                 provider: Some("beta-provider".into()),
+                model: None,
+                effort: None,
                 denied_tools: vec!["glob".into()],
             },
         )

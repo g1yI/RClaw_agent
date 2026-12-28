@@ -109,6 +109,26 @@ public final class NativeBridge {
         }
     }
 
+    /** 旧 PID 可能在重启后被别的应用复用。仅查询本应用的独立登录进程。
+     *  0 表示确认没有，-1 表示拿不到本应用的进程列表。 */
+    static int webLoginPid() {
+        android.content.Context context = appContext;
+        if (context == null) return -1;
+        android.app.ActivityManager manager = context.getSystemService(android.app.ActivityManager.class);
+        if (manager == null) return -1;
+        java.util.List<android.app.ActivityManager.RunningAppProcessInfo> processes =
+                manager.getRunningAppProcesses();
+        if (processes == null) return -1;
+        String login = context.getPackageName() + ":weblogin";
+        boolean hostSeen = false;
+        for (android.app.ActivityManager.RunningAppProcessInfo process : processes) {
+            if (process.uid != android.os.Process.myUid()) continue;
+            if (login.equals(process.processName)) return process.pid;
+            if (process.pid == android.os.Process.myPid()) hostSeen = true;
+        }
+        return hostSeen ? 0 : -1;
+    }
+
     /** 通知 :weblogin 进程关闭指定会话（取消/宿主撤销）。 */
     static void cancelWebLogin(String session) {
         android.content.Context context = appContext;
@@ -1074,8 +1094,7 @@ public final class NativeBridge {
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT
                             | android.app.PendingIntent.FLAG_IMMUTABLE);
             android.app.Notification notification =
-                    new android.app.Notification.Builder(context, DONE_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_stat_rclaw)
+                    AppNotifications.builder(context, DONE_CHANNEL_ID)
                             .setContentTitle(context.getString(R.string.turn_done_title))
                             .setContentText(text)
                             .setStyle(new android.app.Notification.BigTextStyle().bigText(text))
@@ -1117,14 +1136,12 @@ public final class NativeBridge {
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT
                             | android.app.PendingIntent.FLAG_IMMUTABLE);
             android.app.Notification notification =
-                    new android.app.Notification.Builder(context, ASK_USER_CHANNEL_ID)
-                            .setSmallIcon(R.drawable.ic_stat_rclaw)
+                    AppNotifications.builder(context, ASK_USER_CHANNEL_ID)
                             .setContentTitle(title)
                             .setContentText(body)
                             .setContentIntent(openIntent)
                             .setAutoCancel(true)
                             .setOnlyAlertOnce(true)
-                            .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
                             .build();
             manager.notify(questionId, ASK_USER_NOTIFICATION_ID_BASE, notification);
         } catch (RuntimeException error) {

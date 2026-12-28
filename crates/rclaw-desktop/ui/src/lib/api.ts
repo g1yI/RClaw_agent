@@ -251,63 +251,12 @@ export interface WebVendorDto {
   models: WebModelDto[];
 }
 
-/** 多模型对比：参与者。 */
-export interface MultiParticipantDto {
-  id: string;
-  vendor: string;
-  model: string;
-  label: string;
-  effort: string | null;
-  search: boolean;
-  position: number;
-  login_state: string;
-}
-export interface MultiMessageDto {
-  id: string;
-  participant_id: string;
-  round_id: string;
-  role: string;
-  content: string;
-  status: string | null;
-  error_code: string | null;
-  ts: number;
-}
-export interface MultiAttemptDto {
-  id: string;
-  participant_id: string;
-  attempt_no: number;
-  /** 入轮时的展示名快照（总结归因不随改名漂移）。 */
-  label: string;
-  state: string;
-  error_code: string | null;
-}
-export interface MultiRoundDto {
-  id: string;
-  user_text: string;
-  created_ts: number;
-  state: string;
-  attempts: MultiAttemptDto[];
-}
-export interface MultiSummaryDto {
-  id: string;
-  round_id: string | null;
-  summarizer: string;
-  template: string;
-  content: string;
-  ts: number;
-}
 export interface MultiChatDto {
-  id: string;
-  title: string;
-  created_ts: number;
-  updated_ts: number;
-  participants: MultiParticipantDto[];
-  messages: MultiMessageDto[];
-  rounds: MultiRoundDto[];
-  summaries: MultiSummaryDto[];
+  members: { id: string; label: string; preview: string }[];
+  legacy: [string, string][];
+  summaries: [string, string][];
 }
 
-/** 多模型对比：侧栏会话摘要（不拉全量 detail，只有标题/时间/席位数量）。 */
 export interface MultiChatBrief {
   id: string;
   title: string;
@@ -315,59 +264,13 @@ export interface MultiChatBrief {
   participants: number;
 }
 
-/** 多模型对比：外发预览中的一个接收方（§26.1）。 */
-export interface MultiSendReceipt {
-  chat_id: string;
-  round_id: string;
-  run_id: string;
-  attempt_ids: string[];
-  /** 本次未派发、需要重新确认的目标。 */
-  needs_confirmation: string[];
-}
-
-export interface MultiPreviewParticipant {
-  participant_id: string;
-  label: string;
-  vendor: string;
-  model: string;
-  effort: string | null;
-  search: boolean;
-  login_state: string;
-  endpoint_hint: string | null;
-  history_messages: number;
-  history_chars: number;
-  projected_chars: number;
-}
-
-/** 总结预览里的一个来源（成功正文或安全失败标记）。 */
-export interface MultiPreviewSource {
-  label: string;
-  vendor: string;
-  model: string;
-  chars: number;
-  failed: boolean;
-}
-
-/** 多模型对比：外发预览票据（send | retry | summary）。 */
-export interface MultiPreviewDto {
+export interface SummaryPreview {
   preview_id: string;
-  kind: string;
-  chat_id: string;
-  round_id: string | null;
-  user_text: string;
-  participants: MultiPreviewParticipant[];
-  unavailable: string[];
-  summarizer_model: string | null;
-  summarizer_effort: string | null;
-  summarizer_search: boolean;
-  resolved_summarizer: string | null;
-  /** 确认页展示的实际接收端点（去凭据/查询参数）。 */
-  endpoint_hint?: string | null;
-  resolved_model_label?: string | null;
-  template: string | null;
-  sources: MultiPreviewSource[];
-  /** summary：因字符上限被整条省略的回答数（0=无省略）。 */
-  summary_omitted?: number;
+  endpoint: string;
+  model: string;
+  sources: { label: string; chars: number }[];
+  omitted: number;
+  prompt: string;
 }
 
 /** 登录窗口轮询结果。 */
@@ -462,6 +365,7 @@ export interface AskQuestion {
   options: AskOption[];
   allowFreeText?: boolean;
   multiSelect?: boolean;
+  dialog?: boolean;
 }
 
 /** 单题应答：selected 是选项 value（多选可多个）；other 仅 allowFreeText 题。 */
@@ -1251,7 +1155,16 @@ export interface BotEntry {
   description: string;
   persona: string;
   provider: string | null;
+  model: string | null;
+  effort: string | null;
   denied_tools: string[];
+}
+
+export interface BotProvider {
+  name: string;
+  default_model: string;
+  efforts: ThinkingOption[];
+  models: ModelOption[];
 }
 
 export type BotMemoryTarget = "memory" | "user";
@@ -1873,120 +1786,19 @@ export const api = {
       expectedRevision,
     }),
 
-  /** 多模型对比：新建会话（返回空详情）。 */
-  multiChatCreate: (title?: string) =>
-    invoke<MultiChatDto>("multi_chat_create", { title }),
-
+  multiChatCreate: (count: number, title: string) =>
+    invoke<string>("multi_chat_create", { count, title }),
   multiChatGet: (id: string) => invoke<MultiChatDto>("multi_chat_get", { id }),
-
-  multiChatList: () => invoke<MultiChatDto[]>("multi_chat_list"),
-
-  /** 侧栏会话摘要：直接读库，不带每席线程与总结正文。 */
   multiChatListBrief: () => invoke<MultiChatBrief[]>("multi_chat_list_brief"),
-
   multiChatDelete: (id: string) => invoke<void>("multi_chat_delete", { id }),
-
-  /** 重命名对比会话（后端校验长度/空串；空串=拒绝，无自动派生语义）。 */
   multiChatRename: (id: string, title: string) =>
     invoke<void>("multi_chat_rename", { id, title }),
+  multiChatPreview: (chatId: string, summarizerModel: string, template: string) =>
+    invoke<SummaryPreview>("multi_chat_preview", { chatId, summarizerModel, template }),
+  multiChatSummarize: (chatId: string, summarizerModel: string, template: string, previewId: string) =>
+    invoke<string>("multi_chat_summarize", { chatId, summarizerModel, template, previewId }),
 
-  multiChatAddParticipant: (
-    chatId: string,
-    vendor: string,
-    model: string,
-    effort?: string | null,
-    search?: boolean,
-    label?: string | null,
-  ) =>
-    invoke<MultiChatDto>("multi_chat_add_participant", {
-      chatId,
-      vendor,
-      model,
-      effort,
-      search,
-      label,
-    }),
-
-  multiChatUpdateParticipant: (
-    participantId: string,
-    model?: string | null,
-    effort?: string | null,
-    search?: boolean,
-    label?: string | null,
-  ) =>
-    invoke<void>("multi_chat_update_participant", {
-      participantId,
-      model,
-      effort,
-      search,
-      label,
-    }),
-
-  multiChatRemoveParticipant: (participantId: string) =>
-    invoke<void>("multi_chat_remove_participant", { participantId }),
-
-  /** 生成外发预览票据（§26.1 / §26.3）；发送/重试/总结必须携带票据。 */
-  multiChatPreview: (params: {
-    chatId: string;
-    kind: "send" | "retry" | "summary";
-    text?: string | null;
-    roundId?: string | null;
-    participantId?: string | null;
-    summarizerModel?: string | null;
-    summarizerEffort?: string | null;
-    summarizerSearch?: boolean | null;
-    template?: string | null;
-  }) => invoke<MultiPreviewDto>("multi_chat_preview", params),
-
-  /** 广播一轮（立即返回 round_id；结果走 multi_chat_* 事件）。 */
-  multiChatSend: (chatId: string, text: string, previewId: string) =>
-    invoke<MultiSendReceipt>("multi_chat_send", { chatId, text, previewId }),
-
-  multiChatRetry: (
-    chatId: string,
-    participantId: string,
-    roundId: string,
-    previewId: string,
-  ) =>
-    invoke<MultiSendReceipt>("multi_chat_retry", {
-      chatId,
-      participantId,
-      roundId,
-      previewId,
-    }),
-
-  /** 取消整轮（participantId 为空）或单个参与者当前尝试。 */
-  multiChatCancel: (chatId: string, participantId?: string | null, activeOnly = false) =>
-    invoke<boolean>("multi_chat_cancel", { chatId, participantId, activeOnly }),
-
-  /** 对比和总结共用付费配置。participant_model 为空表示已列出同款模型。 */
-  multiChatSummaryModels: () =>
-    invoke<Array<{ value: string; label: string; participant_model: string | null }>>(
-      "multi_chat_summary_models",
-      {},
-    ),
-
-  /** 总结（summarizerModel: "paid" / "paid:<model>" / free canonical id）。 */
-  multiChatSummarize: (
-    chatId: string,
-    summarizerModel: string,
-    template: string,
-    roundId: string | null,
-    summarizerEffort: string | null,
-    summarizerSearch: boolean,
-    previewId: string,
-  ) =>
-    invoke<string>("multi_chat_summarize", {
-      chatId,
-      summarizerModel,
-      template,
-      roundId,
-      summarizerEffort,
-      summarizerSearch,
-      previewId,
-    }),
-
-/** 免费网页模型：厂商登录态 + 全量目录。 */
+  /** 免费网页模型：厂商登录态 + 全量目录。 */
   webVendors: () => invoke<WebVendorDto[]>("web_vendors"),
 
   /** C2 打包入口文档握手（R15 P1-01）：前端脚本加载后调用，证明当前主 WebView
@@ -2029,7 +1841,7 @@ export const api = {
   webGlmPhoneLogin: (phone: string, code: string) =>
     invoke<void>("web_glm_phone_login", { phone, code, proof: docProof() }),
 
-  /** 会话的联网搜索开关（仅免费网页模型）。 */
+  /** 会话的联网搜索开关（厂商搜索或搜索工具）。 */
   chatSetWebSearch: (
     chatId: string,
     enabled: boolean,
@@ -2973,8 +2785,8 @@ export const api = {
   botMemoryUpdate: (name: string, change: BotMemoryChange) =>
     invoke<void>("bot_memory_update", { name, change }),
 
-  /** Bot Mode：可选 provider 名（bot 编辑器固定模型下拉）。 */
-  botProviders: () => invoke<string[]>("bot_providers"),
+  /** Bot Mode：配置可用的账户、模型和思考档位。 */
+  botProviders: () => invoke<BotProvider[]>("bot_providers"),
 
   /** Bot Mode：创建 / 覆盖保存 bot 定义（下一 turn 生效）。 */
   botSave: (input: {
@@ -2983,6 +2795,8 @@ export const api = {
     description: string;
     persona: string;
     provider: string | null;
+    model: string | null;
+    effort: string | null;
     deniedTools: string[];
   }) =>
     invoke<void>("bot_save", {
@@ -2991,6 +2805,8 @@ export const api = {
       description: input.description,
       persona: input.persona,
       provider: input.provider,
+      model: input.model,
+      effort: input.effort,
       deniedTools: input.deniedTools,
     }),
 
@@ -3001,18 +2817,8 @@ export const api = {
   groupsList: () => invoke<GroupRoom[]>("groups_list"),
 
   /** Bot Mode：创建群聊（成员为已注册 bot 名，2..=6 人）。 */
-  groupCreate: (
-    name: string,
-    members: string[],
-    webMembers?: Array<{
-      vendor: string;
-      model: string;
-      label: string;
-      effort?: string | null;
-      search?: boolean;
-    }>,
-  ) =>
-    invoke<GroupRoom>("group_create", { name, members, webMembers }),
+  groupCreate: (name: string, members: string[]) =>
+    invoke<GroupRoom>("group_create", { name, members }),
 
   /** Bot Mode：删除群聊（进行中先取消）。 */
   groupDelete: (id: string) => invoke<void>("group_delete", { id }),
@@ -3039,69 +2845,11 @@ export const api = {
     }),
 
   /** Bot Mode：发送群聊消息并触发一轮编排（结果经 group 事件推送）。 */
-  /** 群聊：外发预览（绑定房间/厂商/实际范围/账号代际）。
-   *  总结必须传同一个冻结的 memberId（预览/确认/派发共用）。 */
-  groupEgressPreview: (
-    id: string,
-    vendor: string,
-    purpose?: "member" | "summary",
-    draft?: string,
-    memberId?: string,
-  ) =>
-    invoke<{
-      preview_id: string;
-      vendor: string;
-      vendor_label: string;
-      messages: number;
-      chars: number;
-    }>("group_egress_preview", {
-      id,
-      vendor,
-      purpose,
-      draft,
-      memberId,
-      proof: docProof(),
-    }),
-
-  groupConfirmWebEgress: (
-    id: string,
-    vendor: string,
-    previewId: string,
-    purpose?: "member" | "summary",
-    draft?: string,
-    memberId?: string,
-  ) =>
-    invoke<void>("group_confirm_web_egress", {
-      id,
-      vendor,
-      previewId,
-      purpose,
-      draft,
-      memberId,
-      proof: docProof(),
-    }),
-
   groupSend: (id: string, text: string) => invoke<void>("group_send", { id, text }),
 
   /** 群聊：让指定成员对房间讨论做一次总结发言（§20.4）。 */
   groupSummarize: (id: string, memberId: string) =>
     invoke<void>("group_summarize", { id, memberId }),
-
-  /** 群聊：更新免费模型成员的档位/搜索/显示名（§22.4）。 */
-  groupUpdateWebMember: (
-    id: string,
-    model: string,
-    effort?: string | null,
-    search?: boolean,
-    label?: string | null,
-  ) =>
-    invoke<GroupRoom>("group_update_web_member", {
-      id,
-      model,
-      effort,
-      search,
-      label,
-    }),
 
   /** Bot Mode：取消进行中的群聊编排。 */
   groupCancel: (id: string) => invoke<void>("group_cancel", { id }),
@@ -3197,50 +2945,6 @@ export const api = {
     listen<AgentExecEvent>("agent_exec", (event) => cb(event.payload)),
 
   /** Bot Mode：群聊房间更新事件（载荷为房间 id，前端据此刷新）。 */
-  /** 多模型对比：流式增量。 */
-  onMultiChatDelta: (
-    cb: (payload: {
-      chat_id: string;
-      participant_id: string;
-      round_id: string;
-      attempt_id: string;
-      kind: string;
-      delta: string;
-    }) => void,
-  ): Promise<UnlistenFn> =>
-    listen("multi_chat_delta", (event) => cb(event.payload as never)),
-
-  /** 多模型对比：参与者状态。 */
-  onMultiChatState: (
-    cb: (payload: {
-      chat_id: string;
-      participant_id: string;
-      round_id: string;
-      attempt_id: string;
-      status: string;
-      error_code: string | null;
-    }) => void,
-  ): Promise<UnlistenFn> =>
-    listen("multi_chat_participant_state", (event) => cb(event.payload as never)),
-
-  /** 多模型对比：本轮全部参与者终结。 */
-  onMultiChatRoundDone: (
-    cb: (payload: { chat_id: string; round_id: string }) => void,
-  ): Promise<UnlistenFn> =>
-    listen("multi_chat_round_done", (event) => cb(event.payload as never)),
-
-  /** 多模型对比：总结开始（summary_id 用于路由增量）。 */
-  onMultiChatSummaryStarted: (
-    cb: (payload: { chat_id: string; summary_id: string }) => void,
-  ): Promise<UnlistenFn> =>
-    listen("multi_chat_summary_started", (event) => cb(event.payload as never)),
-
-  /** 多模型对比：总结流式增量。 */
-  onMultiChatSummaryDelta: (
-    cb: (payload: { chat_id: string; summary_id: string; delta: string }) => void,
-  ): Promise<UnlistenFn> =>
-    listen("multi_chat_summary_delta", (event) => cb(event.payload as never)),
-
   onGroup: (cb: (payload: { id: string }) => void): Promise<UnlistenFn> =>
     listen<{ id: string }>("group", (event) => cb(event.payload)),
 

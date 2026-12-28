@@ -413,19 +413,19 @@ pub enum SelectionIdentity {
         effort: Option<String>,
         search: bool,
     },
-    /// 付费 API 模型（会话级覆盖）。
+    /// 付费 API 模型（会话级覆盖或智能体固定模型）。
     Paid {
         config_name: String,
         model: String,
         route_tag: String,
     },
-    /// 没有会话覆盖：用 bot/主 provider（身份由 live provider 决定）。
+    /// 未指定模型，跟随主控的 live provider。
     Default,
 }
 
 /// 一轮对话实际走哪条路由（`session_route` 的解析结果）。
 pub enum SessionRoute {
-    /// 没有会话覆盖：用 bot/主 provider。
+    /// 未指定模型，跟随主控。
     Default,
     /// 付费 API 模型。
     Paid {
@@ -450,6 +450,8 @@ pub struct SlashRegistry {
     selected_provider: Mutex<String>,
     /// 跨 provider 切换的工厂；None 时只能在当前 provider 内切换。
     provider_factory: Option<ProviderFactory>,
+    /// 签票时读取智能体固定模型的实时快照，不能把它当作主控的默认路由。
+    bots: std::sync::Weak<crate::bots::BotRegistry>,
     /// web_search 顺序、手动启禁、健康状态及 fallback 开关的共享控制面。
     web_search_control: Option<Arc<WebSearchControl>>,
     /// 串行化运行时切换与 TOML 写回，避免多个会话的斜杠命令相互覆盖。
@@ -487,6 +489,7 @@ impl SlashRegistry {
             config_path,
             selected_provider: Mutex::new(selected_provider),
             provider_factory: None,
+            bots: std::sync::Weak::new(),
             web_search_control: None,
             config_mutation: Mutex::new(()),
             state_revision: AtomicU64::new(1),
@@ -564,6 +567,11 @@ impl SlashRegistry {
         self
     }
 
+    pub fn with_bot_registry(mut self, bots: &Arc<crate::bots::BotRegistry>) -> Self {
+        self.bots = Arc::downgrade(bots);
+        self
+    }
+
     /// 当前选中的 provider 名（含跨 provider 切换后的最新值）。
     pub fn selected_provider(&self) -> String {
         self.selected_provider
@@ -613,7 +621,7 @@ impl SlashRegistry {
                 vendor: None,
                 media: false,
                 efforts: crate::thinking::options_for_model(profile.model),
-                supports_search: false,
+                supports_search: self.web_search_control.is_some(),
                 catalog_stale: false,
                 default_thinking: None,
                 refreshable: false,
@@ -636,6 +644,60 @@ impl SlashRegistry {
             models,
             unavailable_reason: None,
         }
+    }
+
+    fn session_model_state(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        config: &ProviderConfig,
+    ) -> crate::thinking::ModelState {
+        let mut state = self.model_state_of(config);
+        // 初次打开与切换后的回执应用同一作用域，智能体会话不提供网页模型。
+        if !Self::web_scope_allowed(channel, chat_id) {
+            state.models.retain(|option| option.tier != "free");
+        }
+        state
+    }
+
+    /// 智能体按显式账户选型，不能因同厂商多个条目而切到主控账户。
+    pub fn bot_models(&self, config: &ProviderConfig) -> Vec<crate::thinking::ModelOption> {
+        self.paid_model_options()
+            .into_iter()
+            .filter(|option| {
+                resolve_model_spec(&option.model).is_some_and(|profile| {
+                    config.flavor == profile_flavor(profile)
+                        && same_origin_official(&config.base_url, profile)
+                        && matches!(config.auth, rclaw_llm::AuthScheme::Bearer)
+                        && self.check_session_window(profile).is_ok()
+                })
+            })
+            .map(|mut option| {
+                option.provider = config.name.clone();
+                option
+            })
+            .collect()
+    }
+
+    pub fn bot_provider(
+        &self,
+        name: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Arc<dyn rclaw_llm::Provider>, String> {
+        if let Some(model) = model {
+            // 复用会话的档位、上下文预算、能力族、鉴权和官方同源校验。
+            return self
+                .build_session_from_saved_provider(name, None, model, effort, true)
+                .map(|(_, provider)| provider);
+        }
+        let mut config = self.provider_config_for(name)?;
+        if let Some(effort) = effort {
+            config = self.apply_session_reasoning(config, effort)?;
+        }
+        Ok(Arc::from(
+            rclaw_llm::build_provider(config).map_err(|error| error.to_string())?,
+        ))
     }
 
     /// 选择器里的免费网页模型（每个厂商的全部 live/内置模型）。
@@ -705,8 +767,7 @@ impl SlashRegistry {
         }
     }
 
-    /// 会话级模型状态：优先该 chat 的独立覆盖，否则用调用方给的默认（bot 固定
-    /// provider / 主 provider）配置。只读，不会修改全局 provider 或 rclaw.toml。
+    /// 会话级模型状态：按会话覆盖、智能体固定模型、默认配置的顺序解析。
     pub fn session_llm_state(
         &self,
         channel: &str,
@@ -747,31 +808,38 @@ impl SlashRegistry {
         }
         let config = self.effective_session_config(channel, chat_id, fallback);
         match config {
-            Some(config) => {
-                let mut model = self.model_state_of(&config);
-                // 内部会话（bot/grp/cron/heartbeat）不展示不可用的免费项。
-                if !Self::web_scope_allowed(channel, chat_id) {
-                    model.models.retain(|option| option.tier != "free");
+            Some(config) => crate::thinking::LlmState {
+                revision,
+                model: self.session_model_state(channel, chat_id, &config),
+                thinking: crate::thinking::state_from_config(&config),
+                search: self.paid_search_state(channel, chat_id),
+            },
+            None => {
+                let (provider, model) = self.unavailable_session_identity(channel, chat_id);
+                let can_switch = !provider.is_empty();
+                let mut models = Vec::new();
+                if can_switch {
+                    models = self.paid_model_options();
+                    if Self::web_scope_allowed(channel, chat_id) {
+                        models.extend(self.web_model_options());
+                    }
                 }
                 crate::thinking::LlmState {
                     revision,
-                    model,
-                    thinking: crate::thinking::state_from_config(&config),
+                    model: crate::thinking::ModelState {
+                        supported: can_switch,
+                        provider,
+                        model,
+                        models,
+                        unavailable_reason: can_switch.then(|| "invalid_selection".to_string()),
+                    },
+                    thinking: crate::thinking::ThinkingState::unsupported(
+                        String::new(),
+                        String::new(),
+                    ),
                     search: Default::default(),
                 }
             }
-            None => crate::thinking::LlmState {
-                revision,
-                model: crate::thinking::ModelState {
-                    supported: false,
-                    provider: String::new(),
-                    model: String::new(),
-                    models: Vec::new(),
-                    unavailable_reason: None,
-                },
-                thinking: crate::thinking::ThinkingState::unsupported(String::new(), String::new()),
-                search: Default::default(),
-            },
         }
     }
 
@@ -870,7 +938,7 @@ impl SlashRegistry {
         if self.invalid_web_selection_locked(channel, chat_id) {
             return Err("保存的免费模型选择已失效，请重新选择".to_string());
         }
-        match self.load_session_entry(channel, chat_id) {
+        match self.routed_session_entry(channel, chat_id) {
             Ok(Some(entry)) => Ok(SelectionIdentity::Paid {
                 config_name: entry.config.name.clone(),
                 model: entry.config.default_model.clone(),
@@ -909,7 +977,7 @@ impl SlashRegistry {
         if let Some(selection) = self.web_selection(channel, chat_id) {
             return self.web_route(channel, chat_id, selection);
         }
-        match self.load_session_entry(channel, chat_id) {
+        match self.routed_session_entry(channel, chat_id) {
             Ok(Some(entry)) => Ok(SessionRoute::Paid {
                 config: entry.config,
                 provider: entry.provider,
@@ -917,6 +985,41 @@ impl SlashRegistry {
             Ok(None) => Ok(SessionRoute::Default),
             Err(error) => Err(error),
         }
+    }
+
+    /// 会话覆盖优先；智能体默认模型只取本轮快照，不写入会话缓存，以便编辑后立即生效。
+    fn routed_session_entry(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<SessionModelEntry>, String> {
+        if let Some(entry) = self.load_session_entry(channel, chat_id)? {
+            return Ok(Some(entry));
+        }
+        self.bot_session_entry(channel, chat_id)
+    }
+
+    fn bot_session_entry(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<SessionModelEntry>, String> {
+        let Some(provider) = self
+            .bots
+            .upgrade()
+            .and_then(|bots| bots.persona_for_chat(channel, chat_id))
+            .and_then(|persona| persona.provider.clone())
+        else {
+            return Ok(None);
+        };
+        let config = provider
+            .config_snapshot()
+            .ok_or("智能体固定模型不可用，请在设置中检查模型和思考档位")?;
+        Ok(Some(SessionModelEntry {
+            config,
+            provider,
+            profile_params: false,
+        }))
     }
 
     fn web_route(
@@ -1068,6 +1171,30 @@ impl SlashRegistry {
         })
     }
 
+    // 保留不可用账户的身份用于显示和显式切换，不暴露主控身份或思考档位。
+    fn unavailable_session_identity(&self, channel: &str, chat_id: &str) -> (String, String) {
+        if let Ok(Some(raw)) = self.load_session_selection(channel, chat_id) {
+            let field = |name: &str, fallback: &str| {
+                let value = raw[name]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(fallback);
+                rclaw_store::redact::safe_display_text(value, fallback).into_owned()
+            };
+            return (field("provider", "未知账户"), field("model", "未知模型"));
+        }
+        self.bots
+            .upgrade()
+            .and_then(|bots| bots.persona_for_chat(channel, chat_id))
+            .and_then(|bot| {
+                let provider = bot.def.provider.clone()?;
+                let model = bot.def.model.clone().unwrap_or_else(|| "默认模型".into());
+                Some((provider, model))
+            })
+            .unwrap_or_default()
+    }
+
     /// 会话当前身份 `(provider, model)`（web 选择时 provider 是厂商 id）。
     fn session_identity(
         &self,
@@ -1082,7 +1209,7 @@ impl SlashRegistry {
         }
         match self.effective_session_config(channel, chat_id, fallback) {
             Some(config) => (config.name, config.default_model),
-            None => (String::new(), String::new()),
+            None => self.unavailable_session_identity(channel, chat_id),
         }
     }
 
@@ -1250,7 +1377,30 @@ impl SlashRegistry {
         Ok(wrote)
     }
 
-    /// 设置某会话的联网搜索开关（仅 Web 模型）。
+    /// 付费模型沿用已配置的搜索工具。开关按会话保存，切换模型或档位时不重置。
+    pub(crate) fn paid_search_state(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> crate::thinking::SearchState {
+        let supported =
+            self.web_search_control.is_some() && Self::web_scope_allowed(channel, chat_id);
+        let current = supported
+            && self.session_store.as_ref().is_some_and(|store| {
+                match store
+                    .journal()
+                    .kv_get(&format!("session-search/{channel}/{chat_id}"))
+                {
+                    Ok(None) => true,
+                    Ok(Some(value)) => value.as_bool().unwrap_or(false),
+                    Err(_) => false,
+                }
+            });
+        crate::thinking::SearchState { supported, current }
+    }
+
+    /// 网页模型使用厂商原生搜索，付费模型控制当前会话的搜索工具。
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_session_web_search_at(
         &self,
@@ -1288,7 +1438,30 @@ impl SlashRegistry {
             return Err("免费模型选择已失效，请重新选择模型".to_string());
         }
         let Some(mut selection) = self.web_selection_locked(channel, chat_id) else {
-            return Err("联网搜索只对免费网页模型开放".to_string());
+            if !self.paid_search_state(channel, chat_id).supported {
+                return Err("当前会话未启用搜索服务".into());
+            }
+            let config = self
+                .effective_session_config(channel, chat_id, fallback)
+                .ok_or("读取当前模型失败")?;
+            let store = self.session_store.as_ref().ok_or("会话存储不可用")?;
+            store
+                .journal()
+                .kv_set(
+                    &format!("session-search/{channel}/{chat_id}"),
+                    &serde_json::json!(enabled),
+                )
+                .map_err(|error| format!("保存搜索设置失败: {error}"))?;
+            let revision = self.set_session_revision(&key, current_revision + 1);
+            return Ok(crate::thinking::LlmState {
+                revision,
+                model: self.session_model_state(channel, chat_id, &config),
+                thinking: crate::thinking::state_from_config(&config),
+                search: crate::thinking::SearchState {
+                    supported: true,
+                    current: enabled,
+                },
+            });
         };
         let model = self
             .web_models
@@ -1757,7 +1930,8 @@ impl SlashRegistry {
             .map_err(|error| format!("保存外发确认失败: {error}"))
     }
 
-    /// 当前 chat 的独立 provider（没有覆盖时 None，调用方回落到 bot/主 provider）。
+    /// 普通 chat 的独立 provider（没有覆盖时 None，调用方回落到主 provider）。
+    /// 智能体会话必须用 [`Self::bot_session_override`] 区分没有覆盖和覆盖失效。
     ///
     /// 只读缓存/持久化；构建失败（例如旧模型已从配置删除）记录告警并返回 None，
     /// 不让一轮对话因为过期的会话选择而失败。
@@ -1799,6 +1973,19 @@ impl SlashRegistry {
                 None
             }
         }
+    }
+
+    /// 智能体交接没有普通用户提交票据。直接读取已保存的覆盖，失败时让本轮明确拒绝，
+    /// 绝不能把「覆盖失效」当作「跟随智能体」而改投另一账户。
+    pub(crate) fn bot_session_override(
+        &self,
+        channel: &str,
+        chat_id: &str,
+    ) -> Result<Option<Arc<dyn rclaw_llm::Provider>>, String> {
+        let _guard = self.session_mutation_guard()?;
+        self.load_session_entry(channel, chat_id)
+            .map(|entry| entry.map(|entry| entry.provider))
+            .map_err(|_| "智能体会话模型不可用，请重新选择模型。".to_string())
     }
 
     /// 设置某会话的模型（不写 rclaw.toml，不影响其它会话）。
@@ -1871,10 +2058,9 @@ impl SlashRegistry {
                 return Ok(self.web_llm_state(channel, chat_id, revision, selection));
             }
         }
-        let current = self
-            .effective_session_config(channel, chat_id, fallback)
-            .ok_or_else(|| "读取当前模型失败".to_string())?;
-        let (config, provider) = self.build_session_provider(model, None, Some(&current))?;
+        // 只有显式换模型可从失效的固定账户恢复；调档仍必须拿到当前真实配置。
+        let current = self.effective_session_config(channel, chat_id, fallback);
+        let (config, provider) = self.build_session_provider(model, None, current.as_ref())?;
         self.persist_session_selection(
             channel,
             chat_id,
@@ -1900,9 +2086,9 @@ impl SlashRegistry {
         let revision = self.set_session_revision(&key, current_revision + 1);
         Ok(crate::thinking::LlmState {
             revision,
-            model: self.model_state_of(&config),
+            model: self.session_model_state(channel, chat_id, &config),
             thinking: crate::thinking::state_from_config(&config),
-            search: Default::default(),
+            search: self.paid_search_state(channel, chat_id),
         })
     }
 
@@ -1988,7 +2174,12 @@ impl SlashRegistry {
             .lock()
             .ok()
             .and_then(|cache| cache.get(&key).map(|entry| entry.profile_params))
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                self.bots
+                    .upgrade()
+                    .and_then(|bots| bots.persona_for_chat(channel, chat_id))
+                    .is_some_and(|bot| bot.def.model.is_some())
+            });
         let model = current.default_model.clone();
         let config = self.apply_session_reasoning(current.clone(), value)?;
         let provider: Arc<dyn rclaw_llm::Provider> = Arc::from(
@@ -2017,9 +2208,9 @@ impl SlashRegistry {
         let revision = self.set_session_revision(&key, current_revision + 1);
         Ok(crate::thinking::LlmState {
             revision,
-            model: self.model_state_of(&config),
+            model: self.session_model_state(channel, chat_id, &config),
             thinking: crate::thinking::state_from_config(&config),
-            search: Default::default(),
+            search: self.paid_search_state(channel, chat_id),
         })
     }
 
@@ -2029,8 +2220,14 @@ impl SlashRegistry {
     pub fn forget_session_model(&self, channel: &str, chat_id: &str) {
         let _guard = self.config_mutation.lock();
         self.forget_session_model_cached_only_locked(channel, chat_id);
-        let key = session_model_key(channel, chat_id);
+        let key = rclaw_store::session::session_model_key(channel, chat_id);
         if let Some(store) = self.session_store.as_ref() {
+            if let Err(error) = store
+                .journal()
+                .kv_delete(&format!("session-search/{channel}/{chat_id}"))
+            {
+                tracing::warn!(%error, "删除会话搜索设置失败");
+            }
             if let Err(error) = store.journal().kv_delete(&key) {
                 tracing::warn!(%error, "删除会话模型 kv 失败");
             }
@@ -2145,9 +2342,16 @@ impl SlashRegistry {
         fallback: Option<&ProviderConfig>,
     ) -> Option<ProviderConfig> {
         let key = session_model_key(channel, chat_id);
-        if let Ok(cache) = self.session_models.lock() {
-            if let Some(entry) = cache.get(&key) {
-                return Some(entry.config.clone());
+        let bot = self
+            .bots
+            .upgrade()
+            .and_then(|bots| bots.persona_for_chat(channel, chat_id))
+            .is_some();
+        if !bot || self.session_store.is_none() {
+            if let Ok(cache) = self.session_models.lock() {
+                if let Some(entry) = cache.get(&key) {
+                    return Some(entry.config.clone());
+                }
             }
         }
         match self.load_session_entry(channel, chat_id) {
@@ -2156,22 +2360,19 @@ impl SlashRegistry {
                 if let Ok(mut cache) = self.session_models.lock() {
                     cache.insert(key, entry);
                 }
-                Some(config)
+                return Some(config);
             }
+            Ok(None) => {}
+            // 例如同步来的账户在本机不存在。发送会拒绝该选择，界面也只允许明确改选。
+            Err(_) => return None,
+        }
+        // 与发送使用同一份 live provider。固定模型失效时不能调档并写入主控账户。
+        match self.bot_session_entry(channel, chat_id) {
+            Ok(Some(entry)) => Some(entry.config),
             Ok(None) => fallback
                 .cloned()
                 .or_else(|| self.provider.current_config().ok()),
-            Err(error) => {
-                tracing::warn!(
-                    channel,
-                    chat_id,
-                    %error,
-                    "会话模型覆盖读取失败，回退到默认 provider"
-                );
-                fallback
-                    .cloned()
-                    .or_else(|| self.provider.current_config().ok())
-            }
+            Err(_) => None,
         }
     }
 

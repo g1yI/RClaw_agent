@@ -10,6 +10,27 @@ fn static_schemas() -> Vec<ToolSchema> {
 }
 
 #[test]
+fn disabling_search_also_blocks_calls_from_history() {
+    let mut schemas = static_schemas();
+    let mut state = TurnState::new(&schemas);
+    for name in ["web_search", "zhipu_search", "tavily_extract"] {
+        schemas.push(ToolSchema {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+        });
+    }
+    state.disable_search(&mut schemas);
+    state.begin_batch();
+    assert_eq!(schemas.len(), 1);
+    assert_eq!(schemas[0].name, "shell");
+    for name in ["web_search", "zhipu_search", "tavily_extract"] {
+        assert!(state.denied_tools.contains(name));
+    }
+    assert!(!state.denied_tools.contains("shell"));
+}
+
+#[test]
 fn begin_batch_resets_scope_flags_but_keeps_sticky_state() {
     let mut state = TurnState::new(&static_schemas());
     state.skill_manage_succeeded = true;

@@ -105,7 +105,7 @@ export default function ModelThinkingPicker({
   suspended?: boolean;
   onModelSelect: (model: string, expected: LlmState) => Promise<void>;
   onThinkingSelect: (value: string, expected: LlmState) => Promise<void>;
-  /** 联网搜索开关（仅当前免费模型声明能力时显示）。 */
+  /** 网页模型使用厂商搜索，付费模型使用已配置的搜索工具。 */
   onWebSearch?: (enabled: boolean, expected: LlmState) => Promise<void>;
   /** 未登录的免费模型：打开全自动登录窗口。 */
   onWebLogin?: (vendor: string, label: string) => void;
@@ -317,7 +317,8 @@ export default function ModelThinkingPicker({
 
   // 模型行渲染（付费/免费共用；免费行带徽章/登录态/凭据管理）。
   const renderModelRow = (option: ModelOption, tier: "paid" | "free") => {
-    const selected = option.model === selectedId;
+    // 同步来的账户在本机失效时，允许用户重新选择同名模型，使用本机可用账户。
+    const selected = option.model === selectedId && unavailableReason !== "invalid_selection";
     // 清言游客可聊（方案 B）：glm-web 的模型行不被 needs_login 禁用。
     const needsLogin =
       tier === "free" &&

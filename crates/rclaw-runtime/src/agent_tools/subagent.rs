@@ -17,11 +17,17 @@ pub(super) struct AgentTaskSpec {
     /// 与 source_channel 一样由运行时注入（`_rclaw_source_chat`），不暴露在工具 schema。
     #[serde(default)]
     pub(super) origin_chat_id: String,
-    /// 子代理独立模型（ZCode 移植 · Layer 2b）：`[[llm.providers]]` 里的 provider 名。
-    /// 运行期经 model_factory 解析；None / 嵌入方未注入 factory 时回落主 provider
-    /// （名字合法性已在工具入参校验期把关）。
+    /// 具体模型 ID 或兼容旧配置的 provider 名。None 继承发起轮的实际模型。
     #[serde(default)]
     pub(super) model: Option<String>,
+    /// 仅运行时写入。旧快照没有绑定，不从工具参数接受指纹。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_binding: Option<String>,
+    /// 依赖图像读取的任务不能退化成纯文本推理。旧任务不要求此能力。
+    #[serde(default)]
+    pub(super) require_multimodal: bool,
+    #[serde(default)]
+    pub(super) search_disabled: bool,
     /// 计划步骤上下文（Layer 3）：由 PlanRun 构造步骤时注入，escalate 用它定位 journal。
     #[serde(default)]
     pub(super) plan_id: Option<String>,
@@ -125,6 +131,11 @@ pub(super) fn parse_agent_task(input: &Value, idx: usize) -> Result<AgentTaskSpe
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string),
+        model_binding: None,
+        require_multimodal: get_bool(input, "require_multimodal"),
+        search_disabled: TURN_SEARCH_DISABLED
+            .try_with(|value| *value)
+            .unwrap_or(false),
         plan_id: None,
         step_id: None,
         isolation,
@@ -297,7 +308,7 @@ pub(super) fn parse_structured_handoff(
     text: &str,
     spec: &AgentTaskSpec,
     max_chars: usize,
-) -> StructuredHandoff {
+) -> (StructuredHandoff, bool) {
     let value = text
         .find('{')
         .zip(text.rfind('}'))
@@ -325,7 +336,7 @@ pub(super) fn parse_structured_handoff(
         .unwrap_or(text)
         .trim()
         .to_string();
-    bound_structured_handoff(
+    let handoff = bound_structured_handoff(
         StructuredHandoff {
             goal: spec.task.clone(),
             summary,
@@ -335,7 +346,22 @@ pub(super) fn parse_structured_handoff(
             validation: string_list("validation"),
         },
         max_chars,
-    )
+    );
+    // 后台快照只有交接字段。除长度截断外，额外 JSON 字段和正文附注也会丢失。
+    let body = text.trim();
+    let complete = handoff.summary == body
+        || (body.starts_with('{')
+            && body.ends_with('}')
+            && value
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|fields| {
+                    let retained = json!(&handoff);
+                    fields
+                        .iter()
+                        .all(|(k, v)| retained.get(k.as_str()) == Some(v))
+                }));
+    (handoff, complete)
 }
 
 pub(super) fn bound_structured_handoff(

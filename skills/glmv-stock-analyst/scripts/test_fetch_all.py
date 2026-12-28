@@ -15,6 +15,20 @@ import fetch_all
 
 
 class FetchReportsTests(unittest.TestCase):
+    def test_same_stock_same_second_gets_independent_report_directories(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(fetch_all, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = "20260723_201855"
+            first = fetch_all._new_output_directory(root, "00700")
+            with open(os.path.join(first, "extra_context.txt"), "w") as private:
+                private.write("first session")
+            second = fetch_all._new_output_directory(root, "00700")
+            self.assertNotEqual(first, second)
+            self.assertTrue(os.path.isabs(second))
+            self.assertEqual(os.listdir(second), [])
+            for invalid in ("../outside", "a\\b", "C:outside", "a\nOUTPUT_DIR=b"):
+                with self.assertRaises(ValueError):
+                    fetch_all._new_output_directory(root, invalid)
+
     @mock.patch.object(fetch_all, "_http_json")
     def test_fetch_reports_stops_when_recent_year_has_15_reports(self, http_json):
         http_json.return_value = {

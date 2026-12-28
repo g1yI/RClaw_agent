@@ -13425,7 +13425,7 @@ impl TurnManager {
                 }
             }
         };
-        let bot_reject_reason = if bot_scoped {
+        let mut bot_reject_reason = if bot_scoped {
             if unstable {
                 Some("该智能体配置正在变更，请稍后重试。".to_string())
             } else if persona.is_none() {
@@ -13440,6 +13440,19 @@ impl TurnManager {
             }
         } else {
             None
+        };
+        // 交接和群聊也冻结本次覆盖。失效的选择走同一拒绝回执，调用者无需等到超时。
+        let bot_override = match (&persona, &self.slash) {
+            (Some(_), Some(slash)) => {
+                match slash.bot_session_override(&msg.channel, &msg.chat_id) {
+                    Ok(provider) => provider,
+                    Err(reason) => {
+                        bot_reject_reason = Some(reason);
+                        None
+                    }
+                }
+            }
+            _ => None,
         };
         let bot_ctx = crate::bots::BotTurnCtx {
             bot_name: persona.as_ref().map(|p| p.name.clone()),
@@ -13607,6 +13620,7 @@ impl TurnManager {
                                     event_rx,
                                     event_tx_for_inner,
                                     persona,
+                                    bot_override,
                                 ),
                             ),
                         ),
@@ -13747,6 +13761,7 @@ impl TurnManager {
         mut event_rx: mpsc::Receiver<Interjection>,
         event_tx: mpsc::Sender<Interjection>,
         persona: Option<Arc<crate::bots::BotPersona>>,
+        bot_override: Option<Arc<dyn rclaw_llm::Provider>>,
     ) -> Vec<BusMessage> {
         let is_cron = msg.is_cron_task();
         let cli = msg.channel == CHANNEL_CLI;
@@ -13844,12 +13859,14 @@ impl TurnManager {
             .unwrap_or_else(|| self.memory.clone());
         // 模型选择的优先级：本会话独立覆盖 > bot 固定 provider > 主 provider。
         // 会话覆盖只影响这个 chat，不写 rclaw.toml；bot/主 provider 仍作为默认。
-        let base_provider = self
-            .slash
-            .as_ref()
-            .and_then(|slash| slash.session_provider(&msg.channel, &msg.chat_id))
-            .or_else(|| persona.as_ref().and_then(|p| p.provider.clone()))
-            .unwrap_or_else(|| self.provider.clone());
+        let base_provider = if let Some(bot) = &persona {
+            bot_override.or_else(|| bot.provider.clone())
+        } else {
+            self.slash
+                .as_ref()
+                .and_then(|slash| slash.session_provider(&msg.channel, &msg.chat_id))
+        }
+        .unwrap_or_else(|| self.provider.clone());
         // 固定本次 turn 的 provider 快照：模型选择器在 turn 中途切换时，本 turn 的能力判断、
         // 输出预算、工具链与重试继续用同一份配置；下一 turn 才用新模型。
         let turn_provider = base_provider
@@ -13895,9 +13912,16 @@ impl TurnManager {
 
         // 静态 schema 只读；共享循环状态（含动态 Manifest 工具集）由 TurnState 拥有。
         // 工具面口径见 `request_tool_schemas`（桌面版禁能开关从下一 turn 生效）。
-        let static_schema = self.request_tool_schemas(persona.as_deref());
+        let mut static_schema = self.request_tool_schemas(persona.as_deref());
         let mut state = TurnState::new(&static_schema);
         state.apply_persona(persona.as_deref());
+        let search_disabled = self.slash.as_ref().is_some_and(|slash| {
+            let search = slash.paid_search_state(&msg.channel, &msg.chat_id);
+            search.supported && !search.current
+        });
+        if search_disabled {
+            state.disable_search(&mut static_schema);
+        }
         // skills 目录扫描每 turn 一次：激活检测与动态上下文共享该缓存。
         let catalog = SkillCatalog::new(&self.layout);
 
@@ -15319,7 +15343,7 @@ impl TurnManager {
                         // 三层验证通过后才允许正常结束。
                         // 闸门在确有未解决错误时才附加披露块（evaluate_final_gate 第 5 步），
                         // 账本非空 ⇔ 本次交付正文带披露。
-                        disclosed_delivery = !run.unresolved_error_disclosure().is_empty();
+                        disclosed_delivery = run.has_unresolved_effect_errors();
                         // 目标阶段审计（docs/goal-stage-continuation.md）：只在候选通过
                         // 闸门、可能结束时跑一次（替换原来的异步后台审计），由运行时
                         // 复核结构化决策：continue 继续本 turn / blocked 保留目标交付 /
@@ -15368,7 +15392,7 @@ impl TurnManager {
                                 let note = compose_goal_pause_note(
                                     &goal_progress,
                                     None,
-                                    "本轮交付仍附带未确认完成的工具调用，未自动推进或清除目标。",
+                                    "仍有操作未确认成功，已保留目标并暂停自动推进。",
                                 );
                                 deliver_with_pause_note(
                                     note,
@@ -16452,13 +16476,19 @@ impl TurnManager {
                         cancelled = true;
                         break 'react;
                     }
-                    e = self.execute_tools_with_witness(
-                        &outcome,
-                        &msg,
-                        &mut state,
-                        &catalog,
-                        continuation_witness.as_ref(),
-                        Some(metadata_sink.clone()),
+                    e = crate::agent_tools::TURN_PROVIDER.scope(
+                        Some(turn_provider.clone()),
+                        crate::agent_tools::TURN_SEARCH_DISABLED.scope(
+                            search_disabled,
+                            self.execute_tools_with_witness(
+                                &outcome,
+                                &msg,
+                                &mut state,
+                                &catalog,
+                                continuation_witness.as_ref(),
+                                Some(metadata_sink.clone()),
+                            ),
+                        ),
                     ) => e,
                 };
                 run.set_active_manifest_tools(state.dynamic.active_names());

@@ -2492,7 +2492,10 @@ impl SessionStore {
     /// 删除全部会话级模型选择（`/clear` 全清时调用；幂等）。
     pub fn delete_all_session_models(&self) -> Result<()> {
         self.db.transaction(|tx| {
-            tx.execute("DELETE FROM kv WHERE key LIKE 'session-model/%'", [])?;
+            tx.execute(
+                "DELETE FROM kv WHERE key LIKE 'session-model/%' OR key LIKE 'session-search/%'",
+                [],
+            )?;
             Ok(())
         })
     }
@@ -2936,7 +2939,7 @@ impl SessionStore {
                  OR key LIKE 'session-goal-confirm/%' OR key LIKE 'session-goal-pending/%' \
                  OR key LIKE 'session-goal-pending-uncertain/%' OR key LIKE 'session-goal-checkpoint/%' \
                  OR key LIKE 'session-fork/%' \
-                 OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' \
+                 OR key LIKE 'session-title/%' OR key LIKE 'session-model/%' OR key LIKE 'session-search/%' \
                  OR key LIKE 'session-pin/%' OR key LIKE 'session-pin-pending/%' \
                  OR key LIKE 'ask-user-unanswered/%'",
                 [],

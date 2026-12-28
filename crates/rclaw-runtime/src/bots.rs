@@ -91,6 +91,30 @@ pub const HANDOFF_REPLY_MAX_CHARS: usize = HANDOFF_MESSAGE_MAX_CHARS + 2_000;
 /// provider 解析工厂：名字 → 可用 provider（bootstrap 读配置构建）。
 type ProviderFactory = Arc<dyn Fn(&str) -> Option<Arc<dyn Provider>> + Send + Sync>;
 
+/// 同步来的固定模型在本机不可用时保留可编辑的角色，但任何调用都不得把记忆发给主控。
+struct UnavailableBotProvider(String);
+
+#[async_trait]
+impl Provider for UnavailableBotProvider {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    async fn chat(&self, _: rclaw_core::ChatRequest) -> rclaw_llm::Result<rclaw_core::ChatOutcome> {
+        Err(rclaw_llm::LlmError::Config(
+            "智能体固定模型不可用，请检查模型与思考档位".into(),
+        ))
+    }
+
+    async fn chat_stream(
+        &self,
+        req: rclaw_core::ChatRequest,
+        _: rclaw_llm::OnText,
+    ) -> rclaw_llm::Result<rclaw_core::ChatOutcome> {
+        self.chat(req).await
+    }
+}
+
 /// 交接等待队列元素：(交接关联 id, 回执发送端)。
 type WaiterEntry = (u64, oneshot::Sender<HandoffOutcome>);
 
@@ -233,6 +257,7 @@ pub struct BotRegistry {
     /// 各持一把互斥锁做读改写，热重载恰逢在途 bot turn 时会丢一次写入。
     memories: Mutex<HashMap<String, BotMemorySlot>>,
     provider_factory: ProviderFactory,
+    model_registry: OnceLock<Arc<crate::SlashRegistry>>,
     memory_char_limit: usize,
     user_char_limit: usize,
     /// 装配终态的工具注册快照（bot 提示按注册差异裁剪的依据）。装配期分两段：
@@ -258,6 +283,7 @@ impl BotRegistry {
             inner: Mutex::new(HashMap::new()),
             memories: Mutex::new(HashMap::new()),
             provider_factory,
+            model_registry: OnceLock::new(),
             memory_char_limit,
             user_char_limit,
             tool_schemas: std::sync::Mutex::new(Vec::new()),
@@ -273,6 +299,26 @@ impl BotRegistry {
             .tool_schemas
             .lock()
             .expect("BotRegistry.tool_schemas 锁未被毒化") = schemas;
+    }
+
+    /// 普通会话与智能体共用模型目录和配置构造器。装配完成后随工具快照一起重载。
+    pub fn set_model_registry(&self, slash: Arc<crate::SlashRegistry>) {
+        let _ = self.model_registry.set(slash);
+    }
+
+    fn fixed_provider(&self, def: &BotDef) -> Option<Arc<dyn Provider>> {
+        let name = def.provider.as_deref()?;
+        if let Some(slash) = self.model_registry.get() {
+            match slash.bot_provider(name, def.model.as_deref(), def.effort.as_deref()) {
+                Ok(provider) => return Some(provider),
+                Err(error) => tracing::warn!(provider = name, %error, "智能体固定模型不可用"),
+            }
+        } else if def.model.is_none() && def.effort.is_none() {
+            if let Some(provider) = (self.provider_factory)(name) {
+                return Some(provider);
+            }
+        }
+        Some(Arc::new(UnavailableBotProvider(name.to_string())))
     }
 
     /// 重读 bot 定义并重建全部 persona（提示 / 记忆 / provider 一并刷新）。
@@ -298,17 +344,7 @@ impl BotRegistry {
                     })
                     .clone()
             };
-            let provider = def
-                .provider
-                .as_deref()
-                .and_then(|name| (self.provider_factory)(name));
-            if def.provider.is_some() && provider.is_none() {
-                tracing::warn!(
-                    bot = %name,
-                    provider = ?def.provider,
-                    "bot 固定的 provider 不存在，回退主 provider"
-                );
-            }
+            let provider = self.fixed_provider(&def);
             let tool_schemas = self
                 .tool_schemas
                 .lock()
@@ -807,6 +843,8 @@ mod tests {
                 description: String::new(),
                 persona: "测试".into(),
                 provider: None,
+                model: None,
+                effort: None,
                 denied_tools: vec![],
             }),
             memory: MemoryStore::new(layout),
@@ -828,6 +866,7 @@ mod tests {
             inner: Mutex::new(inner),
             memories: Mutex::new(HashMap::new()),
             provider_factory: Arc::new(|_| None),
+            model_registry: OnceLock::new(),
             memory_char_limit: 2200,
             user_char_limit: 1375,
             tool_schemas: std::sync::Mutex::new(Vec::new()),

@@ -81,11 +81,8 @@ impl TurnManager {
             return super::drain_leftovers(&mut event_rx);
         };
         if !crate::slash::SlashRegistry::web_scope_allowed(&msg.channel, &msg.chat_id) {
-            self.reply_web_error(
-                &msg,
-                "当前会话不允许使用免费网页模型（仅限普通用户会话与群聊成员轮）",
-            )
-            .await;
+            self.reply_web_error(&msg, "当前会话不允许使用免费网页模型（仅限普通用户会话）")
+                .await;
             return super::drain_leftovers(&mut event_rx);
         }
         let Some(web) = slash.web_models() else {

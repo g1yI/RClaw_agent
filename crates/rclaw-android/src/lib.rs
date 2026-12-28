@@ -1489,13 +1489,26 @@ pub fn consume_web_login_exit_witness_with_deadline(
 
 #[cfg(target_os = "android")]
 fn process_alive(pid: i32) -> bool {
-    // kill(pid, 0)：0=存在（同 UID 可投递），EPERM=存在但无权限，ESRCH=不存在。
+    // 同 UID 进程仍可投递时必须等其实际退出。只有无权投递的旧 PID
+    // 才需要向系统核对身份，避免把进程列表的短暂缺失当成真实退出。
     let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return true;
-    }
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    errno != libc::ESRCH
+    let login_pid = if result == 0 {
+        None
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => return false,
+            Some(libc::EPERM) => jni_bridge::web_login_pid(),
+            _ => None,
+        }
+    };
+    may_be_login_process(pid, login_pid)
+}
+
+/// 重启后旧 PID 可能属于当前宿主甚至其他 UID。查不到应用进程信息时
+/// 保留原有阻塞，不能把 JNI 故障当成登录进程已退出。
+#[cfg(any(target_os = "android", test))]
+fn may_be_login_process(pid: i32, login_pid: Option<i32>) -> bool {
+    pid != std::process::id() as i32 && login_pid.is_none_or(|current| pid == current)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2367,12 +2380,24 @@ fn foreign_pending() -> &'static Mutex<Vec<String>> {
     FOREIGN_PENDING.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// 初扫只发布一次，之后外来清单只减不增。未完成或正在发布时仍走有界回收。
+pub fn web_login_sweep_clear() -> bool {
+    WEB_LOGIN_SWEEP_DONE.get().is_some()
+        && foreign_pending()
+            .try_lock()
+            .is_ok_and(|pending| pending.is_empty())
+}
+
 /// 外来旧会话的就地重判（R30-03/R30-04）：持握手锁读**一次**内容并分类处置。
 /// 返回 true = 仍阻塞（存活进程/不可判定/清理失败）；false = 已清净或无需
 /// 阻塞（登记可移除）。取锁与各分支的磁盘操作共用**绝对截止**（R31-07/
 /// R33-07）：过期后不再开启新一轮清理/写入/消费登记。
 #[cfg(target_os = "android")]
 fn judge_foreign_session_with_deadline(session: &str, deadline: std::time::Instant) -> bool {
+    // 登录和验证码共用接收表，当前宿主已登记的会话只能由本地流程收口。
+    if bounded_lock(web_login_active(), deadline).is_none_or(|active| active.contains(session)) {
+        return true;
+    }
     let Some(_lock) = acquire_handshake_lock_deadline(session, deadline) else {
         // 取锁超时/领取撤销在途：保守阻塞（可能有活的 Activity）。
         return true;
@@ -2418,6 +2443,18 @@ fn judge_foreign_session_with_deadline(session: &str, deadline: std::time::Insta
                 return true;
             }
             record_web_login_finished(session, pid);
+            // 旧宿主已消失，旧 Activity 仍可能等待用户输入十分钟。按旧会话
+            // 通知退出，注册广播前的窗口则通过 abort 文件观察取消。仍须等
+            // PID 真正退出后才能清目录，不能用「已发送取消」代替退出确认。
+            if let Some(marker) = abort_marker_path(session) {
+                if !marker.exists() && std::time::Instant::now() < deadline {
+                    let _ = std::fs::write(marker, "abort=1\n");
+                    drop(_lock);
+                    if std::time::Instant::now() < deadline {
+                        cancel_web_login_window(session);
+                    }
+                }
+            }
             true
         }
         // 已退出：目录清理**成功**才删产物；失败继续阻塞（重试）。截止已过
@@ -5109,6 +5146,19 @@ pub mod jni_bridge {
         }
     }
 
+    pub(super) fn web_login_pid() -> Option<i32> {
+        let mut env = JAVA_VM.get()?.attach_current_thread().ok()?;
+        let class = native_bridge_class(&mut env).ok()?;
+        let value = env
+            .call_static_method(class, "webLoginPid", "()I", &[])
+            .map_err(|_| {
+                let _ = env.exception_clear();
+            })
+            .ok()?;
+        let pid = value.i().ok()?;
+        (pid >= 0).then_some(pid)
+    }
+
     // ------------------------------------------------------------------
     // 保活引导（NativeBridge.keepAlive* → KeepAliveGuide），见 crate::keep_alive。
     // ------------------------------------------------------------------
@@ -5169,6 +5219,17 @@ pub mod jni_bridge {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn web_login_cold_start_distinguishes_reused_pid_from_live_or_unverified_login() {
+        let host = std::process::id() as i32;
+        let recorded = if host == 1234 { 1235 } else { 1234 };
+        assert!(!may_be_login_process(host, None));
+        assert!(!may_be_login_process(recorded, Some(0)));
+        assert!(!may_be_login_process(recorded, Some(host)));
+        assert!(may_be_login_process(recorded, Some(recorded)));
+        assert!(may_be_login_process(recorded, None));
+    }
 
     /// 进程级 skill 版本缓存是全局状态：读写它的测试必须串行（测试默认并行）。
     /// 模块级 static，供本文件内所有触碰缓存的测试共用。

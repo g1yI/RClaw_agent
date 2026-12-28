@@ -151,7 +151,7 @@ interface Props {
   queue: QueueItem[];
   /** ask_user 待应答面板（docs/ask-user-design.md v3 §5；App 按 activeId 组装，
    *  无 pending 时传 null——面板渲染在输入框上方，与排队横幅同区）。 */
-  askPanel?: React.ReactNode;
+  askPanel?: (allowDialog: boolean) => React.ReactNode;
   /** 当前会话下一轮的项目工作目录（docs/projects-directory-design.md v3 §7，
    *  数据源 = 配置值）：null = 纯分组/无目录，不显示。 */
   workspaceDir?: string | null;
@@ -1026,6 +1026,12 @@ export default function Chat({
       if (payload.chat_id !== sessionKey) return;
       applyLlm(sessionKey, payload.state);
     });
+    const sync = api.onSync((event) => {
+      if (!active || activeSessionRef.current !== sessionKey || event.kind !== "reload") return;
+      if (event.what === "session_models" || (event.what === "bots" && sessionKey.startsWith("bot-"))) {
+        void refreshLlm();
+      }
+    });
     void pending.then((unlisten) => {
       if (!active) {
         unlisten();
@@ -1036,6 +1042,7 @@ export default function Chat({
     return () => {
       active = false;
       void pending.then((unlisten) => unlisten());
+      void sync.then((unlisten) => unlisten());
     };
   }, [applyLlm, refreshLlm, sessionKey]);
   // 免费网页模型运行时事件（r1-P2）：目录更新/凭据变化 → 立即重读列表，
@@ -4042,7 +4049,8 @@ export default function Chat({
         )}
         {/* ask_user 待应答面板（docs/ask-user-design.md §5）：模型在等用户应答，
             与排队横幅同区常驻——不滚出视野，提交走 ask_user_resolve。 */}
-        {askPanel}
+        {askPanel?.(!suspended && !webLogin && !glmPhoneOpen && !captcha && !egress &&
+          !gallery && !msgMenu && !navOpen && !attachMenuOpen && !permOpen)}
         {/* 排队消息（zcode 同款，第十二轮）：agent 运行期间发送的消息在此排队，
             可删除 / 编辑 / 立即投递；会话收尾后由 App 逐条自动发出（App 级状态，
             页面切换不丢）。props.queue 已是当前会话的队列。限高自滚动：页面本身

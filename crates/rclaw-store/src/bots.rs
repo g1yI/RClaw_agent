@@ -69,6 +69,11 @@ pub struct BotDef {
     /// 固定使用的 provider 名（`[[llm.providers]]` 之一）；None = 跟随主 provider。
     #[serde(default)]
     pub provider: Option<String>,
+    /// 精确模型与思考档位。旧定义缺省时沿用 provider 配置。
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     /// 收窄的工具面（这些工具对 bot 不可见），默认空。
     #[serde(default)]
     pub denied_tools: Vec<String>,
@@ -608,6 +613,12 @@ impl BotStore {
             }
         }
 
+        if def.provider.is_none() && (def.model.is_some() || def.effort.is_some()) {
+            return Err(StoreError::Definition(
+                "指定模型或思考档位须选择 provider".into(),
+            ));
+        }
+
         let path = self.def_path(name)?;
         // 已有定义路径必须是普通文件或不存在（链接/目录拒绝），并完整快照原字节供失败回滚。
         crate::memory::check_memory_path_kind(&path, false)?;
@@ -1125,6 +1136,11 @@ fn def_fields_valid(def: &BotDef) -> bool {
         && title.chars().count() <= 32
         && description.chars().count() <= 120
         && !persona.is_empty()
+        && ((def.model.is_none() && def.effort.is_none())
+            || def
+                .provider
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty()))
 }
 
 fn remove_def_entry(path: &Path) -> Result<()> {
@@ -1202,6 +1218,8 @@ fn def_matches_builtin(name: &str, def: &BotDef) -> bool {
         && a.description == b.description
         && a.persona == b.persona
         && a.provider == b.provider
+        && a.model == b.model
+        && a.effort == b.effort
         && a.denied_tools == b.denied_tools
 }
 
@@ -1247,7 +1265,7 @@ pub struct GroupActivity {
     pub detail: Option<String>,
 }
 
-/// 群聊免费网页模型成员（§20.4 / §21.4）。
+/// 旧版群聊的网页成员，仅用于历史读取与跨版本同步。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebMember {
     /// 厂商 id（`WebVendor::id()`）。
@@ -1284,7 +1302,7 @@ pub struct GroupRoom {
     pub version: u64,
     /// 成员 bot 名（2..=6，创建时校验）。
     pub members: Vec<String>,
-    /// 免费网页模型成员（新字段；不做旧房间升级）。
+    /// 仅保留旧房间的网页成员，供历史展示和同步。
     #[serde(default)]
     pub web_members: Vec<WebMember>,
     pub created_ts: i64,
@@ -1361,7 +1379,7 @@ impl GroupRoom {
         })
     }
 
-    /// 创建含免费模型成员的房间（bot + web 合计 2..=6；member_id/label 房内唯一）。
+    /// 导入旧版同步数据时还原网页成员；新建群聊使用 GroupRoom::new。
     pub fn new_with_web(
         id: &str,
         name: &str,
@@ -5609,8 +5627,28 @@ mod tests {
             description: "负责检索与取证".into(),
             persona: "你是一名严谨的研究员。".into(),
             provider: None,
+            model: None,
+            effort: None,
             denied_tools: vec![],
         }
+    }
+
+    #[test]
+    fn bot_model_and_effort_round_trip_without_changing_legacy_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::new(dir.path());
+        let mut bot = def();
+        store.save("analyst", bot.clone()).unwrap();
+        let legacy = store.get("analyst").unwrap();
+        assert!(legacy.model.is_none() && legacy.effort.is_none());
+        bot.model = Some("glm-5.4".into());
+        bot.effort = Some("high".into());
+        assert!(store.save("analyst", bot.clone()).is_err());
+        bot.provider = Some("zhipu".into());
+        store.save("analyst", bot).unwrap();
+        let loaded = store.get("analyst").unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("glm-5.4"));
+        assert_eq!(loaded.effort.as_deref(), Some("high"));
     }
 
     #[test]
