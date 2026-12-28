@@ -14115,10 +14115,7 @@ impl TurnManager {
         //    历史会变成「只有回答没有问题」。
         // 持久化原文（历史 / UI 显示用户真正输入的 `/workflow ...`）；本轮请求用
         // model_content（展开后的 prompt）。后续轮次加载历史时由 HistoryLoader 再次展开。
-        let mut persisted_msg = Message::plain(Role::User, msg.display_content().to_string());
-        persisted_msg
-            .content
-            .extend(msg.attachment_refs().iter().cloned());
+        let persisted_msg = persisted_user_message(&msg);
         let mut user_msg = Message::plain(Role::User, msg.model_content().to_string());
         user_msg
             .content
@@ -17327,9 +17324,20 @@ impl TurnManager {
         if completed_successfully
             && matches!(msg.source(), MessageSource::User | MessageSource::Agent)
         {
+            // 评审可路由到另一模型。主消息和插队消息里的采集媒体都只供前台使用。
+            for message in messages
+                .iter_mut()
+                .filter(|m| m.role == Role::User && m.id > 0)
+            {
+                for block in &mut message.content {
+                    if let Some(marker) = capture_marker(block) {
+                        *block = marker;
+                    }
+                }
+            }
             self.reviews.post_turn(
-                msg.clone(),
-                messages.clone(),
+                msg.with_attachment_refs(Vec::new()),
+                messages,
                 react_iters,
                 state.skill_manage_succeeded,
                 state.memory_write_succeeded,

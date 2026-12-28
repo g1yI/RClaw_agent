@@ -117,6 +117,35 @@ pub enum ContentBlock {
     },
 }
 
+/// Android 录音和拍照的工作区命名规则。会话投递和工作区同步共用同一判断。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ChatCapture {
+    Photo,
+    Recording,
+}
+
+impl ChatCapture {
+    pub fn from_path(rel: &str) -> Option<Self> {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        if let Some(stamp) = rel
+            .strip_prefix("uploads/.recordings/record-")
+            .or_else(|| rel.strip_prefix("uploads/record-"))
+        {
+            return digits(stamp.strip_suffix(".m4a")?).then_some(ChatCapture::Recording);
+        }
+        let stem = rel.strip_suffix(".jpg")?;
+        if let Some(stamp) = stem.strip_prefix("uploads/capture-photo-") {
+            return digits(stamp).then_some(ChatCapture::Photo);
+        }
+        let stamp = stem.strip_prefix("uploads/photo-edited-")?;
+        let valid = match stamp.split_once('-') {
+            Some((ts, seq)) => digits(ts) && digits(seq),
+            None => digits(stamp),
+        };
+        valid.then_some(ChatCapture::Photo)
+    }
+}
+
 /// 多模态资源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -418,7 +418,6 @@ pub fn run() {
             commands::consume_capture_result,
             commands::record_start,
             commands::record_stop,
-            commands::record_active,
             commands::record_cancel,
             commands::save_to_gallery,
             commands::discard_capture,

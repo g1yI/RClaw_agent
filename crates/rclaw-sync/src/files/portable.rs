@@ -455,6 +455,10 @@ pub(super) fn reconcile(
         let mut trash_names = std::collections::BTreeMap::new();
         let mut add = |name: &str| {
             let key = match domain {
+                // 只跳过磁盘扫描新增的采集文件。旧版已登记的键仍在 names 中，继续传播删除。
+                "workspace" if rclaw_core::model::ChatCapture::from_path(name).is_some() => {
+                    return Ok(())
+                }
                 "persona-backup" => name.trim_start_matches("config/").to_owned(),
                 "skill-archive" => name.trim_start_matches("skills/.archive/").to_owned(),
                 "workflow-file" => format!("{}/{name}", s.device),
@@ -876,6 +880,70 @@ pub(crate) fn change_version(ctx: &Ctx, id: &str, restore: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testing::Device;
+
+    #[test]
+    fn workspace_skips_native_chat_captures_without_hiding_other_uploads() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.workspace = true;
+        b.settings.scopes.workspace = true;
+        let captures = [
+            "uploads/capture-photo-123.jpg",
+            "uploads/photo-edited-123.jpg",
+            "uploads/photo-edited-123-2.jpg",
+            "uploads/record-123.m4a",
+            "uploads/.recordings/record-123.m4a",
+        ];
+        let ordinary = [
+            "uploads/photo-edited-123-a.jpg",
+            "uploads/capture-photo-notes.jpg",
+            "uploads/record-123.wav",
+            "uploads/project/record-123.m4a",
+            "uploads/capture-video-123.mp4",
+        ];
+        for key in captures.into_iter().chain(ordinary) {
+            rclaw_store::atomic_write(a.ctx.layout.base.join(key), b"sample").unwrap();
+        }
+        records::exchange(&a, &b);
+        let published = db::read(a.ctx.db(), |tx| records::keys(tx, "workspace")).unwrap();
+        for key in captures {
+            assert!(!published.contains(key), "{key}");
+            assert!(a.ctx.layout.base.join(key).exists(), "{key}");
+            assert!(!b.ctx.layout.base.join(key).exists(), "{key}");
+        }
+        for key in ordinary {
+            assert!(b.ctx.layout.base.join(key).exists(), "{key}");
+        }
+    }
+
+    #[test]
+    fn workspace_propagates_deletion_of_previously_synced_capture() {
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.workspace = true;
+        b.settings.scopes.workspace = true;
+        let key = "uploads/photo-edited-123.jpg";
+        // 模拟旧版已将这张照片登记并同步到两端。
+        let legacy_compare = |d: &Device| {
+            compare(
+                &d.ctx,
+                &d.settings,
+                &d.keys,
+                "workspace",
+                key,
+                None,
+                &mut FilesReport::default(),
+            )
+            .unwrap()
+        };
+        rclaw_store::atomic_write(a.ctx.layout.base.join(key), b"photo").unwrap();
+        legacy_compare(&a);
+        records::exchange(&a, &b);
+        legacy_compare(&b);
+        assert!(b.ctx.layout.base.join(key).exists());
+
+        fs::remove_file(a.ctx.layout.base.join(key)).unwrap();
+        records::exchange(&a, &b);
+        assert!(!b.ctx.layout.base.join(key).exists());
+    }
 
     #[test]
     fn workspace_does_not_publish_attachments_of_private_chats() {

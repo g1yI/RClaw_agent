@@ -526,13 +526,14 @@ pub fn capture(kind: &str, request_id: &str) -> Result<String> {
     }
 }
 
-pub fn record_start() -> Result<String> {
+pub fn record_start(keep_original: bool) -> Result<String> {
     #[cfg(target_os = "android")]
     {
-        jni_bridge::record_start()
+        jni_bridge::record_start(keep_original)
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = keep_original;
         Err(anyhow!("录音仅 Android 宿主支持"))
     }
 }
@@ -541,17 +542,6 @@ pub fn record_stop() -> Result<String> {
     #[cfg(target_os = "android")]
     {
         jni_bridge::record_stop()
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        Err(anyhow!("录音仅 Android 宿主支持"))
-    }
-}
-
-pub fn record_active() -> Result<bool> {
-    #[cfg(target_os = "android")]
-    {
-        jni_bridge::record_active()
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4956,27 +4946,16 @@ pub mod jni_bridge {
         jstring_to_string(&mut env, object)
     }
 
-    pub(super) fn record_start() -> Result<String> {
-        call_static_string("recordStart", "()Ljava/lang/String;", &[])
+    pub(super) fn record_start(keep_original: bool) -> Result<String> {
+        call_static_string(
+            "recordStart",
+            "(Z)Ljava/lang/String;",
+            &[JValue::Bool(keep_original.into())],
+        )
     }
 
     pub(super) fn record_stop() -> Result<String> {
         call_static_string("recordStop", "()Ljava/lang/String;", &[])
-    }
-
-    pub(super) fn record_active() -> Result<bool> {
-        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
-        let mut env = vm
-            .attach_current_thread()
-            .context("附加线程到 JavaVM 失败")?;
-        let class = native_bridge_class(&mut env)?;
-        let value = env
-            .call_static_method(class, "recordActive", "()Z", &[])
-            .map_err(|error| {
-                let _ = env.exception_clear();
-                anyhow!("调用 NativeBridge.recordActive 失败: {error}")
-            })?;
-        Ok(value.z()?)
     }
 
     pub(super) fn record_cancel() -> Result<bool> {

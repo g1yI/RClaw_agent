@@ -169,6 +169,22 @@ impl<P: ChatProtocol> ProtocolProvider<P> {
     }
 }
 
+/// 这些千问 Omni 端点只接受流式请求。只在本次含采集内容时切换传输方式。
+fn capture_requires_stream(model: &str, req: &ChatRequest) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    if !(model.starts_with("qwen3-omni-flash") || model.starts_with("qwen3.5-omni-"))
+        || model.contains("realtime")
+    {
+        return false;
+    }
+    req.messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, rclaw_core::ContentBlock::MediaUrl { url, .. }
+                if url.starts_with("data:audio/wav;base64,") || url.starts_with("data:image/jpeg;base64,"))
+        })
+    })
+}
+
 #[async_trait]
 impl<P: ChatProtocol + Send + Sync> Provider for ProtocolProvider<P> {
     fn config_snapshot(&self) -> Option<ProviderConfig> {
@@ -190,6 +206,9 @@ impl<P: ChatProtocol + Send + Sync> Provider for ProtocolProvider<P> {
     }
 
     async fn chat(&self, req: ChatRequest) -> Result<ChatOutcome> {
+        if capture_requires_stream(&self.cfg.default_model, &req) {
+            return self.chat_stream(req, Arc::new(|_| {})).await;
+        }
         let body = self.protocol.build_request_body(&self.cfg, &req, false)?;
         let url = self.protocol.endpoint(&self.cfg);
         let call_id = next_llm_call_id();
@@ -557,6 +576,26 @@ fn upstream_error_summary(status: u16, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_stream_override_is_limited_to_stream_only_omni_requests() {
+        use rclaw_core::{ContentBlock, MediaKind, Message, Role};
+        let mut req = ChatRequest::new(None, vec![Message::plain(Role::User, "请分析")]);
+        assert!(!capture_requires_stream("qwen3-omni-flash", &req));
+        req.messages[0].content.push(ContentBlock::media_url(
+            MediaKind::File,
+            "data:audio/wav;base64,UklGRg==",
+        ));
+        assert!(capture_requires_stream("qwen3-omni-flash", &req));
+        assert!(capture_requires_stream("qwen3.5-omni-plus", &req));
+        assert!(!capture_requires_stream("qwen3-omni-flash-realtime", &req));
+        assert!(!capture_requires_stream("qwen3.8-omni-flash", &req));
+        assert!(!capture_requires_stream("gpt-audio", &req));
+        req.messages[0].content[1] =
+            ContentBlock::media_url(MediaKind::Image, "data:image/jpeg;base64,YWJj");
+        assert!(capture_requires_stream("qwen3.5-omni-flash", &req));
+        assert!(!capture_requires_stream("qwen3-vl", &req));
+    }
 
     #[test]
     fn llm_call_ids_are_unique_and_process_scoped() {

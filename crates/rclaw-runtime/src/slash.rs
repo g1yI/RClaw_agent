@@ -65,8 +65,8 @@ struct ModelProfile {
 /// - `glm-5.4`：智谱当前旗舰（多模态，1M/128K），effort low/high/max；
 /// - `deepseek-flash`：DeepSeek-V4.1-Flash-1017（1M/384K，支持图像），
 ///   effort none/low/high/max，可关闭思考；
-/// - `qwen4-max` / `qwen3.8-flash`：阿里云百炼最新一代（原生多模态，1M），
-///   档位直传 reasoning_effort（low/medium/xhigh）；
+/// - `qwen4-max` / `qwen3.8-flash` / `qwen3.8-omni-flash`：阿里云百炼多模态（1M），
+///   档位直传 reasoning_effort（low/medium/xhigh），Omni 支持录音输入；
 /// - `kimi-k3.2-flash` / `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
 ///   effort low/high/max；
 /// - `hy4` / `hy4-flash` / `hy3`：腾讯混元 TokenHub（1M），hy4 与 hy4-flash 多模态、
@@ -136,6 +136,19 @@ const MODEL_PROFILES: &[ModelProfile] = &[
     ModelProfile {
         model: "qwen3.8-flash",
         label: "Qwen3.8-Flash",
+        provider: "qwen",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        context_length: 1_000_000,
+        max_tokens: 128_000,
+        thinking: "enabled",
+        reasoning_effort: "medium",
+        media_wire: "openai",
+        reasoning_field: "reasoning_content",
+        max_tokens_key: "max_tokens",
+    },
+    ModelProfile {
+        model: "qwen3.8-omni-flash",
+        label: "Qwen3.8-Omni-Flash",
         provider: "qwen",
         base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         context_length: 1_000_000,

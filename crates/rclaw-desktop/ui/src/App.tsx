@@ -54,6 +54,8 @@ import {
 } from "./lib/toolCalls";
 import { useAgentExecutionCounts } from "./lib/agentExecutions";
 import Wizard from "./components/Wizard";
+import { userEntryMatches } from "./lib/userEntryMatches";
+import type { PhotoDraft } from "./components/PhotoEditor";
 import Chat, { type Entry, type QueueItem } from "./components/Chat";
 import DocViewer, { type DocTarget } from "./components/DocViewer";
 import DocumentBrowser from "./components/DocumentBrowser";
@@ -113,7 +115,6 @@ import GroupCreateDialog from "./components/GroupCreateDialog";
 import ExecutionPage from "./components/ExecutionPage";
 import { CompactLayoutProvider } from "./lib/compactLayout";
 import { useFocusTrap } from "./lib/focusTrap";
-import PhotoEditor from "./components/PhotoEditor";
 import CaptureDialog from "./components/CaptureDialog";
 import KeepAliveCard from "./components/KeepAliveCard";
 import { useIsMobile, isAndroidDevice } from "./lib/useIsMobile";
@@ -168,18 +169,6 @@ function historyMsgToEntry(m: HistoryMsg): Entry {
     ...(m.tool_calls ? { tools: viewsFromSummary(m.tool_calls) } : {}),
     ...(m.model_info ? { modelInfo: m.model_info } : {}),
   };
-}
-
-/** user 行对位：直播文案可能带附件展示行（`[附件] name`），库内 user 正文可能
- *  只有文本块（旧记录）；允许「库内正文 + 附件展示行」的直播条目匹配。快照装配与
- *  增量盖章共用同一口径（2026-12-16 dsh r9 P2）。 */
-function userEntryMatches(liveContent: string, committedContent: string): boolean {
-  if (liveContent.trim() === committedContent.trim()) return true;
-  const base = committedContent.trim();
-  if (!base) return false;
-  const live = liveContent.trimStart();
-  if (!live.startsWith(base)) return false;
-  return /^\s*\[附件\] /.test(live.slice(base.length));
 }
 
 // ---------------------------------------------------------------------------
@@ -1864,6 +1853,9 @@ ${event.payload.command}
   >(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
   const draftByChat = useRef<Map<string, string>>(new Map());
+  const [photo, setPhoto] = useState<PhotoDraft | null>(null);
+  const photoChatId = useRef<string | undefined>();
+  photoChatId.current = photo?.chatId;
   const seenChatIds = useRef<Set<string>>(new Set());
   const goneChatIds = useRef<Set<string>>(new Set());
   // 已确认删除的会话键（墓碑）：删除回执/单删/远端失效时登记，任何换代（导入/
@@ -2096,6 +2088,7 @@ ${event.payload.command}
     cursorByChat.current.delete(chatId);
     snapshotTokens.current.delete(chatId);
     draftByChat.current.delete(chatId);
+    setPhoto((current) => current?.chatId === chatId ? null : current);
     // 旧记录的向前翻页游标/代次/进行中标记同样作废（新记录必须重新装载快照）。
     oldestCursorByChat.current.delete(chatId);
     historyRecordIdByChat.current.delete(chatId);
@@ -2223,15 +2216,15 @@ ${event.payload.command}
       }
       for (const id of ids) seenChatIds.current.add(id);
       // 后端只列出已有消息记录的会话；本地刚新建、尚未发首条消息的会话还没有记录，
-      // 直接整体替换会让空新会话从侧栏消失——只保留仍是当前会话的本地占位。
+      // 保留当前会话和有草稿的占位，否则切走后无法找回照片或本地转写。
       const locals = prev
         .filter(
           (c) =>
             !ids.has(c.chat_id) &&
             !c.archived &&
-            // 常规本地占位只保留「仍是当前会话」的；批量清空补回的「已首发未落库」
-            // 临时行不分会话与否都保留（有本批标记兜着，正式行出现时解除）。
-            ((c.chat_id === activeIdRef.current && localChatIds.current.has(c.chat_id)) ||
+            ((localChatIds.current.has(c.chat_id) &&
+              (c.chat_id === activeIdRef.current || c.chat_id === photoChatId.current ||
+                draftByChat.current.get(c.chat_id))) ||
               pendingFirstSend.current.has(c.chat_id)),
         )
         // 占位会话的**显式**标题以本地记账为准：在途回读比 React 提交先返回时，`prev`
@@ -2240,7 +2233,7 @@ ${event.payload.command}
           const local = localTitles.current[c.chat_id];
           return typeof local === "string" ? { ...c, title: local } : c;
         });
-      // 置顶优先，其余按最后修改时间倒序（本地占位永远是当前会话，参与同一排序）。
+      // 置顶优先，其余按最后修改时间倒序。
       const next = [...locals, ...rows].sort(
         (a, b) =>
           (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated_at - a.updated_at,
@@ -4403,7 +4396,8 @@ ${event.payload.command}
       expected?: SendExpectation,
       sendTicket?: string,
       clientSendId?: string,
-    ) => sendTo(activeId, content, attachments, expected, sendTicket, clientSendId),
+      onSettled?: (accepted: boolean) => void,
+    ) => sendTo(activeId, content, attachments, expected, sendTicket, clientSendId, onSettled),
     [activeId, sendTo],
   );
 
@@ -7335,175 +7329,90 @@ ${event.payload.command}
   );
 
   // ---------------------------------------------------------------------------
-  // 会话采集（拍照/拍视频/录音 → 编辑/三选 → 草稿预填）与 whisper 转写。
-  // 采集期间轮询 capture_result.json（相机返回后 Java 落盘），结果分发：
-  // photo → 编辑页；video/audio → 三选对话框；cancelled → 静默复位。
-  // ---------------------------------------------------------------------------
+  // 相机返回后，照片留在发起会话的输入框上方，视频沿用采集对话框。
   const [captureInFlight, setCaptureInFlight] = useState(false);
-  const [photoEditor, setPhotoEditor] = useState<{ dataUrl: string; rel: string } | null>(null);
   const captureOpSeq = useRef(0);
-  const [captureDialog, setCaptureDialog] = useState<{
-    kind: "video" | "audio";
-    rel: string;
-    op: number;
-  } | null>(null);
-  /** 打开采集选择层：分配操作号，旧层的迟到回执不能改动后来的界面。 */
-  const openCapture = useCallback((kind: "video" | "audio", rel: string) => {
-    captureOpSeq.current += 1;
-    setCaptureDialog({ kind, rel, op: captureOpSeq.current });
-  }, []);
+  const [captureDialog, setCaptureDialog] = useState<{ rel: string; op: number } | null>(null);
   const closeCaptureDialog = useCallback(() => {
     captureOpSeq.current += 1;
     setCaptureDialog(null);
   }, []);
-  const [recording, setRecording] = useState<{ startedAt: number } | null>(null);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const capturePollRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!recording) return;
-    setRecordingSeconds(0);
-    const timer = setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [recording]);
 
   const stopCapturePolling = useCallback(() => {
     if (capturePollRef.current !== null) {
-      clearInterval(capturePollRef.current);
+      clearTimeout(capturePollRef.current);
       capturePollRef.current = null;
     }
   }, []);
 
   // captureInFlight 的同步镜像（连点守卫读它，避免 setState 异步窗口）。
   const captureInFlightRef = useRef(false);
-  useEffect(() => {
-    captureInFlightRef.current = captureInFlight;
-  }, [captureInFlight]);
+  useEffect(() => stopCapturePolling, [stopCapturePolling]);
+
+  // 空白工作会话没有侧栏行，识别期间切走的空占位也可能已被刷新移除。
+  const ensureCaptureDraft = useCallback((chatId: string) => {
+    if (seenChatIds.current.has(chatId) || deletedChatIds.current.has(chatId)) return;
+    localChatIds.current.add(chatId);
+    setChats((prev) => prev.some((c) => c.chat_id === chatId) ? prev : [
+      { chat_id: chatId, title: "新对话", updated_at: Date.now(), archived: false },
+      ...prev,
+    ]);
+  }, []);
 
   const startCapture = useCallback(
     async (kind: "photo" | "video") => {
       // 连点守卫用同步 ref：setState 是异步的且 useCallback 闭包捕获的是
       // 渲染时的旧值，两次快速点击都会读到 false 直接放行。
       if (captureInFlightRef.current) return;
+      const chatId = activeIdRef.current;
+      const epoch = chatEpochLiveRef.current.get(chatId) ?? 0;
       captureInFlightRef.current = true;
       setCaptureInFlight(true);
-      try {
-        const status = await api.captureStart(kind);
-        if (status.startsWith("error:")) {
-          setErrorToast(status.slice(6));
-          captureInFlightRef.current = false;
-          setCaptureInFlight(false);
-          return;
-        }
-        // "ok" 或 "permission_requested"（系统弹窗授权后原生侧自动续跑本轮采集，
-        // 结果都会写 capture_result.json，所以两种都要启动轮询）。
-        if (status === "permission_requested") {
-          setErrorToast("请在系统弹窗中允许相机权限");
-        }
-        stopCapturePolling();
-        // 视频拍摄常态超 90s，且相机在前台会冻结 WebView 定时器——deadline
-        // 只作为"原生永远不产结果"（拒绝权限等）的兜底，取宽 10 分钟。
-        const deadline = Date.now() + 600_000;
-        const dispatchResult = (result: { kind: string; file: string | null } | null) => {
-          if (!result?.file) return; // 用户在系统相机里放弃了
-          if (result.kind === "photo") {
-            void api
-              .mediaBase64(result.file)
-              .then((payload) => {
-                setPhotoEditor({
-                  dataUrl: `data:${payload.mime};base64,${payload.base64}`,
-                  rel: result.file as string,
-                });
-              })
-              .catch((e) => {
-                // 拍照读取失败不能静默：用户拍了照却什么都看不到。
-                setErrorToast(`读取拍摄结果失败: ${String(e)}`);
-              });
-          } else {
-            openCapture("video", result.file);
-          }
-        };
-        capturePollRef.current = window.setInterval(() => {
-          if (Date.now() > deadline) {
-            // 超时收摊前先消费一次：定时器冻结会让超时判断先于结果落盘执行。
-            stopCapturePolling();
-            setCaptureInFlight(false);
-            void api
-              .consumeCaptureResult()
-              .then(dispatchResult)
-              .catch(() => {});
-            return;
-          }
-          void api
-            .consumeCaptureResult()
-            .then((result) => {
-              if (!result) return;
-              stopCapturePolling();
-              setCaptureInFlight(false);
-              dispatchResult(result);
-            })
-            .catch(() => {});
-        }, 1500);
-      } catch (e) {
-        setErrorToast(String(e));
+      const finish = () => {
         captureInFlightRef.current = false;
         setCaptureInFlight(false);
+      };
+      try {
+        const status = await api.captureStart(kind);
+        if (status.startsWith("error:")) throw new Error(status.slice(6));
+        if (status === "permission_requested") setErrorToast("请在系统弹窗中允许相机权限");
+        // 串行轮询，避免领到同一份结果两次；相机在前台时 WebView 可能暂停计时。
+        const deadline = Date.now() + 600_000;
+        const poll = async () => {
+          try {
+            const result = await api.consumeCaptureResult();
+            if (!result && Date.now() < deadline) {
+              capturePollRef.current = window.setTimeout(poll, 750);
+              return;
+            }
+            if (result?.file && result.kind === "photo") {
+              const payload = await api.mediaBase64(result.file);
+              if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) {
+                await api.discardCapture(result.file);
+                throw new Error("目标会话已变化，照片已取消");
+              }
+              ensureCaptureDraft(chatId);
+              setPhoto({
+                chatId, epoch, rel: result.file, edits: { rotation: 0, strokes: [] },
+                dataUrl: "data:" + payload.mime + ";base64," + payload.base64,
+              });
+            } else if (result?.file) {
+              setCaptureDialog({ rel: result.file, op: ++captureOpSeq.current });
+            }
+          } catch (e) {
+            setErrorToast(String(e));
+          }
+          finish();
+        };
+        capturePollRef.current = window.setTimeout(poll, 750);
+      } catch (e) {
+        setErrorToast(String(e));
+        finish();
       }
     },
-    [stopCapturePolling, setErrorToast],
+    [setErrorToast, ensureCaptureDraft],
   );
-
-  const startRecording = useCallback(async () => {
-    try {
-      const status = await api.recordStart();
-      if (status === "ok") {
-        setRecording({ startedAt: Date.now() });
-      } else if (status === "permission_requested") {
-        setErrorToast("请在系统弹窗中允许麦克风权限");
-        // 授权后原生侧自动开录：轮询感知，亮出录音条（30s 内未开录则放弃）。
-        const deadline = Date.now() + 30_000;
-        const poll = window.setInterval(() => {
-          void api
-            .recordActive()
-            .then((active) => {
-              if (active) {
-                window.clearInterval(poll);
-                setRecording({ startedAt: Date.now() });
-              }
-            })
-            .catch(() => {});
-          if (Date.now() > deadline) window.clearInterval(poll);
-        }, 800);
-      } else {
-        setErrorToast(status.startsWith("error:") ? status.slice(6) : status);
-      }
-    } catch (e) {
-      setErrorToast(String(e));
-    }
-  }, [setErrorToast]);
-
-  const stopRecording = useCallback(async () => {
-    try {
-      const rel = await api.recordStop();
-      setRecording(null);
-      if (rel) openCapture("audio", rel);
-      else setErrorToast("录音失败或时长过短");
-    } catch (e) {
-      setRecording(null);
-      setErrorToast(String(e));
-    }
-  }, [setErrorToast]);
-
-  const cancelRecording = useCallback(async () => {
-    try {
-      await api.recordCancel();
-    } catch {
-      // 尽力而为
-    }
-    setRecording(null);
-  }, []);
 
   /** 采集/编辑产物 → 并入当前会话草稿（App 持有，切页不丢）。
    *  运行目录有未保存编辑时先过守卫；取消则保留编辑器和本次采集结果。 */
@@ -7516,7 +7425,6 @@ ${event.payload.command}
         // 排队期间该操作可能已被关闭/替换：第二个确认不能再次提交。
         if (op !== undefined && op !== captureOpSeq.current) return;
         closeCaptureDialog();
-        setPhotoEditor(null);
         setChatDraft((prev) => (prev ? prev + "\n" + draft : draft));
         setSettings(null);
         setActivity(null);
@@ -7526,111 +7434,14 @@ ${event.payload.command}
     [closeCaptureDialog],
   );
 
-  /** 编辑照片发送：先过离开守卫，确认后才导出落盘（取消不产生新文件）。 */
-  const photoOpSeq = useRef(0);
-  const sendPhotoCapture = useCallback(
-    (exportPhoto: () => Promise<string>) =>
-      new Promise<void>((resolve, reject) => {
-        // 绑定点击时的会话与操作号：写盘迟到或用户取消后，回执不得改动后来打开的界面。
-        const op = ++photoOpSeq.current;
-        const targetChat = activeIdRef.current;
-        const targetEpoch = chatEpoch.current.get(targetChat) ?? 0;
-        const targetRecord = chatsRef.current.find(
-          (c) => c.chat_id === targetChat,
-        )?.record_id;
-        requestLeave(
-          () => {
-            if (
-              op !== photoOpSeq.current ||
-              (chatEpoch.current.get(targetChat) ?? 0) !== targetEpoch ||
-              chatsRef.current.find((c) => c.chat_id === targetChat)?.record_id !==
-                targetRecord
-            ) {
-              setErrorToast("目标会话已变化，照片没有发送；请重新选择会话后再发送");
-              resolve();
-              return;
-            }
-            void exportPhoto()
-              .then((rel) => {
-                if (op !== photoOpSeq.current) {
-                  resolve();
-                  return;
-                }
-                if (
-                  (chatEpoch.current.get(targetChat) ?? 0) !== targetEpoch ||
-                  chatsRef.current.find((c) => c.chat_id === targetChat)?.record_id !==
-                    targetRecord
-                ) {
-                  // 目标会话已被同键替换：不把旧附件写进新记录；保留编辑页重新发送。
-                  setErrorToast("目标会话已变化，照片没有发送；请重新选择会话后再发送");
-                  resolve();
-                  return;
-                }
-                const draft = `[附件] ${rel}（已放入 agent 工作区）`;
-                if (activeIdRef.current === targetChat) {
-                  setChatDraft((prev) => (prev ? prev + "\n" + draft : draft));
-                  setSettings(null);
-                  setActivity(null);
-                  setRoomId(null);
-                } else {
-                  // 已切到别的会话：附件进入原会话的草稿，切回时恢复。
-                  const prev = draftByChat.current.get(targetChat) ?? "";
-                  draftByChat.current.set(targetChat, prev ? prev + "\n" + draft : draft);
-                }
-                setPhotoEditor(null);
-                resolve();
-              })
-              .catch((e) => {
-                setErrorToast(String(e));
-                reject(e);
-              });
-          },
-          () => reject(new Error("已取消")),
-        );
-      }),
-    [requestLeave, setErrorToast],
-  );
-
-  /** 采集产物保存到系统相册（编辑页「保存到本地」）。 */
-  const saveCaptureLocal = useCallback(
-    (rel: string, kind: "photo" | "video" | "audio") => {
-      void api
-        .saveToGallery(rel, kind)
-        .then((result) => {
-          if (result === "permission_requested") {
-            setErrorToast("请在系统弹窗中授权存储权限后重试");
-          } else {
-            setErrorToast(
-              `已保存到相册（${kind === "photo" ? "图片" : kind === "video" ? "视频" : "音乐"}/RClaw）`,
-            );
-          }
-        })
-        .catch((e) => setErrorToast(String(e)));
-      setPhotoEditor(null);
-    },
-    [setErrorToast],
-  );
-
-  /** 丢弃编辑（取消）：删除采集原图。 */
-  const discardPhotoEditor = useCallback(() => {
-    photoOpSeq.current += 1; // 使在途发送回执失效
-    if (photoEditor) {
-      void api.discardCapture(photoEditor.rel).catch(() => {});
-    }
-    setPhotoEditor(null);
-  }, [photoEditor]);
-
-  /** 附件菜单动作分发：拍照/拍视频走系统相机，录音走应用内录音条。 */
-  const handleCaptureAction = useCallback(
-    (kind: "photo" | "video" | "audio") => {
-      if (kind === "audio") {
-        void startRecording();
-      } else {
-        void startCapture(kind);
-      }
-    },
-    [startRecording, startCapture],
-  );
+  // 识别可能跨越会话切换，按开始录音时的记录代次把纯文本追加到原草稿。
+  const appendTranscript = (chatId: string, epoch: number, text: string) => {
+    if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) return;
+    ensureCaptureDraft(chatId);
+    const append = (prev: string) => prev ? prev + "\n" + text : text;
+    if (activeIdRef.current === chatId) setChatDraft(append);
+    else draftByChat.current.set(chatId, append(draftByChat.current.get(chatId) ?? ""));
+  };
 
   // 系统返回键关一层弹层（与视觉层级无关，按打开先后响应；未注册的弹层
   // 返回键落到抽屉逻辑）。授权弹窗返回 = 拒绝（不响应会卡住队列，后端超时
@@ -7668,10 +7479,8 @@ ${event.payload.command}
     !projectEditor && !projectDeleteConfirm && !exportFmtTarget && !deleteConfirm &&
     !bulkCleanupOpen && !batchDeleteConfirm && !batchArchiveConfirm &&
     !groupCreateOpen && !roomDeleteConfirm && !groupDelete && !localOnlyConfirm &&
-    !photoEditor && !captureDialog && !recording;
-  useBackClose(photoEditor !== null && permQueue.length === 0, discardPhotoEditor);
+    !captureDialog;
   useBackClose(captureDialog !== null && permQueue.length === 0, closeCaptureDialog);
-  useBackClose(recording !== null && permQueue.length === 0, () => void cancelRecording());
   const leaveSettings = useCallback(
     (after: () => void, onCancel?: () => void) => {
       if (settings && fileDirty) requestLeave(after, onCancel);
@@ -8292,7 +8101,11 @@ ${event.payload.command}
               workspacePendingFor={workspacePendingFor}
                 draft={chatDraft}
                 onDraftChange={setChatDraft}
-                onCapture={isAndroidDevice() ? handleCaptureAction : undefined}
+                onCapture={isAndroidDevice() ? startCapture : undefined}
+                captureInFlight={captureInFlight}
+                photo={photo}
+                onPhotoClose={(rel) => setPhoto((current) => current?.rel === rel ? null : current)}
+                onTranscript={appendTranscript}
                 onForwardToChat={forwardToChat}
                 sessionKey={activeId}
                 usage={mobileUsage}
@@ -9655,29 +9468,6 @@ ${event.payload.command}
         </SyncConfirm>
       )}
 
-      {/* 录音中指示条：计时 + 完成 / 取消。 */}
-      {recording && (
-        <div className="fixed bottom-24 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-red-500/40 bg-[#141821] px-4 py-2 shadow-xl">
-          <span className="flex items-center gap-2 text-sm text-red-400">
-            <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-red-500" />
-            录音中 {String(Math.floor(recordingSeconds / 60)).padStart(2, "0")}:
-            {String(recordingSeconds % 60).padStart(2, "0")}
-          </span>
-          <button
-            onClick={() => void stopRecording()}
-            className="rounded-full bg-indigo-600 px-4 py-1 text-xs font-medium text-white transition hover:bg-indigo-500"
-          >
-            完成
-          </button>
-          <button
-            onClick={() => void cancelRecording()}
-            className="rounded-full border border-[#2a2f3a] px-4 py-1 text-xs text-gray-400 transition hover:text-gray-200"
-          >
-            取消
-          </button>
-        </div>
-      )}
-
       {/* 相机处理中指示（含等待授权；非阻塞角标，授权后原生自动续跑）。 */}
       {captureInFlight && (
         <div className="fixed left-1/2 top-16 z-40 -translate-x-1/2 rounded-full border border-[#2a2f3a] bg-[#141821] px-4 py-1.5 text-xs text-gray-300 shadow-lg">
@@ -9685,22 +9475,8 @@ ${event.payload.command}
         </div>
       )}
 
-      {/* 拍照编辑页：旋转/画笔后三选（发送/保存/取消）。 */}
-      {photoEditor && (
-        <PhotoEditor
-          dataUrl={photoEditor.dataUrl}
-          rel={photoEditor.rel}
-          onClose={discardPhotoEditor}
-          onSend={sendPhotoCapture}
-          onSaved={(rel) => saveCaptureLocal(rel, "photo")}
-          onError={setErrorToast}
-        />
-      )}
-
-      {/* 视频/录音三选对话框（音频含 whisper 转文字）。 */}
       {captureDialog && (
         <CaptureDialog
-          kind={captureDialog.kind}
           rel={captureDialog.rel}
           onDraft={(draft) => prefillCapture(draft, captureDialog.op)}
           onClose={closeCaptureDialog}

@@ -19,6 +19,8 @@ import {
 } from "../lib/renameLogic";
 import { useCompactLayout } from "../lib/compactLayout";
 import { useBackClose } from "../lib/backNav";
+import { useRecording } from "./useRecording";
+import PhotoEditor, { type PhotoDraft, type PhotoEditorHandle } from "./PhotoEditor";
 import { normalizeThinkingText } from "../lib/thinking";
 import MediaPreviews, { mentionsPath, parseMediaItems } from "./MediaPreviews";
 import { AssistantMarkdown as SharedAssistantMarkdown, stripMediaMarkers } from "./Markdown";
@@ -112,6 +114,7 @@ interface Props {
     expected?: SendExpectation,
     sendTicket?: string,
     clientSendId?: string,
+    onSettled?: (accepted: boolean) => void,
   ) => void;
   onCancel: () => void;
   /** 上传等非致命错误经此冒泡到 App 的 toast。 */
@@ -127,7 +130,11 @@ interface Props {
   onDraftChange: (value: string) => void;
   /** 采集动作（拍照/拍视频/录音）：提供后附件按钮变为功能菜单（安卓）；
    *  缺省时保持纯文件上传（桌面）。 */
-  onCapture?: (kind: "photo" | "video" | "audio") => void;
+  onCapture?: (kind: "photo" | "video") => void;
+  captureInFlight: boolean;
+  photo: PhotoDraft | null;
+  onPhotoClose: (rel: string) => void;
+  onTranscript: (chatId: string, epoch: number, text: string) => void;
   /** 消息选择「发送到会话」：把打包文本交 App 弹目标会话选择器（并入草稿）。 */
   onForwardToChat?: (text: string) => void;
   /** 会话文字大小（百分比，100 = 默认）：消息正文按它缩放；桌面 Ctrl+滚轮 / 安卓
@@ -624,6 +631,10 @@ export default function Chat({
   draft,
   onDraftChange,
   onCapture,
+  captureInFlight,
+  photo,
+  onPhotoClose,
+  onTranscript,
   onForwardToChat,
   sessionKey,
   recordEpoch,
@@ -947,29 +958,27 @@ export default function Chat({
     vendor: string;
   } | null>(null);
   const [captchaBusy, setCaptchaBusy] = useState(false);
-  // 确认对话框的尝试序号（R23 P1-04 UI）：只有本次尝试仍是最新时才允许把
-  // 失败前的预览恢复出来，避免较新的对话框关闭/取消后旧失败又把它弹回来。
-  const egressAttemptRef = useRef(0);
+  // 直接发送与确认后发送共用一次点击快照，取消或切换会话必须唤醒等待中的录音清理。
   const [egress, setEgress] = useState<{
     vendor_label: string;
     messages: number;
     chars: number;
-    preview_id: string;
-    text: string;
-    /** 编辑器原文（不含引用拼接）：清稿比较用同一份（R17-02）。 */
-    rawText: string;
-    attachments: AttachmentInput[];
-    expected?: SendExpectation;
-    sendTicket?: string;
-    clientSendId?: string;
-    /** 点击时的引用快照：确认期间用户改了引用就不清空它（B09）。 */
-    quote?: { who: string; text: string } | null;
-    /** 点击时未裁剪的编辑器正文（R23-10）。 */
-    rawDraft: string;
-    /** 预览所属会话与记录代次（R19-12）：确认回执不得清掉另一个会话的草稿。 */
-    sessionKey: string;
-    recordEpoch: number;
+    confirm: () => Promise<void>;
   } | null>(null);
+  const pendingEgress = useRef<((allowed: boolean) => void) | null>(null);
+  const closeEgress = (allowed: boolean) => {
+    pendingEgress.current?.(allowed);
+    pendingEgress.current = null;
+    setEgress(null);
+  };
+  useEffect(() => {
+    setEgress(null);
+    return () => {
+      pendingEgress.current?.(false);
+      pendingEgress.current = null;
+    };
+  }, [sessionKey, recordEpoch]);
+  useBackClose(!!egress, () => closeEgress(false));
   const llmSeq = useRef(0);
   const llmRevision = useRef(0);
   // 当前渲染的会话与切换代次：旧会话的异步回执不得写入新会话。
@@ -1851,10 +1860,20 @@ export default function Chat({
     ].includes(name);
   };
 
-  const send = () => {
+  const photoRef = useRef<PhotoEditorHandle>(null);
+  const activePhoto = photo?.chatId === sessionKey && photo.epoch === recordEpoch ? photo : null;
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const send = async (quickPrompt?: string, audioRel?: string) => {
+    // 快捷提问只发送所见的照片和提示词；直发录音同样不读取、清空其它草稿。
+    const standalone = !!quickPrompt || !!audioRel;
+    const image = audioRel ? null : activePhoto;
     const rawDraft = draft;
-    const content = draft.trim();
-    if (!content && attachments.length === 0 && !quote) return;
+    const content = audioRel ? "请听这段录音并回复。" : quickPrompt ?? draft.trim();
+    const sentQuote = standalone ? null : quote;
+    if (!content && attachments.length === 0 && !sentQuote && !image) return;
     // typed `/cancel`：忙碌/上传中也必须立即生效——不能走下面的 `uploading` 提前返回或
     // 入队分支（那会等 turn 结束才出队，等于停不掉当前任务）。精确匹配，
     // `/cancellation` 之类的正文照常发送。附件与普通发送一致地清空；同时推进上传代次，
@@ -1870,13 +1889,16 @@ export default function Chat({
       onCancel();
       return;
     }
-    if (uploading) return;
+    if (sendingRef.current || uploading) {
+      if (audioRel) onError?.("正在发送其它消息，本次录音未发送");
+      return;
+    }
     // 本地控制命令：离线也要能执行，不能落到下面的免费模型登录预检里。
     // 带引用时最终正文以 `> 引用…` 开头，已不是命令（后端按原文分类），这里
     // 不能走免票快捷路径，否则会对实际正文漏签票（R2 P1-10）。
-    if (!quote && isLocalControlCommand(content)) {
+    if (!sentQuote && isLocalControlCommand(content)) {
       // 本地命令不消费附件：不要静默清空用户的附件（后端也会拒绝）。
-      if (attachments.length > 0) {
+      if (attachments.length > 0 || image) {
         onError?.("本地命令不支持附件，请移除附件后再发送");
         return;
       }
@@ -1891,16 +1913,15 @@ export default function Chat({
     }
     // 引用块：markdown 引用行拼在正文前，模型与会话历史文件都天然可读。
     let body = content;
-    if (quote) {
-      const quoted = quote.text
+    if (sentQuote) {
+      const quoted = sentQuote.text
         .split("\n")
         .map((l) => `> ${l}`)
         .join("\n");
-      body = `> 引用${quote.who}消息：\n${quoted}\n\n${content}`;
+      body = `> 引用${sentQuote.who}消息：\n${quoted}\n\n${content}`;
     }
-    const structured: AttachmentInput[] = attachments.map((a) => a.identity);
+    const structured: AttachmentInput[] = standalone ? [] : attachments.map((a) => a.identity);
     const text = body;
-    const queue = busy;
     // 立即发送带上「此刻所见」的选择身份；排队消息在出队时按当时状态重新提交。
     const expected: SendExpectation | undefined = llmState
       ? {
@@ -1913,14 +1934,26 @@ export default function Chat({
     let clientSendId = "";
     // 点击时的记录代次（R20-09）：预览/确认/清稿都按这一份核对，await 之后
     // 再采样会把「切走会话/同键重建」后的新记录当成同一次发送。
-    const epochAtClick = recordEpochRef.current;
+    const epochAtClick = recordEpoch;
     // 点击时的身份在本组件的异步回执里必须仍成立（R21-08）：切会话、同键换代、
     // 组件已卸载都不得继续投递或清草稿。
     const clickIdentityStale = () =>
       !aliveRef.current ||
-      sessionKeyRef.current !== sessionKey ||
+      activeSessionRef.current !== sessionKey ||
       recordEpochRef.current !== epochAtClick;
-    const dispatch = (sendTicket?: string, sendId?: string) => {
+    let pendingPhoto: string | undefined;
+    const dispatch = async (sendTicket?: string, sendId?: string) => {
+      if (audioRel) {
+        if (busyRef.current) {
+          onError?.("会话正在执行任务，本次录音未发送");
+          return;
+        }
+        // 无论发送成功或被拒，后端返回前不能删除原件。直发录音从不回填草稿。
+        await new Promise<void>((resolve) =>
+          onSend(text, structured, expected, sendTicket, sendId, () => resolve()),
+        );
+        return;
+      }
       lastSentRef.current = { text, attachments: structured };
       // 通知可能在任何时候到达：先登记草稿，登录失效时按 send_id 精确恢复。
       // 免票的本地命令没有 send_id，也不存在登录失效恢复。
@@ -1929,7 +1962,7 @@ export default function Chat({
           text,
           rawText: content,
           attachments: structured,
-          quote,
+          quote: sentQuote,
           recordEpoch: epochAtClick,
           at: Date.now(),
         };
@@ -1938,7 +1971,7 @@ export default function Chat({
       // 改了正文/附件/引用，新输入保留（本次发送仍用点击快照）。
       const currentAttachments = attachmentsRef.current;
       const sameAttachments =
-        currentAttachments.length === structured.length &&
+        currentAttachments.length === attachments.length &&
         currentAttachments.every(
           (item, index) =>
             item.identity.rel_path === structured[index]?.rel_path &&
@@ -1952,6 +1985,7 @@ export default function Chat({
           currentQuote.who === quote.who &&
           currentQuote.text === quote.text);
       if (
+        !standalone &&
         aliveRef.current &&
         liveDraftRef.current === rawDraft &&
         sameAttachments &&
@@ -1961,13 +1995,27 @@ export default function Chat({
         setAttachments([]);
         setQuote(null);
       }
-      setHistoryIndex(null);
-      if (queue) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
+      if (image) {
+        pendingPhoto = undefined;
+        onPhotoClose(image.rel);
+      }
+      if (!standalone) setHistoryIndex(null);
+      if (busyRef.current) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
       else onSend(text, structured, expected, sendTicket, sendId);
       scrollListToBottom();
     };
     // 点击即签一次票：正文、附件与会话记录身份一起冻结，后续预检/确认只透传它。
-    void (async () => {
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      if (image || audioRel) {
+        if (image) pendingPhoto = await photoRef.current?.exportPhoto();
+        const rel = audioRel ?? pendingPhoto;
+        if (!rel) throw new Error("照片尚未就绪");
+        const [attachment] = await api.attachmentProbe([rel]);
+        if (!attachment) throw new Error("读取采集附件失败");
+        structured.push(attachment);
+      }
       // C2：先按只读分类分流——本地控制命令不依赖登录/入口/票据，绝不能因为
       // 保存着 Web 选择或阶段关闭而被登录弹窗或签票失败挡住。
       // 分类输入必须是**最终提交正文**（含引用前缀），与后端复核同一份字节。
@@ -2016,7 +2064,7 @@ export default function Chat({
           return;
         }
         // 免票入口：`send_message` 只信自己对原文的复核（这里不是审批）。
-        dispatch(undefined, undefined);
+        await dispatch(undefined, undefined);
         return;
       }
       if (mediaSha.some((sha) => !/^[0-9a-fA-F]{64}$/.test(sha))) {
@@ -2085,27 +2133,34 @@ export default function Chat({
           return;
         }
         if (preview && preview.state === "needs_new_authorization") {
-          egressAttemptRef.current += 1;
-          setEgress({
-            vendor_label: preview.vendor_label,
-            messages: preview.messages,
-            chars: preview.chars,
-            preview_id: preview.preview_id,
-            text,
-            // 编辑器原文（不含引用拼接，R17-02）：确认后的清稿比较用同一份。
-            rawText: content,
-            // 点击时未裁剪的编辑器正文（R23-10）：清稿按原值精确比较。
-            rawDraft,
-            attachments: structured,
-            expected,
-            sendTicket,
-            clientSendId,
-            quote,
-            // 预览所属会话与记录代次（R19-12/R20-09）：点击时冻结。
-            sessionKey,
-            recordEpoch: epochAtClick,
+          const allowed = await new Promise<boolean>((resolve) => {
+            pendingEgress.current = resolve;
+            let confirming = false;
+            setEgress({
+              vendor_label: preview.vendor_label,
+              messages: preview.messages,
+              chars: preview.chars,
+              confirm: async () => {
+                if (confirming || pendingEgress.current !== resolve) return;
+                confirming = true;
+                try {
+                  await api.webConfirmEgress(
+                    sessionKey, preview.preview_id, text, mediaSha, sendTicket, clientSendId,
+                  );
+                  if (pendingEgress.current === resolve) closeEgress(true);
+                } catch (error) {
+                  if (pendingEgress.current !== resolve) return;
+                  const message = String(error);
+                  const prefix = "可重试：";
+                  onError?.(message.startsWith(prefix) ? message.slice(prefix.length) : message);
+                  if (!message.startsWith(prefix)) closeEgress(false);
+                } finally {
+                  confirming = false;
+                }
+              },
+            });
           });
-          return;
+          if (!allowed) return;
         }
       } catch (error) {
         // 预检失败即失败：保留正文与附件，不进入发送（服务端票据已单独签发，
@@ -2117,9 +2172,29 @@ export default function Chat({
         onError?.("会话或记录已变化，消息未发送；请重新发送");
         return;
       }
-      dispatch(sendTicket, clientSendId);
-    })();
+      await dispatch(sendTicket, clientSendId);
+    } catch (error) {
+      onError?.(String(error));
+    } finally {
+      // 取消或预检失败后回收副本，重试时从可见画布重新导出。
+      if (pendingPhoto) void api.discardCapture(pendingPhoto).catch((e) => onError?.(String(e)));
+      sendingRef.current = false;
+      setSending(false);
+    }
   };
+
+  const recorder = useRecording({
+    input: inputRef,
+    enabled: !!onCapture && !suspended && !captureInFlight && !sending && !uploading,
+    sessionKey,
+    recordEpoch,
+    busy,
+    onText: (text) => onTranscript(sessionKey, recordEpoch, text),
+    send: (rel) => send(undefined, rel),
+    onError: (message) => onError?.(message),
+  });
+  const captureDraftRef = useRef(false);
+  captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.processing;
 
   /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。
    *  §4.5：同样先走只读外发预检；需要重新授权时不投递、不丢队列项。 */
@@ -3270,10 +3345,11 @@ export default function Chat({
       } catch {
         // 命令不可用时静默。
       }
-      // 恢复任务：只在编辑器**整体空闲**（正文、附件、引用全空）时按 FIFO 回填，
+      // 恢复任务：只在编辑器**整体空闲**（正文、附件、引用及采集草稿全空）时按 FIFO 回填，
       // 不覆盖用户新输入；忙时保留到后续 tick（不再依赖下一条通知）。
       if (aliveRef.current) {
         const editorIdle =
+          !captureDraftRef.current &&
           !liveDraftRef.current.trim() &&
           attachmentsRef.current.length === 0 &&
           !quoteRef.current;
@@ -3337,7 +3413,7 @@ export default function Chat({
       <ModelThinkingPicker
         key={sessionKey}
         state={llmState}
-        busy={busy}
+        busy={busy || recorder.active || sending}
         compact={isMobile}
         dense={!isMobile}
         onOpen={refreshLlm}
@@ -3412,9 +3488,7 @@ export default function Chat({
           }
         }}
       />
-      {egress &&
-        egress.sessionKey === sessionKey &&
-        egress.recordEpoch === recordEpoch && (
+      {egress && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-sm rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4 text-gray-200">
             <div className="mb-2 text-sm font-medium">发送历史确认</div>
@@ -3426,129 +3500,14 @@ export default function Chat({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  egressAttemptRef.current += 1;
-                  setEgress(null);
-                }}
+                onClick={() => closeEgress(false)}
                 className="rounded-md border border-[#2a2f3a] px-3 py-1.5 text-xs"
               >
                 取消
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  const pending = egress;
-                  const attempt = egressAttemptRef.current;
-                  setEgress(null);
-                  // 与签票时同一份摘要列表（R14-08）：非法项已在签票前拒绝。
-                  const mediaSha = (pending.attachments ?? []).map(
-                    (item) => item.sha256 ?? "",
-                  );
-                  if (mediaSha.some((sha) => !/^[0-9a-fA-F]{64}$/.test(sha))) {
-                    onError?.("附件缺少完整 SHA-256 摘要，请重新选择后再发送");
-                    return;
-                  }
-                  // 确认失败不得清稿/继续发送：保留正文与附件，引导重新确认。
-                  // 会话/记录身份取预览时冻结的那一份（R19-12）：期间切走会话也
-                  // 确认原来的会话，而不是当前渲染的会话。
-                  try {
-                    await api.webConfirmEgress(
-                      pending.sessionKey,
-                      pending.preview_id,
-                      pending.text,
-                      mediaSha,
-                      pending.sendTicket,
-                      pending.clientSendId,
-                    );
-                  } catch (error) {
-                    // 后端只在「同一预览已条件放回」时返回「可重试：」前缀
-                    //（R24 P2）：过期/被更新领取的预览不再恢复旧对话框。
-                    const message = String(error);
-                    const prefix = "可重试：";
-                    const retryable = message.startsWith(prefix);
-                    onError?.(retryable ? message.slice(prefix.length) : message);
-                    if (
-                      retryable &&
-                      egressAttemptRef.current === attempt
-                    ) {
-                      setEgress((current) => current ?? pending);
-                    }
-                    return;
-                  }
-                  // 与普通发送一致：先按 send_id 登记待恢复草稿（登录失效时按它回填），
-                  // 再清空输入；只在输入仍是点击时那份正文时才清除（B09）。
-                  const pendingSendId = pending.clientSendId;
-                  if (pendingSendId) {
-                    sendDraftsRef.current[pendingSendId] = {
-                      text: pending.text,
-                      rawText: pending.rawText,
-                      attachments: pending.attachments ?? [],
-                      quote: pending.quote ?? null,
-                      recordEpoch: pending.recordEpoch,
-                      at: Date.now(),
-                    };
-                  }
-                  lastSentRef.current = {
-                    text: pending.text,
-                    attachments: pending.attachments ?? [],
-                  };
-                  // 只有「正文 + 附件身份 + 引用」都仍是点击时那一份才清空输入；
-                  // 期间用户改了任何一项，就把它们留在编辑器里（B09）。
-                  // 全部从**最新 ref** 读（await 之后闭包里的 state 是旧值，R17-02/P1）。
-                  // 回执跨会话/跨记录代次一律不清稿（R19-12）；组件已卸载时
-                  // 旧实例的回执也不能写 App 的共享草稿（R20-09）。
-                  if (
-                    !aliveRef.current ||
-                    sessionKeyRef.current !== pending.sessionKey ||
-                    recordEpochRef.current !== pending.recordEpoch
-                  ) {
-                    return;
-                  }
-                  const latestAttachments = attachmentsRef.current;
-                  const latestQuote = quoteRef.current;
-                  const sameAttachments =
-                    latestAttachments.length === (pending.attachments ?? []).length &&
-                    latestAttachments.every(
-                      (item, index) =>
-                        item.identity.rel_path ===
-                          pending.attachments[index]?.rel_path &&
-                        (item.identity.sha256 ?? "") ===
-                          (pending.attachments[index]?.sha256 ?? ""),
-                    );
-                  const sameQuote =
-                    (latestQuote === null && !pending.quote) ||
-                    (latestQuote !== null &&
-                      !!pending.quote &&
-                      latestQuote.who === pending.quote.who &&
-                      latestQuote.text === pending.quote.text);
-                  if (
-                    liveDraftRef.current === pending.rawDraft &&
-                    sameAttachments &&
-                    sameQuote
-                  ) {
-                    onDraftChange("");
-                    setAttachments([]);
-                    setQuote(null);
-                  }
-                  setHistoryIndex(null);
-                  if (busy)
-                    onQueueEnqueue(
-                      pending.text,
-                      pending.attachments,
-                      pending.expected,
-                      pending.sendTicket,
-                      pending.clientSendId,
-                    );
-                  else
-                    onSend(
-                      pending.text,
-                      pending.attachments,
-                      pending.expected,
-                      pending.sendTicket,
-                      pending.clientSendId,
-                    );
-                  scrollListToBottom();
-                }}
+                onClick={() => void egress.confirm()}
                 className="rounded-md bg-indigo-500 px-3 py-1.5 text-xs text-white"
               >
                 确认并发送
@@ -4005,7 +3964,9 @@ export default function Chat({
       </div>
 
       {/* 输入区（移动端贴底并让出手势条/安全区；桌面 p-4 不变）。 */}
-      <div className="mx-auto w-full max-w-[74rem] p-4 max-md:px-2.5 max-md:pt-2 max-md:pb-[calc(env(safe-area-inset-bottom)+0.5rem)]">
+      <div className="mx-auto w-full max-w-[74rem] p-4 max-md:px-2.5 max-md:pt-2 max-md:pb-[calc(env(safe-area-inset-bottom)+0.5rem)]"
+        style={activePhoto ? { display: "flex", flexDirection: "column", maxHeight: "100%" } : undefined}>
+        <div style={activePhoto ? { minHeight: 0, overflowY: "auto" } : undefined}>
 
         {/* 工作流运行卡片（status/进度/问题/hole/副作用裁决）。 */}
         <WorkflowCard onError={onError} />
@@ -4049,7 +4010,7 @@ export default function Chat({
         )}
         {/* ask_user 待应答面板（docs/ask-user-design.md §5）：模型在等用户应答，
             与排队横幅同区常驻——不滚出视野，提交走 ask_user_resolve。 */}
-        {askPanel?.(!suspended && !webLogin && !glmPhoneOpen && !captcha && !egress &&
+        {askPanel?.(!suspended && !recorder.active && !webLogin && !glmPhoneOpen && !captcha && !egress &&
           !gallery && !msgMenu && !navOpen && !attachMenuOpen && !permOpen)}
         {/* 排队消息（zcode 同款，第十二轮）：agent 运行期间发送的消息在此排队，
             可删除 / 编辑 / 立即投递；会话收尾后由 App 逐条自动发出（App 级状态，
@@ -4298,9 +4259,27 @@ export default function Chat({
             ))}
           </div>
         )}
+        {photo && (
+          <div hidden={!activePhoto}>
+            <PhotoEditor
+              key={photo.rel}
+              ref={photoRef}
+              photo={photo}
+              disabled={sending || uploading || recorder.active}
+              onQuickSend={(prompt) => void send(prompt)}
+              onClose={() => {
+                onPhotoClose(photo.rel);
+                void api.discardCapture(photo.rel).catch((e) => onError?.(String(e)));
+              }}
+              onError={onError}
+            />
+          </div>
+        )}
+        </div>
+        {recorder.bar}
         {/* 输入卡片：输入框独占整行；底排左侧为权限/附件工具钮，右侧为圆形
             发送/停止钮（同排右下角，主流 IM 布局，不再悬在卡片外）。 */}
-        <div className="chat-composer min-w-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
+        <div className="chat-composer min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
           <textarea
             ref={inputRef}
             value={draft}
@@ -4322,7 +4301,7 @@ export default function Chat({
                   ? "输入消息，点「排队」稍后发送"
                   : "按 Enter 排队发送，可选「立即」插队"
                 : isMobile
-                  ? "输入消息…"
+                  ? onCapture ? "输入消息或长按录音" : "输入消息…"
                   : isAndroidDevice()
                     ? "输入消息…  Enter 换行，↑↓ 历史，/ 命令"
                     : "输入消息…  Enter 发送，↑↓ 历史，/ 命令"
@@ -4393,7 +4372,7 @@ export default function Chat({
                 <>
                   <button
                     onClick={() => setAttachMenuOpen((v) => !v)}
-                    disabled={busy || uploading}
+                    disabled={busy || uploading || sending || recorder.active || captureInFlight}
                     title="附件 / 拍照 / 录音"
                     aria-label="附件功能菜单"
                     className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40`}
@@ -4430,7 +4409,10 @@ export default function Chat({
                         <button
                           onClick={() => {
                             setAttachMenuOpen(false);
-                            onCapture("photo");
+                            if (photo) onError?.(activePhoto
+                              ? "请先发送或移除当前照片"
+                              : "另一会话有待发送的照片，请先返回该会话发送或移除照片");
+                            else onCapture("photo");
                           }}
                           className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
                         >
@@ -4448,7 +4430,8 @@ export default function Chat({
                         <button
                           onClick={() => {
                             setAttachMenuOpen(false);
-                            onCapture("audio");
+                            if (recorder.processing) onError?.("上一段录音正在处理，请稍后再录");
+                            else recorder.start();
                           }}
                           className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
                         >
@@ -4530,9 +4513,9 @@ export default function Chat({
             {/* 运行中且有可发送内容：排队发送按钮（桌面也可 Enter 入队；移动端无
                 Enter 发送语义，这是唯一入队入口）。准入条件与 send() 一致——纯附件 /
                 纯引用（无正文）同样可排队，不必凑一句说明文字。 */}
-            {busy && !uploading && (draft.trim() || attachments.length > 0 || quote) && (
+            {busy && !uploading && !sending && (draft.trim() || attachments.length > 0 || quote || activePhoto) && (
               <button
-                onClick={send}
+                onClick={() => void send()}
                 title="排队发送（任务结束后自动发出，可点「立即」插队）"
                 className={`flex ${toolH} shrink-0 items-center whitespace-nowrap rounded-lg px-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/15`}
               >
@@ -4547,7 +4530,7 @@ export default function Chat({
               <button
                 onClick={stopOrSend}
                 disabled={
-                  !busy && (uploading || (!draft.trim() && attachments.length === 0 && !quote))
+                  !busy && (sending || recorder.active || uploading || (!draft.trim() && attachments.length === 0 && !quote && !activePhoto))
                 }
                 title={busy ? "停止当前任务" : "发送"}
                 aria-label={busy ? "停止" : "发送"}

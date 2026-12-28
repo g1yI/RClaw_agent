@@ -11,6 +11,11 @@ import {
   type SoulPersonaDto,
   type SoulStateDto,
 } from "../lib/api";
+import {
+  readRecordingSettings,
+  saveRecordingSettings,
+  type RecordingSettings,
+} from "../lib/recordingSettings";
 import { isAndroidDevice } from "../lib/useIsMobile";
 import SkillOpsCard from "./SkillOpsCard";
 import WxbotContactPicker, { type PickerKind } from "./WxbotContactPicker";
@@ -549,6 +554,62 @@ function SectionCard({
   );
 }
 
+function RecordingCard() {
+  const [settings, setSettings] = useState(readRecordingSettings);
+  const [failed, setFailed] = useState(false);
+
+  function save(next: RecordingSettings) {
+    try {
+      saveRecordingSettings(next);
+      setSettings(next);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  return (
+    <section className="mb-4 rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
+      <h2 className="mb-1 text-sm font-medium text-gray-200">录音</h2>
+      <p className="mb-2 text-[11px] text-gray-500">长按会话输入框录音，松手后自动处理。设置自动保存在本机。</p>
+      {([
+        ["local", "仅本地识别", "只把文字填入输入框。首次使用会准备语音模型。"],
+        ["llm", "直接发送给模型", "发送原录音，跳过本地识别。需要支持音频输入的模型。"],
+      ] as const).map(([mode, title, description]) => (
+        <label key={mode} className="flex cursor-pointer items-start gap-2 py-2">
+          <input
+            type="radio"
+            name="recording-mode"
+            checked={settings.mode === mode}
+            onChange={() => save({ ...settings, mode })}
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-indigo-500"
+          />
+          <span>
+            <span className="block text-xs font-medium text-gray-200">{title}</span>
+            <span className="mt-0.5 block text-[11px] leading-relaxed text-gray-500">{description}</span>
+          </span>
+        </label>
+      ))}
+      <label className="mt-1 flex cursor-pointer items-center gap-2 border-t border-[#2a2f3a] pt-3 text-xs text-gray-200">
+        <input
+          type="checkbox"
+          checked={settings.keepOriginal}
+          onChange={(e) => save({ ...settings, keepOriginal: e.target.checked })}
+          className="h-3.5 w-3.5 accent-indigo-500"
+        />
+        保留原录音文件
+      </label>
+      <p className="ml-5 mt-1 text-[11px] text-gray-500">
+        {settings.keepOriginal
+          ? "原录音保存在运行目录的 uploads/ 文件夹。"
+          : "用完后自动删除运行目录 uploads/ 下的原录音。"}
+        {settings.mode === "llm" && "消息附件和模型服务可能保留录音副本。"}
+      </p>
+      {failed && <p role="alert" className="mt-2 text-xs text-red-400">无法保存录音设置，本次修改未生效。</p>}
+    </section>
+  );
+}
+
 /** 配置面板：rclaw.toml 全量项可视化编辑（文档来自 rclaw.toml.example，保存为
  * 注释/键序保真的 toml_edit 手术，保存前做结构校验）。另含标题栏循环标语及其
  * 轮播周期的编辑——标语属界面偏好（desktop_prefs.json），不写入 rclaw.toml。 */
@@ -882,6 +943,8 @@ export default function ConfigPanel({
           校验失败不落盘。运行中的 agent 在启动时加载配置，保存后需重启应用生效；
           web_search 的即时启停切换请用对话里的 /search 命令。
         </p>
+
+        {android && <RecordingCard />}
 
         {state.doc.preamble.length > 0 && (
           <p className="mb-4 whitespace-pre-wrap text-[10px] text-gray-600">

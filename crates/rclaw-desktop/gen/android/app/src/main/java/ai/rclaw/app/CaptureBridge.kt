@@ -35,6 +35,59 @@ object CaptureBridge {
 
     /** MainActivity 生命周期持有；系统相机/麦克风授权都需要 Activity。 */
     @JvmStatic var activity: Activity? = null
+        private set
+
+    // 与 JNI 录音入口共用类锁，不能让旧页的启动请求穿过 Activity 交接。
+    @JvmStatic
+    @Synchronized
+    fun attachActivity(current: Activity, configRebuild: Boolean) {
+        // 同进程重开时新 Activity 可能比旧 Activity 销毁更早登记。新建 WebView
+        // 不会继续旧页的 finally；只有配置变更才保留正在使用的临时原件。
+        if (!configRebuild || !cleanedRecordings) {
+            recordCancel()
+            cleanupRecordings(current, coldStart = !cleanedRecordings)
+            cleanedRecordings = true
+        }
+        activity = current
+    }
+
+    @JvmStatic
+    @Synchronized
+    fun detachActivity(current: Activity) {
+        if (activity !== current) return
+        if (!current.isChangingConfigurations) {
+            recordCancel()
+            cleanupRecordings(current, coldStart = false)
+        }
+        activity = null
+    }
+
+    /** 转码/识别的临时文件由原生线程负责，只有冷启动可清理异常退出留下的副本。 */
+    private var cleanedRecordings = false
+
+    private fun cleanupRecordings(activity: Activity, coldStart: Boolean) {
+        try {
+            val home = activity.filesDir.canonicalFile
+            val dir = File(home, "agent/uploads/.recordings")
+            if (dir.canonicalFile == dir) {
+                val name = Regex("record-[0-9]+[.]m4a")
+                dir.listFiles()?.filter { name.matches(it.name) && it.isFile }?.forEach { it.delete() }
+            }
+            if (!coldStart) return
+            val wav = Regex("whisper-tmp-[0-9]+-[0-9]+[.]wav")
+            val temp = Regex("rclaw-recording-[a-zA-Z0-9]{6}")
+            home.listFiles()?.forEach { file ->
+                if (wav.matches(file.name) && file.isFile) file.delete()
+                if (temp.matches(file.name) && file.isDirectory && file.canonicalFile == file) {
+                    File(file, "input.m4a").delete()
+                    File(file, "output.wav").delete()
+                    file.delete()
+                }
+            }
+        } catch (e: Exception) {
+            AppConfig.trace(activity, "record-cleanup-error ${e.message}")
+        }
+    }
 
     private var pendingPhotoFile: File? = null
     /** 为哪一轮、什么时候拉起过扫码相机（elapsedRealtime 毫秒），只用来挡同一轮的连点。 */
@@ -42,7 +95,6 @@ object CaptureBridge {
     private var scanLaunchedAt = -10_000L
     private var recorder: MediaRecorder? = null
     private var recordFile: File? = null
-    private var startRecordWhenGranted = false
     /** 相机权限授权后自动续跑的采集类型（photo|video|scan），null = 无待续跑。 */
     private var pendingCaptureKind: String? = null
     /** 正在等相机权限的扫码请求；取消后标记会被删掉或换成下一轮，授权回调据此作废。 */
@@ -92,6 +144,11 @@ object CaptureBridge {
             ActivityCompat.requestPermissions(
                 activity, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
             return "permission_requested"
+        }
+        // 有些系统即使标记权限已授予，仍会通过 AppOps 静默拦截相机 Intent。
+        if (androidx.core.content.PermissionChecker.checkSelfPermission(
+                activity, Manifest.permission.CAMERA) != androidx.core.content.PermissionChecker.PERMISSION_GRANTED) {
+            return "error:请在系统应用权限中允许使用相机"
         }
         return try {
             val file = captureFile(activity, "capture-photo", "jpg")
@@ -385,23 +442,25 @@ object CaptureBridge {
     /** 开始录音。返回 "ok" / "permission_requested" / "error:<原因>"。 */
     @JvmStatic
     @Synchronized
-    fun recordStart(): String {
+    fun recordStart(keepOriginal: Boolean): String {
         val activity = activity ?: return "error:Activity 未就绪"
         if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            startRecordWhenGranted = true
+            // 授权弹窗会打断长按；授权后由用户重新按下，不能在松手后自动开录。
             ActivityCompat.requestPermissions(
                 activity, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return "permission_requested"
         }
-        return startRecordingLocked()
-    }
-
-    private fun startRecordingLocked(): String {
-        val activity = activity ?: return "error:Activity 未就绪"
-        val target = captureFile(activity, "record", "m4a")
+        if (recorder != null) return "error:正在录音"
+        // 工作区同步会扫描 uploads/，临时录音只进被同步排除的隐藏目录。
+        val relative = if (keepOriginal) "agent/uploads" else "agent/uploads/.recordings"
+        val dir = File(activity.filesDir, relative)
+        if (dir.canonicalFile != File(activity.filesDir.canonicalFile, relative)) return "error:录音目录不可用"
+        dir.mkdirs()
+        val target = File(dir, "record-${System.currentTimeMillis()}.m4a")
+        var rec: MediaRecorder? = null
         return try {
-            val rec = if (Build.VERSION.SDK_INT >= 31) {
+            rec = if (Build.VERSION.SDK_INT >= 31) {
                 MediaRecorder(activity)
             } else {
                 @Suppress("DEPRECATION") MediaRecorder()
@@ -419,6 +478,7 @@ object CaptureBridge {
             AppConfig.trace(activity, "record-start ${target.name}")
             "ok"
         } catch (e: Exception) {
+            try { rec?.release() } catch (_: Exception) {}
             target.delete()
             AppConfig.trace(activity, "record-start-error ${e.message}")
             "error:${e.message}"
@@ -429,15 +489,20 @@ object CaptureBridge {
     @JvmStatic
     @Synchronized
     fun recordStop(): String {
-        val activity = activity ?: return ""
         val rec = recorder ?: return ""
+        val activity = activity
         val file = recordFile
         return try {
             rec.stop()
-            AppConfig.trace(activity, "record-stop ${file?.name}")
-            if (file != null && file.isFile && file.length() > 0) "uploads/${file.name}" else ""
+            if (activity != null) AppConfig.trace(activity, "record-stop ${file?.name}")
+            if (activity != null && file != null && file.length() > 0) {
+                file.relativeTo(File(activity.filesDir, "agent")).invariantSeparatorsPath
+            } else {
+                file?.delete()
+                ""
+            }
         } catch (e: Exception) {
-            AppConfig.trace(activity, "record-stop-error ${e.message}")
+            if (activity != null) AppConfig.trace(activity, "record-stop-error ${e.message}")
             file?.delete()
             ""
         } finally {
@@ -446,11 +511,6 @@ object CaptureBridge {
             recordFile = null
         }
     }
-
-    /** 当前是否在录音（GUI 在授权轮询中用它感知原生侧自动开录）。 */
-    @JvmStatic
-    @Synchronized
-    fun recordActive(): Boolean = recorder != null
 
     /** 取消录音：停止并丢弃文件。 */
     @JvmStatic
@@ -465,12 +525,6 @@ object CaptureBridge {
     @Synchronized
     fun onRequestPermissionsResult(requestCode: Int, granted: Boolean) {
         when (requestCode) {
-            REQ_MIC -> if (granted && startRecordWhenGranted) {
-                startRecordWhenGranted = false
-                startRecordingLocked()
-            } else {
-                startRecordWhenGranted = false
-            }
             REQ_CAMERA -> {
                 val kind = pendingCaptureKind
                 val scanId = pendingScanRequestId
@@ -478,8 +532,17 @@ object CaptureBridge {
                 pendingScanRequestId = null
                 val activity = activity ?: return
                 when (kind) {
-                    "photo" -> if (granted) capturePhoto()
-                    "video" -> if (granted) captureVideo()
+                    "photo", "video" -> {
+                        // 授权后的调用没有返回值接收方，拒绝或启动失败也要结束前端轮询。
+                        val status = when {
+                            !granted -> "denied"
+                            kind == "photo" -> capturePhoto()
+                            else -> captureVideo()
+                        }
+                        if (status != "ok" && status != "permission_requested") {
+                            finishCapture(kind, null)
+                        }
+                    }
                     "scan" -> if (scanId != null) {
                         if (!granted) {
                             // 用户拒绝：立刻交付终态，别让 Rust 一直等相机。
@@ -642,6 +705,7 @@ object CaptureBridge {
     @JvmStatic
     fun decodeToWav(audioPath: String, wavPath: String): String {
         val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
         return try {
             extractor.setDataSource(audioPath)
             var trackIndex = -1
@@ -657,113 +721,107 @@ object CaptureBridge {
             val audioFormat = format ?: throw RuntimeException("文件里没有音频轨")
             extractor.selectTrack(trackIndex)
             val mime = audioFormat.getString(MediaFormat.KEY_MIME)!!
+            // 16 kHz、单声道、16 bit WAV：先检查时长，解码时逐帧复核 20 MiB 上限。
+            val maxFrames = (20L * 1024 * 1024 - 44) / 2
+            val tooLong = "录音过长，请缩短录音"
+            if (audioFormat.containsKey(MediaFormat.KEY_DURATION) &&
+                audioFormat.getLong(MediaFormat.KEY_DURATION) > maxFrames * 1_000_000L / 16_000L) {
+                throw IllegalArgumentException(tooLong)
+            }
             val codec = MediaCodec.createDecoderByType(mime)
+            decoder = codec
             codec.configure(audioFormat, null, null, 0)
             codec.start()
 
             var srcRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var srcChannels = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            // 分块累积解码输出：直接持有每块 ShortArray（装箱 ArrayList 会让
-            // 数分钟音频堆内存膨胀一个数量级），合并后峰值约 2 倍数据量。
-            val chunks = ArrayList<ShortArray>()
-            var totalSamples = 0L
+            FileOutputStream(wavPath).use { file ->
+                file.channel.position(44)
+                val pcm = file.buffered()
+                var frames = 0
+                var previous = 0
+                var phase = 0L
 
-            val info = MediaCodec.BufferInfo()
-            var sawInputEos = false
-            var sawOutputEos = false
-            while (!sawOutputEos) {
-                if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
-                        val size = extractor.readSampleData(buf, 0)
-                        if (size < 0) {
-                            codec.queueInputBuffer(
-                                inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            sawInputEos = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
+                val info = MediaCodec.BufferInfo()
+                var sawInputEos = false
+                var sawOutputEos = false
+                while (!sawOutputEos) {
+                    if (!sawInputEos) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val buf = codec.getInputBuffer(inIdx)!!
+                            val size = extractor.readSampleData(buf, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
+                    val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                    if (outIdx >= 0) {
+                        val out = codec.getOutputBuffer(outIdx)!!
+                        require(srcRate > 0 && srcChannels > 0) { "音频格式无效" }
+                        out.position(info.offset)
+                        out.limit(info.offset + info.size)
+                        val samples = out.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        // 边解码边折成单声道并线性插值。phase 是下一个输出点到当前
+                        // 输入帧的距离（单位 1/16000 帧），跨块保留，不缓存整段 PCM。
+                        while (samples.remaining() >= srcChannels) {
+                            var sum = 0
+                            repeat(srcChannels) { sum += samples.get() }
+                            val current = sum / srcChannels
+                            while (phase <= 0) {
+                                require(frames < maxFrames) { tooLong }
+                                val value = current + (current - previous) * phase.toInt() / 16_000
+                                pcm.write(value)
+                                pcm.write(value shr 8)
+                                frames++
+                                phase += srcRate
+                            }
+                            phase -= 16_000
+                            previous = current
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) sawOutputEos = true
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val outFmt = codec.outputFormat
+                        srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
                 }
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
-                if (outIdx >= 0) {
-                    val out = codec.getOutputBuffer(outIdx)!!
-                    val shorts = ShortArray(info.size / 2)
-                    out.position(info.offset)
-                    out.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-                    chunks.add(shorts)
-                    totalSamples += shorts.size
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) sawOutputEos = true
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val outFmt = codec.outputFormat
-                    srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                    srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                }
+                pcm.flush()
+                file.channel.position(0)
+                writeWavHeader(file, frames * 2)
             }
-            try { codec.stop() } catch (_: Exception) {}
-            try { codec.release() } catch (_: Exception) {}
-
-            val pcm = ShortArray(totalSamples.toInt())
-            var offset = 0
-            for (chunk in chunks) {
-                chunk.copyInto(pcm, offset)
-                offset += chunk.size
-            }
-
-            // 折单声道（就地写回 pcm 前段，避免再分配一个浮点副本）+ 线性重采样到 16k。
-            // 插值在 [-32768,32767] 原值域内进行，结果饱和截断防回绕。
-            val monoLen = pcm.size / srcChannels
-            for (i in 0 until monoLen) {
-                var acc = 0
-                for (c in 0 until srcChannels) acc += pcm[i * srcChannels + c]
-                pcm[i] = (acc / srcChannels).toShort()
-            }
-            val outLen = (monoLen.toLong() * 16_000L / srcRate).toInt()
-            val resampled = ShortArray(outLen)
-            for (i in 0 until outLen) {
-                val pos = i.toDouble() * srcRate / 16_000.0
-                val i0 = pos.toInt().coerceAtMost(monoLen - 1)
-                val i1 = (i0 + 1).coerceAtMost(monoLen - 1)
-                val frac = (pos - i0).toFloat()
-                val value = pcm[i0] * (1f - frac) + pcm[i1] * frac
-                resampled[i] = value.toInt().coerceIn(-32768, 32767).toShort()
-            }
-            writeWav16k(File(wavPath), resampled)
             "ok"
         } catch (e: Exception) {
             "error:音频解码失败: ${e.message}"
         } finally {
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
         }
     }
 
-    private fun writeWav16k(target: File, pcm: ShortArray) {
-        val dataLen = pcm.size * 2
-        FileOutputStream(target).use { out ->
-            val header = ByteArray(44)
-            fun put(offset: Int, s: String) =
-                s.toByteArray(Charsets.US_ASCII).copyInto(header, offset)
-            fun putInt(offset: Int, v: Int) {
-                header[offset] = (v and 0xff).toByte()
-                header[offset + 1] = ((v shr 8) and 0xff).toByte()
-                header[offset + 2] = ((v shr 16) and 0xff).toByte()
-                header[offset + 3] = ((v shr 24) and 0xff).toByte()
-            }
-            put(0, "RIFF"); putInt(4, 36 + dataLen); put(8, "WAVE")
-            put(12, "fmt "); putInt(16, 16); putInt(20, 1); putInt(22, 1)
-            putInt(24, 16000); putInt(28, 32000); putInt(32, 2); putInt(34, 16)
-            put(36, "data"); putInt(40, dataLen)
-            out.write(header)
-            val bytes = ByteArray(dataLen)
-            for (i in pcm.indices) {
-                bytes[i * 2] = (pcm[i].toInt() and 0xff).toByte()
-                bytes[i * 2 + 1] = ((pcm[i].toInt() shr 8) and 0xff).toByte()
-            }
-            out.write(bytes)
+    private fun writeWavHeader(out: FileOutputStream, dataLen: Int) {
+        val header = ByteArray(44)
+        fun put(offset: Int, s: String) =
+            s.toByteArray(Charsets.US_ASCII).copyInto(header, offset)
+        fun putInt(offset: Int, v: Int) {
+            header[offset] = (v and 0xff).toByte()
+            header[offset + 1] = ((v shr 8) and 0xff).toByte()
+            header[offset + 2] = ((v shr 16) and 0xff).toByte()
+            header[offset + 3] = ((v shr 24) and 0xff).toByte()
         }
+        put(0, "RIFF"); putInt(4, 36 + dataLen); put(8, "WAVE")
+        put(12, "fmt "); putInt(16, 16); putInt(20, 1); putInt(22, 1)
+        putInt(24, 16000); putInt(28, 32000); putInt(32, 2); putInt(34, 16)
+        put(36, "data"); putInt(40, dataLen)
+        out.write(header)
     }
 
     // ------------------------------------------------------------------

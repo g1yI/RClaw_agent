@@ -916,16 +916,12 @@ public final class NativeBridge {
         return "error:未知采集类型";
     }
 
-    static String recordStart() {
-        return CaptureBridge.recordStart();
+    static String recordStart(boolean keepOriginal) {
+        return CaptureBridge.recordStart(keepOriginal);
     }
 
     static String recordStop() {
         return CaptureBridge.recordStop();
-    }
-
-    static boolean recordActive() {
-        return CaptureBridge.recordActive();
     }
 
     static boolean recordCancel() {

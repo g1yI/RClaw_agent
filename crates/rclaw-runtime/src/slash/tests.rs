@@ -335,7 +335,7 @@ fn model_state_lists_three_models_and_current() {
     assert!(state.supported);
     assert_eq!(state.model, "glm-5.3");
     assert_eq!(state.provider, "zhipu");
-    assert_eq!(state.models.len(), 11);
+    assert_eq!(state.models.len(), 12);
     // 新增三家 provider 的候选模型 + 档位集（与 MODEL_PROFILES / thinking.rs 同口径）。
     let efforts_of = |model: &str| -> Vec<String> {
         let found = state
@@ -368,12 +368,25 @@ fn model_state_lists_three_models_and_current() {
                 .any(|effort| effort.value == "disabled")));
     // qwen4 / qwen3.8：档位直传 low/medium/xhigh，且支持显式关闭。
     assert_eq!(
+        state
+            .models
+            .iter()
+            .filter(|m| m.provider == "qwen")
+            .map(|m| m.model.as_str())
+            .collect::<Vec<_>>(),
+        ["qwen4-max", "qwen3.8-flash", "qwen3.8-omni-flash"]
+    );
+    assert_eq!(
         efforts_of("qwen4-max"),
         vec!["disabled", "low", "medium", "xhigh"]
     );
     assert_eq!(
         efforts_of("qwen3.8-flash"),
         vec!["disabled", "low", "medium", "xhigh"]
+    );
+    assert_eq!(
+        efforts_of("qwen3.8-omni-flash"),
+        efforts_of("qwen3.8-flash")
     );
     // qwen3.5（不在选择器白名单，无候选）；kimi-k3 / k3.1-pro：low/high/max。
     assert_eq!(efforts_of("kimi-k3.2-flash"), vec!["low", "high", "max"]);
@@ -934,6 +947,14 @@ api_key = "qwen-intl-secret"
     );
     assert!(text.contains("model = \"qwen3.8-flash\""), "{text}");
     assert!(text.contains("api_key = \"qwen-intl-secret\""), "{text}");
+
+    let state = reg.set_model("qwen3.8-omni-flash", None, None).unwrap();
+    assert_eq!(state.thinking.current.as_deref(), Some("medium"));
+    let cfg = provider.current_config().unwrap();
+    assert_eq!(cfg.base_url, INTL);
+    assert!(rclaw_llm::config::model_supports_audio_input(
+        &cfg.default_model
+    ));
 }
 
 /// 官方域名 + 显式写错 flavor：profile 模型会按错误方言发请求（qwen4 发 thinking

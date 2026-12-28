@@ -51,6 +51,8 @@ function shortModelLabel(model: string): string {
       return "dp-flash";
     case "qwen4-max":
       return "Qwen4M";
+    case "qwen3.8-omni-flash":
+      return "Qwen3.8O";
     case "qwen3.8-flash":
       return "Qwen3.8F";
     case "kimi-k3.2-flash":

@@ -6,6 +6,7 @@
 import type { ReactNode } from "react";
 
 import { useFocusTrap } from "../lib/focusTrap";
+import { isAndroidDevice } from "../lib/useIsMobile";
 
 import {
   BotIcon,
@@ -64,7 +65,7 @@ const SECTION_META: Array<{
   icon: () => ReactNode;
 }> = [
   { id: "appearance", label: "通用与外观", desc: "主题、会话文字大小、会话名滚动", icon: PaletteIcon },
-  { id: "models", label: "模型与配置", desc: "provider、模型、搜索、压缩与主配置", icon: SlidersIcon },
+  { id: "models", label: "模型与配置", desc: isAndroidDevice() ? "录音、模型、搜索、压缩与主配置" : "provider、模型、搜索、压缩与主配置", icon: SlidersIcon },
   { id: "bots", label: "智能体", desc: "bot 花名册与群聊管理", icon: BotIcon },
   { id: "tools", label: "工具", desc: "工具开关与说明", icon: WrenchIcon },
   { id: "skills", label: "技能", desc: "技能列表与操作", icon: PuzzleIcon },

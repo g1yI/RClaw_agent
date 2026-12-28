@@ -2708,13 +2708,10 @@ export const api = {
     ),
 
   /** 开始录音。返回 "ok" / "permission_requested"（见系统弹窗后重试）。 */
-  recordStart: () => invoke<string>("record_start"),
+  recordStart: (keepOriginal: boolean) => invoke<string>("record_start", { keepOriginal }),
 
   /** 停止录音，返回相对 agent/ 的文件路径（uploads/...），失败 null。 */
   recordStop: () => invoke<string | null>("record_stop"),
-
-  /** 原生侧是否正在录音（授权后自动开录的感知）。 */
-  recordActive: () => invoke<boolean>("record_active"),
 
   recordCancel: () => invoke<void>("record_cancel"),
 

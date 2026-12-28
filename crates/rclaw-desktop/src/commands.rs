@@ -905,10 +905,102 @@ fn attachment_mime(name: &str) -> String {
         "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
         "wav" => "audio/wav",
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+use rclaw_core::model::ChatCapture;
+
+fn chat_capture(rel: &str) -> Option<ChatCapture> {
+    if !cfg!(any(target_os = "android", test)) {
+        return None;
+    }
+    ChatCapture::from_path(rel)
+}
+
+fn check_chat_captures(
+    inputs: &[AttachmentInput],
+    ticket: &crate::state::SendTicket,
+    route: &rclaw_runtime::SessionRoute,
+) -> Result<(), String> {
+    for kind in inputs
+        .iter()
+        .filter_map(|input| chat_capture(&input.rel_path))
+    {
+        let supported = match (route, kind) {
+            // MiMo 目录虽声明支持附件，当前 Web 连接器的上传目标仍关闭。
+            (rclaw_runtime::SessionRoute::Web { model, .. }, ChatCapture::Photo) => {
+                model.vision && model.vendor() != rclaw_llm::WebVendor::Mimo
+            }
+            (rclaw_runtime::SessionRoute::Web { .. }, ChatCapture::Recording) => false,
+            (_, ChatCapture::Photo) => rclaw_llm::model_supports_multimodal(&ticket.model),
+            (_, ChatCapture::Recording) => {
+                rclaw_llm::config::model_supports_audio_input(&ticket.model)
+            }
+        };
+        if !supported {
+            return Err(match kind {
+                ChatCapture::Photo => "当前模型不支持图片，请切换到视觉模型后重试",
+                ChatCapture::Recording => {
+                    "当前模型不支持录音输入，请切换到音频模型或选择仅本地识别"
+                }
+            }
+            .to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 仅转换音频格式，不做语音识别。解码输入必须是已核对过的字节，不再按源路径打开。
+#[cfg(target_os = "android")]
+fn recording_wav(home: &std::path::Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let temp = tempfile::Builder::new()
+        .prefix("rclaw-recording-")
+        .tempdir_in(home)
+        .map_err(|e| format!("创建录音临时目录失败：{e}"))?;
+    let audio = temp.path().join("input.m4a");
+    let wav = temp.path().join("output.wav");
+    std::fs::write(&audio, bytes).map_err(|e| format!("暂存录音失败：{e}"))?;
+    let status = rclaw_android::decode_to_wav(&audio.to_string_lossy(), &wav.to_string_lossy())
+        .map_err(|e| format!("音频解码调用失败：{e}"))?;
+    if status != "ok" {
+        return Err(status.trim_start_matches("error:").to_string());
+    }
+    if std::fs::metadata(&wav).map_err(|e| e.to_string())?.len() > ATTACHMENT_MAX_BYTES {
+        return Err("录音解码后超过 20 MiB，请缩短录音".to_string());
+    }
+    std::fs::read(wav).map_err(|e| format!("读取录音失败：{e}"))
+}
+
+fn inline_chat_capture(
+    base: &std::path::Path,
+    input: &AttachmentInput,
+    kind: ChatCapture,
+    model: &str,
+) -> Result<rclaw_core::ContentBlock, String> {
+    use base64::Engine;
+    let (bytes, _, _, _) = read_selected_attachment(base, input)?;
+    let (media, mime, bytes) = match kind {
+        ChatCapture::Photo => (rclaw_core::MediaKind::Image, "image/jpeg", bytes),
+        #[cfg(target_os = "android")]
+        ChatCapture::Recording => (
+            rclaw_core::MediaKind::File,
+            "audio/wav",
+            recording_wav(base.parent().ok_or("录音临时目录不可用")?, &bytes)?,
+        ),
+        #[cfg(not(target_os = "android"))]
+        ChatCapture::Recording => return Err("录音仅 Android 应用支持".into()),
+    };
+    if kind == ChatCapture::Recording {
+        rclaw_llm::config::check_audio_input_size(model, bytes.len().div_ceil(3) * 4)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut url = format!("data:{mime};base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut url);
+    Ok(rclaw_core::ContentBlock::media_url(media, url))
 }
 
 /// 句柄真实路径（§17.4：不再「先 canonicalize 再 open」，避免两次解析之间的替换）。
@@ -1167,18 +1259,11 @@ fn cleanup_staged_attachments(base: &std::path::Path, refs: &[rclaw_core::Conten
     }
 }
 
-/// 发送时：再次 probe 核对身份 → 写不可变副本（create_new）→ 校验副本字节。
-#[allow(clippy::too_many_arguments)]
-fn stage_attachment(
+fn read_selected_attachment(
     base: &std::path::Path,
-    record_id: i64,
-    send_id: &str,
-    index: usize,
-    vendor: Option<&str>,
     input: &AttachmentInput,
-) -> Result<rclaw_core::ContentBlock, String> {
-    let _ = record_id; // 会话绑定改在提交后（R18-02）；此参数仅供未来许可扩展。
-                       // §17.4/§19.3：没有选择时身份（size+sha256）的输入一律拒绝，杜绝「先读后验」窗口。
+) -> Result<(Vec<u8>, String, String, String), String> {
+    // §17.4/§19.3：没有选择时身份（size+sha256）的输入一律拒绝，杜绝「先读后验」窗口。
     let expected_sha = input
         .sha256
         .as_deref()
@@ -1194,6 +1279,20 @@ fn stage_attachment(
     if expected_size != bytes.len() as u64 {
         return Err(format!("附件「{name}」大小已变化，请重新选择"));
     }
+    Ok((bytes, name, mime, sha256))
+}
+
+/// 发送时：再次 probe 核对身份 → 写不可变副本（create_new）→ 校验副本字节。
+#[allow(clippy::too_many_arguments)]
+fn stage_attachment(
+    base: &std::path::Path,
+    record_id: i64,
+    send_id: &str,
+    index: usize,
+    vendor: Option<&str>,
+    input: &AttachmentInput,
+) -> Result<rclaw_core::ContentBlock, String> {
+    let (bytes, name, mime, sha256) = read_selected_attachment(base, input)?;
     // 副本目录绑定会话记录 + 本次 send_id：不同记录/发送之间不能互相覆盖。
     // 从**工作区根**逐级句柄建链（mkdirat / NtCreateFile 相对解析）：不再
     // create_dir_all + canonicalize 复核——那一先一后正是可被替换的窗口（A03/C3）。
@@ -1555,6 +1654,9 @@ pub async fn send_ticket_issue(
     // 会话行身份与 UI 所见值一致才签票（锁内已复核，这里比对 UI 的期望值）。
     if ticket.record_id != expected_record_id {
         return Err("会话记录已变化，消息未发送".to_string());
+    }
+    if let Some(inputs) = attachments.as_deref() {
+        check_chat_captures(inputs, &ticket, &route)?;
     }
     let id = format!(
         "st-{}-{}",
@@ -2090,8 +2192,7 @@ pub async fn send_message(
         }
         _ => None,
     };
-    // 结构化附件：先把源文件读成不可变副本（一次读取 + sha256 + create_new），
-    // 之后所有路径（Web/付费/排队重发）都只引用副本。
+    // 结构化附件：Web 和普通文件落不可变副本，付费模型的采集内容只在本轮内联。
     let client_send_id = client_send_id.and_then(|id| {
         let trimmed = id.trim().to_string();
         let valid = trimmed.len() >= 12
@@ -2140,10 +2241,32 @@ pub async fn send_message(
             "消息包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用".to_string(),
         );
     }
-    // ② 附件副本（锁外）：一次读取 + sha256 + create_new；之后所有路径都只引用副本。
+    // ② 锁外复核附件。采集内容的签票身份和实际字节均须匹配。
     let mut attachment_refs: Vec<rclaw_core::ContentBlock> = Vec::new();
     if let Some(inputs) = attachments.as_ref() {
+        if inputs.iter().any(|a| chat_capture(&a.rel_path).is_some()) {
+            let ticket = consumed_ticket.as_ref().ok_or("缺少采集附件发送凭证")?;
+            if ticket.media.as_deref() != Some(media_description_inputs(inputs).as_str()) {
+                return Err("采集附件已变化，请重新发送".to_string());
+            }
+            check_chat_captures(inputs, ticket, route.as_ref().ok_or("模型不可用")?)?;
+        }
         for (index, input) in inputs.iter().enumerate() {
+            if let Some(kind) = chat_capture(&input.rel_path).filter(|_| web_vendor.is_none()) {
+                let base = base.clone();
+                let input = input.clone();
+                let model = consumed_ticket
+                    .as_ref()
+                    .ok_or("缺少采集附件发送凭证")?
+                    .model
+                    .clone();
+                let block = run_blocking("处理采集附件", move || {
+                    inline_chat_capture(&base, &input, kind, &model)
+                })
+                .await?;
+                attachment_refs.push(block);
+                continue;
+            }
             match stage_attachment(
                 &base,
                 expected_record_id.unwrap_or(0),
@@ -7704,6 +7827,65 @@ fn describe_cron(job: &rclaw_store::CronJob) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::merge_archived_skills;
+
+    #[test]
+    fn chat_capture_only_matches_native_photo_and_recording_paths() {
+        use super::{chat_capture, ChatCapture::*};
+        assert_eq!(chat_capture("uploads/record-123.m4a"), Some(Recording));
+        assert_eq!(
+            chat_capture("uploads/.recordings/record-123.m4a"),
+            Some(Recording)
+        );
+        assert_eq!(super::attachment_mime("record-123.m4a"), "audio/mp4");
+        for path in [
+            "uploads/capture-photo-123.jpg",
+            "uploads/photo-edited-123.jpg",
+            "uploads/photo-edited-123-2.jpg",
+        ] {
+            assert_eq!(chat_capture(path), Some(Photo));
+        }
+        for path in [
+            "uploads/record-.m4a",
+            "uploads/.recordings/../record-123.m4a",
+            "uploads/record-123.wav",
+            "uploads/capture-video-123.mp4",
+            "uploads/photo-edited-123-.jpg",
+            "uploads/photo-edited-../123.jpg",
+            "other/capture-photo-123.jpg",
+        ] {
+            assert_eq!(chat_capture(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn chat_capture_inlines_verified_image_and_rejects_replaced_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let rel = "uploads/photo-edited-123.jpg";
+        std::fs::create_dir(base.join("uploads")).unwrap();
+        std::fs::write(base.join(rel), b"abc").unwrap();
+        let (_, name, mime, sha) = super::read_workspace_attachment(base, rel).unwrap();
+        let input = super::AttachmentInput {
+            rel_path: rel.into(),
+            name: Some(name),
+            mime: Some(mime),
+            size: Some(3),
+            sha256: Some(sha),
+        };
+        let inline = || {
+            super::inline_chat_capture(base, &input, super::ChatCapture::Photo, "qwen3-omni-flash")
+        };
+        assert_eq!(
+            inline().unwrap(),
+            rclaw_core::ContentBlock::media_url(
+                rclaw_core::MediaKind::Image,
+                "data:image/jpeg;base64,YWJj"
+            )
+        );
+        assert!(!base.join(".attachments").exists());
+        std::fs::write(base.join(rel), b"xyz").unwrap();
+        assert!(inline().unwrap_err().contains("修改"));
+    }
 
     #[test]
     fn chat_list_recovers_creation_receipts_by_record() {
@@ -17626,14 +17808,14 @@ pub async fn consume_capture_result(
 }
 
 #[tauri::command]
-pub async fn record_start() -> Result<String, String> {
+pub async fn record_start(keep_original: bool) -> Result<String, String> {
     #[cfg(target_os = "android")]
     {
-        let status = rclaw_android::record_start().map_err(|e| format!("录音启动失败: {e}"))?;
-        Ok(status)
+        rclaw_android::record_start(keep_original).map_err(|e| format!("录音启动失败: {e}"))
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = keep_original;
         Err("录音仅 Android 应用支持".into())
     }
 }
@@ -17651,19 +17833,6 @@ pub async fn record_stop() -> Result<Option<String>, String> {
     #[cfg(not(target_os = "android"))]
     {
         Err("录音仅 Android 应用支持".into())
-    }
-}
-
-/// 原生侧是否正在录音（GUI 授权轮询用：授权后原生自动开录，GUI 据此亮出录音条）。
-#[tauri::command]
-pub async fn record_active() -> Result<bool, String> {
-    #[cfg(target_os = "android")]
-    {
-        rclaw_android::record_active().map_err(|e| format!("查询录音状态失败: {e}"))
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        Ok(false)
     }
 }
 

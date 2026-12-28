@@ -106,13 +106,8 @@ impl ChatProtocol for OpenAiCompat {
         {
             ensure_deepseek_tool_reasoning(&req.messages, &cfg.dialect)?;
         }
-        body["messages"] = Value::Array(convert_messages(
-            req.system.as_deref(),
-            &req.messages,
-            &cfg.dialect,
-            cfg.supports_multimodal(),
-            cfg.media_wire,
-        )?);
+        body["messages"] =
+            Value::Array(convert_messages(req.system.as_deref(), &req.messages, cfg)?);
 
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(convert_tools(&req.tools));
@@ -472,9 +467,7 @@ fn apply_reasoning_params(cfg: &ProviderConfig, body: &mut Value, stream: bool) 
 fn convert_messages(
     system: Option<&str>,
     messages: &[Message],
-    dialect: &Dialect,
-    supports_multimodal: bool,
-    media_wire: MediaWire,
+    cfg: &ProviderConfig,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::new();
 
@@ -482,7 +475,7 @@ fn convert_messages(
         out.push(json!({ "role": "system", "content": sys }));
     }
 
-    let rf = reasoning_field_name(dialect);
+    let rf = reasoning_field_name(&cfg.dialect);
     for (idx, m) in messages.iter().enumerate() {
         match m.role {
             Role::System => {
@@ -573,7 +566,7 @@ fn convert_messages(
                         }));
                     }
                 }
-                if let Some(content) = user_visible_content(m, supports_multimodal, media_wire) {
+                if let Some(content) = user_visible_content(m, cfg)? {
                     out.push(json!({ "role": "user", "content": content }));
                 }
             }
@@ -634,23 +627,24 @@ fn join_text(m: &Message) -> String {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
-            // 付费轮不暴露 `.attachments` 路径（A03/C3）：read 工具凭 attachment
-            // 引用（send_id + index）经受信句柄读取核对过的副本。index 取路径段，
-            // 缺省 0（单附件）。
-            let index = path
-                .split('/')
-                .nth(2)
-                .and_then(|part| part.parse::<u64>().ok())
-                .unwrap_or(0);
-            text.push_str(&format!(
-                "[附件] {name}（MIME: {mime}；发送引用 send_id={send_id} index={index}；读取方式：read 工具的 attachment 参数，字段 send_id={send_id}、index={index}；不要按路径读取）",
-                send_id = send_id,
-                index = index,
-            ));
+            text.push_str(&attachment_hint(path, name, mime, send_id));
         }
     }
     text
 }
+
+/// read 工具凭 send_id 和 index 读取核对过的副本，普通路径不能访问 .attachments。
+fn attachment_hint(path: &str, name: &str, mime: &str, send_id: &str) -> String {
+    let index = path
+        .split('/')
+        .nth(2)
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(0);
+    format!(
+        "[附件] {name}（MIME: {mime}；发送引用 send_id={send_id} index={index}；读取方式：read 工具的 attachment 参数，字段 send_id={send_id}、index={index}；不要按路径读取）"
+    )
+}
+
 /// User 消息里真正发给模型的可见内容。
 ///
 /// - 只有文本时保持旧行为：`content` 是字符串，兼容纯文本模型；
@@ -661,17 +655,25 @@ fn join_text(m: &Message) -> String {
 /// 方言差异（[`MediaWire`]）：智谱/OpenAI 用 `image_url`/`video_url`/`file_url`；
 /// DeepSeek 只认 `image_url` 与 `file(file_data)`，且没有 video part——不支持的
 /// 形态必须降级成文本提示，绝不能把未知 part 透传给远端（会 400 或静默丢弃）。
-fn user_visible_content(
-    m: &Message,
-    supports_multimodal: bool,
-    media_wire: MediaWire,
-) -> Option<Value> {
+fn user_visible_content(m: &Message, cfg: &ProviderConfig) -> Result<Option<Value>> {
+    const WAV_PREFIX: &str = "data:audio/wav;base64,";
     let media_count = m
         .content
         .iter()
         .filter(|block| matches!(block, ContentBlock::MediaUrl { .. }))
         .count();
-    if media_count > 0 && !supports_multimodal {
+    if media_count == 0 {
+        let text = join_text(m);
+        return Ok((!text.is_empty()).then_some(Value::String(text)));
+    }
+    let has_audio = m.content.iter().any(|block| {
+        matches!(block, ContentBlock::MediaUrl { kind: MediaKind::File, url }
+            if url.starts_with(WAV_PREFIX))
+    });
+    if has_audio && !crate::config::model_supports_audio_input(&cfg.default_model) {
+        return Err(LlmError::Config("当前模型不支持录音输入".to_string()));
+    }
+    if !has_audio && !cfg.supports_multimodal() {
         // 纯文本模型：媒体块会被剥离，但必须给模型一个明确提示，避免它以为看到了附件。
         let mut text = join_text(m);
         if !text.is_empty() {
@@ -680,11 +682,7 @@ fn user_visible_content(
         text.push_str(&format!(
             "[{media_count} attachment(s) omitted: current model is text-only]"
         ));
-        return Some(Value::String(text));
-    }
-    if media_count == 0 {
-        let text = join_text(m);
-        return (!text.is_empty()).then_some(Value::String(text));
+        return Ok(Some(Value::String(text)));
     }
 
     let mut blocks = Vec::new();
@@ -693,7 +691,21 @@ fn user_visible_content(
             ContentBlock::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
             }
-            ContentBlock::MediaUrl { kind, url } => match (media_wire, kind) {
+            ContentBlock::MediaUrl { kind, url } => match (cfg.media_wire, kind) {
+                (_, MediaKind::File) if url.starts_with(WAV_PREFIX) => {
+                    // 千问兼容接口要求完整 Data URI，OpenAI 要求裸 Base64。
+                    let model = cfg.default_model.trim().to_ascii_lowercase();
+                    crate::config::check_audio_input_size(&model, url.len() - WAV_PREFIX.len())?;
+                    let data = if model.starts_with("qwen") {
+                        url.as_str()
+                    } else {
+                        &url[WAV_PREFIX.len()..]
+                    };
+                    blocks.push(json!({
+                        "type": "input_audio",
+                        "input_audio": { "data": data, "format": "wav" }
+                    }));
+                }
                 (MediaWire::DeepSeek, MediaKind::File) => match parse_data_uri(url) {
                     DataUriPayload::Valid(payload) => {
                         blocks.push(json!({
@@ -747,18 +759,22 @@ fn user_visible_content(
                 }
             },
             ContentBlock::AttachmentRef {
-                path, name, mime, ..
+                path,
+                name,
+                mime,
+                send_id,
+                ..
             } => {
                 blocks.push(json!({
                     "type": "text",
-                    "text": format!("[附件] {name}（MIME: {mime}；工作区路径：{path}）")
+                    "text": attachment_hint(path, name, mime, send_id)
                 }));
             }
             _ => {}
         }
     }
 
-    (!blocks.is_empty()).then_some(Value::Array(blocks))
+    Ok((!blocks.is_empty()).then_some(Value::Array(blocks)))
 }
 
 /// data URI 解析结果。

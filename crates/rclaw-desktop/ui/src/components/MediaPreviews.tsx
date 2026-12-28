@@ -196,6 +196,11 @@ export function parseMediaItems(content: string): PreviewItem[] {
     }
     push(raw.replace(/\\/g, "/"), raw.split("/").pop() ?? raw, "open");
   }
+  // 会话拍照的发送回显只含文件名，编辑结果在 uploads/，不是 media/。
+  const rePhoto = /^\[附件\] (photo-edited-\d+(?:-\d+)?\.jpg)$/gm;
+  while ((m = rePhoto.exec(content)) !== null) {
+    push("uploads/" + m[1], m[1], "image", true);
+  }
   // 3) 裸文件名兜底：按惯例在 media/ 下找（agent 常只写文件名；找不到静默）。
   const reBare = /\b[A-Za-z0-9_\-]+\.(?:mp4|webm|m4v|mov|png|jpe?g|webp|gif)\b/gi;
   while ((m = reBare.exec(content)) !== null) {

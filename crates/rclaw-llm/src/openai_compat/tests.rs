@@ -850,6 +850,66 @@ fn body_content(body: &serde_json::Value) -> &serde_json::Value {
 }
 
 #[test]
+fn recording_uses_input_audio_only_on_audio_models() {
+    let url = "data:audio/wav;base64,UklGRg==";
+    let req = ChatRequest::new(None, vec![media_message(MediaKind::File, url)]);
+    for (model, expected) in [
+        ("qwen3-omni-flash", url),
+        ("qwen3.8-omni-flash", url),
+        ("qwen3.5-omni-plus", url),
+        ("gpt-audio", "UklGRg=="),
+    ] {
+        let mut cfg = cfg_multimodal();
+        cfg.default_model = model.to_string();
+        let body = OpenAiCompat::new()
+            .build_request_body(&cfg, &req, true)
+            .unwrap();
+        assert_eq!(
+            body_content(&body)[1],
+            json!({"type": "input_audio", "input_audio": {"data": expected, "format": "wav"}})
+        );
+    }
+    let mut realtime = cfg_multimodal();
+    realtime.default_model = "qwen3-omni-flash-realtime".into();
+    let mut captioner = cfg_multimodal();
+    captioner.default_model = "qwen3-omni-30b-a3b-captioner".into();
+    assert!(!captioner.supports_multimodal());
+    for cfg in [
+        cfg(),
+        cfg_multimodal(),
+        deepseek_flash_cfg(),
+        realtime,
+        captioner,
+    ] {
+        assert!(OpenAiCompat::new()
+            .build_request_body(&cfg, &req, true)
+            .is_err());
+    }
+}
+
+#[test]
+fn qwen_omni_accepts_photos_but_rejects_oversized_base64_recordings() {
+    let mut cfg = cfg_multimodal();
+    cfg.default_model = "qwen3-omni-flash".into();
+    let image = media_message(MediaKind::Image, "data:image/jpeg;base64,YWJj");
+    let body = OpenAiCompat::new()
+        .build_request_body(&cfg, &ChatRequest::new(None, vec![image]), true)
+        .unwrap();
+    assert_eq!(body_content(&body)[1]["type"], "image_url");
+
+    let url = format!("data:audio/wav;base64,{}", "A".repeat(10_000_000));
+    let req = ChatRequest::new(None, vec![media_message(MediaKind::File, &url)]);
+    let err = OpenAiCompat::new()
+        .build_request_body(&cfg, &req, true)
+        .unwrap_err();
+    assert!(err.to_string().contains("10 MB"));
+    cfg.default_model = "gpt-audio".into();
+    assert!(OpenAiCompat::new()
+        .build_request_body(&cfg, &req, true)
+        .is_ok());
+}
+
+#[test]
 fn deepseek_image_uses_image_url() {
     let req = ChatRequest::new(
         None,
@@ -1511,4 +1571,31 @@ fn new_provider_multimodal_whitelist() {
     assert!(!mm("hy3"));
     assert!(mm("hunyuan-turbos-vision"));
     assert!(!mm("hunyuan-turbos-latest"));
+}
+
+#[test]
+fn photo_and_document_keep_the_trusted_attachment_reference() {
+    let mut m = Message::plain(Role::User, "结合附件分析照片");
+    m.content.push(ContentBlock::AttachmentRef {
+        path: ".attachments/att-123/1/test.txt".into(),
+        name: "test.txt".into(),
+        mime: "text/plain".into(),
+        send_id: "att-123".into(),
+        size: 3,
+        sha256: "a".repeat(64),
+        vendor: String::new(),
+    });
+    let text = join_text(&m);
+    m.content.push(ContentBlock::media_url(
+        MediaKind::Image,
+        "data:image/jpeg;base64,YWJj",
+    ));
+    let parts = user_visible_content(&m, &cfg_multimodal())
+        .unwrap()
+        .unwrap();
+    let hint = parts[1]["text"].as_str().unwrap();
+    assert!(text.contains(hint));
+    assert!(hint.contains("send_id=att-123 index=1"));
+    assert!(!hint.contains(".attachments"));
+    assert_eq!(parts[2]["type"], "image_url");
 }

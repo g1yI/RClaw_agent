@@ -6681,6 +6681,68 @@ fn memory_context_scrubber_removes_split_spans() {
 }
 
 #[tokio::test]
+async fn capture_payload_reaches_only_foreground_not_storage_or_background_reviews() {
+    for tooled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout_in(dir.path());
+        let session = SessionStore::new(layout.clone());
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = || -> Arc<dyn Provider> {
+            Arc::new(CapturingProvider {
+                requests: requests.clone(),
+                reply: "完成".into(),
+            })
+        };
+        let (outbound_tx, _rx) = mpsc::channel(8);
+        let mgr = Arc::new(TurnManager::new(
+            recorder(),
+            Some(recorder()),
+            session.clone(),
+            MemoryStore::new(layout.clone()),
+            layout,
+            Arc::new(ToolRegistry::new()),
+            AgentOptions {
+                stream_enabled: false,
+                auto_memory_enabled: true,
+                auto_evolve_enabled: true,
+                auto_review_tooled: tooled,
+                memory_review_nudge_interval: 1,
+                skill_review_nudge_interval: 1,
+                ..AgentOptions::default()
+            },
+            outbound_tx,
+            None,
+            RuntimeChannelInfo::default(),
+            empty_bot_registry(),
+            None,
+        ));
+        let payload = vec![
+            ContentBlock::media_url(rclaw_core::MediaKind::Image, "data:image/jpeg;base64,abc"),
+            ContentBlock::media_url(rclaw_core::MediaKind::File, "data:audio/wav;base64,abc"),
+        ];
+        mgr.route(
+            BusMessage::new("desktop", "chat", "分析一下").with_attachment_refs(payload.clone()),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), mgr.wait_quiescent())
+            .await
+            .unwrap();
+        let stored = session.load_all("desktop", "chat").unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(&requests[0].messages[0].content[1..], payload);
+        for messages in [&stored, &requests[1].messages] {
+            let contents = messages.iter().flat_map(|m| &m.content).collect::<Vec<_>>();
+            assert!(contents
+                .iter()
+                .all(|b| !matches!(b, ContentBlock::MediaUrl { .. })));
+            assert!(contents.contains(&&ContentBlock::text("\n[图片]")));
+            assert!(contents.contains(&&ContentBlock::text("\n[录音]")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn post_turn_review_writes_memory_and_self_evolution() {
     let dir = tempfile::tempdir().unwrap();
     let layout = layout_in(dir.path());

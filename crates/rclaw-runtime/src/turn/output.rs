@@ -171,6 +171,29 @@ pub(super) async fn drain_append_interjections(
     }
 }
 
+/// 采集媒体仅供本轮请求使用。历史、同步和后台评审均只留文字标记。
+pub(super) fn capture_marker(block: &ContentBlock) -> Option<ContentBlock> {
+    match block {
+        ContentBlock::MediaUrl { url, .. } if url.starts_with("data:image/jpeg;base64,") => {
+            Some(ContentBlock::text("\n[图片]"))
+        }
+        ContentBlock::MediaUrl { url, .. } if url.starts_with("data:audio/wav;base64,") => {
+            Some(ContentBlock::text("\n[录音]"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn persisted_user_message(msg: &BusMessage) -> Message {
+    let mut persisted = Message::plain(Role::User, msg.display_content().to_string());
+    persisted.content.extend(
+        msg.attachment_refs()
+            .iter()
+            .map(|block| capture_marker(block).unwrap_or_else(|| block.clone())),
+    );
+    persisted
+}
+
 /// 把一条补充文本作为 user 消息：先持久化到 session 安全位置（tail），再追加进内存 messages。
 ///
 /// 返回 `true` 表示**已落库并注入上下文**；落库失败时返回 `false` 且不注入——调用方
@@ -182,10 +205,7 @@ pub(super) async fn persist_and_push_user(
     msg: &BusMessage,
     witness: Option<&InterjectWitness<'_>>,
 ) -> bool {
-    let mut persisted = Message::plain(Role::User, msg.display_content().to_string());
-    persisted
-        .content
-        .extend(msg.attachment_refs().iter().cloned());
+    let persisted = persisted_user_message(msg);
     let mut m = Message::plain(Role::User, msg.model_content().to_string());
     // 结构化附件随插队消息一起进入上下文（与普通付费 turn 的附件处理一致）。
     m.content.extend(msg.attachment_refs().iter().cloned());

@@ -36,7 +36,7 @@ class MainActivity : TauriActivity() {
     // Rust 侧需要期望版本才能区分「旧 marker（覆盖安装）」与「解包完成」——
     // 必须在拉起服务与 super.onCreate（tauri setup）之前推送。
     NativeBridge.setBundledSkillsVersion(RuntimeAssets.currentVersion(this))
-    CaptureBridge.activity = this
+    CaptureBridge.attachActivity(this, configRebuild)
     // 浏览器面板（应用内原生视图，盖在聊天 UI 上）的宿主窗口：panel 加进本
     // Activity 的视图树，无需悬浮窗权限。setActivity 会复位 attached 并把
     // WebView 从旧窗口摘回离屏（面板展开期间 Activity 重建的场景）。
@@ -115,7 +115,7 @@ class MainActivity : TauriActivity() {
   /** C2 宿主代次（onCreate 登记，onDestroy 撤销；0 = 未登记）。 */
   private var hostGeneration: Long = 0L
 
-  /** 相机/录音权限结果：交给 CaptureBridge（录音授权后自动开录）。 */
+  /** 相机权限结果交给 CaptureBridge 续跑，录音需重新按下。 */
   override fun onRequestPermissionsResult(
     requestCode: Int, permissions: Array<out String>, grantResults: IntArray
   ) {
@@ -139,6 +139,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    if (CaptureBridge.activity === this) CaptureBridge.recordCancel()
     NativeBridge.setForeground(false)
     super.onPause()
   }
@@ -156,9 +157,7 @@ class MainActivity : TauriActivity() {
     NativeBridge.endHostActivity(hostGeneration, !isChangingConfigurations)
     // 配置变更重建的时序是「新实例 onCreate → 旧实例 onDestroy」：无条件清空会把
     // 新实例刚登记的引用抹掉，之后拍照/录音永远拿不到 Activity。只清自己的。
-    if (CaptureBridge.activity === this) {
-      CaptureBridge.activity = null
-    }
+    CaptureBridge.detachActivity(this)
     if (BrowserOverlay.activity === this) {
       BrowserOverlay.activity = null
     }

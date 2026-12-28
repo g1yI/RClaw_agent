@@ -8,6 +8,28 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::error::LlmError;
 
+/// 支持 Chat Completions 的 input_audio。视觉能力不代表可接收录音。
+pub fn model_supports_audio_input(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    (lower.starts_with("qwen")
+        && lower.contains("-omni")
+        && !lower.contains("realtime")
+        && !lower.contains("captioner"))
+        || lower.starts_with("gpt-audio")
+        || lower.starts_with("gpt-4o-audio")
+        || lower.starts_with("gpt-4o-mini-audio")
+}
+
+/// 千问按 Base64 字符数计限。转码后先按 WAV 大小预检，避免超限录音在消息总线里复制。
+pub fn check_audio_input_size(model: &str, base64_len: usize) -> Result<(), LlmError> {
+    if model.trim().to_ascii_lowercase().starts_with("qwen") && base64_len >= 10_000_000 {
+        return Err(LlmError::Config(
+            "千问要求录音编码后小于 10 MB，请缩短录音".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// 判断模型是否支持多模态输入。
 ///
 /// 这里集中维护已知多模态模型名单，协议层和运行时都通过此接口判断，
@@ -35,6 +57,9 @@ pub fn model_supports_multimodal(model: &str) -> bool {
     // （文本/图像/视频）；qwen3-vl 与历代 qwen-vl 视觉系列、omni 全模态系列同论。
     // 纯文本模型绝不加入：qwen3.7-max / qwen3-max / qwen-plus / qwen-flash 都不匹配
     // 这些前缀（qwen3.7 只有 plus/flash 两档多模态，单独列出）。
+    if lower.contains("-omni") && (lower.contains("captioner") || lower.contains("realtime")) {
+        return false;
+    }
     if lower.starts_with("qwen-vl")
         || lower.starts_with("qvq")
         || lower.starts_with("qwen2-vl")
