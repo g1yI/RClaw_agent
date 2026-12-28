@@ -2579,7 +2579,9 @@ async fn model_factory_resolves_per_spec_providers() {
     let second = runtime
         .resolve_model_provider("analyst", runtime.provider.as_ref())
         .expect("analyst 可解析");
-    assert!(runtime.resolve_model_provider("unknown-model", runtime.provider.as_ref()).is_none());
+    assert!(runtime
+        .resolve_model_provider("unknown-model", runtime.provider.as_ref())
+        .is_none());
     // 入参校验 + 两次运行期解析只构建一次，同名复用同一实例；未命中不进缓存、每次都问 factory。
     assert!(Arc::ptr_eq(&first, &second), "同名 model 应复用缓存实例");
     assert_eq!(
@@ -2660,10 +2662,16 @@ async fn workflow_default_ask_uses_the_session_model_and_rejects_account_changes
     std::fs::write(&path, "origin-key").unwrap();
     let sessions = rclaw_store::SessionStore::open(layout).unwrap();
     let key = rclaw_store::session::session_model_key("desktop", "origin");
-    sessions.journal().kv_set(&key, &json!({
-        "provider": "research", "model": "deepseek-v4-flash",
-        "base_url": "https://api.deepseek.com/v1", "profile": false
-    })).unwrap();
+    sessions
+        .journal()
+        .kv_set(
+            &key,
+            &json!({
+                "provider": "research", "model": "deepseek-v4-flash",
+                "base_url": "https://api.deepseek.com/v1", "profile": false
+            }),
+        )
+        .unwrap();
     let slash = Arc::new(
         SlashRegistry::new(main, path.clone(), "deepseek".into())
             .with_provider_factory(Arc::new(|name, key, profile| {
@@ -2679,9 +2687,11 @@ async fn workflow_default_ask_uses_the_session_model_and_rejects_account_changes
     );
     runtime.set_model_registry(&slash);
     let origin = slash.session_provider("desktop", "origin").unwrap();
-    let owner = TURN_PROVIDER.scope(Some(origin), async {
-        runtime.workflow_owner("desktop", "origin").unwrap()
-    }).await;
+    let owner = TURN_PROVIDER
+        .scope(Some(origin), async {
+            runtime.workflow_owner("desktop", "origin").unwrap()
+        })
+        .await;
     assert_eq!(owner.name(), "research");
     let allowed = vec!["research".into(), "other".into()];
     let mut config = json!({
@@ -2694,7 +2704,9 @@ async fn workflow_default_ask_uses_the_session_model_and_rejects_account_changes
         spec.origin_chat_id = "origin".into();
         spec.model = model.map(str::to_owned);
         let owner = runtime.bind_workflow_ask(&mut spec, config)?;
-        runtime.task_model(&spec, &owner).map(|(provider, _)| provider.name().to_string())
+        runtime
+            .task_model(&spec, &owner)
+            .map(|(provider, _)| provider.name().to_string())
     };
     assert_eq!(ask(&config, None).unwrap(), "research");
     assert_eq!(ask(&json!({}), None).unwrap(), "research"); // 旧快照无绑定表
@@ -2708,7 +2720,10 @@ async fn workflow_default_ask_uses_the_session_model_and_rejects_account_changes
     assert!(ask(&config, None).is_err());
     assert!(ask(&config, retune.as_deref()).is_err());
     assert_eq!(ask(&config, Some("other")).unwrap(), "other");
-    sessions.journal().kv_set(&key, &json!({"kind": "web"})).unwrap();
+    sessions
+        .journal()
+        .kv_set(&key, &json!({"kind": "web"}))
+        .unwrap();
     assert!(ask(&config, None).is_err());
 }
 
@@ -2724,13 +2739,16 @@ async fn explicit_subagent_model_uses_the_originating_account_and_rechecks_it_on
     let path = layout.base.join("rclaw.toml");
     std::fs::write(&path, "account-key").unwrap();
     let sessions = rclaw_store::SessionStore::open(layout).unwrap();
-    sessions.journal().kv_set(
-        &rclaw_store::session::session_model_key("desktop", "origin"),
-        &json!({
-            "provider": "research", "model": "deepseek-v4-pro",
-            "base_url": "https://api.deepseek.com/v1", "profile": false
-        }),
-    ).unwrap();
+    sessions
+        .journal()
+        .kv_set(
+            &rclaw_store::session::session_model_key("desktop", "origin"),
+            &json!({
+                "provider": "research", "model": "deepseek-v4-pro",
+                "base_url": "https://api.deepseek.com/v1", "profile": false
+            }),
+        )
+        .unwrap();
     let slash = Arc::new(
         SlashRegistry::new(main, path.clone(), "deepseek".into())
             .with_provider_factory(Arc::new(|name, key, profile| {
@@ -2892,7 +2910,9 @@ async fn background_agent_preserves_the_parent_search_switch() {
 #[tokio::test]
 async fn subagent_output_respects_disabled_artifact_storage() {
     let (runtime, layout, _registry) = test_runtime_with_provider_and_options(
-        Arc::new(StaticTextProvider { text: "只在本轮返回".repeat(500) }),
+        Arc::new(StaticTextProvider {
+            text: "只在本轮返回".repeat(500),
+        }),
         AgentOptions {
             tool_result_artifact_enabled: false,
             ..AgentOptions::default()

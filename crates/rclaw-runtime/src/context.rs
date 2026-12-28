@@ -603,7 +603,9 @@ pub(crate) const DIRECT_SEARCH_TOOLS: &[(&str, BackendId)] = &[
 
 /// 搜索直连工具名 → 所属 backend（turn 组装工具面时做 `/search dis` 联动剔除）。
 pub(crate) fn search_tool_backend(tool: &str) -> Option<BackendId> {
-    DIRECT_SEARCH_TOOLS.iter().find_map(|&(name, backend)| (name == tool).then_some(backend))
+    DIRECT_SEARCH_TOOLS
+        .iter()
+        .find_map(|&(name, backend)| (name == tool).then_some(backend))
 }
 
 /// 读取最新的 USER/memory/daily/skills 与运行元数据，生成一次推理专用的动态尾部上下文。

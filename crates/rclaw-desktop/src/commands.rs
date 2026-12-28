@@ -1077,6 +1077,7 @@ fn same_path_key(left: &std::path::Path, right: &std::path::Path) -> bool {
 
 /// 平台默认下载目录（Windows USERPROFILE/Downloads；macOS HOME/Downloads；
 /// Linux XDG_DOWNLOAD_DIR 或 HOME/Downloads），绝不回落到应用数据目录。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn downloads_dir(home: &std::path::Path) -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -11180,7 +11181,10 @@ pub async fn group_history(state: State<'_, AppState>, id: String) -> Result<Gro
     let layout = state.layout().ok_or("agent 尚未启动")?;
     let store = rclaw_store::GroupStore::new(&layout.base);
     let room = store.get(&id).map_err(|e| e.to_string())?;
-    Ok(GroupDto::from_room_with_history(&store, state.group_runs.room_for_display(room)))
+    Ok(GroupDto::from_room_with_history(
+        &store,
+        state.group_runs.room_for_display(room),
+    ))
 }
 
 /// 群聊历史向前翻页：返回 `before_seq` 之前的归档旧发言（升序）与新的分页元信息。
@@ -14179,10 +14183,6 @@ static DOC_TASK_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) struct PublishedDocTask {
     /// 内容标识（字节 SHA-256 前 12 字节 hex）：载荷文件按它寻址。
     pub content_id: String,
-    /// 全量 SHA-256（md 编辑保存的「读时哈希」基线）。
-    pub content_sha256: String,
-    /// 文档身份（path|chatId|blob 哈希）：回滚与 JNI 保存方定位同篇文件用。
-    pub doc_key: String,
     /// 代次串（与指针/meta 文件名一致）。
     pub gen: String,
     pub payload: String,
@@ -14310,7 +14310,7 @@ pub(crate) fn doc_task_latest_meta_path(
     }
     // 候选有效性（codex R1 P1-3 / R3 P1-2）：meta 可读、JSON 合法、payload 在盘，
     // 按 gen 取最新有效代；全部无效才返回 None（保存侧 fail-closed）。
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
     candidates.dedup_by(|a, b| a.1 == b.1);
     for (_, path) in candidates {
         let valid = std::fs::read_to_string(&path)
@@ -14633,8 +14633,6 @@ pub(crate) fn publish_doc_task_generation(
     }
     Ok(PublishedDocTask {
         content_id,
-        content_sha256,
-        doc_key: doc_key.to_string(),
         gen,
         payload,
         meta_path,

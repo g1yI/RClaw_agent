@@ -496,7 +496,11 @@ fn members(store: &FreeMultiStore, id: &str) -> Result<Vec<String>, String> {
                 return Err("多会话成员记录无效".into());
             }
             // 离线副本有独立的分组行，但仍关联原分组的普通会话。
-            Ok(format!("{}-{}", FreeMultiStore::session_group_origin(id), index + 1))
+            Ok(format!(
+                "{}-{}",
+                FreeMultiStore::session_group_origin(id),
+                index + 1
+            ))
         })
         .collect()
 }
@@ -634,9 +638,14 @@ pub async fn multi_chat_preview(
     let (store, slash) = components(&state)?;
     let web = slash.web_models();
     // 过期凭据在预览前续期，签票后再换代会让确认必然失败。
-    if let Some(web) = web.as_ref().filter(|_| !summarizer_target_is_paid(&summarizer_model)) {
+    if let Some(web) = web
+        .as_ref()
+        .filter(|_| !summarizer_target_is_paid(&summarizer_model))
+    {
         if let Some(model) = web.resolve(&summarizer_model) {
-            web.ensure_ready_async(model.vendor()).await.map_err(|e| e.to_string())?;
+            web.ensure_ready_async(model.vendor())
+                .await
+                .map_err(|e| e.to_string())?;
         }
     }
     let (payload, prompt) = summary_payload(

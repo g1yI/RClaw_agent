@@ -1572,8 +1572,7 @@ fn remove_tree_handle_relative(
             "归档目录路径为空",
         ));
     }
-    let (leaf, parent_parts) = parts.split_last().expect("parts 非空");
-    let leaf: &str = *leaf;
+    let (&leaf, parent_parts) = parts.split_last().expect("parts 非空");
     let cleanup = cleanup_dir_name_for_hidden(leaf);
     unix_remove_entry_via_cleanup_dir(base, parent_parts, leaf, expected, true, cleanup.as_deref())
 }
@@ -1601,8 +1600,7 @@ fn remove_file_handle_relative(
             "归档文件路径为空",
         ));
     }
-    let (leaf, parent_parts) = parts.split_last().expect("parts 非空");
-    let leaf: &str = *leaf;
+    let (&leaf, parent_parts) = parts.split_last().expect("parts 非空");
     let cleanup = cleanup_dir_name_for_hidden(leaf);
     unix_remove_entry_via_cleanup_dir(
         base,
@@ -1674,7 +1672,7 @@ fn unix_remove_entry_via_cleanup_dir(
         let dup = unsafe {
             libc::openat(
                 fd,
-                b".\0".as_ptr().cast(),
+                c".".as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };

@@ -450,17 +450,28 @@ mod tests {
         use rclaw_store::web_store::{FreeMultiStore, MessageMeta};
         let (a, b) = (Device::new(), Device::new());
         let store = FreeMultiStore::new(a.ctx.env.sessions.clone());
-        store.create_session_group("ms-1-abcdef", "比较", 2, 1).unwrap();
+        store
+            .create_session_group("ms-1-abcdef", "比较", 2, 1)
+            .unwrap();
         let member = "ms-1-abcdef-1";
         for (role, text, meta) in [
             (Role::User, "旧问题", MessageMeta::user_chat()),
             (Role::Assistant, "旧回答", MessageMeta::assistant_chat()),
         ] {
-            a.sessions().append_with_meta("desktop", member, &Message::plain(role, text), &meta).unwrap();
+            a.sessions()
+                .append_with_meta("desktop", member, &Message::plain(role, text), &meta)
+                .unwrap();
         }
         exchange(&a, &b);
         assert!(store.latest_group_answer(member).unwrap().is_some());
-        b.sessions().append_with_meta("desktop", member, &Message::plain(Role::User, "异地追问"), &MessageMeta::user_chat()).unwrap();
+        b.sessions()
+            .append_with_meta(
+                "desktop",
+                member,
+                &Message::plain(Role::User, "异地追问"),
+                &MessageMeta::user_chat(),
+            )
+            .unwrap();
         exchange(&b, &a);
         assert!(store.latest_group_answer(member).unwrap().is_none());
     }
@@ -477,11 +488,17 @@ mod tests {
         left.create_session_group(id, "比较", 2, 1).unwrap();
         exchange(&a, &b);
         left.delete_chat(id).unwrap();
-        right.append_summary(&MultiSummary {
-            id: "summary-1".into(), chat_id: id.into(), round_id: None,
-            summarizer: "local".into(), template: "standard".into(),
-            content: "离线总结".into(), ts: 9,
-        }).unwrap();
+        right
+            .append_summary(&MultiSummary {
+                id: "summary-1".into(),
+                chat_id: id.into(),
+                round_id: None,
+                summarizer: "local".into(),
+                template: "standard".into(),
+                content: "离线总结".into(),
+                ts: 9,
+            })
+            .unwrap();
         exchange(&a, &b);
         exchange(&b, &a);
         for store in [left, right] {

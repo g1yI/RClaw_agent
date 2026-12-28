@@ -2448,7 +2448,9 @@ fn judge_foreign_session_with_deadline(session: &str, deadline: std::time::Insta
             // 通知退出，注册广播前的窗口则通过 abort 文件观察取消。仍须等
             // PID 真正退出后才能清目录，不能用「已发送取消」代替退出确认。
             if let Some(marker) = abort_marker_path(session) {
-                if foreign_abort_due(&marker, std::time::SystemTime::now()) && std::time::Instant::now() < deadline {
+                if foreign_abort_due(&marker, std::time::SystemTime::now())
+                    && std::time::Instant::now() < deadline
+                {
                     let _ = std::fs::write(marker, "abort=1\n");
                     drop(_lock);
                     if std::time::Instant::now() < deadline {
@@ -2697,11 +2699,7 @@ pub fn start_web_login(
     // 是 passport 域，Activity 的 originHost 不能从起始 URL 推导）。
     origin: &str,
     home: &str,
-    complete_js: &str,
-    extract_js: &str,
-    cookies: &[&str],
-    cookie_urls: &[&str],
-    cookies_all: bool,
+    spec: &rclaw_llm::web::login::LoginSpec,
 ) -> anyhow::Result<String> {
     use jni::objects::{JObject, JValue};
     let session = format!(
@@ -2732,14 +2730,14 @@ pub fn start_web_login(
     let j_url = env.new_string(url)?;
     let j_origin = env.new_string(origin)?;
     let j_home = env.new_string(home)?;
-    let j_complete = env.new_string(complete_js)?;
-    let j_extract = env.new_string(extract_js)?;
+    let j_complete = env.new_string(spec.complete_js)?;
+    let j_extract = env.new_string(spec.extract_js)?;
     // 只有 LoginSpec 声明的 cookie 名允许回传（A07）。
-    let j_cookies = env.new_string(cookies.join(","))?;
+    let j_cookies = env.new_string(spec.cookies.join(","))?;
     // 逐端点 cookie URL：Activity 只读这些端点会携带的 cookie（A07）。
-    let j_cookie_urls = env.new_string(cookie_urls.join(","))?;
+    let j_cookie_urls = env.new_string(spec.cookie_urls.join(","))?;
     // Cookie 型厂商：Activity 不按名单过滤（capture 该端点全部 cookie）。
-    let j_cookies_all = env.new_string(if cookies_all { "1" } else { "" })?;
+    let j_cookies_all = env.new_string(if spec.cookies_all { "1" } else { "" })?;
     let value = env
         .call_static_method(
             class,
@@ -5218,7 +5216,10 @@ mod tests {
         assert!(foreign_abort_due(&marker, SystemTime::now()));
         fs::write(&marker, "abort=1\n").unwrap();
         let written = fs::metadata(&marker).unwrap().modified().unwrap();
-        assert!(!foreign_abort_due(&marker, written + Duration::from_millis(100)));
+        assert!(!foreign_abort_due(
+            &marker,
+            written + Duration::from_millis(100)
+        ));
         assert!(foreign_abort_due(&marker, written + Duration::from_secs(1)));
     }
 

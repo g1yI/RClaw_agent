@@ -413,7 +413,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = rclaw_store::Layout::new(dir.path());
         let session = rclaw_store::SessionStore::open(layout).unwrap();
-        session.append("desktop", "source", &rclaw_core::Message::plain(rclaw_core::Role::User, "review")).unwrap();
+        session
+            .append(
+                "desktop",
+                "source",
+                &rclaw_core::Message::plain(rclaw_core::Role::User, "review"),
+            )
+            .unwrap();
         let paths = crate::turn::rewind::CURRENT_CHAT
             .scope(Some(("desktop".into(), "source".into())), async {
                 store_agent_output(dir.path(), "", "", "plan result").unwrap()

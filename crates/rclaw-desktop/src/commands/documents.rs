@@ -1040,22 +1040,20 @@ pub(super) fn atomic_replace_verified(
                         tmp_path_ref.display()
                     ));
                 }
-                return Err(format!(
+                Err(format!(
                     "保存冲突：目标/临时对象身份无法确认，两个版本均保留（{} 与目标路径），请手动核对",
                     tmp_path_ref.display()
-                ));
+                ))
             }
             Ok(false) => {
                 // 文件系统不支持原子交换：拒绝保存并让前端把文档保持只读，绝不
                 // 退化为会覆盖并发更新或让目标短暂缺失的非原子回退。
                 cleanup_tmp(None);
-                return Err(
-                    "当前文件系统不支持安全的原子交换保存，已取消保存，原文件未改动".to_string(),
-                );
+                Err("当前文件系统不支持安全的原子交换保存，已取消保存，原文件未改动".to_string())
             }
             Err(error) => {
                 cleanup_tmp(None);
-                return Err(error);
+                Err(error)
             }
         }
     }
@@ -1292,7 +1290,7 @@ fn unix_dir_entries(fd: libc::c_int) -> Result<Vec<Vec<u8>>, std::io::Error> {
     unsafe {
         let scan_fd = libc::openat(
             fd,
-            b".\0".as_ptr() as *const libc::c_char,
+            c".".as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         );
         if scan_fd < 0 {
@@ -1661,7 +1659,7 @@ fn quarantine_delete_verified(
     expected_identity: &str,
     expected_version: Option<&str>,
 ) -> Result<(), String> {
-    use std::ffi::{CStr, CString};
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
@@ -1678,7 +1676,7 @@ fn quarantine_delete_verified(
     let quarantine = create_owned_quarantine(parent)?;
     let anchor_fd = quarantine.anchor.as_raw_fd();
     let qfd = quarantine.dir.as_raw_fd();
-    let q_name = CStr::from_bytes_with_nul(b"item\0").expect("固定隔离名");
+    let q_name = c"item";
     // codex R10 #2：只用原子 no-replace 移动；原语不可用时保留原文件、放弃删除。
     rename_at_noreplace(anchor_fd, &c_name, qfd, q_name).map_err(|error| {
         quarantine.cleanup_dir();
@@ -1948,6 +1946,7 @@ struct TrustedDir {
 }
 
 impl TrustedDir {
+    #[cfg(not(target_os = "android"))]
     fn open(dir: &Path) -> Result<Self, String> {
         let canon = dir
             .canonicalize()
@@ -5523,6 +5522,7 @@ fn delete_verified_file(
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn open_external_platform(path: &Path) -> Result<(), String> {
     let mut command;
     #[cfg(target_os = "windows")]
@@ -8252,6 +8252,7 @@ pub async fn document_forward(
 
 /// 私有下载暂存文件（工作区 media/cache/download 下随机名 0600）：先核对版本
 /// 再发布到公开下载目录，未通过校验的字节不进入用户可见目录。
+#[cfg(not(target_os = "android"))]
 fn create_private_download_staging(home: &Path) -> Result<(PathBuf, std::fs::File), String> {
     let (dir, workspace_root) = super::ensure_workspace_dir(home, "media/cache/download")
         .map_err(|e| format!("暂存目录不可用: {e}"))?;
@@ -8263,6 +8264,7 @@ fn create_private_download_staging(home: &Path) -> Result<(PathBuf, std::fs::Fil
 /// 目录内的私有临时文件，边复制边核对摘要；完成后以 hard_link 原子、不覆盖地
 /// 占住最终文件名，并核验已发布对象的身份与内容摘要。发布的是本次重新核对过的
 /// 私有副本，后续对暂存路径的替换/改写不会改变已发布字节。
+#[cfg(not(target_os = "android"))]
 fn publish_verified_download(
     _staging_path: &Path,
     staging_file: &mut std::fs::File,

@@ -745,10 +745,16 @@ impl WorkflowService {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or("workflow"),
         );
-        let owner = self.inner.runtime
+        let owner = self
+            .inner
+            .runtime
             .workflow_owner(&input.channel, &input.chat_id)
             .map_err(WorkflowError::invalid_state)?;
-        let allowed_models = Self::allowed_models(owner.name().into(), &prepared.script, input.subagent_model.as_deref());
+        let allowed_models = Self::allowed_models(
+            owner.name().into(),
+            &prepared.script,
+            input.subagent_model.as_deref(),
+        );
         let execution_config = json!({
             "args": source.args,
             "max_parallel_asks": max_parallel_asks,
@@ -1272,7 +1278,9 @@ impl WorkflowService {
                 }
             }
             if let Some(model) = &subagent_model {
-                self.inner.runtime.retune_workflow_model(&mut config, model)
+                self.inner
+                    .runtime
+                    .retune_workflow_model(&mut config, model)
                     .map_err(WorkflowError::invalid_state)?;
             }
             let event = json!({
@@ -1370,7 +1378,9 @@ impl WorkflowService {
         };
         config["max_parallel_asks"] = json!(limit);
         if let Some(model) = &subagent_model {
-            self.inner.runtime.retune_workflow_model(&mut config, model)
+            self.inner
+                .runtime
+                .retune_workflow_model(&mut config, model)
                 .map_err(WorkflowError::invalid_state)?;
         }
         config["source_kind"] = json!("amend");
@@ -4103,7 +4113,11 @@ impl WorkflowService {
         Ok(())
     }
 
-    fn allowed_models(default_provider: String, script: &str, subagent_model: Option<&str>) -> Vec<String> {
+    fn allowed_models(
+        default_provider: String,
+        script: &str,
+        subagent_model: Option<&str>,
+    ) -> Vec<String> {
         let mut models = vec![default_provider];
         if let Some(model) = subagent_model {
             models.push(model.to_string());
@@ -4691,7 +4705,9 @@ impl WorkflowService {
             format!("导入 {}", super::team::sanitize_agent_name(&p.label))
         });
         let provider = &self.inner.runtime.provider;
-        let default_provider = provider.current_identity().map(|(name, _)| name)
+        let default_provider = provider
+            .current_identity()
+            .map(|(name, _)| name)
             .unwrap_or_else(|| provider.name().to_string());
         let cfg = json!({
             "args":point.as_ref().map(|p|&p.args),

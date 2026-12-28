@@ -10730,7 +10730,9 @@ fn goal_reply(outcome: GoalCommandOutcome) -> String {
 /// 取出设定成功结果 `(receipt, objective)`。
 fn goal_set(outcome: GoalCommandOutcome) -> (String, String) {
     match outcome {
-        GoalCommandOutcome::Set { receipt, objective, .. } => (receipt, objective),
+        GoalCommandOutcome::Set {
+            receipt, objective, ..
+        } => (receipt, objective),
         GoalCommandOutcome::Reply(text) => panic!("期望设定成功，实际只回执：{text}"),
     }
 }
@@ -11174,7 +11176,9 @@ async fn check_expanded_goal_route(deferred: bool) {
     let command = BusMessage::new(CHANNEL_CLI, "console", "/goal 完成迁移并通过测试");
     if deferred {
         // 命令回执已发出但 turn 尚未启动，目标先被编辑再改回同名；旧请求不能认领新代次。
-        let commands::DispatchOutcome::StartTurn(expanded) = commands::dispatch(&mgr, &command).await else {
+        let commands::DispatchOutcome::StartTurn(expanded) =
+            commands::dispatch(&mgr, &command).await
+        else {
             panic!("目标命令应继续路由");
         };
         mgr.handle_goal(CHANNEL_CLI, "console", "/goal 迁移并通过测试", None)

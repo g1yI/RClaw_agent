@@ -1222,7 +1222,9 @@ impl FreeMultiStore {
     /// 分组被删除时，冲突副本只换分组标识，成员会话本身没有被删除或复制。
     pub fn session_group_origin(id: &str) -> &str {
         id.split_once("_copy_")
-            .filter(|(_, suffix)| suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+            .filter(|(_, suffix)| {
+                suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+            })
             .map_or(id, |(original, _)| original)
     }
 

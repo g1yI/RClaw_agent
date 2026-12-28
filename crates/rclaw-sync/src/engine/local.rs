@@ -1900,35 +1900,52 @@ mod tests {
         let (channel, chat) = ("desktop", "c1");
         say(&device, chat, "你好");
         let journal = device.sessions().journal();
-        journal.kv_set_and_increment(
-            &session_goal_key(channel, chat),
-            &json!({"objective":"公开目标","created_at":123}),
-            &session_goal_generation_key(channel, chat),
-        ).unwrap();
+        journal
+            .kv_set_and_increment(
+                &session_goal_key(channel, chat),
+                &json!({"objective":"公开目标","created_at":123}),
+                &session_goal_generation_key(channel, chat),
+            )
+            .unwrap();
         testing::seal_all(&device);
         let session = session_map_of(&device.ctx, channel, chat).unwrap().unwrap();
         let attr = |field: &str| {
             let key = publish::attr_key(&session.sid, session.tip.as_deref(), field);
-            db::read(device.ctx.db(), |conn| db::state_get(conn, scope::ATTR, &key))
-                .unwrap().map(|row| (row.hlc, row.value))
+            db::read(device.ctx.db(), |conn| {
+                db::state_get(conn, scope::ATTR, &key)
+            })
+            .unwrap()
+            .map(|row| (row.hlc, row.value))
         };
         let public = attr("goal").unwrap();
         assert!(public.1.as_deref().unwrap().contains("公开目标"));
         device.sessions().set_archived(channel, chat, true).unwrap();
         for text in ["第一次修改", "仅本机目标"] {
             let goal = journal.session_goal(channel, chat).unwrap().unwrap();
-            journal.update_session_goal(channel, chat, &goal, GoalAction::Edit(text.into())).unwrap();
-            device.sessions().set_session_title(channel, chat, text).unwrap();
+            journal
+                .update_session_goal(channel, chat, &goal, GoalAction::Edit(text.into()))
+                .unwrap();
+            device
+                .sessions()
+                .set_session_title(channel, chat, text)
+                .unwrap();
             publish::scan_sessions(&device.ctx, &device.settings, false).unwrap();
             assert!(attr("goal").unwrap().1.unwrap().contains(text));
         }
         // 同一锚点上已收到另一分支更新的公开决定，不能被待发撤回覆盖。
         db::write(device.ctx.db(), |tx| {
             let remote = sync_db::hlc_tick(tx, "0000000000000001")?;
-            assert!(publish::record_attr(tx, &session.sid, session.tip.as_deref(),
-                "archived", &remote, &json!(false))?);
+            assert!(publish::record_attr(
+                tx,
+                &session.sid,
+                session.tip.as_deref(),
+                "archived",
+                &remote,
+                &json!(false)
+            )?);
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let remote = attr("archived").unwrap();
         set_local_only(&device.ctx, channel, chat, true).unwrap();
         testing::seal_all(&device);
@@ -1936,8 +1953,19 @@ mod tests {
         assert_eq!(attr("goal"), Some(public));
         assert_eq!(attr("archived"), Some(remote));
         assert!(attr("title").is_none());
-        assert!(db::read(device.ctx.db(), |tx| db::state_keys(tx, "attr-undo", "")).unwrap().is_empty());
-        assert_eq!(journal.session_goal(channel, chat).unwrap().unwrap().objective, "仅本机目标");
+        assert!(
+            db::read(device.ctx.db(), |tx| db::state_keys(tx, "attr-undo", ""))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            journal
+                .session_goal(channel, chat)
+                .unwrap()
+                .unwrap()
+                .objective,
+            "仅本机目标"
+        );
     }
 
     #[test]

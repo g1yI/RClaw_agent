@@ -11756,7 +11756,9 @@ impl TurnManager {
                 let (expected, absent) = record_witness(witness);
                 match journal.kv_delete_if_session(&key, channel, chat_id, expected, absent) {
                     Ok(true) => {}
-                    Ok(false) => return GoalCommandOutcome::Reply("会话记录已变化，命令未执行".to_string()),
+                    Ok(false) => {
+                        return GoalCommandOutcome::Reply("会话记录已变化，命令未执行".to_string())
+                    }
                     Err(error) => {
                         tracing::warn!("清除会话目标失败: {error}");
                         return GoalCommandOutcome::Reply("清除目标失败，请稍后重试。".to_string());
@@ -11770,8 +11772,7 @@ impl TurnManager {
                 let objective = objective.trim();
                 if objective.chars().count() > 2000 {
                     return GoalCommandOutcome::Reply(
-                        "目标文本过长（上限 2000 字符）；请提炼为可核对的结果性描述。"
-                            .to_string(),
+                        "目标文本过长（上限 2000 字符）；请提炼为可核对的结果性描述。".to_string(),
                     );
                 }
                 // 目标值的形状必须与完成审计的 `kv_delete_if_session_goal` 期望逐字节
@@ -11864,10 +11865,9 @@ impl TurnManager {
                             generation,
                         }
                     }
-                    rclaw_store::web_store::GoalTicketWrite::Rejected => {
-                        GoalCommandOutcome::Reply(
-                            "发送凭证或会话记录已变化，目标未写入；请重新发送".to_string(),
-                        )                    }
+                    rclaw_store::web_store::GoalTicketWrite::Rejected => GoalCommandOutcome::Reply(
+                        "发送凭证或会话记录已变化，目标未写入；请重新发送".to_string(),
+                    ),
                 }
             }
         }

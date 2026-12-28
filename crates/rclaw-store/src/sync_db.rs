@@ -361,20 +361,25 @@ pub(crate) fn withdraw_pending_attrs(conn: &Connection, session_id: i64, sid: &s
         "SELECT key,hash,hlc,value FROM sync_state WHERE scope='attr-undo'
          AND key IN (SELECT hlc FROM sync_outbox WHERE session_id=?1) ORDER BY key DESC",
     )?;
-    let previous = stmt.query_map([session_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let previous = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for (pending, key, old_hlc, old_value) in previous {
         conn.execute(
             "UPDATE sync_state SET hlc=?3,value=?4 WHERE scope='attr' AND key=?1 AND hlc=?2",
             params![key, pending, old_hlc, old_value],
         )?;
-        conn.execute("DELETE FROM sync_state WHERE scope='attr-undo' AND key=?1", [pending])?;
+        conn.execute(
+            "DELETE FROM sync_state WHERE scope='attr-undo' AND key=?1",
+            [pending],
+        )?;
     }
     // 首次写入的属性没有旧值，撤回后应当不存在。
     conn.execute(

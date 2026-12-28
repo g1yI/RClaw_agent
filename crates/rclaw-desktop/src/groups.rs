@@ -99,7 +99,12 @@ impl GroupRuns {
     /// 崩溃后磁盘可能仍标为运行中，界面会禁用下一次发送，导致无法自愈。
     /// 只修正展示快照，读历史不能改写另一个进程正在使用的房间版本。
     pub fn room_for_display(&self, mut room: GroupRoom) -> GroupRoom {
-        if room.running && self.inner.lock().is_ok_and(|runs| !runs.contains_key(&room.id)) {
+        if room.running
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|runs| !runs.contains_key(&room.id))
+        {
             room.running = false;
             room.run_marker.clear();
         }
@@ -467,17 +472,7 @@ async fn orchestrate(
                 break 'rounds;
             }
             let outcome = if let Some(member) = responder.strip_prefix("bot:") {
-                run_member_turn(
-                    app,
-                    runs,
-                    registry,
-                    router,
-                    groups,
-                    &mut room,
-                    member,
-                    &run,
-                )
-                .await
+                run_member_turn(app, runs, registry, router, groups, &mut room, member, &run).await
             } else {
                 MemberTurn::Skipped
             };
@@ -520,17 +515,8 @@ async fn orchestrate(
                     break 'cont;
                 }
                 let outcome = if let Some(member) = responder.strip_prefix("bot:") {
-                    run_member_turn(
-                        app,
-                        runs,
-                        registry,
-                        router,
-                        groups,
-                        &mut room,
-                        member,
-                        &run,
-                    )
-                    .await
+                    run_member_turn(app, runs, registry, router, groups, &mut room, member, &run)
+                        .await
                 } else {
                     MemberTurn::Skipped
                 };
@@ -953,7 +939,11 @@ async fn run_member_turn(
     let saved = save_room(groups, room, &mut last_persisted);
     drop(gate);
     emit_room(app, &room.id);
-    if saved { outcome } else { MemberTurn::Skipped }
+    if saved {
+        outcome
+    } else {
+        MemberTurn::Skipped
+    }
 }
 
 /// 房间增量的有界化（对齐 Hermes 的 24 行窗口 + 字节适配；本地收窄到字符口径，

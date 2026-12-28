@@ -393,7 +393,10 @@ impl InheritedTurnContext {
             .map(|(channel, chat_id)| (channel.as_str(), chat_id.as_str()))
     }
 
-    fn run<F: std::future::Future>(mut self, fut: F) -> impl std::future::Future<Output = F::Output> {
+    fn run<F: std::future::Future>(
+        mut self,
+        fut: F,
+    ) -> impl std::future::Future<Output = F::Output> {
         TURN_PROVIDER.scope(self.provider.take(), self.run_scoped(fut))
     }
 
@@ -674,9 +677,16 @@ impl AgentToolRuntime {
             })
     }
 
-    fn resolve_model_provider(&self, name: &str, owner: &dyn Provider) -> Option<Arc<dyn Provider>> {
+    fn resolve_model_provider(
+        &self,
+        name: &str,
+        owner: &dyn Provider,
+    ) -> Option<Arc<dyn Provider>> {
         if let Some(registry) = self.model_registry.get() {
-            return registry.upgrade()?.agent_provider(name, owner.config_snapshot().as_ref()).ok();
+            return registry
+                .upgrade()?
+                .agent_provider(name, owner.config_snapshot().as_ref())
+                .ok();
         }
         // 仅未接入会话模型目录的嵌入方沿用静态 factory 缓存。
         if let Some(provider) = self
@@ -699,7 +709,8 @@ impl AgentToolRuntime {
     /// 工具入参校验用：具体模型或旧版 provider 名是否可解析。
     pub(crate) fn has_model_provider(&self, name: &str) -> bool {
         let owner = TURN_PROVIDER.try_with(Clone::clone).ok().flatten();
-        self.resolve_model_provider(name, owner.as_deref().unwrap_or(self.provider.as_ref())).is_some()
+        self.resolve_model_provider(name, owner.as_deref().unwrap_or(self.provider.as_ref()))
+            .is_some()
     }
 
     /// 冻结实际接收任务的模型。只持久化摘要，密钥和完整端点不进入执行日志。
@@ -714,9 +725,11 @@ impl AgentToolRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(name) => self.resolve_model_provider(name, owner.as_ref()).ok_or_else(|| {
-                format!("指定的子代理模型「{name}」不可用，请检查模型和对应服务商的配置")
-            })?,
+            Some(name) => self
+                .resolve_model_provider(name, owner.as_ref())
+                .ok_or_else(|| {
+                    format!("指定的子代理模型「{name}」不可用，请检查模型和对应服务商的配置")
+                })?,
             None => owner.clone(),
         };
         let provider = selected.snapshot().unwrap_or(selected);
@@ -759,7 +772,9 @@ impl AgentToolRuntime {
                         return Err("原会话已切换到网页模型，未启动任务".into())
                     }
                 }
-            } else if let Some(provider) = self.bots.as_ref()
+            } else if let Some(provider) = self
+                .bots
+                .as_ref()
                 .and_then(|bots| bots.persona_for_chat(channel, chat_id))
                 .and_then(|persona| persona.provider.clone())
             {
@@ -798,13 +813,22 @@ impl AgentToolRuntime {
     }
 
     /// 空键是默认模型。显式型号也可能依赖来源账号，按真实接收方分别绑定。
-    fn workflow_bindings(&self, owner: &dyn Provider, allowed: &[String]) -> BTreeMap<String, String> {
+    fn workflow_bindings(
+        &self,
+        owner: &dyn Provider,
+        allowed: &[String],
+    ) -> BTreeMap<String, String> {
         let mut bindings = BTreeMap::new();
         if let Some(binding) = Self::model_binding(owner, None) {
             bindings.insert(String::new(), binding);
         }
-        for name in allowed.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
-            if let Some(binding) = self.resolve_model_provider(name, owner)
+        for name in allowed
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            if let Some(binding) = self
+                .resolve_model_provider(name, owner)
                 .and_then(|provider| Self::model_binding(provider.as_ref(), None))
             {
                 bindings.insert(name.to_string(), binding);
@@ -813,7 +837,11 @@ impl AgentToolRuntime {
         bindings
     }
 
-    fn bind_workflow_ask(&self, spec: &mut AgentTaskSpec, config: &Value) -> Result<Arc<dyn Provider>, String> {
+    fn bind_workflow_ask(
+        &self,
+        spec: &mut AgentTaskSpec,
+        config: &Value,
+    ) -> Result<Arc<dyn Provider>, String> {
         let key = spec.model.as_deref().unwrap_or_default().trim();
         spec.model_binding = config["model_bindings"][key].as_str().map(str::to_owned);
         if config["model_bindings"][""].is_string() && spec.model_binding.is_none() {
@@ -823,7 +851,11 @@ impl AgentToolRuntime {
     }
 
     /// 调参只补新型号，不能把旧型号悄悄重绑到新账户。
-    fn retune_workflow_model(&self, config: &mut Value, model: &Option<String>) -> Result<(), String> {
+    fn retune_workflow_model(
+        &self,
+        config: &mut Value,
+        model: &Option<String>,
+    ) -> Result<(), String> {
         config["subagent_model"] = json!(model);
         let Some(name) = model else { return Ok(()) };
         if let Some(models) = config["allowed_models"].as_array_mut() {
@@ -837,7 +869,8 @@ impl AgentToolRuntime {
                 config["channel"].as_str().unwrap_or_default(),
                 config["chat_id"].as_str().unwrap_or_default(),
             )?;
-            if let Some(binding) = self.resolve_model_provider(key, owner.as_ref())
+            if let Some(binding) = self
+                .resolve_model_provider(key, owner.as_ref())
                 .and_then(|provider| Self::model_binding(provider.as_ref(), None))
             {
                 config["model_bindings"][key] = json!(binding);
@@ -2062,7 +2095,9 @@ impl AgentToolRuntime {
                 let mut is_error = false;
                 // 自动转后台后父代理只能拿到 handoff（summary 的预算只有一半）。
                 // 先存全文再裁剪，让运行时生成的路径在预览首部也可见。
-                if self.opts.tool_result_artifact_enabled && (!complete || handoff_source.len() != text.len()) {
+                if self.opts.tool_result_artifact_enabled
+                    && (!complete || handoff_source.len() != text.len())
+                {
                     match crate::turn::artifact::store_agent_output(
                         &self.layout.base,
                         &spec.source_channel,

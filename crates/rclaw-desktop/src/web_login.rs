@@ -983,11 +983,7 @@ impl WebLoginSessions {
                 // 起始 URL 推导（2026-12-09 mimo）。
                 vendor.api_origin(),
                 vendor.login_url(),
-                spec.complete_js,
-                spec.extract_js,
-                spec.cookies,
-                spec.cookie_urls,
-                spec.cookies_all,
+                &spec,
             )
             .map_err(|error| error.to_string())?;
             if let Ok(mut guard) = self.android.lock() {

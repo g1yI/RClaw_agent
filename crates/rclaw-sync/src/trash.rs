@@ -910,38 +910,57 @@ mod tests {
         let settings = crate::testing::settings(&ctx);
         let (channel, chat) = ("desktop", "paused");
         let sessions = &ctx.env.sessions;
-        sessions.append(channel, chat, &Message::plain(Role::User, "hello")).unwrap();
+        sessions
+            .append(channel, chat, &Message::plain(Role::User, "hello"))
+            .unwrap();
         let j = sessions.journal();
         let gen_key = session_goal_generation_key(channel, chat);
         let goal = json!({"objective":"保留目标", "created_at":123});
         j.kv_set(&gen_key, &json!(8)).unwrap();
         j.kv_set(&session_goal_key(channel, chat), &goal).unwrap();
-        j.kv_set(&session_goal_pause_key(channel, chat), &json!({
-            "generation":8,"paused_at":1000,"paused_ms":500
-        })).unwrap();
-        j.kv_set(&session_goal_confirm_key(channel, chat), &json!(true)).unwrap();
-        j.kv_set(&session_goal_pending_key(channel, chat), &json!("old")).unwrap();
+        j.kv_set(
+            &session_goal_pause_key(channel, chat),
+            &json!({
+                "generation":8,"paused_at":1000,"paused_ms":500
+            }),
+        )
+        .unwrap();
+        j.kv_set(&session_goal_confirm_key(channel, chat), &json!(true))
+            .unwrap();
+        j.kv_set(&session_goal_pending_key(channel, chat), &json!("old"))
+            .unwrap();
         let key = "session-search/desktop/paused";
         j.kv_set(key, &json!(false)).unwrap();
 
         let id = stash(&ctx, channel, chat).unwrap().unwrap();
         let local = std::fs::read(item_path(&ctx.paths, &id).unwrap()).unwrap();
         let shared = portable_copy(&ctx, &settings, "trash", &local).unwrap();
-        let header: serde_json::Value = serde_json::from_slice(shared.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_slice(shared.split(|b| *b == b'\n').next().unwrap()).unwrap();
         assert!(header.get("local_restore").is_none());
         sessions.delete_session(channel, chat).unwrap();
         assert!(j.kv_get(key).unwrap().is_none());
         let imported = restore(&ctx, &id).unwrap();
         let chat = &imported.chat_id;
-        assert_eq!(j.kv_get(&format!("session-search/{channel}/{chat}")).unwrap(), Some(json!(false)));
+        assert_eq!(
+            j.kv_get(&format!("session-search/{channel}/{chat}"))
+                .unwrap(),
+            Some(json!(false))
+        );
         let restored = j.session_goal(channel, chat).unwrap().unwrap();
         assert_eq!(restored.record_id, Some(imported.session_id));
         assert_eq!(restored.objective, "保留目标");
         assert_eq!(restored.generation, 1);
         assert_eq!(restored.paused_at, Some(1000));
         assert_eq!(restored.paused_ms, 500);
-        assert!(j.kv_get(&session_goal_confirm_key(channel, chat)).unwrap().is_none());
-        assert!(j.kv_get(&session_goal_pending_key(channel, chat)).unwrap().is_none());
+        assert!(j
+            .kv_get(&session_goal_confirm_key(channel, chat))
+            .unwrap()
+            .is_none());
+        assert!(j
+            .kv_get(&session_goal_pending_key(channel, chat))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

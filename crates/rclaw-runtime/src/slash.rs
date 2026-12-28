@@ -1413,7 +1413,6 @@ impl SlashRegistry {
     }
 
     /// 网页模型使用厂商原生搜索，付费模型控制当前会话的搜索工具。
-
     #[allow(clippy::too_many_arguments)]
     pub fn set_session_web_search_at(
         &self,
@@ -3235,7 +3234,10 @@ impl SlashRegistry {
         name: &str,
         owner: Option<&ProviderConfig>,
     ) -> Result<Arc<dyn rclaw_llm::Provider>, String> {
-        let Some(profile) = MODEL_PROFILES.iter().find(|p| p.model.eq_ignore_ascii_case(name)) else {
+        let Some(profile) = MODEL_PROFILES
+            .iter()
+            .find(|p| p.model.eq_ignore_ascii_case(name))
+        else {
             return self.bot_provider(name, None, None);
         };
         self.check_session_window(profile)?;
@@ -3244,7 +3246,8 @@ impl SlashRegistry {
         }) {
             return self.bot_provider(&config.name, Some(profile.model), None);
         }
-        self.build_provider_for_model(profile.model).map(|(_, provider)| provider)
+        self.build_provider_for_model(profile.model)
+            .map(|(_, provider)| provider)
     }
 
     /// 按模型 profile 构造一个**不落盘**的付费 provider（多模型对比的总结用）。

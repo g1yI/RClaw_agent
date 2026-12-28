@@ -400,14 +400,27 @@ mod tests {
             rclaw_store::session::raw::create_session(tx, "desktop", "old", 123)?;
             db::kv_put_json(tx, &model, &old)?;
             db::kv_put_json(tx, key, &false)
-        }).unwrap();
+        })
+        .unwrap();
         records::exchange(&a, &b);
-        assert_eq!(db::read(b.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(), Some(false));
-        assert_eq!(db::read(b.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(), None);
+        assert_eq!(
+            db::read(b.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            db::read(b.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(),
+            None
+        );
         db::write(b.ctx.db(), |tx| db::kv_put_json(tx, key, &true)).unwrap();
         records::exchange(&b, &a);
-        assert_eq!(db::read(a.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(), Some(true));
-        assert_eq!(db::read(a.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(), Some(old));
+        assert_eq!(
+            db::read(a.ctx.db(), |tx| db::kv_json::<bool>(tx, key)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            db::read(a.ctx.db(), |tx| db::kv_json::<Value>(tx, &model)).unwrap(),
+            Some(old)
+        );
     }
 
     #[test]
@@ -418,14 +431,24 @@ mod tests {
         db::write(d.ctx.db(), |tx| {
             rclaw_store::session::raw::create_session(tx, "desktop", "empty", 123)?;
             Ok(())
-        }).unwrap();
-        sessions.append("desktop", "chat", &Message::plain(Role::User, "hello")).unwrap();
+        })
+        .unwrap();
+        sessions
+            .append("desktop", "chat", &Message::plain(Role::User, "hello"))
+            .unwrap();
         for chat in ["empty", "chat"] {
-            sessions.journal().kv_set(&format!("session-search/desktop/{chat}"), &json!(false)).unwrap();
+            sessions
+                .journal()
+                .kv_set(&format!("session-search/desktop/{chat}"), &json!(false))
+                .unwrap();
         }
         crate::publish::scan_sessions(&d.ctx, &d.settings, true).unwrap();
         reconcile(&d.ctx, &d.settings, &mut FilesReport::default()).unwrap();
-        let count = || db::read(d.ctx.db(), |tx| records::keys(tx, "session-search")).unwrap().len();
+        let count = || {
+            db::read(d.ctx.db(), |tx| records::keys(tx, "session-search"))
+                .unwrap()
+                .len()
+        };
         assert_eq!(count(), 4);
         sessions.delete_session("desktop", "empty").unwrap();
         assert_eq!(count(), 2);

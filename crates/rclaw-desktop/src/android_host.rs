@@ -841,6 +841,7 @@ fn finish_restored_cleanup(
 /// - 非私有目录（公共下载目录）+ 路径可核对：允许 linkat 放回，核对 dest 身份
 ///   后写独立 residue 记录跟踪隔离名残留（不按名删除公共目录对象），记录写成功
 ///   才 Restored；residue 写失败或路径不可核对则 Conflict 保留 journal。
+///
 /// 无法无覆盖恢复一律保留隔离对象并返回 Conflict（codex R9 #4）。目标公共名
 /// 已是同一对象时按幂等恢复收尾（见 `finish_restored_cleanup`）。
 #[allow(clippy::too_many_arguments)]
@@ -1295,8 +1296,7 @@ fn write_download_journal_atomic(
     journal_path: &std::path::Path,
     dir: &str,
     name: &str,
-    dev: Option<u64>,
-    ino: Option<u64>,
+    identity: Option<(u64, u64)>,
     len: u64,
     digest_hex: &str,
 ) -> Result<(), String> {
@@ -1308,8 +1308,8 @@ fn write_download_journal_atomic(
     let data = serde_json::json!({
         "dir": dir,
         "name": name,
-        "dev": dev.map(|value| value.to_string()),
-        "ino": ino.map(|value| value.to_string()),
+        "dev": identity.map(|(dev, _)| dev.to_string()),
+        "ino": identity.map(|(_, ino)| ino.to_string()),
         "len": len.to_string(),
         "digest": digest_hex,
     })
@@ -2131,7 +2131,7 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
                                         if let Err(error) =
                                             retire_download_journal(journal_dir, &path)
                                         {
-                                            log_cleanup_conflict(&name, &error);
+                                            log_cleanup_conflict(name, &error);
                                         }
                                     }
                                     RestoreOutcome::Conflict => {
@@ -2175,7 +2175,7 @@ fn recover_stale_download_journals(journal_dir: &std::path::Path) {
                     ) {
                         RestoreOutcome::Restored => {
                             if let Err(error) = retire_download_journal(journal_dir, &path) {
-                                log_cleanup_conflict(&name, &error);
+                                log_cleanup_conflict(name, &error);
                             }
                         }
                         RestoreOutcome::Conflict => {
@@ -2527,7 +2527,6 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_publishDownloadNoReplace(
                 &dest_dir,
                 &name,
                 None,
-                None,
                 input_len,
                 &digest_hex,
             )?;
@@ -2606,8 +2605,7 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_publishDownloadNoReplace(
                 &journal_path,
                 &dest_dir,
                 &name,
-                Some(out_dev),
-                Some(out_ino),
+                Some((out_dev, out_ino)),
                 input_len,
                 &digest_hex,
             )?;
@@ -2641,9 +2639,7 @@ pub extern "system" fn Java_ai_rclaw_app_NativeBridge_publishDownloadNoReplace(
                 }
                 Ok(())
             })();
-            if let Err(error) = write_result {
-                return Err(error);
-            }
+            write_result?;
             candidate_guard.armed = false;
             retire_download_journal(&journal_dir, &journal_path)?;
             return Ok(format!("ok:{}", candidate.display()));
@@ -3858,6 +3854,7 @@ fn sync_ref_record_message_id(record: &rclaw_store::document::DocumentRecord) ->
 ///   到 sync_ref 记录，绝不退回按路径/basename 匹配同名的本地工作区文件。
 /// - codex R9 #48：meta 携带的来源消息 id（msgId）存在时，候选记录的来源消息
 ///   必须与之一致；任何已提供标识字段不一致一律不记，绝不回退唯一候选。
+///
 /// 启动拉起本身不计数；绑定不上/歧义/摘要不符一律返回 false（不误记）。
 #[no_mangle]
 pub extern "system" fn Java_ai_rclaw_app_NativeBridge_reportDocTaskViewed(
