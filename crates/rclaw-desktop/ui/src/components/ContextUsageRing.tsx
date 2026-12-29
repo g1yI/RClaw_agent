@@ -211,7 +211,7 @@ export default function ContextUsageRing({
               : threshold <= 0 ? "未设置自动摘要阈值。"
               : used >= threshold ? "已达自动摘要阈值，将在符合条件时压缩历史。"
               : `距自动摘要阈值还剩 ${count(threshold - used)} Token。`}
-            <p>按当前运行预算估算，包含下一次请求会带上的内容。多次请求的用量另行累计。</p>
+            <p>按启动时的窗口预算和当前静态工具估算。切换会话模型或调整工具后，实际请求可能不同。多次请求的用量另行累计。</p>
           </div>
         </div>
       )}

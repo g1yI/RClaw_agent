@@ -119,23 +119,12 @@ pub(crate) fn path_candidates(text: &str) -> Vec<Vec<String>> {
 
 /// 与桌面端 chatReferences.ts 的 readExcerpts 保持一致。跨会话引文只传文字，
 /// 其中的路径（包括媒体回执行）不代表用户授权同步来源会话的文件。
-fn after_user_excerpts<'a>(data: &str, mut text: &'a str) -> &'a str {
-    if !text.starts_with("> 引用 1 · ") {
-        return text;
-    }
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(data) else {
-        return text;
-    };
-    // user 也承载工具结果。只处理发送时 Message::plain 写入的首个文本块。
-    let first = &msg["content"][0];
-    if msg["role"] != "user" || first["type"] != "text" || first["text"] != text {
-        return text;
-    }
+fn after_numbered_excerpts<'a>(mut text: &'a str, prefix: &str) -> &'a str {
     for index in 1.. {
         let Some((header, mut rest)) = text.split_once('\n') else {
             break;
         };
-        let Some(kind) = header.strip_prefix(&format!("> 引用 {index} · ")) else {
+        let Some(kind) = header.strip_prefix(&format!("{prefix}> 引用 {index} · ")) else {
             break;
         };
         let member = kind
@@ -146,21 +135,59 @@ fn after_user_excerpts<'a>(data: &str, mut text: &'a str) -> &'a str {
         }
         // 回放 trim 后末尾的空引文行可能只剩一个 >。
         let start = rest.len();
-        while rest.starts_with("> ") || rest.starts_with(">\n") || rest == ">" {
+        while rest.strip_prefix(prefix).is_some_and(|line| {
+            line.starts_with("> ") || line.starts_with(">\n") || line == ">"
+        }) {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
         if rest.len() == start {
             break;
         }
-        if rest.is_empty() || rest.starts_with("[附件] ") {
+        // 再引用时原文可能被截断，后面直接跟自动补齐的 [引用媒体] 或外层正文。
+        if rest.is_empty()
+            || rest.starts_with("[附件] ")
+            || rest.starts_with("[引用媒体] ")
+            || matches!(rest.lines().next(), Some("[图片]" | "[录音]"))
+        {
             return rest;
         }
-        let Some(body) = rest.strip_prefix('\n') else {
+        let Some(body) = rest.strip_prefix(prefix).and_then(|s| s.strip_prefix('\n')) else {
+            if !prefix.is_empty() {
+                return rest;
+            }
             break;
         };
         text = body;
     }
     text
+}
+
+/// 附件、工具全文和仅本机工作区判定共用同一组路径来源。
+pub(crate) fn reference_texts(data: &str) -> Vec<String> {
+    let mut leaves = portable::text_leaves(data);
+    let Some(text) = leaves.first_mut().filter(|s| s.starts_with("> 引用")) else {
+        return leaves;
+    };
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(data) else {
+        return leaves;
+    };
+    // user 也承载工具结果。只处理发送时 Message::plain 写入的首个文本块。
+    let first = &msg["content"][0];
+    if msg["role"] == "user" && first["type"] == "text" && first["text"] == text.as_str() {
+        let mut body = text.as_str();
+        let mut prefix = String::new();
+        // 本会话引用会给每一行再加一级 "> "。400 字的截断限制下不会达到 32 层。
+        for _ in 0..32 {
+            body = after_numbered_excerpts(body, &prefix);
+            let Some(inner) = body.strip_prefix(&format!("{prefix}> 引用用户消息：\n")) else {
+                break;
+            };
+            prefix.push_str("> ");
+            body = inner;
+        }
+        text.drain(..text.len() - body.len());
+    }
+    leaves
 }
 
 /// 从一条（可移植化之后的）消息里找出它引用的工作区文件，算出各自的附件对象名。
@@ -172,16 +199,11 @@ pub fn extract_refs(
     max_size: u64,
 ) -> Vec<(FileRef, LocalBlob)> {
     let mut out: Vec<(FileRef, LocalBlob)> = Vec::new();
-    for (index, text) in portable::text_leaves(portable_data).into_iter().enumerate() {
+    for text in reference_texts(portable_data) {
         if !REF_DIRS.iter().any(|dir| text.contains(dir)) {
             continue;
         }
-        let text = if index == 0 {
-            after_user_excerpts(portable_data, &text)
-        } else {
-            text.as_str()
-        };
-        for cuts in path_candidates(text) {
+        for cuts in path_candidates(&text) {
             if out.len() >= MAX_REFS_PER_MESSAGE {
                 return out;
             }
@@ -1788,7 +1810,7 @@ mod tests {
         let quotes = "> 引用 1 · 助手回复\n> uploads/private.jpg\n> \n> > 嵌套引用\n\n\
                       > 引用 2 · 并行对话 · 会话 8\n> [:image-media path=\"<<RCLAW_AGENT_ROOT>>/media/private.png\"]\n\n\
                       > 引用 3 · 并行对话总结\n> output/private.txt\n>";
-        for suffix in ["", "\n[附件] report.pdf"] {
+        for suffix in ["", "\n[附件] report.pdf", "\n[引用媒体] file", "\n[图片]", "\n[录音]"] {
             let data = serde_json::json!({
                 "role": "user",
                 "content": [{"type": "text", "text": format!("{quotes}{suffix}")}]
@@ -1805,6 +1827,34 @@ mod tests {
         let refs = extract_refs(&ctx.env, &keys, &data.to_string(), 1 << 20);
         let paths: Vec<_> = refs.iter().map(|(file, _)| file.path.as_str()).collect();
         assert_eq!(paths, ["output/body.txt", "uploads/attached.pdf"]);
+    }
+
+    #[test]
+    fn requoting_user_excerpts_does_not_sync_quoted_files_or_tool_output() {
+        let (_g, ctx) = crate::testing::ctx();
+        let keys = Keys::derive(&SpaceKey::generate());
+        for path in ["uploads/private.jpg", "media/new.png", "output/body.txt"] {
+            write(&ctx, path, path.as_bytes());
+        }
+        let quote = "> 引用 1 · 助手回复\n> uploads/private.jpg\n\n\
+                     > 引用 2 · 并行对话总结\n> <<RCLAW_ARTIFACTS>>/private.txt";
+        let requote = |s: &str| format!("> 引用用户消息：\n> {}", s.replace('\n', "\n> "));
+        for nested in [
+            requote(&format!("{quote}\n\nmedia/new.png")),
+            requote(&format!("{quote}…（正文过长已截断）\n[引用媒体] media/new.png")),
+            requote(&format!("{quote}\n…（正文过长已截断）\n[引用媒体] media/new.png")),
+            requote(&requote(&format!("{quote}\n\nmedia/new.png"))),
+            requote("media/new.png"),
+        ] {
+            let text = format!("{quote}\n\n{nested}\n\noutput/body.txt <<RCLAW_ARTIFACTS>>/body.txt");
+            let data = serde_json::json!({
+                "role":"user", "content":[{"type":"text","text":text}]
+            }).to_string();
+            let refs = extract_refs(&ctx.env, &keys, &data, 1 << 20);
+            let paths: Vec<_> = refs.iter().map(|(file, _)| file.path.as_str()).collect();
+            assert_eq!(paths, ["media/new.png", "output/body.txt"], "{data}");
+            assert_eq!(portable::artifact_names(&data), ["body.txt"], "{data}");
+        }
     }
 
     #[test]

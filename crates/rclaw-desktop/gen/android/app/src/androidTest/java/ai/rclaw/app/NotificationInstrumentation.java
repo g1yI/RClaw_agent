@@ -90,12 +90,20 @@ public final class NotificationInstrumentation extends Instrumentation {
                 await(manager, "7:desktop:" + B, "Failed");
                 assertClick(context, B, 13, 0);
                 await(manager, "7:desktop:" + B, null);
+                NativeBridge.notifyTurnDone("desktop", A, 14, 27, "Previous record");
+                await(manager, "7:desktop:" + A, "Previous record");
+                Intent replaced = click(context, A);
+                NativeBridge.cancelTurnDone(A, 15, 28);
+                await(manager, "7:desktop:" + A, null);
+                if (TurnNotifications.accept(context, replaced)) {
+                    throw new AssertionError("accepted notification for a replaced record");
+                }
                 await(manager, "5:other:" + A, "Other");
                 await(manager, QUESTION, "Question");
                 code = Activity.RESULT_OK;
             } finally {
                 NativeBridge.setForeground(true);
-                NativeBridge.cancelTurnDone(A, 11, Long.MAX_VALUE);
+                NativeBridge.cancelTurnDone(A, 15, Long.MAX_VALUE);
                 NativeBridge.cancelTurnDone(B, 12, Long.MAX_VALUE);
                 NativeBridge.cancelTurnDone(B, 13, Long.MAX_VALUE);
                 manager.cancel("5:other:" + A, 1002);

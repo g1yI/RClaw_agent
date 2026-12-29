@@ -814,6 +814,23 @@ fn stream_parser_captures_usage_chunk_before_done() {
 }
 
 #[test]
+fn stream_parser_keeps_usage_details_reported_in_separate_chunks() {
+    let mut p = OpenAiCompat::new().make_stream_parser(Dialect::deepseek(), 4);
+    p.feed(r#"{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"prompt_cache_hit_tokens":7}}"#)
+        .unwrap();
+    p.feed(r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":8}}"#)
+        .unwrap();
+    p.feed(r#"{"choices":[],"usage":{"reasoning_tokens":6}}"#).unwrap();
+    p.feed(r#"{"choices":[],"usage":{"total_tokens":18}}"#).unwrap();
+    p.finish().unwrap();
+    let usage = p.into_outcome().usage.unwrap();
+    assert_eq!(usage.total(), 18);
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 8));
+    assert_eq!(usage.cached_tokens, Some(7));
+    assert_eq!(usage.reasoning_tokens, Some(6));
+}
+
+#[test]
 fn usage_from_openai_rejects_empty_object() {
     for value in [
         json!({"prompt_tokens": 16, "prompt_tokens_details":{"cached_tokens":4}, "completion_tokens_details":{"reasoning_tokens":2}}),

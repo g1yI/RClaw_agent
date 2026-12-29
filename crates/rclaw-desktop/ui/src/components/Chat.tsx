@@ -51,7 +51,7 @@ import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNav
 import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
 import { ClockIcon } from "./NavIcons";
 import { ChatReferencePicker, ExcerptStrip, ReferenceIcon } from "./ChatReferences";
-import { readExcerpts, toggleExcerpt, withExcerpts, type ChatExcerpt } from "../lib/chatReferences";
+import { readExcerpts, toggleExcerpt, userMediaText, withExcerpts, type ChatExcerpt } from "../lib/chatReferences";
 
 const noExcerpts: ChatExcerpt[] = [];
 
@@ -430,7 +430,7 @@ function TimeTag({ ts }: { ts?: number }) {
  *  超长截断，防一条引用撑爆上下文。 */
 function buildQuoteText({ content, role }: Entry): string {
   const text = stripMediaMarkers(content).trim();
-  const mediaText = role === "user" ? readExcerpts(content)?.body ?? content : content;
+  const mediaText = role === "user" ? userMediaText(content) : content;
   const seen = new Set<string>();
   const paths: string[] = [];
   const addPath = (p: string) => {
@@ -2586,7 +2586,7 @@ export default function Chat({
       const refNames = new Set(
         refs.map((ref) => ref.path.split("/").pop() ?? ref.path),
       );
-      const mediaText = e.role === "user" ? readExcerpts(e.content)?.body ?? e.content : e.content;
+      const mediaText = e.role === "user" ? userMediaText(e.content) : e.content;
       for (const it of parseMediaItems(mediaText)) {
         const ref = byPath.get(it.path);
         if (
@@ -2979,7 +2979,7 @@ export default function Chat({
                   </div> : e.content}
                 </div>
                 {!e.corrected && <MediaPreviews
-                  content={quoted?.body ?? e.content}
+                  content={userMediaText(e.content, quoted)}
                   chatId={sessionKey}
                   msgId={e.msgId}
                   onError={onError}
@@ -4625,7 +4625,7 @@ export default function Chat({
             )}
             {/* 窄窗放不下时右侧整组换行，避免挤掉发送 / 停止按钮。 */}
             <div className={`ml-auto flex min-w-0 max-w-full items-center ${isMobile ? "gap-0.5" : "gap-1"}`}>
-              <ContextUsageRing usage={usage ?? null} dense={!isMobile} />
+              {!webOnly && <ContextUsageRing usage={usage ?? null} dense={!isMobile} />}
               {modelPicker}
               {/* 卡片内右下角圆形按钮（与工具钮同排）：空闲 = ↑ 发送；工作中 = ■ 停止 */}
               <button

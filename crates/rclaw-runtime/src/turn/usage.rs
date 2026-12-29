@@ -84,23 +84,27 @@ impl InputEstimate {
     pub(super) fn finish(self, out: &ChatOutcome) -> TurnUsage {
         let raw = out.usage.unwrap_or_default();
         let input = self.history + self.system + self.tools + self.current;
-        let reasoning = out.reasoning.as_deref().map_or(0, tokens);
+        // 模型可能只上报思考 token，不返回思考正文。估算缺失的总数时保留已知子项。
+        let reasoning = raw.reasoning_tokens.unwrap_or_else(|| out.reasoning.as_deref().map_or(0, tokens));
+        let cached = raw.cached_tokens.unwrap_or_default();
         let tools: u64 = out
             .tool_calls
             .iter()
             .map(|t| tokens(&t.name) + tokens(&t.input))
             .sum();
         let text = tokens(&out.text);
-        let output = reasoning + tools + text;
+        let output = reasoning.saturating_add(tools + text);
         // 有的服务只返回总数，或只返回输入/输出其中之一。总数优先，缺失的细分标估算。
         let reported = raw.total_tokens;
         let (prompt, completion) = match (raw.prompt_tokens, raw.completion_tokens) {
             (0, 0) if reported > 0 => {
-                let p = portion(reported, input, input + output);
+                let p = portion(reported, input, input.saturating_add(output))
+                    .max(cached)
+                    .min(reported.saturating_sub(raw.reasoning_tokens.unwrap_or_default()));
                 (p, reported - p)
             }
-            (0, 0) => (input, output),
-            (0, c) => (if reported > c { reported - c } else { input }, c),
+            (0, 0) => (input.max(cached), output),
+            (0, c) => (if reported > c { reported - c } else { input.max(cached) }, c),
             (p, 0) => (p, if reported > p { reported - p } else { output }),
             (p, c) => (p, c),
         };
@@ -120,7 +124,7 @@ impl InputEstimate {
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens,
-            cached_tokens: raw.cached_tokens.unwrap_or_default().min(prompt),
+            cached_tokens: cached.min(prompt),
             cache_reported_calls: u64::from(raw.cached_tokens.is_some()),
             reasoning_tokens: thought,
             reasoning_estimated_calls: u64::from(raw.reasoning_tokens.is_none()),
@@ -190,6 +194,29 @@ mod tests {
             );
             assert_eq!(usage.estimated_calls, 1);
         }
+    }
+
+    #[test]
+    fn partial_reports_keep_hidden_reasoning_and_cache_counts() {
+        let estimate = |raw| InputEstimate { current: 10, ..Default::default() }.finish(&ChatOutcome {
+            text: "答".into(),
+            usage: Some(raw),
+            ..Default::default()
+        });
+        let usage = estimate(TokenUsage {
+            prompt_tokens: 16,
+            reasoning_tokens: Some(100),
+            ..Default::default()
+        });
+        assert_eq!((usage.completion_tokens, usage.reasoning_tokens), (101, 100));
+        let usage = estimate(TokenUsage {
+            total_tokens: 150,
+            reasoning_tokens: Some(100),
+            cached_tokens: Some(40),
+            ..Default::default()
+        });
+        assert_eq!((usage.cached_tokens, usage.reasoning_tokens), (40, 100));
+        assert_eq!(usage.total_tokens, 150);
     }
 
     #[test]

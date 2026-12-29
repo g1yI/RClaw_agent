@@ -13506,12 +13506,23 @@ impl TurnManager {
     /// 不会在 active map 留下永远不会被移除的僵尸条目。
     async fn run_turn(
         self: Arc<Self>,
-        msg: BusMessage,
+        mut msg: BusMessage,
         cancel: CancellationToken,
         event_rx: mpsc::Receiver<Interjection>,
         event_tx: mpsc::Sender<Interjection>,
     ) {
         let key = TurnKey::from_msg(&msg);
+
+        // Web 首发已在提交事务建行。领取或拒绝后无法再查 pending 票，
+        // 先绑定票据中用户消息所属的会话，失败通知也不能跳转到同名新行。
+        if let (None, Some(send_id)) = (msg.expected_record_id(), msg.web_send_id()) {
+            if let Some(row) = self.session.pending_turn_binding(send_id).ok().flatten()
+                .filter(|ticket| ticket.channel == msg.channel && ticket.chat_id == msg.chat_id)
+                .and_then(|ticket| ticket.session_row_id)
+            {
+                msg = msg.with_expected_record_id(row);
+            }
+        }
 
         // Bot Mode：bot 会话（bot-<name> / grp-<gid>-<member>）解析 persona 并持有
         // 活动读锁；取锁后重读一次定义，避免等锁期间完成的恢复出厂设置/reload 让

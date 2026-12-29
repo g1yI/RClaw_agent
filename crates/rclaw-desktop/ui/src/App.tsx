@@ -7382,8 +7382,8 @@ ${event.payload.command}
   const captureInFlightRef = useRef(false);
   useEffect(() => stopCapturePolling, [stopCapturePolling]);
 
-  // 空白工作会话没有侧栏行，识别期间切走的空占位也可能已被刷新移除。
-  const ensureCaptureDraft = useCallback((chatId: string) => {
+  // 空白工作会话没有侧栏行，放入摘录、照片或转写结果后须能从侧栏找回。
+  const ensureDraftRow = useCallback((chatId: string) => {
     if (seenChatIds.current.has(chatId) || deletedChatIds.current.has(chatId)) return;
     localChatIds.current.add(chatId);
     setChats((prev) => prev.some((c) => c.chat_id === chatId) ? prev : [
@@ -7391,6 +7391,11 @@ ${event.payload.command}
       ...prev,
     ]);
   }, []);
+
+  const updateExcerptDraft = useCallback((id: string, items: ChatExcerpt[]) => {
+    if (items.length) ensureDraftRow(id);
+    changeExcerpts(id, items);
+  }, [changeExcerpts, ensureDraftRow]);
 
   const startCapture = useCallback(
     async (kind: "photo" | "video") => {
@@ -7424,7 +7429,7 @@ ${event.payload.command}
                 await api.discardCapture(result.file);
                 throw new Error("目标会话已变化，照片已取消");
               }
-              ensureCaptureDraft(chatId);
+              ensureDraftRow(chatId);
               setPhoto({
                 chatId, epoch, rel: result.file, edits: { rotation: 0, strokes: [] },
                 dataUrl: "data:" + payload.mime + ";base64," + payload.base64,
@@ -7443,7 +7448,7 @@ ${event.payload.command}
         finish();
       }
     },
-    [setErrorToast, ensureCaptureDraft],
+    [setErrorToast, ensureDraftRow],
   );
 
   /** 采集/编辑产物 → 并入当前会话草稿（App 持有，切页不丢）。
@@ -7477,12 +7482,12 @@ ${event.payload.command}
     setTranscripts([]);
     for (const { chatId, epoch, text } of transcripts) {
       if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue;
-      ensureCaptureDraft(chatId);
+      ensureDraftRow(chatId);
       const append = (prev: string) => prev ? prev + "\n" + text : text;
       if (activeId === chatId) setChatDraft(append);
       else draftByChat.current.set(chatId, append(draftByChat.current.get(chatId) ?? ""));
     }
-  }, [transcripts, activeId, ensureCaptureDraft]);
+  }, [transcripts, activeId, ensureDraftRow]);
 
   // 系统返回键关一层弹层（与视觉层级无关，按打开先后响应；未注册的弹层
   // 返回键落到抽屉逻辑）。授权弹窗返回 = 拒绝（不响应会卡住队列，后端超时
@@ -7680,14 +7685,31 @@ ${event.payload.command}
   useEffect(() => {
     if (agentState !== "ready") return;
     const android = isAndroidDevice();
+    let requested: number | undefined;
+    let locating = false;
+    let disposed = false;
     const locate = async (initial: boolean) => {
-      const epoch = fgEpochRef.current;
+      requested = fgEpochRef.current;
+      if (locating) return;
+      locating = true;
       openingNotification.current++;
       try {
-        const target = android ? await api.takeDoneChat().catch(() => null) : null;
-        if (!initial && !target) return;
-        const list = await refreshChatsRef.current();
-        if (fgEpochRef.current !== epoch) return;
+        // 领取和刷新期间可能又点了另一条通知。只导航到最后一次实际点击，
+        // focus / visibilitychange 产生的空领取不覆盖目标，也不抢占手动切页。
+        let epoch = requested;
+        let target: Awaited<ReturnType<typeof api.takeDoneChat>> = null;
+        let list: ChatMeta[] | undefined;
+        while (requested !== undefined && !disposed) {
+          const atClick: number = requested;
+          requested = undefined;
+          const next = android ? await api.takeDoneChat().catch(() => null) : null;
+          if (next) {
+            target = next;
+            epoch = atClick;
+          }
+          if (next || (initial && !list)) list = await refreshChatsRef.current();
+        }
+        if (!list || disposed || fgEpochRef.current !== epoch) return;
         if (target) {
           const chat = list.find((c) => c.chat_id === target.chat_id);
           if (chat && target.record_id > 0 && chat.record_id === target.record_id) {
@@ -7702,11 +7724,12 @@ ${event.payload.command}
         // 启动定位不受置顶排序影响，空库也需要初始化默认会话游标。
         void openChatRef.current?.(latest ? latest.chat_id : active);
       } finally {
+        locating = false;
         openingNotification.current--;
       }
     };
     void locate(true);
-    if (!android) return;
+    if (!android) return () => { disposed = true; };
     const resume = () => {
       if (document.visibilityState === "visible") void locate(false);
     };
@@ -7714,6 +7737,7 @@ ${event.payload.command}
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
     return () => {
+      disposed = true;
       window.removeEventListener("rclaw-turn-done-open", resume);
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
@@ -8244,7 +8268,7 @@ ${event.payload.command}
                 referenceChats={chats}
                 referenceGroups={multiChats}
                 excerpts={excerptDrafts.get(activeId)}
-                onExcerptsChange={changeExcerpts}
+                onExcerptsChange={updateExcerptDraft}
                 onDraftChange={setChatDraft}
                 onCapture={isAndroidDevice() ? startCapture : undefined}
                 recordingBlocked={!askDialogAvailable}

@@ -4192,6 +4192,10 @@ impl Provider for CapturingProvider {
         "capturing"
     }
 
+    fn config_snapshot(&self) -> Option<rclaw_llm::ProviderConfig> {
+        Some(zhipu_fixture())
+    }
+
     async fn chat(&self, req: ChatRequest) -> Result<ChatOutcome> {
         self.requests.lock().unwrap().push(req);
         Ok(ChatOutcome {
@@ -5695,8 +5699,8 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
         fn session_created(&self, msg: &BusMessage, record_id: i64) {
             let _ = self.0.send((msg.client_ref().unwrap().into(), record_id));
         }
-        fn turn_terminal(&self, _: &BusMessage, _: &str, saved: Option<(i64, i64)>) {
-            if let Some(ids) = saved {
+        fn turn_terminal(&self, msg: &BusMessage, _: &str, saved: Option<(i64, i64)>) {
+            if let Some(ids) = saved.or_else(|| msg.expected_record_id().map(|row| (row, 0))) {
                 let _ = self.1.send(ids);
             }
         }
@@ -5708,6 +5712,11 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
     let session = SessionStore::new(layout.clone());
     let release = Arc::new(Notify::new());
     let (outbound_tx, _rx) = mpsc::channel(8);
+    let slash = SlashRegistry::new(
+        Arc::new(SwappableProvider::new(zhipu_fixture()).unwrap()),
+        dir.path().join("rclaw.toml"),
+        "zhipu".into(),
+    );
     let mgr = Arc::new(TurnManager::new(
         Arc::new(FirstCallGateProvider {
             requests: Default::default(),
@@ -5727,7 +5736,7 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
             ..AgentOptions::default()
         },
         outbound_tx,
-        None,
+        Some(Arc::new(slash)),
         RuntimeChannelInfo::default(),
         empty_bot_registry(),
         None,
@@ -5758,6 +5767,20 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
     mgr.route(first.with_client_ref("c1#2")).await;
     wait_idle(&mgr).await;
     assert!(receipts.try_recv().is_err());
+
+    // Web 首发已通过票据建行。若派发前模型切回付费，失败通知仍应指向该行。
+    session.create_web_send(
+        "desktop", "web", &Message::plain(Role::User, "分析"),
+        &rclaw_store::web_store::MessageMeta::user_chat(), "send1", "web:model",
+        0, 0, None, true, "account", "", "", "", "{}", 0, 1,
+    ).unwrap();
+    let web_row = session.session_row_id("desktop", "web").unwrap().unwrap();
+    let web = BusMessage::new("desktop", "web", "分析")
+        .with_web_send_id(Some("send1".into()))
+        .with_submit_record_absent(true);
+    mgr.route(web).await;
+    wait_idle(&mgr).await;
+    assert_eq!(terminal.try_recv().unwrap(), (web_row, 0));
 }
 
 #[tokio::test]
@@ -6207,6 +6230,13 @@ async fn auxiliary_inferences_also_receive_dynamic_status_tail() {
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    let usage = mgr.session.provider_usage(&zhipu_fixture().usage_account_key()).unwrap();
+    assert_eq!(usage[0].usage.calls, 2);
+    let system_tokens = requests.iter().map(|req| {
+        estimate_text_tokens(req.system.as_deref().unwrap())
+            + estimate_message_tokens(req.messages.last().unwrap())
+    }).sum::<usize>();
+    assert_eq!(usage[0].usage.system_tokens, system_tokens as u64);
     for request in requests.iter() {
         let tail = request
             .messages

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readExcerpts, toggleExcerpt, withExcerpts } from "./chatReferences.ts";
+import { readExcerpts, toggleExcerpt, userMediaText, withExcerpts } from "./chatReferences.ts";
 
 const first = { source: "12:7", title: "私有标题 B", kind: "助手回复", text: "从对话 B 选出的段落" };
 const other = { source: "42:1", title: "私有标题 C", kind: "助手回复", text: "另一段" };
@@ -44,8 +44,28 @@ test("已发引文保留分段，文件名只在新正文里触发附件预览",
   const only = withExcerpts("", [first]);
   assert.equal(readExcerpts(only)?.body, "");
   assert.equal(readExcerpts(only + "\n[附件] new.jpg")?.body, "[附件] new.jpg");
+  for (const suffix of ["[图片]", "[录音]", "[图片]\n[附件] new.jpg"]) {
+    const replay = withExcerpts("", [{ ...first, text }]) + "\n" + suffix;
+    assert.equal(readExcerpts(replay)?.body, suffix);
+  }
   assert.equal(readExcerpts(withExcerpts("", [{ ...first, text: text + "\n" }]).trim())?.quotes[0].text, text + "\n");
   assert.equal(readExcerpts(withExcerpts("", [first, member]) + "\n[附件] a\n[附件] b")?.body, "[附件] a\n[附件] b");
   assert.equal(readExcerpts("> 引用用户消息：\n> 原文"), undefined);
   assert.equal(readExcerpts("> 引用 1 · 助手回复\n格式不同"), undefined);
+});
+
+test("再次引用用户消息时只预览正文和附加的媒体，保留本次提问中的路径", () => {
+  const quote = (s: string) => "> 引用用户消息：\n> " + s.replaceAll("\n", "\n> ") + "\n\n看 output/new.jpg";
+  const source = { ...first, text: "uploads/private.jpg" };
+  const message = withExcerpts("看 uploads/public.jpg", [source]);
+  assert.equal(userMediaText(quote(withExcerpts("", [source])).split("\n\n")[0]), "");
+  for (const content of [quote(message), quote(quote(message)), withExcerpts(quote(message), [source])]) {
+    const body = userMediaText(content);
+    assert.ok(!body.includes("private.jpg"));
+    assert.ok(body.includes("public.jpg") && body.includes("new.jpg"));
+  }
+  const truncated = withExcerpts("", [source]) + "…（正文过长已截断）\n[引用媒体] uploads/photo.jpg";
+  assert.equal(userMediaText(quote(truncated)), "[引用媒体] uploads/photo.jpg\n看 output/new.jpg");
+  assert.ok(!userMediaText(quote(withExcerpts("", [source]) + "\n…（正文过长已截断）")).includes("private.jpg"));
+  assert.equal(userMediaText("普通消息"), "普通消息");
 });

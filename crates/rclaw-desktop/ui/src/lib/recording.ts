@@ -12,7 +12,10 @@ export const voiceLimit = (local: boolean) => local ? 600 : 225;
 // 收起软键盘时浮层会移动。先看手指的实际位移，再判定命中区域，边界处留出回滞。
 export function voiceTarget(
   previous: VoiceTarget, up: number, dx: number, fromCenter: number, over?: string,
+  releaseDistance?: number,
 ): VoiceTarget {
+  // 键盘收起可能恰好在最后一次移动和松手之间。不能把已选的取消或转写跳回直发。
+  if (previous !== "primary" && releaseDistance !== undefined && releaseDistance < 4) return previous;
   if (previous === "primary" && Math.abs(up) < 14 && Math.abs(dx) < 14) return "primary";
   if (over === "cancel" || over === "alternate") return over;
   if (up < (previous === "primary" ? 56 : 40)) return "primary";

@@ -87,7 +87,8 @@ internal object TurnNotifications {
     if (reply == Long.MAX_VALUE && opened?.optString("chat_id") == chat &&
         opened?.optLong(RECORD) == record) opened = null
     val pending = route(context, chat)?.position() ?: return
-    if (record == pending.record && read.covers(pending)) cancel(context, chat)
+    // 同步删除或清空可能绕过本机撤销入口。同名新记录已读时旧记录一定已失效。
+    if (read.covers(pending)) cancel(context, chat)
   }
 
   private fun cancel(context: Context, chat: String) {

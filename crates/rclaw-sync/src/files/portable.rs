@@ -392,7 +392,7 @@ pub(super) fn private_paths(tx: &Connection, s: &Settings) -> Result<BTreeSet<St
             {
                 paths.extend(refs.files.into_iter().map(|r| r.path.to_lowercase()));
             }
-            for text in crate::portable::text_leaves(&msg.get::<_, String>(0)?) {
+            for text in crate::attach::reference_texts(&msg.get::<_, String>(0)?) {
                 paths.extend(
                     crate::attach::path_candidates(&text)
                         .into_iter()
@@ -951,13 +951,21 @@ mod tests {
         for d in [&mut a, &mut b] {
             d.settings.scopes.workspace = true;
         }
+        // 仅本机对话引用另一会话里的路径，不应撤回已共享的文件。
+        let shared = "output/notes/shared.md";
+        rclaw_store::atomic_write(a.ctx.layout.base.join(shared), b"shared").unwrap();
+        records::exchange(&a, &b);
+        assert!(b.ctx.layout.base.join(shared).exists());
         let key = "uploads/private.txt";
         rclaw_store::atomic_write(a.ctx.layout.base.join(key), b"private").unwrap();
         a.sessions()
             .append(
                 "desktop",
                 "private",
-                &rclaw_core::Message::plain(rclaw_core::Role::User, key),
+                &rclaw_core::Message::plain(
+                    rclaw_core::Role::User,
+                    format!("> 引用 1 · 助手回复\n> {shared}\n\n{key}"),
+                ),
             )
             .unwrap();
         db::write(a.ctx.db(), |tx| {
@@ -969,6 +977,7 @@ mod tests {
         })
         .unwrap();
         records::exchange(&a, &b);
+        assert_eq!(fs::read(b.ctx.layout.base.join(shared)).unwrap(), b"shared");
         assert!(!b.ctx.layout.base.join(key).exists());
         assert!(db::read(a.ctx.db(), |tx| db::state_get(
             tx,

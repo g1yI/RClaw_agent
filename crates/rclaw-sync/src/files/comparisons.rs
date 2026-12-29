@@ -313,6 +313,15 @@ fn deleted(tx: &Connection, key: &str) -> Result<bool> {
 // 先在同一事务里重建完整的离线分支。新行只携带可移植字段，不复制发送授权。
 fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
     let mut rows = Vec::new();
+    // 同批收到分组删除和另一台设备的总结删除时，业务表仍有旧行。先在本事务
+    // 排除这些行，否则基线或发件箱会把它们误当成待保留的离线新增。
+    tx.execute(
+        "DELETE FROM free_multi_summaries WHERE chat_id=?1 AND EXISTS (
+           SELECT 1 FROM sync_state WHERE scope=?2 AND key='comparison/summaries/'||?1||'/'||free_multi_summaries.id
+             AND json_type(value,'$.op.value')='null'
+         )",
+        rusqlite::params![chat, records::REGISTER],
+    )?;
     // 同一总结的新增和删除可能还一起留在发件箱。只为仍存在的新增保留分支。
     let mut changed = records::unseen_local(tx, s, "comparison", &format!("chats/{chat}/{chat}"))?
         || tx.query_row(
@@ -327,9 +336,6 @@ fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
             let mut v: Value = serde_json::from_str(&text)?;
             clean(spec, &mut v);
             let key = format!("comparison/{}/{chat}/{id}", spec.name);
-            if spec.name == "summaries" && deleted(tx, &key)? {
-                continue;
-            }
             if !changed {
                 let hash = crate::crypto::sha256_hex(v.to_string().as_bytes());
                 changed = db::state_get(tx, records::BASE, &key)?.and_then(|base| base.hash)
@@ -565,6 +571,31 @@ mod tests {
                 assert!(store.list_chat_briefs().unwrap().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn concurrent_summary_and_group_deletions_do_not_create_an_empty_copy() {
+        use rclaw_store::web_store::FreeMultiStore;
+        let (mut a, mut b, mut c) = (Device::new(), Device::new(), Device::new());
+        for device in [&mut a, &mut b, &mut c] {
+            device.settings.scopes.comparisons = true;
+        }
+        let owner = FreeMultiStore::new(a.sessions().clone());
+        let writer = FreeMultiStore::new(b.sessions().clone());
+        let reader = FreeMultiStore::new(c.sessions().clone());
+        let chat = "ms-123-abcdef";
+        owner.create_session_group(chat, "比较", 2, 1).unwrap();
+        exchange(&a, &b);
+        exchange(&a, &c);
+        writer.append_summary(&summary(chat, "draft", 2)).unwrap();
+        exchange(&b, &c);
+        // A 没见过 B 的新增，C 确认删除了它。B 同一轮才收到两份删除。
+        reader.delete_summaries(chat, &["draft".into()]).unwrap();
+        reconcile(&c.ctx, &c.settings, &mut FilesReport::default()).unwrap();
+        crate::testing::ship(&c, &b);
+        owner.delete_chat(chat).unwrap();
+        exchange(&a, &b);
+        assert!(writer.list_chat_briefs().unwrap().is_empty());
     }
 
     #[test]

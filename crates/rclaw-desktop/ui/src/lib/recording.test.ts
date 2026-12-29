@@ -54,6 +54,16 @@ test("录音手势按左右位置选操作，直上取消，边界有回滞、�
   assert.equal(voiceLimit(true), 600);
 });
 
+test("浮层随键盘收起而移动，原地松手不把取消或转写改成直发", () => {
+  for (const choice of ["cancel", "alternate"] as const) {
+    const dx = choice === "cancel" ? -55 : 55;
+    assert.equal(voiceTarget("primary", 30, dx, dx, choice), choice);
+    assert.equal(voiceTarget(choice, 30, dx, dx, undefined, 0), choice);
+    assert.equal(voiceTarget(choice, 29, dx, dx, "primary", 1), choice);
+    assert.equal(voiceTarget(choice, 10, dx, dx, "primary", 20), "primary");
+  }
+});
+
 test("松手锁定本次操作，重复回执不能把转文字改成直发", async () => {
   const { take, capture } = recording();
   const pending = capture();

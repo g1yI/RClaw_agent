@@ -144,6 +144,7 @@ export function useRecording({
     if (!el || !enabled || sending) return;
     let holding: RecordingTake | undefined;
     let finger: Touch | undefined;
+    let lastMove: Touch | undefined;
     let choice: VoiceTarget = "primary";
     const guard = createLongPressGuard({
       getScrollTop: () => el.scrollTop,
@@ -169,6 +170,7 @@ export function useRecording({
       window.removeEventListener("touchstart", multiTouch, true);
       holding = undefined;
       finger = undefined;
+      lastMove = undefined;
     };
     const touchCancel = () => {
       if (holding) cancel(holding);
@@ -180,11 +182,14 @@ export function useRecording({
       // 临时遮挡只打断采集。已停录的确认可以恢复，转写仍回填到原会话。
       if (job && !job.prompt && job.stage !== "transcribing") cancel(job.take);
     };
-    const slide = (touch: Touch) => {
+    const slide = (touch: Touch, released = false) => {
+      const releaseDistance = released && lastMove
+        ? Math.hypot(touch.screenX - lastMove.screenX, touch.screenY - lastMove.screenY) : undefined;
+      lastMove = touch;
       const over = document.elementFromPoint(touch.clientX, touch.clientY)
         ?.closest<HTMLElement>("[data-recording-action]")?.dataset.recordingAction;
       const next = voiceTarget(choice, finger!.screenY - touch.screenY,
-        touch.screenX - finger!.screenX, touch.clientX - window.innerWidth / 2, over);
+        touch.screenX - finger!.screenX, touch.clientX - window.innerWidth / 2, over, releaseDistance);
       if (next !== choice) {
         choice = next;
         setTarget(choice);
@@ -207,7 +212,7 @@ export function useRecording({
       if (holding === current.current?.take) {
         const touch = e.changedTouches[0];
         if (e.touches.length || !touch || touch.identifier !== finger?.identifier) return touchCancel();
-        slide(touch);
+        slide(touch, true);
         if (choice === "cancel") cancel(holding);
         else holding.finish(true, choice === "alternate");
       }

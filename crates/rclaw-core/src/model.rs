@@ -495,19 +495,13 @@ impl TokenUsage {
         if !value.is_object() {
             return None;
         }
-        let has_any = ["prompt_tokens", "completion_tokens", "total_tokens"]
-            .iter()
-            .any(|key| value.get(*key).is_some());
-        if !has_any {
-            return None;
-        }
         let get = |key: &str| {
             value
                 .get(key)
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         };
-        Some(TokenUsage {
+        let usage = TokenUsage {
             prompt_tokens: get("prompt_tokens"),
             completion_tokens: get("completion_tokens"),
             total_tokens: get("total_tokens"),
@@ -517,7 +511,13 @@ impl TokenUsage {
             reasoning_tokens: ["/completion_tokens_details/reasoning_tokens", "/reasoning_tokens"]
                 .iter()
                 .find_map(|path| value.pointer(path)?.as_u64()),
-        })
+        };
+        let has_any = usage.cached_tokens.is_some()
+            || usage.reasoning_tokens.is_some()
+            || ["prompt_tokens", "completion_tokens", "total_tokens"]
+                .iter()
+                .any(|key| value.get(*key).is_some_and(serde_json::Value::is_u64));
+        has_any.then_some(usage)
     }
 
     /// 总 token；`total_tokens` 缺失（0）时用 prompt+completion 兜底。

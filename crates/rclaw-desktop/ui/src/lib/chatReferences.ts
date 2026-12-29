@@ -35,10 +35,25 @@ export function readExcerpts(content: string) {
     let end = cursor + 1;
     // 历史回放会 trim，末尾的空引文行可能只剩一个 >。
     while (lines[end] === ">" || lines[end]?.startsWith("> ")) text.push(lines[end++].slice(2));
-    // 纯引用另附文件时，回显会把附件名直接接在下一行。
-    if (!text.length || (lines[end] && !lines[end].startsWith("[附件] "))) break;
+    // 纯引用另附文件时，回显会把附件名或采集媒体的历史标记直接接在下一行。
+    const next = lines[end];
+    if (!text.length || (next && !next.startsWith("[附件] ") && !next.startsWith("[引用媒体] ") &&
+      next !== "[图片]" && next !== "[录音]" && next !== "…（正文过长已截断）")) break;
     quotes.push({ label: header.slice(2), text: text.join("\n") });
     cursor = lines[end] === "" ? end + 1 : end;
   }
   if (quotes.length) return { quotes, body: lines.slice(cursor).join("\n") };
+}
+
+// 本会话再次引用用户消息时，原引文多了一层 "> "。逐层剥掉引文，保留每层实际附加的媒体。
+export function userMediaText(content: string, excerpts = readExcerpts(content)): string {
+  let body = excerpts?.body ?? content;
+  const suffixes: string[] = [];
+  while (suffixes.length < 32 && body.startsWith("> 引用用户消息：\n> ")) {
+    const end = body.indexOf("\n\n");
+    suffixes.push(end < 0 ? "" : body.slice(end + 2));
+    const quote = body.slice(body.indexOf("\n") + 1, end < 0 ? undefined : end).replace(/^> /gm, "");
+    body = readExcerpts(quote)?.body ?? quote;
+  }
+  return suffixes.length ? [body, ...suffixes.reverse()].filter(Boolean).join("\n") : body;
 }

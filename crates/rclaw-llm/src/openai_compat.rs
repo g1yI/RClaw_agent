@@ -1213,10 +1213,26 @@ impl StreamParser for OpenAiSseParser {
         let mut delta = StreamDelta::default();
 
         // 真实 usage：`include_usage` chunk 在流末尾以 choices 为空数组的独立事件到达；
-        // 部分兼容端点也会把 usage 附在最后一个 choices chunk 上。先记先到、后到覆盖，
-        // 必须在 choices 缺失/为空的提前返回之前解析。
+        // 部分兼容端点将缓存和思考明细与总量分帧上报。明细帧不能清掉总量，
+        // 同一明细的后续上报（包括显式零）覆盖前值。
         if let Some(usage) = root.get("usage").and_then(TokenUsage::from_openai) {
-            self.usage = Some(usage);
+            let previous = self.usage.unwrap_or_default();
+            let counts = &root["usage"];
+            let prompt_tokens = counts["prompt_tokens"].as_u64().unwrap_or(previous.prompt_tokens);
+            let completion_tokens = counts["completion_tokens"].as_u64().unwrap_or(previous.completion_tokens);
+            // 新一帧的输入、输出超过旧总量时，让 total() 用两项之和。
+            let previous_total = if previous.total_tokens >= prompt_tokens.saturating_add(completion_tokens) {
+                previous.total_tokens
+            } else {
+                0
+            };
+            self.usage = Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: counts["total_tokens"].as_u64().unwrap_or(previous_total),
+                cached_tokens: usage.cached_tokens.or(previous.cached_tokens),
+                reasoning_tokens: usage.reasoning_tokens.or(previous.reasoning_tokens),
+            });
         }
 
         // error 必须先于 choices 判断：部分端点把 error 与空 choices 数组放在同一帧，

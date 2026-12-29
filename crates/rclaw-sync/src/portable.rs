@@ -149,7 +149,14 @@ fn is_artifact_name(name: &str) -> bool {
 /// 可移植正文里引用到的 artifact 文件名（去重，保序）。
 pub fn artifact_names(portable: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let mut rest = portable;
+    let filtered;
+    let mut rest = if portable.contains(MARK_ARTIFACTS) && portable.contains("> 引用 1 · ") {
+        // 与文件附件一样，跨会话引文中提到的工具全文不能随消息内联或登记上传。
+        filtered = crate::attach::reference_texts(portable).join("\n");
+        filtered.as_str()
+    } else {
+        portable
+    };
     while let Some(at) = rest.find(MARK_ARTIFACTS) {
         rest = &rest[at + MARK_ARTIFACTS.len()..];
         let len = rest
