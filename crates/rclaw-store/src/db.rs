@@ -17,7 +17,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::Result;
 
 /// 当前 schema 版本（`PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// v1 → v2：`file_checkpoint` 加 `anchor_message_id` 列（checkpoint 与同事务写入的
 /// tool_result 消息行的关联；「fork + 文件回滚到锚点」按它切回滚集。旧行 NULL =
@@ -752,6 +752,25 @@ const SCHEMA_V23_MIGRATION: &str = r#"
 ALTER TABLE message_meta ADD COLUMN goal_stage_of TEXT;
 "#;
 
+/// v23 → v24：单轮用量随模型标签提交。账户计数独立于消息，分叉和同步不会重复扣算。
+const SCHEMA_V24_MIGRATION: &str = r#"
+ALTER TABLE message_model_meta ADD COLUMN usage TEXT;
+CREATE TABLE provider_usage (
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  usage TEXT NOT NULL,
+  PRIMARY KEY(provider, model)
+);
+"#;
+
+/// v24 → v25：仅记录本机新交付的最新未读终局，旧历史不回填。
+const SCHEMA_V25_MIGRATION: &str = r#"
+CREATE TABLE local_unread (
+  session_id INTEGER PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL UNIQUE REFERENCES message(id) ON DELETE CASCADE
+);
+"#;
+
 /// v19 → v20：未保存重试的受保护载荷表 + 幂等账本的会话/载荷身份绑定。
 /// 旧文件落盘方案（agent/.pending_unsaved）可被工作区工具改写，改为状态库私有表
 /// 保存原消息与提交身份；账本同时记录 channel/chat_id/session_id/role/摘要。
@@ -972,6 +991,12 @@ fn migrate(conn: &Connection, path: &Path) -> Result<()> {
         }
         if version < 23 {
             conn.execute_batch(SCHEMA_V23_MIGRATION)?;
+        }
+        if version < 24 {
+            conn.execute_batch(SCHEMA_V24_MIGRATION)?;
+        }
+        if version < 25 {
+            conn.execute_batch(SCHEMA_V25_MIGRATION)?;
         }
 
         // 提交前守卫：与最终提交只差 COMMIT 本身；失败即回滚整个迁移。
@@ -1249,12 +1274,49 @@ mod v2_migration_tests {
             (14, SCHEMA_V14_MIGRATION),
             (15, SCHEMA_V15_MIGRATION),
             (16, SCHEMA_V16_MIGRATION),
+            (17, SCHEMA_V17_MIGRATION),
+            (18, SCHEMA_V18_MIGRATION),
+            (19, SCHEMA_V19_MIGRATION),
+            (20, SCHEMA_V20_MIGRATION),
+            (21, SCHEMA_V21_MIGRATION),
+            (22, SCHEMA_V22_MIGRATION),
+            (23, SCHEMA_V23_MIGRATION),
+            (24, SCHEMA_V24_MIGRATION),
         ];
         for (version, sql) in steps {
             if *version <= target {
                 conn.execute_batch(sql).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn v24_to_v25_does_not_mark_old_replies_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrate_through(&conn, 24);
+            conn.execute_batch(
+                "INSERT INTO session(channel, chat_id, created_at, updated_at)
+                 VALUES ('desktop', 'old', 1, 1);
+                 INSERT INTO message(session_id, role, ts, data) VALUES (1, 'assistant', 1, '{}');
+                 INSERT INTO message_model_meta(message_id, session_id, model) VALUES (1, 1, 'old');
+                 PRAGMA user_version = 24;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|conn| {
+            let counts: (i64, i64) = conn.query_row(
+                "SELECT (SELECT count(*) FROM message_model_meta), (SELECT count(*) FROM local_unread)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(counts, (1, 0));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

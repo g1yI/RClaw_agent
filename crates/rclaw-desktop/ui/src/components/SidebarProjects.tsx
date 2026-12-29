@@ -10,6 +10,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useBackClose } from "../lib/backNav";
 import type { ChatMeta, ProjectMeta } from "../lib/api.ts";
+import type { SidebarGroup } from "../lib/multiSession";
 import { buildProjectsView, type PendingProjects } from "../lib/projectView.ts";
 import {
   ChevronsDownUpIcon,
@@ -79,6 +80,8 @@ function saveExpanded(map: Record<string, boolean>) {
 
 export interface SidebarProjectsProps {
   chats: ChatMeta[];
+  groups: SidebarGroup[];
+  renderGroupRow: (group: SidebarGroup) => React.ReactNode;
   projects: ProjectMeta[];
   pending: PendingProjects;
   /** 搜索词（先过滤再分页）。 */
@@ -444,7 +447,10 @@ export default function SidebarProjects(props: SidebarProjectsProps) {
     </div>
   );
 
-  const tasks = view.tasks;
+  const tasks = useMemo(
+    () => [...view.tasks, ...props.groups].sort((a, b) => b.updated_at - a.updated_at),
+    [view.tasks, props.groups],
+  );
   const taskLimitCapped = Math.min(taskLimit, tasks.length);
 
   return (
@@ -512,7 +518,9 @@ export default function SidebarProjects(props: SidebarProjectsProps) {
       )}
       {!tasksCollapsed && (
         <div className="space-y-0.5">
-          {tasks.slice(0, taskLimitCapped).map((chat) => renderSessionRow(chat, sourceOf(chat.chat_id)))}
+          {tasks.slice(0, taskLimitCapped).map((item) => "chat_id" in item
+            ? renderSessionRow(item, sourceOf(item.chat_id))
+            : props.renderGroupRow(item))}
           {tasks.length > taskLimitCapped && (
             <button
               onClick={() => setTaskLimit((n) => n + PAGE_SIZE)}

@@ -969,6 +969,7 @@ impl SessionStore {
     /// Web 答复提交：票据必须仍是 claimed，且原用户消息仍在当前会话里；
     /// 答复落库与 `claimed → answered` 在同一事务。`model` = 同事务写入的模型
     /// 元数据（可选；与答复同事务避免增量读取游标把晚到的侧表行甩掉）。
+    /// 返回同一事务写入的 (会话行 id, 答复行 id)。
     #[allow(clippy::too_many_arguments)]
     pub fn append_web_answer(
         &self,
@@ -981,7 +982,7 @@ impl SessionStore {
         // 落库了才建立，而不是等外发通知的结果。
         establish: Option<&EgressEstablish<'_>>,
         model: Option<&crate::session::ModelMetaRecord>,
-    ) -> Result<i64> {
+    ) -> Result<(i64, i64)> {
         self.db().transaction(|tx| {
             let session_id = crate::session::ensure_session(tx, channel, chat_id)?;
             // 答复落库也证明本会话含 Web 来源（与答复同事务）。
@@ -1035,7 +1036,10 @@ impl SessionStore {
             if let Some(establish) = establish {
                 mark_established_tx(tx, establish)?;
             }
-            Ok(id)
+            if *meta == MessageMeta::assistant_chat() {
+                crate::session::mark_reply_unread_tx(tx, channel, chat_id, session_id, id, message)?;
+            }
+            Ok((session_id, id))
         })
     }
 
@@ -2203,6 +2207,25 @@ impl FreeMultiStore {
         })
     }
 
+    /// 全选也只删除用户确认过的 ID。若其中任一份已变动，整批回滚。
+    pub fn delete_summaries(&self, chat_id: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Err(crate::StoreError::Other("请选择要删除的总结".into()));
+        }
+        self.store.db().transaction(|tx| {
+            let mut delete =
+                tx.prepare("DELETE FROM free_multi_summaries WHERE chat_id = ?1 AND id = ?2")?;
+            for id in ids {
+                if delete.execute(params![chat_id, id])? != 1 {
+                    return Err(crate::StoreError::Other(
+                        "总结记录已变化，请重新选择".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn summaries(&self, chat_id: &str) -> Result<Vec<MultiSummary>> {
         self.store.db().read_snapshot(|conn| {
             let mut stmt = conn.prepare(
@@ -2338,16 +2361,31 @@ mod tests {
             fingerprint: "fp-1",
         };
         let answer = Message::plain(Role::Assistant, "hi");
-        s.append_web_answer(
+        let (sid, reply) = s
+            .append_web_answer(
+                "desktop",
+                "c1",
+                &answer,
+                &MessageMeta::assistant_chat(),
+                "send-1",
+                Some(&establish),
+                None,
+            )
+            .unwrap();
+        let summary = s.session_summary("desktop", "c1").unwrap().unwrap();
+        assert_eq!(sid, summary.row_id);
+        assert_eq!(summary.unread_reply_id, Some(reply));
+        assert!(s.mark_reply_read("c1", sid, reply).unwrap());
+        s.append_web_internal_with_meta(
             "desktop",
             "c1",
-            &answer,
-            &MessageMeta::assistant_chat(),
-            "send-1",
-            Some(&establish),
+            &Message::plain(Role::Assistant, "（已停止当前任务）"),
+            &MessageMeta::assistant_internal(),
             None,
         )
         .unwrap();
+        let after_cancel = s.session_summary("desktop", "c1").unwrap().unwrap();
+        assert_eq!(after_cancel.unread_reply_id, None);
         let value = s
             .journal()
             .kv_get("web_egress/desktop/c1/deepseek")
@@ -2400,5 +2438,54 @@ mod tests {
         assert_eq!(row.updated_ts, created.updated_ts);
         let err = multi.rename_chat("mc-404", "x").unwrap_err();
         assert!(err.to_string().contains("会话不存在"), "{err}");
+    }
+
+    #[test]
+    fn summary_deletion_is_atomic_and_only_removes_confirmed_group_rows() {
+        let (dir, sessions) = store();
+        let multi = FreeMultiStore::new(sessions);
+        for chat in ["ms-1", "ms-2"] {
+            multi.create_session_group(chat, chat, 2, 1).unwrap();
+        }
+        let summary = |chat: &str, id: &str| MultiSummary {
+            id: id.into(),
+            chat_id: chat.into(),
+            round_id: None,
+            summarizer: "test".into(),
+            template: "standard".into(),
+            content: format!("## {id}"),
+            ts: 10,
+        };
+        let first = summary("ms-1", "a");
+        let second = summary("ms-1", "b");
+        let other = summary("ms-2", "c");
+        for item in [&first, &second, &other] {
+            multi.append_summary(item).unwrap();
+        }
+        drop(multi);
+        let multi = FreeMultiStore::new(SessionStore::new(crate::Layout::new(
+            dir.path().join("agent"),
+        )));
+        assert_eq!(
+            multi.summaries("ms-1").unwrap(),
+            [first.clone(), second.clone()]
+        );
+        assert!(multi.delete_summaries("ms-1", &[]).is_err());
+        for stale in ["missing", "a", "c"] {
+            assert!(multi
+                .delete_summaries("ms-1", &["a".into(), stale.into()])
+                .is_err());
+        }
+        assert_eq!(multi.summaries("ms-1").unwrap(), [first, second]);
+        let later = summary("ms-1", "d");
+        multi.append_summary(&later).unwrap();
+        multi
+            .delete_summaries("ms-1", &["a".into(), "b".into()])
+            .unwrap();
+        assert_eq!(multi.summaries("ms-1").unwrap(), [later]);
+        multi.delete_summaries("ms-1", &["d".into()]).unwrap();
+        assert!(multi.summaries("ms-1").unwrap().is_empty());
+        assert_eq!(multi.participants("ms-1").unwrap().len(), 2);
+        assert_eq!(multi.summaries("ms-2").unwrap(), [other]);
     }
 }

@@ -155,11 +155,13 @@ impl TurnObserver for TurnStatusObserver {
         turn_begun(&msg.chat_id, is_desktop_chat, &begun_text(msg));
     }
 
-    fn turn_terminal(&self, msg: &BusMessage, reply: &str) {
+    fn turn_terminal(&self, msg: &BusMessage, reply: &str, saved: Option<(i64, i64)>) {
         if !notifiable(msg) {
             return;
         }
-        turn_terminal(&msg.chat_id, reply);
+        if !app_foreground() {
+            emit_done_notification(msg, reply, saved);
+        }
     }
 
     fn turn_ended(&self, msg: &BusMessage) {
@@ -220,15 +222,6 @@ fn turn_begun(chat_id: &str, is_desktop_chat: bool, text: &str) {
     }
     tracing::debug!("[status] turn_begun chat={chat_id} active={active}");
     s.push(text, true);
-}
-
-/// 终局回复即将交付：GUI 不在前台时发完成提醒。能走到这里的都是真实 turn 的终局
-/// （命令回复、`/cancel` 回执、「当前没有正在运行的任务」等不是终局，运行时不会
-/// 上报），因此无需再判断「是否忙碌过」。
-fn turn_terminal(chat_id: &str, reply: &str) {
-    let fg = app_foreground();
-    tracing::debug!("[status] turn_terminal chat={chat_id} fg={fg}");
-    emit_done_notification(reply, !fg);
 }
 
 /// turn 已结束（正常 / 取消 / panic）：注销计数；全部会话空闲时刷新空闲态文案
@@ -298,25 +291,23 @@ fn app_foreground() -> bool {
 }
 
 /// 按门闸结果发完成提醒（桌面平台 no-op）。
-fn emit_done_notification(reply: &str, notify: bool) {
+fn emit_done_notification(msg: &BusMessage, reply: &str, saved: Option<(i64, i64)>) {
     #[cfg(all(target_os = "android", feature = "apk-host"))]
     {
-        if notify {
-            let excerpt: String = reply.chars().take(DONE_EXCERPT_CHARS).collect();
-            let excerpt = if reply.chars().count() > DONE_EXCERPT_CHARS {
-                format!("{excerpt}…")
-            } else {
-                excerpt
-            };
-            if let Err(e) = rclaw_android::notify_turn_done(&excerpt) {
-                tracing::debug!("完成通知发送失败: {e}");
-            }
+        let mut chars = reply.chars();
+        let mut excerpt: String = chars.by_ref().take(DONE_EXCERPT_CHARS).collect();
+        if chars.next().is_some() {
+            excerpt.push('…');
+        }
+        let (record, id) = saved.unwrap_or((msg.expected_record_id().unwrap_or_default(), 0));
+        if let Err(e) = rclaw_android::notify_turn_done(
+            &msg.channel, &msg.chat_id, record, id, &excerpt,
+        ) {
+            tracing::debug!("完成通知发送失败: {e}");
         }
     }
     #[cfg(not(all(target_os = "android", feature = "apk-host")))]
-    {
-        let _ = (reply, notify);
-    }
+    let _ = (msg, reply, saved);
 }
 
 // ---------------------------------------------------------------------------

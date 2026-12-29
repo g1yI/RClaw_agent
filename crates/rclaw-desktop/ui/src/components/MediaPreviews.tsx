@@ -265,7 +265,7 @@ export default function MediaPreviews({
     display: string;
     blob?: string;
   }) => void;
-  /** 文档（md/xlsx）：内置阅读器（Chat 层挂全屏 DocViewer）。缺省 = 按老行为
+  /** 文档（md/xlsx/csv）：内置阅读器（Chat 层挂全屏 DocViewer）。缺省 = 按老行为
    *  交系统应用打开。 */
   onOpenDoc?: (payload: {
     path: string;
@@ -528,9 +528,9 @@ export default function MediaPreviews({
   useEffect(() => () => pressGuardRef.current?.cancel(), []);
 
   const openItem = (item: PreviewItem) => {
-    // 内置阅读器支持的文档（md/xlsx）：点卡直接进应用内阅读，不再跳系统应用；
+    // 内置阅读器支持的文档（md/xlsx/csv）：点卡直接进应用内阅读，不再跳系统应用；
     // 阅读器顶栏保留「系统打开」。同步附件登记照传（阅读器读前按对象核对）。
-    if (onOpenDoc && /\.(?:md|markdown|xlsx|xls)$/i.test(item.path)) {
+    if (onOpenDoc && /\.(?:md|markdown|xlsx|xls|csv)$/i.test(item.path)) {
       onOpenDoc({
         path: item.path,
         display: item.display || item.path,
@@ -759,7 +759,7 @@ export default function MediaPreviews({
             }}
             className="flex max-w-full items-center gap-2 self-start rounded-xl border border-[#2a2f3a] bg-[#0f131b] px-3 py-2 text-left transition hover:border-indigo-500/50"
             title={
-              onOpenDoc && /\.(?:md|markdown|xlsx|xls)$/i.test(it.path)
+              onOpenDoc && /\.(?:md|markdown|xlsx|xls|csv)$/i.test(it.path)
                 ? "点击应用内阅读（长按 / 右键更多操作）"
                 : "点击用系统应用打开（长按 / 右键更多操作）"
             }

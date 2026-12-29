@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.HapticFeedbackConstants
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -525,6 +526,34 @@ object CaptureBridge {
         val file = recordFile
         recordStop()
         file?.delete()
+    }
+
+    /** 与启停共用锁，首次采样、未录音或录音器失效时返回静音。 */
+    @JvmStatic
+    @Synchronized
+    fun recordAmplitude(): Int = try {
+        recorder?.maxAmplitude?.coerceIn(0, 32767) ?: 0
+    } catch (_: RuntimeException) {
+        0
+    }
+
+    @JvmStatic
+    @Synchronized
+    fun recordHaptic(): Boolean {
+        val current = activity ?: return false
+        current.runOnUiThread {
+            if (activity !== current || !NativeBridge.isAppForeground() || !current.hasWindowFocus()) {
+                return@runOnUiThread
+            }
+            val tick = if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.SEGMENT_TICK
+                       else HapticFeedbackConstants.CLOCK_TICK
+            try {
+                current.window.decorView.performHapticFeedback(tick)
+            } catch (_: RuntimeException) {
+                // 厂商系统不支持时跳过，不绕过用户的触感设置。
+            }
+        }
+        return true
     }
 
     @JvmStatic

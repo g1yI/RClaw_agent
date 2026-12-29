@@ -8,7 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { api, type AttachmentInput, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
+import { api, type AttachmentInput, type ChatMeta, type MultiChatBrief, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
 import { getLastPointerDown, type PointerIdentity } from "../lib/recentPointer";
@@ -50,6 +50,10 @@ import ModelInfoTag from "./ModelInfoTag";
 import { RoundNavButton, RoundNavSheet, RoundRail, useWidePointer, type RoundNavItem } from "./RoundNav";
 import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, GearIcon, PencilIcon, QuoteIcon, ShieldIcon } from "./icons";
 import { ClockIcon } from "./NavIcons";
+import { ChatReferencePicker, ExcerptStrip, ReferenceIcon } from "./ChatReferences";
+import { readExcerpts, toggleExcerpt, withExcerpts, type ChatExcerpt } from "../lib/chatReferences";
+
+const noExcerpts: ChatExcerpt[] = [];
 
 export type Role = "user" | "assistant" | "status" | "thinking";
 export interface Entry {
@@ -130,12 +134,17 @@ interface Props {
   /** 输入框草稿（App 持有：Chat 随页面切换卸载时未发送草稿不丢）。 */
   draft: string;
   onDraftChange: (value: string) => void;
+  referenceChats: ChatMeta[];
+  referenceGroups: MultiChatBrief[];
+  excerpts?: ChatExcerpt[];
+  onExcerptsChange: (id: string, items: ChatExcerpt[]) => void;
   /** 采集动作（拍照/拍视频/录音）：提供后附件按钮变为功能菜单（安卓）；
    *  缺省时保持纯文件上传（桌面）。 */
   onCapture?: (kind: "photo" | "video") => void;
   captureInFlight: boolean;
   photo: PhotoDraft | null;
   onPhotoClose: (rel: string) => void;
+  recordingBlocked?: boolean;
   onTranscript: (chatId: string, epoch: number, text: string) => void;
   /** 消息选择「发送到会话」：把打包文本交 App 弹目标会话选择器（并入草稿）。 */
   onForwardToChat?: (text: string) => void;
@@ -334,7 +343,6 @@ function WorkSegmentBar({
       <span aria-hidden="true"><ClockIcon /></span>
       <span>{label}</span>
       {collapsible && <ChevronIcon open={open} />}
-      <span className="min-w-0 flex-1 border-t border-[#2a2f3a]" />
     </button>
   );
 }
@@ -420,8 +428,9 @@ function TimeTag({ ts }: { ts?: number }) {
 /** 引用消息 → 发送时拼装的原文块：正文（剥媒体协议行）+ 末尾补媒体文件的工作区
  *  路径（模型可凭 `[引用媒体] path` 直接 read 被引用的图片/视频/文档）。
  *  超长截断，防一条引用撑爆上下文。 */
-function buildQuoteText(content: string): string {
+function buildQuoteText({ content, role }: Entry): string {
   const text = stripMediaMarkers(content).trim();
+  const mediaText = role === "user" ? readExcerpts(content)?.body ?? content : content;
   const seen = new Set<string>();
   const paths: string[] = [];
   const addPath = (p: string) => {
@@ -437,13 +446,13 @@ function buildQuoteText(content: string): string {
   let m: RegExpExecArray | null;
   // 媒体回执行里的 path（设备绝对路径 → 工作区相对路径，同 MediaPreviews）。
   const reMarker = /\[:[\w-]+-media\s+([^\]]*)\]/g;
-  while ((m = reMarker.exec(content)) !== null) {
+  while ((m = reMarker.exec(mediaText)) !== null) {
     const p = m[1].match(/\bpath="([^"]+)"/)?.[1];
     if (p) addPath(p);
   }
   // 正文里内联的工作区路径（[附件] uploads/… 等）。
   const reFull = /(?:media|uploads|output)\/[A-Za-z0-9_\-.()\u4e00-\u9fff\uff00-\uffef]+\.[A-Za-z0-9]{2,5}/g;
-  while ((m = reFull.exec(content)) !== null) addPath(m[0]);
+  while ((m = reFull.exec(mediaText)) !== null) addPath(m[0]);
   // 截断只作用于正文；[引用媒体] 行是模型要 read 的机器路径，半截路径比没有
   // 更糟，完整保留在截断后的正文之后。
   let q = text.length > 400 ? `${text.slice(0, 400)}…（正文过长已截断）` : text;
@@ -632,11 +641,16 @@ export default function Chat({
   onToggleThinking,
   draft,
   onDraftChange,
+  referenceChats,
+  referenceGroups,
+  excerpts = noExcerpts,
+  onExcerptsChange,
   onCapture,
   captureInFlight,
   photo,
   onPhotoClose,
   onTranscript,
+  recordingBlocked = false,
   onForwardToChat,
   sessionKey,
   recordEpoch,
@@ -762,6 +776,11 @@ export default function Chat({
   const draftRef = useRef("");
   // 引用条：待随下一条消息一并发送的被引消息原文（null = 未引用）。
   const [quote, setQuote] = useState<{ who: string; text: string } | null>(null);
+  const [referenceView, setReferenceView] = useState<"pick" | "review">();
+  const hasQuote = !!quote || excerpts.length > 0;
+  const excerptsRef = useRef(excerpts);
+  excerptsRef.current = excerpts;
+  useEffect(() => { setReferenceView(undefined); }, [sessionKey, recordEpoch]);
   // 消息多选（null = 非选择模式；Set 为已选条目 id）：长按消息弹统一菜单后
   // 「多选」进入，支持打包发送到其它会话 / 导出文档 / 分享文本。
   const [selectIds, setSelectIds] = useState<Set<number> | null>(null);
@@ -1353,6 +1372,8 @@ export default function Chat({
   // （防两套长按计时器叠加），bubble 阶段列表收不到起始事件，从卡片上开始的
   // 拖动会漏判；capture 从祖先往下先于目标元素执行，不受其影响。
   const handleListTouchStart = (e: React.TouchEvent) => {
+    // 消息用量弹窗通过 Portal 挂在列表外，里面的触摸不改变聊天跟随状态。
+    if (!e.currentTarget.contains(e.target as Node)) return;
     clearJump();
     const st = touchStateRef.current;
     const first = e.changedTouches[0];
@@ -1378,6 +1399,7 @@ export default function Chat({
     armTouchWatchdog();
   };
   const handleListTouchMove = (e: React.TouchEvent) => {
+    if (!e.currentTarget.contains(e.target as Node)) return;
     const st = touchStateRef.current;
     // 双指（会话文字缩放）：捏合的移动不参与列表的拖动/贴底判定（免得缩放顺带
     // 关掉贴底、弹出「回到最新」）；基线挪到当前主触点，回到单指后不会把捏合
@@ -1442,6 +1464,7 @@ export default function Chat({
   // 重判一次跟随——按住期间内容增长可能已把位置顶离底部（此时跟随效果
   // 被按住跳过，不会补跑），留在原地的「假跟随」必须在这里显式摘掉。
   const handleListTouchFinish = (e: React.TouchEvent) => {
+    if (!e.currentTarget.contains(e.target as Node)) return;
     const st = touchStateRef.current;
     lastTouchAtRef.current = performance.now();
     for (let i = 0; i < e.changedTouches.length; i++) {
@@ -1813,6 +1836,7 @@ export default function Chat({
         rawText: string;
         attachments: AttachmentInput[];
         quote: { who: string; text: string } | null;
+        excerpts: ChatExcerpt[];
         recordEpoch: number;
         at: number;
       }
@@ -1875,7 +1899,8 @@ export default function Chat({
     const rawDraft = draft;
     const content = audioRel ? "请听这段录音并回复。" : quickPrompt ?? draft.trim();
     const sentQuote = standalone ? null : quote;
-    if (!content && attachments.length === 0 && !sentQuote && !image) return;
+    const sentExcerpts = standalone ? noExcerpts : excerpts;
+    if (!content && attachments.length === 0 && !sentQuote && !sentExcerpts.length && !image) return;
     // typed `/cancel`：忙碌/上传中也必须立即生效——不能走下面的 `uploading` 提前返回或
     // 入队分支（那会等 turn 结束才出队，等于停不掉当前任务）。精确匹配，
     // `/cancellation` 之类的正文照常发送。附件与普通发送一致地清空；同时推进上传代次，
@@ -1888,6 +1913,7 @@ export default function Chat({
       setAttachments([]);
       setHistoryIndex(null);
       setQuote(null);
+      onExcerptsChange(sessionKey, []);
       onCancel();
       return;
     }
@@ -1898,7 +1924,7 @@ export default function Chat({
     // 本地控制命令：离线也要能执行，不能落到下面的免费模型登录预检里。
     // 带引用时最终正文以 `> 引用…` 开头，已不是命令（后端按原文分类），这里
     // 不能走免票快捷路径，否则会对实际正文漏签票（R2 P1-10）。
-    if (!sentQuote && isLocalControlCommand(content)) {
+    if (!sentQuote && !sentExcerpts.length && isLocalControlCommand(content)) {
       // 本地命令不消费附件：不要静默清空用户的附件（后端也会拒绝）。
       if (attachments.length > 0 || image) {
         onError?.("本地命令不支持附件，请移除附件后再发送");
@@ -1923,7 +1949,7 @@ export default function Chat({
       body = `> 引用${sentQuote.who}消息：\n${quoted}\n\n${content}`;
     }
     const structured: AttachmentInput[] = standalone ? [] : attachments.map((a) => a.identity);
-    const text = body;
+    const text = withExcerpts(body, sentExcerpts);
     // 立即发送带上「此刻所见」的选择身份；排队消息在出队时按当时状态重新提交。
     const expected: SendExpectation | undefined = llmState
       ? {
@@ -1951,10 +1977,9 @@ export default function Chat({
           return;
         }
         // 无论发送成功或被拒，后端返回前不能删除原件。直发录音从不回填草稿。
-        await new Promise<void>((resolve) =>
-          onSend(text, structured, expected, sendTicket, sendId, () => resolve()),
+        return new Promise<boolean>((resolve) =>
+          onSend(text, structured, expected, sendTicket, sendId, resolve),
         );
-        return;
       }
       lastSentRef.current = { text, attachments: structured };
       // 通知可能在任何时候到达：先登记草稿，登录失效时按 send_id 精确恢复。
@@ -1965,6 +1990,7 @@ export default function Chat({
           rawText: content,
           attachments: structured,
           quote: sentQuote,
+          excerpts: sentExcerpts,
           recordEpoch: epochAtClick,
           at: Date.now(),
         };
@@ -1991,11 +2017,13 @@ export default function Chat({
         aliveRef.current &&
         liveDraftRef.current === rawDraft &&
         sameAttachments &&
+        excerptsRef.current === excerpts &&
         sameQuote
       ) {
         onDraftChange("");
         setAttachments([]);
         setQuote(null);
+        onExcerptsChange(sessionKey, []);
       }
       if (image) {
         pendingPhoto = undefined;
@@ -2176,7 +2204,7 @@ export default function Chat({
         onError?.("会话或记录已变化，消息未发送；请重新发送");
         return;
       }
-      await dispatch(sendTicket, clientSendId);
+      return await dispatch(sendTicket, clientSendId);
     } catch (error) {
       onError?.(String(error));
     } finally {
@@ -2187,18 +2215,24 @@ export default function Chat({
     }
   };
 
+  const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
   const recorder = useRecording({
+    model: llmState?.model,
+    revision: llmState?.revision,
+    sending,
     input: inputRef,
-    enabled: !!onCapture && !suspended && !captureInFlight && !sending && !uploading,
+    enabled: !!onCapture && !recordingBlocked && !suspended && !referenceView && !captureInFlight &&
+      !webLogin && !glmPhoneOpen && !captcha && !egress && !uploading,
     sessionKey,
     recordEpoch,
     busy,
     onText: (text) => onTranscript(sessionKey, recordEpoch, text),
-    send: (rel) => send(undefined, rel),
+    send: async (rel) => (await send(undefined, rel)) === true,
     onError: (message) => onError?.(message),
   });
+  const referencesLocked = sending || recorder.active || captureInFlight;
   const captureDraftRef = useRef(false);
-  captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.processing;
+  captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.processing || !!referenceView;
 
   /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。
    *  §4.5：同样先走只读外发预检；需要重新授权时不投递、不丢队列项。 */
@@ -2210,6 +2244,11 @@ export default function Chat({
 
   /** 编辑排队消息：回填输入框并从队列移除。 */
   const editQueued = (item: QueueItem) => {
+    // 队列项已经包含发送时的完整引文，不能把另一份草稿的新摘录自动混进去。
+    if (excerpts.length) {
+      onError?.("当前草稿有引用，请先发送或移除引用后再编辑排队消息");
+      return;
+    }
     onQueueRemove(item.id);
     onDraftChange(item.text);
     // 编辑回填保留附件身份（不再丢掉排队消息的附件）。
@@ -2304,7 +2343,6 @@ export default function Chat({
     }
   };
 
-  const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
   const webOnly = !!llmState?.model.models.some((m) =>
     m.tier === "free" && m.model === llmState.model.model && m.provider === llmState.model.provider
   );
@@ -2317,7 +2355,7 @@ export default function Chat({
     },
     `${sessionKey}:${recordEpoch}`,
     // 引用会在正文前添加 Markdown 前缀，后端不再将这条消息识别为命令。
-    suspended || sending || recorder.active || !!activePhoto || !!quote,
+    suspended || sending || recorder.active || !!activePhoto || hasQuote || !!referenceView,
     sessionKey,
     webOnly,
   );
@@ -2329,7 +2367,7 @@ export default function Chat({
       // 手机输入习惯；发送走右侧发送钮）。外接硬件键盘用 Ctrl/⌘+Enter 发送。
       if (isAndroidDevice() && !(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      send();
+      if (!recorder.active) send();
       return;
     }
     // 输入历史遍历：↑ 无条件进入浏览并从最近一条向更早回填（进入时保存当前
@@ -2507,6 +2545,7 @@ export default function Chat({
     setAttachMenuOpen(false);
     setPermOpen(false);
     setNavOpen(false);
+    setReferenceView(undefined);
   }, [suspended]);
 
   const flashNotice = (text: string) => {
@@ -2547,7 +2586,8 @@ export default function Chat({
       const refNames = new Set(
         refs.map((ref) => ref.path.split("/").pop() ?? ref.path),
       );
-      for (const it of parseMediaItems(e.content)) {
+      const mediaText = e.role === "user" ? readExcerpts(e.content)?.body ?? e.content : e.content;
+      for (const it of parseMediaItems(mediaText)) {
         const ref = byPath.get(it.path);
         if (
           !ref &&
@@ -2575,7 +2615,7 @@ export default function Chat({
         if (!readableAtPath(item) || seen.has(keyOf(item.path, item.blob))) continue;
         // 附件清单是从整行数据里抽的：工具参数、思考里提到的文件也在里面，只有正文
         // 里真的写到的才进时间线（与 MediaPreviews 的补卡同一口径）。
-        if (!mentionsPath(e.content, item.path)) continue;
+        if (!mentionsPath(mediaText, item.path)) continue;
         const video = /\.(?:mp4|webm|m4v|mov)$/i.test(item.path);
         if (!video && !/\.(?:png|jpe?g|webp|gif)$/i.test(item.path)) continue;
         seen.add(keyOf(item.path, item.blob));
@@ -2884,6 +2924,7 @@ export default function Chat({
           );
         }
         if (e.role === "user") {
+          const quoted = readExcerpts(e.content);
           const selected = selectIds?.has(e.id) ?? false;
           return (
             <div
@@ -2928,10 +2969,17 @@ export default function Chat({
                     selectIds && selected ? "ring-2 ring-indigo-300" : ""
                   } ${textSelectId === e.id ? "text-selectable" : ""}`}
                 >
-                  {e.content}
+                  {quoted ? <div className="space-y-3">
+                    {quoted.quotes.map(({ label, text }) =>
+                      <blockquote key={label} className="border-l-2 border-indigo-400/60 pl-2.5">
+                        <div className="mb-0.5 text-xs font-medium text-indigo-300">{label}</div>
+                        <div className="text-[0.94em] text-gray-300">{text}</div>
+                      </blockquote>)}
+                    {quoted.body && <div>{quoted.body}</div>}
+                  </div> : e.content}
                 </div>
                 {!e.corrected && <MediaPreviews
-                  content={e.content}
+                  content={quoted?.body ?? e.content}
                   chatId={sessionKey}
                   msgId={e.msgId}
                   onError={onError}
@@ -2967,10 +3015,9 @@ export default function Chat({
                         onCopied={() => flashNotice("已复制")}
                       />
                       <QuoteButton
-                        onQuote={() => setQuote({ who: "用户", text: buildQuoteText(e.content) })}
+                        onQuote={() => setQuote({ who: "用户", text: buildQuoteText(e) })}
                       />
                       {onFork && <ForkButton onFork={() => onFork(e)} />}
-                    <HistoryChange history={historyChanges} id={e.msgId} text={e.content} />
                     </>
                   )}
                   <TimeTag ts={e.ts} />
@@ -3005,6 +3052,7 @@ export default function Chat({
             key={e.id}
             role="group"
             aria-label="助手消息"
+            data-reply-id={e.msgId}
             data-entry-id={e.id}
             className="flex justify-start"
             {...(selectIds || textSelectId === e.id
@@ -3073,10 +3121,9 @@ export default function Chat({
                       />
                     )}
                     <QuoteButton
-                      onQuote={() => setQuote({ who: "助手", text: buildQuoteText(e.content) })}
+                      onQuote={() => setQuote({ who: "助手", text: buildQuoteText(e) })}
                     />
                     {onFork && <ForkButton onFork={() => onFork(e)} />}
-                    <HistoryChange history={historyChanges} id={e.msgId} text={e.content} />
                   </>
                 )}
                 <TimeTag ts={e.ts} />
@@ -3303,7 +3350,7 @@ export default function Chat({
   const toolH = isMobile ? "h-10" : "h-8";
   const toolW = isMobile ? "w-10" : "w-8";
   const toolIcon = isMobile ? 18 : 16;
-  const immediateGoal = !quote && !attachments.length && !activePhoto &&
+  const immediateGoal = !hasQuote && !attachments.length && !activePhoto &&
     /^\/\s*goal(?:\s+(?:pause|resume|clear|done|暂停|恢复|完成|清除))?$/i.test(draft.trim());
   // 待恢复草稿（R19-12/R20-09）：通知到达时编辑器忙则**逐条**保留任务（多条
   // 通知不互相覆盖），空闲 tick 按 FIFO 重试；任务绑定到达时的会话与记录代次。
@@ -3316,6 +3363,7 @@ export default function Chat({
       rawText: string;
       attachments: AttachmentInput[];
       quote: { who: string; text: string } | null;
+      excerpts: ChatExcerpt[];
       at: number;
     }[]
   >([]);
@@ -3349,6 +3397,7 @@ export default function Chat({
               rawText: draft.rawText,
               attachments: draft.attachments,
               quote: draft.quote,
+              excerpts: draft.excerpts,
               at: draft.at,
             });
           }
@@ -3374,7 +3423,7 @@ export default function Chat({
           !captureDraftRef.current &&
           !liveDraftRef.current.trim() &&
           attachmentsRef.current.length === 0 &&
-          !quoteRef.current;
+          !quoteRef.current && !excerptsRef.current.length;
         if (editorIdle) {
           const index = pendingRestoreRef.current.findIndex(
             (task) =>
@@ -3398,13 +3447,14 @@ export default function Chat({
             }
             // 引用原样恢复（R20-09：不能把引用栏丢掉）。
             setQuote(task.quote ?? null);
+            onExcerptsChange(task.sessionKey, task.excerpts);
             delete sendDraftsRef.current[task.sendId];
           }
         }
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [onDraftChange]);
+  }, [onDraftChange, onExcerptsChange]);
 
   const runCaptcha = async () => {
     if (!captcha || captchaBusy) return;
@@ -3842,6 +3892,10 @@ export default function Chat({
 
   return (
     <div className="chat-bg flex h-full flex-col">
+      {referenceView && sessionKeyRef.current === sessionKey && !suspended && !recorder.active && !webLogin && !glmPhoneOpen && !captcha && !egress &&
+        <ChatReferencePicker current={sessionKey} chats={referenceChats} groups={referenceGroups}
+          items={excerpts} review={referenceView === "review"}
+          onChange={(items) => onExcerptsChange(sessionKey, items)} onClose={() => setReferenceView(undefined)} />}
       {/* 消息流 wrapper：rail / fab 的定位基准必须是消息列表视口（rail 的
           top-1/2 若挂在 chat-bg 上会居中到整个聊天列、压到输入区）。 */}
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -4032,7 +4086,7 @@ export default function Chat({
         )}
         {/* ask_user 待应答面板（docs/ask-user-design.md §5）：模型在等用户应答，
             与排队横幅同区常驻——不滚出视野，提交走 ask_user_resolve。 */}
-        {askPanel?.(!suspended && !recorder.active && !webLogin && !glmPhoneOpen && !captcha && !egress &&
+        {askPanel?.(!suspended && !referenceView && !recorder.active && !webLogin && !glmPhoneOpen && !captcha && !egress &&
           !gallery && !msgMenu && !navOpen && !attachMenuOpen && !permOpen)}
         {/* 排队消息（zcode 同款，第十二轮）：agent 运行期间发送的消息在此排队，
             可删除 / 编辑 / 立即投递；会话收尾后由 App 逐条自动发出（App 级状态，
@@ -4312,6 +4366,10 @@ export default function Chat({
             发送/停止钮（同排右下角，主流 IM 布局，不再悬在卡片外）。 */}
         <div className="chat-composer relative min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
           {slash.menu}
+          {excerpts.length > 0 && <fieldset disabled={referencesLocked} className="min-w-0 disabled:opacity-50">
+            <ExcerptStrip items={excerpts} review={() => setReferenceView("review")}
+              remove={(item) => onExcerptsChange(sessionKey, toggleExcerpt(excerpts, item))} />
+          </fieldset>}
           <textarea
             {...slash.inputProps}
             ref={inputRef}
@@ -4498,7 +4556,16 @@ export default function Chat({
                 </button>
               )}
             </div>
-            {/* 思考块一键开合（附件按钮右边）：会话里有思考条目才出现；动作 =
+            <button
+              aria-label="引用对话" title="引用其他对话的回复或并行对话总结"
+              onClick={() => setReferenceView("pick")}
+              disabled={referencesLocked}
+              className={`flex ${toolH} ${isMobile ? toolW : "gap-1 px-2"} items-center justify-center rounded-lg transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${excerpts.length ? "text-indigo-300" : "text-gray-400"}`}
+            >
+              <ReferenceIcon />
+              {!isMobile && <span className="text-xs">引用对话</span>}
+            </button>
+            {/* 思考块一键开合（引用按钮右边）：会话里有思考条目才出现；动作 =
                 当前新块默认态取反（默认展开 → 全部折叠，默认折叠 → 全部展开），
                 并把默认态一并翻转，之后新到的块跟随。 */}
             {hasThinkingEntries && (
@@ -4547,7 +4614,7 @@ export default function Chat({
             {/* 运行中且有可发送内容：排队发送按钮（桌面也可 Enter 入队；移动端无
                 Enter 发送语义，这是唯一入队入口）。准入条件与 send() 一致——纯附件 /
                 纯引用（无正文）同样可排队，不必凑一句说明文字。 */}
-            {busy && !uploading && !sending && (draft.trim() || attachments.length > 0 || quote || activePhoto) && (
+            {busy && !uploading && !sending && !recorder.active && (draft.trim() || attachments.length > 0 || hasQuote || activePhoto) && (
               <button
                 onClick={() => void send()}
                 title={immediateGoal ? "立即执行目标命令" : "排队发送（任务结束后自动发出，可点「立即」插队）"}
@@ -4564,7 +4631,7 @@ export default function Chat({
               <button
                 onClick={stopOrSend}
                 disabled={
-                  !busy && (sending || recorder.active || uploading || (!draft.trim() && attachments.length === 0 && !quote && !activePhoto))
+                  !busy && (sending || recorder.active || uploading || (!draft.trim() && attachments.length === 0 && !hasQuote && !activePhoto))
                 }
                 title={busy ? "停止当前任务" : "发送"}
                 aria-label={busy ? "停止" : "发送"}
@@ -4700,7 +4767,7 @@ export default function Chat({
                           : m.entry.role === "thinking"
                             ? "思考"
                             : "工具";
-                    setQuote({ who, text: buildQuoteText(m.entry.content) });
+                    setQuote({ who, text: buildQuoteText(m.entry) });
                   })}
                 >
                   引用
@@ -4741,6 +4808,15 @@ export default function Chat({
                   选择文字
                 </button>
               )}
+            {(msgMenu.entry.role === "user" || msgMenu.entry.role === "assistant") && (
+              <HistoryChange
+                history={historyChanges}
+                id={msgMenu.entry.msgId}
+                text={msgMenu.entry.content}
+                menuClass={MENU_ITEM}
+                onClose={() => setMsgMenu(null)}
+              />
+            )}
             {/* 多选（全部条目类型可进选择模式：用户/助手/思考/工具行）。 */}
             <button
               className={MENU_ITEM}

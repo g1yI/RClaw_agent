@@ -99,6 +99,8 @@ pub struct SessionWatermark {
 pub struct SessionSummary {
     /// `session.id`（行主键）：删除/重建同一 chat_id 时会变化，用于操作前置校验。
     pub row_id: i64,
+    /// 本机最新未读终局的消息行 id，分叉和同步不继承。
+    pub unread_reply_id: Option<i64>,
     pub channel: String,
     pub chat_id: String,
     pub archived: bool,
@@ -413,6 +415,9 @@ struct PendingCommitPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelMetaRecord {
+    /// 旧消息没有用量，不能用当前模型回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::usage::TurnUsage>,
     /// provider 配置名（如 `deepseek`）；免费网页模型 = 厂商 id。
     #[serde(default)]
     pub provider: String,
@@ -496,6 +501,25 @@ pub struct ChatPage {
     pub oldest_id: i64,
     pub has_older: bool,
     pub record_id: Option<i64>,
+}
+
+/// 跨会话引用只传正文，不能把原始 Message 的思考、工具参数等交给引用选择器。
+#[derive(Debug, serde::Serialize)]
+pub struct ChatReferenceEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ChatReferencePage {
+    pub record_id: i64,
+    pub entries: Vec<ChatReferenceEntry>,
+    /// 扫描到的最旧行，包含过滤掉的行，空页也能继续翻。
+    pub oldest_id: i64,
+    pub has_older: bool,
 }
 
 /// 会话历史行级增量：`after_id` 之后新落库的可回放行 + 消费游标。
@@ -1440,11 +1464,13 @@ impl SessionStore {
             meta_kind,
             model_meta,
             &[],
+            false,
         )
     }
 
     /// 最终聚合回复与阶段进展行隐藏标记同事务提交：崩溃/重试都不会出现聚合
     /// 已落库但阶段正文仍可见（或反过来）的重复交付。
+    /// 只有面向用户的终局交付才传 `mark_unread = true`。
     #[allow(clippy::too_many_arguments)]
     pub fn append_conditioned_with_meta_model_and_stage_rows(
         &self,
@@ -1455,6 +1481,7 @@ impl SessionStore {
         meta_kind: Option<&str>,
         model_meta: Option<&ModelMetaRecord>,
         stage_row_ids: &[i64],
+        mark_unread: bool,
     ) -> Result<i64> {
         self.db.transaction(|tx| {
             let actual = session_id(tx, channel, chat_id)?;
@@ -1472,6 +1499,9 @@ impl SessionStore {
                 insert_model_meta(tx, sid, message_id, model)?;
             }
             mark_goal_stage_rows_tx(tx, sid, message_id, stage_row_ids)?;
+            if mark_unread && matches!(meta_kind, None | Some("assistant_chat")) {
+                mark_reply_unread_tx(tx, channel, chat_id, sid, message_id, message)?;
+            }
             Ok(message_id)
         })
     }
@@ -2193,6 +2223,85 @@ impl SessionStore {
         })
     }
 
+    /// 读取完整桌面转录中的助手正文，按消息 id 从新到旧。与历史翻页一样，
+    /// 归档不影响读取，校验会话身份和读消息使用同一快照。同步和旧历史可能没有
+    /// 来源侧表，因此不能依赖 message_meta 或模型记录存在来判定正文。
+    pub fn load_chat_reference_page(
+        &self,
+        chat_id: &str,
+        expected_record_id: i64,
+        before_id: Option<i64>,
+    ) -> Result<ChatReferencePage> {
+        self.db.read_snapshot(|conn| {
+            if session_id(conn, "desktop", chat_id)? != Some(expected_record_id) {
+                return Err(StoreError::Other("会话记录已变化，请重新选择".into()));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.ts, m.data, NULLIF(model.model, '') FROM message m \
+                 LEFT JOIN message_meta src ON src.message_id=m.id \
+                 LEFT JOIN message_model_meta model ON model.message_id=m.id AND model.session_id=m.session_id \
+                 WHERE m.session_id=?1 AND m.id<?2 AND m.role='assistant' AND m.meta IS NULL \
+                 AND (src.message_id IS NULL OR (src.session_id=m.session_id AND src.source='assistant' \
+                      AND src.turn_kind IN ('normal_chat','bot') AND src.summary_provenance IS NULL)) \
+                 ORDER BY m.id DESC",
+            )?;
+            let mut rows = stmt.query(params![expected_record_id, before_id.unwrap_or(i64::MAX)])?;
+            let mut page = ChatReferencePage {
+                record_id: expected_record_id,
+                entries: Vec::new(),
+                oldest_id: 0,
+                has_older: false,
+            };
+            let mut scanned = 0;
+            let mut bytes = 0;
+            while let Some(row) = rows.next()? {
+                // 工具密集的长会话也要限制单次持锁时间。超大单行完整保留，不截断正文。
+                if page.entries.len() >= 40 || scanned >= 512 || bytes >= 4 * 1024 * 1024 {
+                    page.has_older = true;
+                    break;
+                }
+                let id = row.get(0)?;
+                let data: String = row.get(2)?;
+                page.oldest_id = id;
+                scanned += 1;
+                bytes += data.len();
+                let Some(message) = parse_message(id, &data) else {
+                    continue;
+                };
+                if message.role != Role::Assistant
+                    || message.tool_call_id.is_some()
+                    || message.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                        )
+                    })
+                {
+                    continue;
+                }
+                let content: String = message
+                    .content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .collect();
+                // 付费模型的取消确认没有来源元数据。同步占位也不是助手回复。
+                if matches!(
+                    content.trim(),
+                    "" | "（已停止当前任务）" | "（这条消息的内容无法同步）"
+                ) {
+                    continue;
+                }
+                page.entries.push(ChatReferenceEntry {
+                    id,
+                    ts: row.get(1)?,
+                    content,
+                    model: row.get(3)?,
+                });
+            }
+            Ok(page)
+        })
+    }
+
     /// 是否存在 `id < before_id` 的可回放行（初始快照在命令层再裁 80 行后，用它给
     /// 前端一个准确的「还有更早消息」判断）。
     pub fn has_replayable_row_before(
@@ -2440,13 +2549,25 @@ impl SessionStore {
         self.db.with(|conn| summaries_from_conn(conn, channel))
     }
 
+    /// 仅确认用户实际看到的会话实例和终局。迟到的回执不能清掉后续回复或同名新会话。
+    pub fn mark_reply_read(&self, chat_id: &str, record_id: i64, reply_id: i64) -> Result<bool> {
+        self.db.with(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM local_unread WHERE session_id = ?2 AND message_id = ?3 \
+                 AND EXISTS (SELECT 1 FROM session WHERE id = ?2 AND channel = 'desktop' AND chat_id = ?1)",
+                params![chat_id, record_id, reply_id],
+            )? == 1)
+        })
+    }
+
     /// 单个会话的摘要行（按唯一键直查，不扫整张 session 表）。
     pub fn session_summary(&self, channel: &str, chat_id: &str) -> Result<Option<SessionSummary>> {
         self.db.with(|conn| {
             Ok(conn
                 .query_row(
                     "SELECT s.id, s.channel, s.chat_id, s.archived_at, s.created_at, s.updated_at, \
-                     (SELECT count(*) FROM message m WHERE m.session_id = s.id) \
+                     (SELECT count(*) FROM message m WHERE m.session_id = s.id), \
+                     (SELECT message_id FROM local_unread WHERE session_id = s.id) \
                      FROM session s WHERE s.channel = ?1 AND s.chat_id = ?2",
                     params![channel, chat_id],
                     row_to_summary,
@@ -2673,8 +2794,8 @@ impl SessionStore {
                 // 列序是 (message_id, session_id)，而参数顺序是 [new_sid, new_id]：
                 // SELECT 必须写成 ?2, ?1，否则外键/message_id 全错位（dsh r9 P0）。
                 tx.execute(
-                    "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
-                     SELECT ?2, ?1, provider, model, effort, web_search FROM message_model_meta \
+                    "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search, usage) \
+                     SELECT ?2, ?1, provider, model, effort, web_search, usage FROM message_model_meta \
                      WHERE session_id = ?3 AND message_id = ?4",
                     params![new_sid, new_id, sid, id],
                 )?;
@@ -3373,7 +3494,7 @@ impl SessionStore {
                 return Ok(HashMap::new());
             };
             let mut stmt = conn.prepare_cached(
-                "SELECT message_id, provider, model, effort, web_search FROM message_model_meta \
+                "SELECT message_id, provider, model, effort, web_search, usage FROM message_model_meta \
                  WHERE session_id = ?1 AND message_id BETWEEN ?2 AND ?3",
             )?;
             let rows = stmt.query_map(params![sid, min_id, max_id], |row| {
@@ -3383,11 +3504,12 @@ impl SessionStore {
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?;
             let mut out: HashMap<i64, ModelMetaRecord> = HashMap::new();
             for row in rows {
-                let (message_id, provider, model, effort, web_search) = row?;
+                let (message_id, provider, model, effort, web_search, usage) = row?;
                 out.insert(
                     message_id,
                     ModelMetaRecord {
@@ -3395,6 +3517,7 @@ impl SessionStore {
                         model,
                         effort,
                         web_search: web_search != 0,
+                        usage: usage.as_deref().and_then(|s| serde_json::from_str(s).ok()),
                     },
                 );
             }
@@ -3632,7 +3755,6 @@ pub(crate) fn session_id(conn: &Connection, channel: &str, chat_id: &str) -> Res
         .optional()?)
 }
 
-/// `session` 摘要行的列映射（`id, channel, chat_id, archived_at, created_at, updated_at, count`）。
 /// 派生标题来源（连接级；列表快照与 [`SessionStore::session_first_user_title`] 共用）：
 /// 首条非摘要、非工具结果的用户文本，截 60 字。
 pub(super) fn first_user_title_from_conn(
@@ -3673,7 +3795,11 @@ pub(super) fn summaries_from_conn(
     conn: &Connection,
     channel: Option<&str>,
 ) -> Result<Vec<SessionSummary>> {
-    let sql = "SELECT s.id, s.channel, s.chat_id, s.archived_at, s.created_at, s.updated_at,                (SELECT count(*) FROM message m WHERE m.session_id = s.id)                FROM session s WHERE (?1 IS NULL OR s.channel = ?1)                ORDER BY s.updated_at DESC, s.id DESC";
+    let sql = "SELECT s.id, s.channel, s.chat_id, s.archived_at, s.created_at, s.updated_at, \
+               (SELECT count(*) FROM message m WHERE m.session_id = s.id), \
+               (SELECT message_id FROM local_unread WHERE session_id = s.id) \
+               FROM session s WHERE (?1 IS NULL OR s.channel = ?1) \
+               ORDER BY s.updated_at DESC, s.id DESC";
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![channel], row_to_summary)?;
     let mut out = Vec::new();
@@ -3686,6 +3812,7 @@ pub(super) fn summaries_from_conn(
 fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<SessionSummary> {
     Ok(SessionSummary {
         row_id: row.get(0)?,
+        unread_reply_id: row.get(7)?,
         channel: row.get(1)?,
         chat_id: row.get(2)?,
         archived: row.get::<_, Option<i64>>(3)?.is_some(),
@@ -3708,6 +3835,35 @@ impl SessionStore {
                 .optional()?)
         })
     }
+}
+
+/// 与回复同事务写入。通用消息追加、分叉和同步复制都不走这里。
+pub(crate) fn mark_reply_unread_tx(
+    tx: &Connection,
+    channel: &str,
+    chat_id: &str,
+    session_id: i64,
+    message_id: i64,
+    message: &Message,
+) -> Result<()> {
+    if channel != "desktop"
+        || chat_id.starts_with("grp-")
+        || message.role != Role::Assistant
+        || message.has_tool_calls()
+        || !message
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .any(|s| !s.trim().is_empty())
+    {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO local_unread(session_id, message_id) VALUES (?1, ?2) \
+         ON CONFLICT(session_id) DO UPDATE SET message_id = excluded.message_id",
+        params![session_id, message_id],
+    )?;
+    Ok(())
 }
 
 /// 在调用方事务内把阶段行标记为 goal_stage 并绑定聚合回复行 id。
@@ -3947,8 +4103,8 @@ pub(crate) fn insert_model_meta(
     meta: &ModelMetaRecord,
 ) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search, usage) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             message_id,
             session_id,
@@ -3956,6 +4112,7 @@ pub(crate) fn insert_model_meta(
             meta.model,
             meta.effort,
             meta.web_search as i64,
+            meta.usage.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     Ok(())

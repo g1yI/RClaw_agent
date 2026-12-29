@@ -82,6 +82,7 @@ export interface ChatGoal {
 
 export interface ChatMeta {
   chat_id: string;
+  unread_reply_id?: number | null;
   /** `session.id` 行主键：同 chat_id 重建后变化（删除前置校验）。 */
   record_id?: number;
   /** 本机首发的 client_ref，建行后首次回读携带。 */
@@ -167,6 +168,7 @@ export interface ModelOption {
   tier?: "paid" | "free";
   vendor?: string | null;
   media?: boolean;
+  supports_audio?: boolean;
   supports_search?: boolean;
   /** 免费模型：目录为内置 fallback 或已过期。 */
   catalog_stale?: boolean;
@@ -260,10 +262,18 @@ export interface WebVendorDto {
   models: WebModelDto[];
 }
 
+export interface MultiChatSummary {
+  id: string;
+  model: string;
+  template: string;
+  content: string;
+  ts: number;
+}
+
 export interface MultiChatDto {
   members: { id: string; label: string; preview: string }[];
   legacy: [string, string][];
-  summaries: [string, string][];
+  summaries: MultiChatSummary[];
 }
 
 export interface MultiChatBrief {
@@ -330,8 +340,26 @@ export interface HistoryMsg {
   owner_user_id?: number;
 }
 
+export interface TurnUsage {
+  web: boolean;
+  calls: number;
+  estimated_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  cache_reported_calls: number;
+  reasoning_tokens: number;
+  reasoning_estimated_calls: number;
+  history_tokens: number;
+  system_tokens: number;
+  tool_tokens: number;
+  tool_output_tokens: number;
+}
+
 /** assistant 消息的模型信息（与后端 `message_model_meta` 侧表同构）。 */
 export interface ModelInfo {
+  usage?: TurnUsage;
   /** provider 配置名（付费，如 `deepseek`）或厂商 id（免费网页模型）。 */
   provider: string;
   /** 模型名（付费 = provider 默认模型；免费网页 = 目录展示名）。 */
@@ -533,6 +561,22 @@ export interface ChatHistoryPage {
   oldest_id: number;
   has_older: boolean;
   record_id?: number | null;
+}
+
+export interface ChatReferenceEntry {
+  id: number;
+  ts: number;
+  content: string;
+  model?: string;
+}
+
+export interface ChatReferencePage {
+  record_id: number;
+  /** 已应用更正且未撤回的助手正文，最新在前。 */
+  entries: ChatReferenceEntry[];
+  /** 过滤后可能为空页，按扫描下界继续读取更早记录。 */
+  oldest_id: number;
+  has_older: boolean;
 }
 
 // ---- 内置文档浏览器与收藏夹（docs/document-browser-design.md） ----
@@ -1151,6 +1195,9 @@ export type PermissionMode = "default" | "full";
 
 /** 上下文窗口 + 进程内存快照（usage_snapshot，右侧任务面板状态区）。 */
 export interface UsageSnapshot {
+  tools_used: number;
+  compression_enabled: boolean;
+  compression_threshold: number;
   history_used: number;
   request_used: number;
   context_length: number;
@@ -1167,6 +1214,17 @@ export interface BotEntry {
   model: string | null;
   effort: string | null;
   denied_tools: string[];
+}
+
+export interface ProviderAccount {
+  name: string;
+  model: string;
+  route_key: string;
+  usage: Array<{ model: string; usage: TurnUsage }> | null;
+  quota_label: string;
+  manual: string | null;
+  billing_url: string | null;
+  billing_qr: string | null;
 }
 
 export interface BotProvider {
@@ -1758,6 +1816,10 @@ export const api = {
   openHomeDir: () => invoke<void>("open_home_dir"),
 
   chatList: () => invoke<ChatMeta[]>("chat_list"),
+  chatReplyRead: (chatId: string, recordId: number, replyId: number) =>
+    invoke<boolean>("chat_reply_read", { chatId, recordId, replyId }),
+  takeDoneChat: () =>
+    invoke<{ chat_id: string; record_id: number; reply_id: number } | null>("take_done_chat"),
 
   /** 会话页「模型 + 思考强度」：当前会话的选择器状态（按 chat 独立）。 */
   chatLlmState: (chatId: string) =>
@@ -1799,13 +1861,16 @@ export const api = {
     invoke<string>("multi_chat_create", { count, title }),
   multiChatGet: (id: string) => invoke<MultiChatDto>("multi_chat_get", { id }),
   multiChatListBrief: () => invoke<MultiChatBrief[]>("multi_chat_list_brief"),
-  multiChatDelete: (id: string) => invoke<void>("multi_chat_delete", { id }),
+  multiChatDelete: (id: string, targets: ChatsBulkChatRef[]) =>
+    invoke<{ cleanup: ChatsBulkReport; group_error: string | null }>("multi_chat_delete", { id, targets }),
   multiChatRename: (id: string, title: string) =>
     invoke<void>("multi_chat_rename", { id, title }),
   multiChatPreview: (chatId: string, summarizerModel: string, template: string) =>
     invoke<SummaryPreview>("multi_chat_preview", { chatId, summarizerModel, template }),
   multiChatSummarize: (chatId: string, summarizerModel: string, template: string, previewId: string) =>
-    invoke<string>("multi_chat_summarize", { chatId, summarizerModel, template, previewId }),
+    invoke<MultiChatSummary>("multi_chat_summarize", { chatId, summarizerModel, template, previewId }),
+  multiChatDeleteSummaries: (chatId: string, ids: string[]) =>
+    invoke<void>("multi_chat_delete_summaries", { chatId, ids }),
 
   /** 免费网页模型：厂商登录态 + 全量目录。 */
   webVendors: () => invoke<WebVendorDto[]>("web_vendors"),
@@ -1943,6 +2008,13 @@ export const api = {
   /** 历史快照（尾部窗口条目 + 行级游标）：会话首开 / 重建视图用。 */
   chatHistory: (chatId: string) =>
     invoke<ChatHistorySnapshot>("chat_history", { chatId }),
+
+  chatReferencePage: (chatId: string, expectedRecordId: number, beforeId?: number) =>
+    invoke<ChatReferencePage>("chat_reference_page", {
+      chatId,
+      expectedRecordId,
+      beforeId: beforeId ?? null,
+    }),
 
   /** 行级增量：返回 last_seen_row_id 之后新落库的条目 + 新游标（turn 收尾 / 窗口
    *  恢复可见时续读，重连不重拉全量）。 */
@@ -2729,6 +2801,11 @@ export const api = {
   /** 开始录音。返回 "ok" / "permission_requested"（见系统弹窗后重试）。 */
   recordStart: (keepOriginal: boolean) => invoke<string>("record_start", { keepOriginal }),
 
+  /** 上次采样以来的最大振幅（0–32767）。首次采样或不可用时为 0。 */
+  recordAmplitude: () => invoke<number>("record_amplitude").catch(() => 0),
+
+  recordHaptic: () => invoke<void>("record_haptic").catch(() => {}),
+
   /** 停止录音，返回相对 agent/ 的文件路径（uploads/...），失败 null。 */
   recordStop: () => invoke<string | null>("record_stop"),
 
@@ -2800,6 +2877,10 @@ export const api = {
     invoke<string>("bot_daily_read", { name, date }),
   botMemoryUpdate: (name: string, change: BotMemoryChange) =>
     invoke<void>("bot_memory_update", { name, change }),
+
+  providerAccounts: () => invoke<ProviderAccount[]>("provider_accounts"),
+  providerAccountQuota: (account: ProviderAccount) =>
+    invoke<string>("provider_account_quota", { provider: account.name, routeKey: account.route_key }),
 
   /** Bot Mode：配置可用的账户、模型和思考档位。 */
   botProviders: () => invoke<BotProvider[]>("bot_providers"),

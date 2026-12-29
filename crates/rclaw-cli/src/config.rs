@@ -447,7 +447,7 @@ pub struct ProviderEntry {
     /// - glm-5.4：low / high / max
     /// - qwen4 / qwen3.8（DashScope）：low / medium / xhigh（其余千问模型没有档位，
     ///   只有 enable_thinking 开关）
-    /// - Kimi K3 系列：low / high / max（思考常开；K2.x 没有档位）
+    /// - Kimi K3 系列：low / high / max（K3.2 Flash 另支持 medium / xhigh；思考常开）
     /// - 腾讯混元 hy4 / hy4-flash：high（关闭思考用 thinking="disabled" 并删除本键；历史 low 兼容映射 high）
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -2342,11 +2342,7 @@ fn check_thinking_effort(
             }
             // 其余千问模型只有 enable_thinking 开关、没有档位。
             ProviderFlavor::Qwen => false,
-            // Kimi K3：low/high/max；K2.x 只有开关、没有档位。
-            ProviderFlavor::Moonshot if is_kimi_k3_model(default_model) => {
-                matches!(effort, "low" | "high" | "max")
-            }
-            ProviderFlavor::Moonshot => false,
+            ProviderFlavor::Moonshot => rclaw_llm::kimi_k3_efforts(default_model).contains(&effort),
             // 腾讯混元 hy4 系列（含 hy4-flash）：官方只收 high / no_think；配置层
             // 保留 none（关闭）与历史 low（wire 映射 high）兼容旧配置；hy3 等开关型
             // 没有档位。

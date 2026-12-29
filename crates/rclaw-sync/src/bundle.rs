@@ -729,6 +729,11 @@ mod tests {
             "c-model",
             &Message::plain(Role::Assistant, "由 qwen4-max 产出"),
             Some(&rclaw_store::ModelMetaRecord {
+                usage: Some(rclaw_store::usage::TurnUsage {
+                    total_tokens: 123,
+                    calls: 1,
+                    ..Default::default()
+                }),
                 provider: "qwen".into(),
                 model: "qwen4-max".into(),
                 effort: Some("xhigh".into()),
@@ -751,6 +756,7 @@ mod tests {
         assert_eq!(meta.model, "qwen4-max");
         assert_eq!(meta.effort.as_deref(), Some("xhigh"));
         assert!(meta.web_search);
+        assert_eq!(meta.usage.unwrap().total_tokens, 123);
 
         // 再导出消息行仍带模型元数据（往返不丢）。
         let again = export_session(&env(&b), "desktop", "c-model").unwrap();

@@ -149,7 +149,7 @@ impl ToolEventObserver {
 impl TurnObserver for ToolEventObserver {
     fn turn_begun(&self, _msg: &BusMessage) {}
 
-    fn turn_terminal(&self, _msg: &BusMessage, _reply: &str) {}
+    fn turn_terminal(&self, _msg: &BusMessage, _reply: &str, _saved: Option<(i64, i64)>) {}
 
     fn turn_ended(&self, _msg: &BusMessage) {}
 
@@ -236,9 +236,9 @@ impl TurnObserver for CompositeObserver {
         }
     }
 
-    fn turn_terminal(&self, msg: &BusMessage, reply: &str) {
+    fn turn_terminal(&self, msg: &BusMessage, reply: &str, saved: Option<(i64, i64)>) {
         for observer in &self.0 {
-            observer.turn_terminal(msg, reply);
+            observer.turn_terminal(msg, reply, saved);
         }
     }
 

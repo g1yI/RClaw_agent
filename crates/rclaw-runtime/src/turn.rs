@@ -91,6 +91,7 @@ pub(crate) use tool_execution::{
 };
 
 mod compression;
+pub mod usage;
 mod in_turn;
 mod output;
 pub(crate) mod request_budget;
@@ -8615,6 +8616,9 @@ fn render_context_usage(history_used: usize, request_used: usize, opts: &AgentOp
 /// 上下文占用的数值快照（供桌面版状态面板等外部调用方轮询展示）。
 #[derive(Debug, Clone, Copy)]
 pub struct ContextUsageSnapshot {
+    pub tools_used: u64,
+    pub compression_enabled: bool,
+    pub compression_threshold: u64,
     /// 会话历史 token 估算（不含 system prompt / 工具 schema）。
     pub history_used: u64,
     /// 请求压力估算（历史 + system prompt + 动态上下文 + 静态工具面）。与压缩触发用同一个
@@ -8713,17 +8717,18 @@ pub fn estimate_context_usage(
         &status,
     ));
     // 工具面与 turn 实际发出的静态工具面同一口径（用户禁用项 / 关掉的搜索 backend 不计）。
-    let request_used = estimate_request_tokens(
-        Some(&system),
-        &request_messages,
-        &static_request_schemas(tools, search, None),
-    ) as u64;
+    let schemas = static_request_schemas(tools, search, None);
+    let tools_used = schemas.iter().map(compression::estimate_tool_schema_tokens).sum::<usize>() as u64;
+    let request_used = estimate_request_tokens(Some(&system), &request_messages, &[]) as u64 + tools_used;
     let context_length = if opts.context_length > 0 {
         opts.context_length
     } else {
         crate::options::COMPRESSION_DEFAULT_ASSUMED_CONTEXT_LENGTH
     } as u64;
     Ok(ContextUsageSnapshot {
+        tools_used,
+        compression_enabled: opts.session_compression_enabled,
+        compression_threshold: opts.compression_threshold_tokens as u64,
         history_used,
         request_used,
         context_length,
@@ -9098,7 +9103,8 @@ fn parse_goal_command(content: &str) -> GoalCommand<'_> {
 pub trait TurnObserver: Send + Sync {
     fn turn_begun(&self, msg: &BusMessage);
     fn session_created(&self, _msg: &BusMessage, _record_id: i64) {}
-    fn turn_terminal(&self, msg: &BusMessage, reply: &str);
+    /// saved 为 (会话行主键, 回复行主键)。会话已创建但终局未落库时，回复行主键为 0。
+    fn turn_terminal(&self, msg: &BusMessage, reply: &str, saved: Option<(i64, i64)>);
     fn turn_ended(&self, msg: &BusMessage);
     fn wants_tool_events(&self, msg: &BusMessage) -> bool {
         let _ = msg;
@@ -9269,6 +9275,7 @@ impl TurnManager {
             HistoryLoader::new(&session, &layout, &opts, &channels, execution_limit.clone());
         let gate = Arc::new(QuiescenceGate::new());
         let reviews = Arc::new(ReviewLifecycle::new(
+            session.clone(),
             provider.clone(),
             review_provider,
             &memory,
@@ -9388,10 +9395,16 @@ impl TurnManager {
     }
 
     fn observe_terminal(&self, msg: &BusMessage, reply: &str) {
-        self.observe_result(msg, reply, false);
+        self.observe_result(msg, reply, false, None);
     }
 
-    fn observe_result(&self, msg: &BusMessage, reply: &str, success: bool) {
+    fn observe_result(
+        &self,
+        msg: &BusMessage,
+        reply: &str,
+        success: bool,
+        saved: Option<(i64, i64)>,
+    ) {
         if let (Some(id), Some(sync)) = (msg.cron_job_id(), self.sync_control()) {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 sync.cron_result(
@@ -9409,7 +9422,7 @@ impl TurnManager {
             }
         }
         self.observe("turn_terminal", |observer| {
-            observer.turn_terminal(msg, reply)
+            observer.turn_terminal(msg, reply, saved)
         });
     }
 
@@ -14623,6 +14636,7 @@ impl TurnManager {
         // skill_context / 媒体附件这类不落盘、id 为 0 的临时上下文）。轮内压缩只动头区，
         // 尾区整段原样保留：本轮任务原文不进摘要素材，也不会被摘要 merge 进去
         // （`apply_summary_to_compressed_history` 只会 merge 头区尾窗的首条 user）。
+        let mut turn_usage = rclaw_store::usage::TurnUsage::default();
         let mut turn_start = messages.len() - 1;
         // 轮内压缩共享的会话键（msg 的确定性派生，turn 生命周期内不变）。
         let turn_key = TurnKey::from_msg(&msg);
@@ -15199,6 +15213,7 @@ impl TurnManager {
                         stream: stream_enabled,
                     };
                     let tighter_limit = request_budget::fit(&mut req, &self.opts, retry_limit);
+                    let input = usage::InputEstimate::request(&req, true);
                     // 克隆 provider Arc 进异步块，避免把整个 self move 进去（后续还要用 self）。
                     // Bot Mode：bot 固定了 provider 时这里就是 bot 的 provider。
                     let provider = turn_provider.clone();
@@ -15239,6 +15254,7 @@ impl TurnManager {
 
                     match res {
                         Ok(oc) => {
+                            turn_usage.add(input.record(&self.session, turn_provider.as_ref(), &oc));
                             // A1 usage 锚定：每次成功调用都刷新真实用量锚点（后到覆盖）。
                             // 下一轮历史加载用「锚点真实值 + 增量启发式」代替纯启发式，
                             // 避免估算漂移导致自动压缩触发时机失准。
@@ -15590,15 +15606,19 @@ impl TurnManager {
                                     &receipts,
                                 );
                                 let provider = turn_provider.clone();
+                                let audit_input = usage::InputEstimate::request(&request, false);
                                 let audit_timeout = self.opts.goal_audit_timeout;
                                 let audit_outcome = tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => GoalAuditOutcome::Cancelled,
                                     _ = tokio::time::sleep(audit_timeout) => GoalAuditOutcome::TimedOut,
                                     result = provider.chat(request) => match result {
-                                        Ok(outcome) => match Self::parse_goal_audit_decision(&outcome.text) {
-                                            Some(decision) => GoalAuditOutcome::Decision(decision),
-                                            None => GoalAuditOutcome::Unparseable,
+                                        Ok(outcome) => {
+                                            turn_usage.add(audit_input.record(&self.session, provider.as_ref(), &outcome));
+                                            match Self::parse_goal_audit_decision(&outcome.text) {
+                                                Some(decision) => GoalAuditOutcome::Decision(decision),
+                                                None => GoalAuditOutcome::Unparseable,
+                                            }
                                         },
                                         Err(error) => GoalAuditOutcome::Failed(error.to_string()),
                                     },
@@ -16079,6 +16099,7 @@ impl TurnManager {
                                                                 Some("goal_stage"),
                                                                 model_meta.as_ref(),
                                                                 &[],
+                                                                false,
                                                             )
                                                             .map_err(|e| e.to_string()),
                                                         None => {
@@ -17049,7 +17070,10 @@ impl TurnManager {
                 let model_meta = turn_model_meta(
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
-                );
+                ).map(|mut meta| {
+                    meta.usage = (turn_usage.calls > 0).then_some(turn_usage);
+                    meta
+                });
                 let confirm_appended = match turn_record_id {
                     Some(record_id) => self.session.append_conditioned_with_meta_model(
                         &msg.channel,
@@ -17099,7 +17123,7 @@ impl TurnManager {
             } else {
                 text.clone()
             };
-            let mut final_persisted_ok = false;
+            let mut saved_reply = None;
             let mut persist_failure: Option<(Option<String>, String)> = None;
             if !is_cron {
                 let mut final_msg = if had_tool_iter {
@@ -17126,7 +17150,10 @@ impl TurnManager {
                 let model_meta = turn_model_meta(
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
-                );
+                ).map(|mut meta| {
+                    meta.usage = (turn_usage.calls > 0).then_some(turn_usage);
+                    meta
+                });
                 let meta_kind = assistant_meta.as_ref().map(|_| "assistant_chat");
                 let tail_before_final_append = self
                     .session
@@ -17143,6 +17170,7 @@ impl TurnManager {
                             meta_kind,
                             model_meta.as_ref(),
                             &goal_progress.stage_row_ids,
+                            matches!(msg.source(), MessageSource::User | MessageSource::Workflow),
                         ),
                     None => Err(rclaw_store::StoreError::Other(
                         "缺少会话记录身份，最终回复不写入".to_string(),
@@ -17152,7 +17180,7 @@ impl TurnManager {
                     Ok(id) => {
                         final_msg.id = id;
                         own_writes.record(id);
-                        final_persisted_ok = true;
+                        saved_reply = turn_record_id.map(|record| (record, id));
                         // 聚合交付与阶段行隐藏标记在同一事务提交完成。
                         goal_progress.stage_row_ids.clear();
                         // codex R8 #13：最终回复落库成功后补落「最终消息→交付文档」来源
@@ -17287,7 +17315,7 @@ impl TurnManager {
                 let allowed = terminal_kind == TerminalKind::Supported
                     && !disclosed_delivery
                     && !is_cron
-                    && final_persisted_ok
+                    && saved_reply.is_some()
                     // 审计通过后收尾仍会提交账本，不能清掉刚写入的失败标记。
                     && run.pending_goal_work().is_none()
                     && route_ok;
@@ -17340,7 +17368,7 @@ impl TurnManager {
                     }
                 } else {
                     tracing::info!(
-                        persisted = final_persisted_ok,
+                        persisted = saved_reply.is_some(),
                         disclosed = disclosed_delivery,
                         "目标判定达成但收尾条件不允许自动清除（目标保留）"
                     );
@@ -17356,6 +17384,7 @@ impl TurnManager {
                     &msg,
                     &reply_text,
                     terminal_kind == TerminalKind::Supported && !disclosed_delivery,
+                    saved_reply.or_else(|| turn_record_id.map(|record| (record, 0))),
                 );
                 // CLI 的 streaming provider 输出经过完成门禁缓冲；验证通过后才一次性写 stdout。
                 // 非 CLI 通道仍经 outbound 投递。
@@ -17419,7 +17448,7 @@ impl TurnManager {
                 tracing::info!("会话记录已变化，跳过失败终局交付");
             } else {
                 // 生命周期观察者：终局（失败形态）即将交付。
-                self.observe_terminal(&msg, &body);
+                self.observe_result(&msg, &body, false, turn_record_id.map(|record| (record, 0)));
                 let _ = self
                     .outbound_tx
                     .send(final_reply_msg(&msg, body.clone()))

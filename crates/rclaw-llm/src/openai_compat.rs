@@ -330,7 +330,7 @@ fn supports_zhipu_tool_stream(cfg: &ProviderConfig) -> bool {
 ///   时对支持该参数的模型（qwen4/3.8、qwen3 系列）强制 false；旧千问模型
 ///   （qwen-vl / qwen-plus 等）不认该参数——配置层已拒绝显式 thinking，wire 层也
 ///   不注入未知的 `enable_thinking` 字段。
-/// - Kimi：K3 系列思考常开，档位走 `reasoning_effort`（low/high/max，不发 thinking
+/// - Kimi：K3 系列思考常开，档位走 `reasoning_effort`（不发 thinking
 ///   对象）；K2.x 系列走 `thinking:{"type":enabled|disabled}` 开关、不发档位。
 /// - 腾讯混元（TokenHub）：统一口径 `thinking:{"type":…}` + `enable_thinking` 并发
 ///   （平台按模型各自取用；TokenHub 文档两者等价、推荐 thinking.type）；hy4 系列

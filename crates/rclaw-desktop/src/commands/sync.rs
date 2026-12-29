@@ -1902,7 +1902,7 @@ const QR_QUIET_MODULES: usize = 4;
 const QR_TARGET_PX: usize = 560;
 
 /// 把配对码画成二维码（PNG）。纠错等级取最低：配对码已经很长，屏幕上显示也不会破损。
-fn qr_png(text: &str) -> Result<Vec<u8>, String> {
+pub(super) fn qr_png(text: &str) -> Result<Vec<u8>, String> {
     let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::L)
         .map_err(|_| "配对码太长，画不成二维码；请复制文字".to_string())?;
     let modules = code.width();

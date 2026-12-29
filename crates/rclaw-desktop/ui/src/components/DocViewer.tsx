@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { csvPreview } from "../lib/csvPreview";
 import { api } from "../lib/api";
 import { AssistantMarkdown } from "./Markdown";
 import { SyncConfirm } from "./SyncBits";
@@ -273,6 +274,7 @@ export default function DocViewer({
   }) => void;
 }) {
   const md = isMarkdown(doc.path);
+  const csv = /\.csv$/i.test(doc.path);
   const docIdMode = !!doc.docId;
   const docIdPlainText =
     docIdMode && /\.(?:txt|csv|tsv|json|jsonl|html|htm)$/i.test(doc.path);
@@ -368,13 +370,17 @@ export default function DocViewer({
    *  （切表不重读文件；模块动态 import，不进主包）。 */
   const [sheetNames, setSheetNames] = useState<string[]>([]);
   const [activeSheet, setActiveSheet] = useState<string>("");
-  const [rows, setRows] = useState<string[][]>([]);
+  const [sheetRows, setRows] = useState<string[][]>([]);
   /** 当前表预览状态：truncated = 已截断（!fullref 尾行超解析窗口）；
    *  beyondCap = 数据整体在预览上限之后（1-based 起始行），无行可显。 */
-  const [sheetPreview, setSheetPreview] = useState<{
+  const [preview, setSheetPreview] = useState<{
     truncated: boolean;
     beyondCap: number | null;
   }>({ truncated: false, beyondCap: null });
+  const csvData = useMemo(() => csv && mdText !== null ? csvPreview(mdText, MAX_ROWS) : null,
+    [csv, mdText]);
+  const rows = csvData?.rows ?? sheetRows;
+  const sheetPreview = csvData ?? preview;
   const workbookRef = useRef<import("xlsx").WorkBook | null>(null);
   const xlsxModuleRef = useRef<typeof import("xlsx") | null>(null);
   // 缩放监听走原生 addEventListener——React 的 wheel/touchmove 在根上是
@@ -806,7 +812,7 @@ export default function DocViewer({
         // codex R10 #61：await 摘要后必须重查加载代数——旧加载不得覆盖新文档
         // 文本/基线，也不得发出过期 onShown/查看确认。
         if (!isCurrentLoad()) return;
-        if (editableDoc) {
+        if (editableDoc || csv) {
           // 严格解码（codex P1-6）：BOM 保留（ignoreBOM）；无效 UTF-8 → 只读，
           // 正文仍按 lossy 展示（阅读不受影响）。
           let decodeFailed = false;
@@ -823,7 +829,8 @@ export default function DocViewer({
               setMdDecodeFailed(false);
             }
           } catch {
-            setMdText(new TextDecoder().decode(bytes));
+            // 国内表格软件常用 GBK 导出，非 UTF-8 只预览，禁止转码覆盖原件。
+            setMdText(new TextDecoder(csv ? "gb18030" : "utf-8").decode(bytes));
             setMdDecodeFailed(true);
             decodeFailed = true;
           }
@@ -1497,7 +1504,7 @@ export default function DocViewer({
             </button>
           </div>
         )}
-        {!loading && loadError === null && editableDoc && mdText !== null && (
+        {!loading && loadError === null && editableDoc && !csv && mdText !== null && (
           <div
             className="doc-reader-select text-selectable mx-auto max-w-3xl text-gray-200"
             style={{ fontSize: `${(14 * scale) / 100}px` }}
@@ -1534,8 +1541,11 @@ export default function DocViewer({
             )}
           </div>
         )}
-        {!loading && loadError === null && !editableDoc && (
+        {!loading && loadError === null && (!editableDoc || csv) && (
           <div style={{ fontSize: `${(13 * scale) / 100}px` }}>
+            {csv && mdDecodeFailed && (
+              <p className="mb-2 text-xs text-amber-400">非标准 UTF-8 文本，已尝试兼容解码，仅供预览。</p>
+            )}
             {sheetPreview.beyondCap !== null ? (
               <div className="py-10 text-center text-sm text-gray-500">
                 该表数据从第 {sheetPreview.beyondCap} 行开始，超出前 {MAX_ROWS} 行预览上限；
@@ -1562,7 +1572,7 @@ export default function DocViewer({
                           {row.map((cell, j) => (
                             <td
                               key={j}
-                              className={`whitespace-nowrap border border-[#2a2f3a] px-2 py-1 ${
+                              className={`${csv ? "whitespace-pre" : "whitespace-nowrap"} border border-[#2a2f3a] px-2 py-1 ${
                                 i === 0
                                   ? "bg-[#141a24] font-semibold text-gray-100"
                                   : "text-gray-300"
@@ -1578,7 +1588,7 @@ export default function DocViewer({
                 </div>
                 {sheetPreview.truncated && (
                   <p className="mt-2 text-[11px] text-gray-500">
-                    已显示前 {MAX_ROWS} 行，完整内容请用系统应用打开。
+                    {csv ? "已达到预览上限（行数、单元格数或文本过长）" : `已显示前 ${MAX_ROWS} 行`}，完整内容请用系统应用打开。
                   </p>
                 )}
               </>

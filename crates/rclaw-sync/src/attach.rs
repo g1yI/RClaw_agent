@@ -117,6 +117,52 @@ pub(crate) fn path_candidates(text: &str) -> Vec<Vec<String>> {
     out
 }
 
+/// 与桌面端 chatReferences.ts 的 readExcerpts 保持一致。跨会话引文只传文字，
+/// 其中的路径（包括媒体回执行）不代表用户授权同步来源会话的文件。
+fn after_user_excerpts<'a>(data: &str, mut text: &'a str) -> &'a str {
+    if !text.starts_with("> 引用 1 · ") {
+        return text;
+    }
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(data) else {
+        return text;
+    };
+    // user 也承载工具结果。只处理发送时 Message::plain 写入的首个文本块。
+    let first = &msg["content"][0];
+    if msg["role"] != "user" || first["type"] != "text" || first["text"] != text {
+        return text;
+    }
+    for index in 1.. {
+        let Some((header, mut rest)) = text.split_once('\n') else {
+            break;
+        };
+        let Some(kind) = header.strip_prefix(&format!("> 引用 {index} · ")) else {
+            break;
+        };
+        let member = kind
+            .strip_prefix("并行对话 · 会话 ")
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'8']));
+        if !(member || matches!(kind, "助手回复" | "并行对话总结")) {
+            break;
+        }
+        // 回放 trim 后末尾的空引文行可能只剩一个 >。
+        let start = rest.len();
+        while rest.starts_with("> ") || rest.starts_with(">\n") || rest == ">" {
+            rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        }
+        if rest.len() == start {
+            break;
+        }
+        if rest.is_empty() || rest.starts_with("[附件] ") {
+            return rest;
+        }
+        let Some(body) = rest.strip_prefix('\n') else {
+            break;
+        };
+        text = body;
+    }
+    text
+}
+
 /// 从一条（可移植化之后的）消息里找出它引用的工作区文件，算出各自的附件对象名。
 /// 只做文件 IO，不碰数据库。超过 `max_size` 的文件不登记。
 pub fn extract_refs(
@@ -126,11 +172,16 @@ pub fn extract_refs(
     max_size: u64,
 ) -> Vec<(FileRef, LocalBlob)> {
     let mut out: Vec<(FileRef, LocalBlob)> = Vec::new();
-    for text in portable::text_leaves(portable_data) {
+    for (index, text) in portable::text_leaves(portable_data).into_iter().enumerate() {
         if !REF_DIRS.iter().any(|dir| text.contains(dir)) {
             continue;
         }
-        for cuts in path_candidates(&text) {
+        let text = if index == 0 {
+            after_user_excerpts(portable_data, &text)
+        } else {
+            text.as_str()
+        };
+        for cuts in path_candidates(text) {
             if out.len() >= MAX_REFS_PER_MESSAGE {
                 return out;
             }
@@ -1719,6 +1770,71 @@ mod tests {
         }
         // 超过上限的不登记。
         assert!(extract_refs(&ctx.env, &keys, &data, 2).is_empty());
+    }
+
+    #[test]
+    fn user_excerpts_do_not_sync_source_files_but_keep_body_and_attachments() {
+        let (_g, ctx) = crate::testing::ctx();
+        let keys = Keys::derive(&SpaceKey::generate());
+        for path in [
+            "uploads/private.jpg",
+            "media/private.png",
+            "output/private.txt",
+            "output/body.txt",
+            "uploads/attached.pdf",
+        ] {
+            write(&ctx, path, path.as_bytes());
+        }
+        let quotes = "> 引用 1 · 助手回复\n> uploads/private.jpg\n> \n> > 嵌套引用\n\n\
+                      > 引用 2 · 并行对话 · 会话 8\n> [:image-media path=\"<<RCLAW_AGENT_ROOT>>/media/private.png\"]\n\n\
+                      > 引用 3 · 并行对话总结\n> output/private.txt\n>";
+        for suffix in ["", "\n[附件] report.pdf"] {
+            let data = serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": format!("{quotes}{suffix}")}]
+            });
+            assert!(extract_refs(&ctx.env, &keys, &data.to_string(), 1 << 20).is_empty());
+        }
+        let data = serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": format!("{quotes}\n\n看 output/body.txt")},
+                {"type": "attachment_ref", "path": "uploads/attached.pdf"},
+            ]
+        });
+        let refs = extract_refs(&ctx.env, &keys, &data.to_string(), 1 << 20);
+        let paths: Vec<_> = refs.iter().map(|(file, _)| file.path.as_str()).collect();
+        assert_eq!(paths, ["output/body.txt", "uploads/attached.pdf"]);
+    }
+
+    #[test]
+    fn user_excerpts_filter_only_leading_numbered_user_text() {
+        let (_g, ctx) = crate::testing::ctx();
+        let keys = Keys::derive(&SpaceKey::generate());
+        write(&ctx, "uploads/a.txt", b"data");
+        let quote = "> 引用 1 · 助手回复\n> uploads/a.txt";
+        let text = |s: &str| serde_json::json!({"type": "text", "text": s});
+        for (role, block) in [
+            ("assistant", text(quote)),
+            (
+                "user",
+                serde_json::json!({"type": "tool_result", "content": quote}),
+            ),
+            ("user", text(&format!("开头\n\n{quote}"))),
+            ("user", text("> 引用助手消息：\n> uploads/a.txt")),
+            ("user", text("> 引用 1 · 助手回复\nuploads/a.txt")),
+            (
+                "user",
+                text("> 引用 1 · 助手回复\n> x\n\n> 引用 3 · 助手回复\n> uploads/a.txt"),
+            ),
+            ("user", text(&format!("{quote}\n\nuploads/a.txt"))),
+            ("user", text(&format!("{quote}\n[附件] uploads/a.txt"))),
+        ] {
+            let data = serde_json::json!({"role": role, "content": [block]}).to_string();
+            let refs = extract_refs(&ctx.env, &keys, &data, 1 << 20);
+            assert_eq!(refs.len(), 1, "{data}");
+            assert_eq!(refs[0].0.path, "uploads/a.txt");
+        }
     }
 
     /// 正文里用反斜杠写出来的本机绝对路径（Windows 上工具输出里常见）也认得出是附件。

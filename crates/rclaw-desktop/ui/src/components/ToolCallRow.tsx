@@ -166,7 +166,7 @@ function ToolCallRow({
     .filter(Boolean)
     .join(" ");
   return (
-    <div className="flex min-w-0 flex-col items-start">
+    <div className="flex min-w-0 flex-col items-start rounded-xl motion-safe:transition-colors hover:bg-slate-400/10">
       <button
         type="button"
         onClick={(ev) => {
@@ -178,9 +178,7 @@ function ToolCallRow({
         }}
         aria-expanded={open}
         title={title}
-        className={`flex min-h-8 max-w-full items-center gap-1.5 rounded-lg bg-[#161a22] px-3 py-1.5 text-left text-xs text-gray-400 transition-colors hover:bg-[#1a2030] hover:text-gray-200 max-md:min-h-10 ${
-          open ? "rounded-b-none" : ""
-        }`}
+        className="flex min-h-8 max-w-full items-center gap-1.5 rounded-xl px-3 py-1.5 text-left text-xs text-gray-400 hover:text-gray-200 max-md:min-h-10"
       >
         <span className="shrink-0 text-gray-500">{toolIcon(call)}</span>
         {/* 摘要整体省略，优先保留动作和文件名；耗时、状态和箭头始终可见。 */}
@@ -210,7 +208,7 @@ function ToolCallRow({
         <ChevronIcon open={open} />
       </button>
       {open && (
-        <div className="w-full max-w-full rounded-b-xl rounded-tr-xl border border-[#242a36] bg-[#11151d] px-3 py-2 text-xs text-gray-300">
+        <div className="w-full max-w-full px-3 py-2 text-xs text-gray-300">
           <ToolCallDetailPanel chatId={chatId} msgId={msgId} call={call} detailLoader={detailLoader} />
         </div>
       )}

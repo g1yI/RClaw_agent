@@ -5689,13 +5689,17 @@ async fn distinct_cron_jobs_for_same_external_session_run_concurrently() {
 
 #[tokio::test]
 async fn first_send_reports_created_record_before_reply_only_on_success() {
-    struct Observer(mpsc::UnboundedSender<(String, i64)>);
+    struct Observer(mpsc::UnboundedSender<(String, i64)>, mpsc::UnboundedSender<(i64, i64)>);
     impl TurnObserver for Observer {
         fn turn_begun(&self, _: &BusMessage) {}
         fn session_created(&self, msg: &BusMessage, record_id: i64) {
             let _ = self.0.send((msg.client_ref().unwrap().into(), record_id));
         }
-        fn turn_terminal(&self, _: &BusMessage, _: &str) {}
+        fn turn_terminal(&self, _: &BusMessage, _: &str, saved: Option<(i64, i64)>) {
+            if let Some(ids) = saved {
+                let _ = self.1.send(ids);
+            }
+        }
         fn turn_ended(&self, _: &BusMessage) {}
     }
 
@@ -5729,7 +5733,8 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
         None,
     ));
     let (tx, mut receipts) = mpsc::unbounded_channel();
-    assert!(mgr.set_turn_observer(Arc::new(Observer(tx))));
+    let (terminal_tx, mut terminal) = mpsc::unbounded_channel();
+    assert!(mgr.set_turn_observer(Arc::new(Observer(tx, terminal_tx))));
     let first = BusMessage::new("desktop", "c1", "分析")
         .with_client_ref("c1#1")
         .with_submit_record_absent(true);
@@ -5743,6 +5748,11 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
     assert!(mgr.is_session_busy("desktop", "c1"));
     release.notify_one();
     wait_idle(&mgr).await;
+
+    let reply_id = session.session_tail_message_id("desktop", "c1").unwrap();
+    assert_eq!(terminal.try_recv().unwrap(), (row, reply_id));
+    let chat = session.session_summary("desktop", "c1").unwrap().unwrap();
+    assert_eq!(chat.unread_reply_id, Some(reply_id));
 
     // 再次要求同键缺席会被写事务拒绝，不能给现存行补发建行凭据。
     mgr.route(first.with_client_ref("c1#2")).await;

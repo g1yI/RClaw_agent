@@ -815,6 +815,15 @@ fn stream_parser_captures_usage_chunk_before_done() {
 
 #[test]
 fn usage_from_openai_rejects_empty_object() {
+    for value in [
+        json!({"prompt_tokens": 16, "prompt_tokens_details":{"cached_tokens":4}, "completion_tokens_details":{"reasoning_tokens":2}}),
+        json!({"prompt_tokens": 16, "prompt_cache_hit_tokens":4, "reasoning_tokens":2}),
+        json!({"prompt_tokens": 16, "cached_tokens":4, "reasoning_tokens":2}),
+    ] {
+        let usage = TokenUsage::from_openai(&value).unwrap();
+        assert_eq!(usage.cached_tokens, Some(4));
+        assert_eq!(usage.reasoning_tokens, Some(2));
+    }
     assert!(TokenUsage::from_openai(&json!({})).is_none());
     assert!(TokenUsage::from_openai(&json!(null)).is_none());
     let usage = TokenUsage::from_openai(&json!({"prompt_tokens": 5})).unwrap();

@@ -65,6 +65,13 @@ impl From<rclaw_llm::ProviderConfig> for QuotaTarget {
     }
 }
 
+impl QuotaTarget {
+    /// 设置页每个账户独立返回，不附加模型工具的标题。复用同一请求和脱敏流程。
+    pub async fn report(&self) -> Result<String, String> {
+        Ok(cap_output(query_target(&http_client()?, self).await))
+    }
+}
+
 /// 查询已配置 LLM provider 的剩余额度。
 pub struct ProviderQuotaTool {
     targets: Vec<QuotaTarget>,
@@ -1225,6 +1232,9 @@ mod tests {
             .await;
 
         let t = target(ProviderFlavor::Zhipu, &server.uri());
+        let report = t.report().await.unwrap();
+        assert!(report.contains("接口返回失败") && report.contains("<redacted>"));
+        assert!(!report.contains("sk-test-key"));
         let tool = ProviderQuotaTool::new(vec![t], Vec::new());
         let result = tool.execute(serde_json::json!({})).await;
         assert!(!result.is_error);

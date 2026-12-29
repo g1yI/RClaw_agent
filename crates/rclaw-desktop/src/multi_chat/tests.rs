@@ -12,6 +12,26 @@ fn registry(dir: &tempfile::TempDir, cfg: ProviderConfig) -> SlashRegistry {
 }
 
 #[test]
+fn summary_record_includes_display_metadata_and_original_markdown() {
+    let data = SummaryDto::from(MultiSummary {
+        id: "summary-1".into(),
+        chat_id: "ms-1".into(),
+        round_id: None,
+        summarizer: "test-model".into(),
+        template: "comparison".into(),
+        content: "## 结论\n\n|甲|乙|".into(),
+        ts: 1700000000,
+    });
+    assert_eq!(
+        serde_json::to_value(data).unwrap(),
+        serde_json::json!({
+            "id": "summary-1", "model": "test-model", "template": "comparison",
+            "content": "## 结论\n\n|甲|乙|", "ts": 1700000000,
+        })
+    );
+}
+
+#[test]
 fn reasoning_only_summary_is_not_a_completed_answer() {
     let outcome = rclaw_core::ChatOutcome {
         text: " \n".into(),
@@ -54,6 +74,7 @@ fn summary_preview_and_prompt_share_safe_source_labels() {
                 &Message::plain(Role::Assistant, "回答"),
                 &MessageMeta::assistant_chat(),
                 Some(&rclaw_store::session::ModelMetaRecord {
+                    usage: None,
                     provider: "web".into(),
                     model,
                     effort: None,
@@ -184,6 +205,28 @@ fn independent_members_and_summary_follow_latest_answers() {
         .session_row_id("desktop", &ids[0])
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn group_delete_accepts_only_distinct_members_including_shared_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FreeMultiStore::new(SessionStore::new(Layout::new(dir.path().join("agent"))));
+    let id = "ms-123-abcdef";
+    let copy = "ms-123-abcdef_copy_0123456789abcdef0123456789abcdef";
+    store.create_session_group(id, "原分组", 4, 1).unwrap();
+    store.create_session_group(copy, "离线副本", 4, 1).unwrap();
+    let target = |suffix: i64| ChatsBulkChatRef {
+        chat_id: format!("{id}-{suffix}"),
+        record_id: suffix,
+    };
+    for group in [id, copy] {
+        assert!(check_delete_targets(&store, group, &[]).is_ok());
+        assert!(check_delete_targets(&store, group, &[target(2), target(4)]).is_ok());
+        assert!(check_delete_targets(&store, group, &[target(2), target(2)]).is_err());
+        assert!(check_delete_targets(&store, group, &[target(1), target(5)]).is_err());
+    }
+    store.delete_chat(id).unwrap();
+    assert!(check_delete_targets(&store, id, &[target(1)]).is_err());
 }
 
 #[test]

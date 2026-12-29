@@ -1219,16 +1219,18 @@ impl HistoryLoader {
             stream: false,
         };
 
-        let provider = compression.provider.clone();
+        let provider = compression.provider.snapshot().unwrap_or_else(|| compression.provider.clone());
+        let input = super::usage::InputEstimate::request(&req, false);
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => return SummaryLoad::Cancelled,
-            out = async move { provider.chat(req).await } => out,
+            out = provider.chat(req) => out,
         };
 
         // LLM 返回非空摘要 → 脱敏后用之（summarizer 可能不听话回显密钥，二次脱敏）。
         let summary_opt: Option<String> = match &outcome {
             Ok(o) => {
+                input.record(&self.session, provider.as_ref(), o);
                 let t = o.text.trim();
                 if t.is_empty() {
                     None

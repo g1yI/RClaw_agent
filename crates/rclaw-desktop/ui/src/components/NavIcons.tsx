@@ -37,6 +37,15 @@ export function SlidersIcon() {
   );
 }
 
+export function WalletIcon() {
+  return (
+    <svg {...base}>
+      <path d="M12 5V2.5L3.5 4A1.8 1.8 0 0 0 2 5.8v6c0 .9.7 1.5 1.5 1.5h9A1.5 1.5 0 0 0 14 12V6.5A1.5 1.5 0 0 0 12.5 5H2.8" />
+      <path d="M14 8h-2.5a1.3 1.3 0 0 0 0 2.6H14" />
+    </svg>
+  );
+}
+
 export function BotIcon() {
   return (
     <svg {...base}>

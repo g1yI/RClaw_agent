@@ -15,6 +15,7 @@ use crate::home;
 use crate::state::AppState;
 use crate::wizard::{self, WizardParams};
 
+pub mod accounts;
 #[cfg(any(test, all(target_os = "android", feature = "apk-host")))]
 mod apk_update;
 pub mod documents;
@@ -2653,6 +2654,8 @@ pub async fn cancel(
 #[derive(Debug, Serialize)]
 pub struct ChatDto {
     pub chat_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_reply_id: Option<i64>,
     /// `session.id` 行主键：同 chat_id 重建后变化，删除时用来拒绝旧确认。
     pub record_id: i64,
     /// 本机首发建行的提交关联，供错过实时通知的前端补领一次。
@@ -2678,6 +2681,85 @@ where
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|e| format!("{label}任务失败: {e}"))?
+}
+
+#[derive(Serialize, serde::Deserialize)]
+pub struct DoneChat {
+    chat_id: String,
+    record_id: i64,
+    reply_id: i64,
+}
+
+/// 从通知打开只请求导航。等 WebView 实际显示了对应的回复再确认已读。
+#[tauri::command]
+pub async fn take_done_chat(state: State<'_, AppState>) -> Result<Option<DoneChat>, String> {
+    #[cfg(all(target_os = "android", feature = "apk-host"))]
+    {
+        let session = state.session().ok_or("agent 尚未启动")?;
+        run_blocking("打开会话通知", move || {
+            let Some(target) = rclaw_android::take_done_chat().map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            let target: DoneChat = serde_json::from_str(&target).map_err(|e| e.to_string())?;
+            if target.record_id <= 0 {
+                return Ok(None);
+            }
+            let current = session
+                .session_summary(CHANNEL_DESKTOP, &target.chat_id)
+                .map_err(|e| e.to_string())?;
+            // 同步删除、/clear 或上次提交已读后进程退出，均可能留下失效的旧提醒。
+            let Some(chat) = current.filter(|c| c.row_id == target.record_id) else {
+                cancel_done_notification(&target.chat_id, target.record_id, i64::MAX);
+                return Ok(None);
+            };
+            if target.reply_id > 0 && chat.unread_reply_id.is_none() {
+                cancel_done_notification(&target.chat_id, target.record_id, target.reply_id);
+            }
+            if rclaw_android::browser_overlay_attached() {
+                let _ = rclaw_android::browser_overlay_collapse();
+            }
+            Ok(Some(target))
+        })
+        .await
+    }
+    #[cfg(not(all(target_os = "android", feature = "apk-host")))]
+    {
+        let _ = state;
+        Ok(None)
+    }
+}
+
+fn cancel_done_notification(chat_id: &str, record_id: i64, reply_id: i64) {
+    #[cfg(all(target_os = "android", feature = "apk-host"))]
+    if let Err(e) = rclaw_android::cancel_turn_done(chat_id, record_id, reply_id) {
+        tracing::warn!("清除会话完成通知失败: {e}");
+    }
+    #[cfg(not(all(target_os = "android", feature = "apk-host")))]
+    let _ = (chat_id, record_id, reply_id);
+}
+
+#[tauri::command]
+pub async fn chat_reply_read(
+    state: State<'_, AppState>,
+    chat_id: String,
+    record_id: i64,
+    reply_id: i64,
+) -> Result<bool, String> {
+    let session = state.session().ok_or("agent 尚未启动")?;
+    run_blocking("确认会话已读", move || {
+        #[cfg(all(target_os = "android", feature = "apk-host"))]
+        if !rclaw_android::app_foreground() || rclaw_android::browser_overlay_attached() {
+            return Err("会话不在前台".into());
+        }
+        let read = session
+            .mark_reply_read(&chat_id, record_id, reply_id)
+            .map_err(|e| e.to_string())?;
+        if read {
+            cancel_done_notification(&chat_id, record_id, reply_id);
+        }
+        Ok(read)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2718,6 +2800,7 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
             let pinned = pins.contains_key(&chat_id);
             out.push(ChatDto {
                 chat_id,
+                unread_reply_id: summary.unread_reply_id,
                 record_id: summary.row_id,
                 created_by: None,
                 title,
@@ -4149,6 +4232,8 @@ pub struct HistoryMsgDto {
 /// assistant 条目的模型信息（与 `message_model_meta` 侧表同构）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModelInfoDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<rclaw_store::usage::TurnUsage>,
     /// provider 配置名（付费，如 `deepseek`）或厂商 id（免费网页模型）。
     pub provider: String,
     /// 模型名（付费 = provider 默认模型；免费网页 = 目录展示名）。
@@ -4529,6 +4614,7 @@ fn history_entries_from(
                     .join("");
                 if !trim_display_ascii_ws(&text).is_empty() {
                     let model_info = models.get(&msg.id).map(|meta| ModelInfoDto {
+                        usage: meta.usage,
                         provider: meta.provider.clone(),
                         model: meta.model.clone(),
                         effort: meta.effort.clone(),
@@ -4911,6 +4997,75 @@ fn pair_checkpoints<'a>(
         }
     }
     assigned
+}
+
+/// 跨会话引用只读取已落库的助手正文，不打开来源会话，也不确认已读。
+#[tauri::command]
+pub async fn chat_reference_page(
+    state: State<'_, AppState>,
+    chat_id: String,
+    expected_record_id: i64,
+    before_id: Option<i64>,
+) -> Result<rclaw_store::session::ChatReferencePage, String> {
+    if !is_valid_chat_id(&chat_id) || chat_id.starts_with("grp-") {
+        return Err("无效的引用会话".into());
+    }
+    if expected_record_id <= 0 || before_id.is_some_and(|id| id <= 0) {
+        return Err("无效的会话记录或翻页位置".into());
+    }
+    let session = state.session().ok_or("agent 尚未启动")?;
+    let sync = state.sync().ok_or("agent 尚未启动")?;
+    run_blocking("读取可引用回复", move || {
+        let mut page = session
+            .load_chat_reference_page(&chat_id, expected_record_id, before_id)
+            .map_err(|e| e.to_string())?;
+        // 与会话页面共用更正记录。未开启同步时返回空表，未同步或不在同步范围的
+        // 会话没有更正可读。真正的读库错误不能降级到可能已经撤回的原文。
+        let edits = match sync.message_edits(&chat_id, None, None) {
+            Ok(edits) => edits,
+            Err(rclaw_sync::SyncError::Invalid(_)) => Default::default(),
+            Err(error) => return Err(error.to_string()),
+        };
+        if session
+            .session_row_id(CHANNEL_DESKTOP, &chat_id)
+            .map_err(|e| e.to_string())?
+            != Some(expected_record_id)
+        {
+            return Err("会话记录已变化，请重新选择".into());
+        }
+        apply_reference_edits(&mut page, &edits);
+        Ok(page)
+    })
+    .await
+}
+
+fn apply_reference_edits(
+    page: &mut rclaw_store::session::ChatReferencePage,
+    edits: &rclaw_sync::files::edits::Edits,
+) {
+    page.entries.retain_mut(|entry| {
+        // null 表示恢复原文，空字符串表示撤回。更正文本同样要剔除运行时协议行。
+        let text = edits
+            .get(&entry.id)
+            .and_then(Option::as_deref)
+            .unwrap_or(&entry.content);
+        entry.content = text
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !(t.starts_with("MEDIA_MARKER=")
+                    || t.starts_with("RCLAW_VALIDATED_MEDIA_MARKER=")
+                    || t.starts_with("RCLAW_MEDIA_PUBLISH_ATTEMPTED=")
+                    || t.strip_prefix("[:").is_some_and(|rest| {
+                        rest.split(|c: char| c.is_whitespace() || c == ']')
+                            .next()
+                            .is_some_and(|name| name.contains("-media"))
+                    }))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        !entry.content.trim().is_empty()
+    });
 }
 
 /// 历史快照：完整 transcript 里最近 200 条可回放行 / 4 MB 映射为条目，附带行级游标。
@@ -5602,6 +5757,9 @@ async fn delete_desktop_chat(
     })
     .await;
     if deleted.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Some(record) = expected_record_id {
+            cancel_done_notification(&cascade_chat_id, record, i64::MAX);
+        }
         // 模型级联只清缓存（与批量口径一致）：删除事务已把模型 KV 随会话删掉；
         // 无条件的按键 kv_delete 会误删同键重建记录刚写入的模型选择。
         if let Some(slash) = state.slash() {
@@ -5812,6 +5970,7 @@ pub async fn chats_bulk_cleanup(
                     record_id,
                 };
                 if delete_mode {
+                    cancel_done_notification(&chat_id, record_id, i64::MAX);
                     report.deleted.push(entry.clone());
                 } else {
                     report.archived.push(entry.clone());
@@ -6166,6 +6325,9 @@ pub async fn agent_execution_cancel(
 /// 上下文窗口与内存占用快照（右侧任务面板底部「状态」区轮询）。
 #[derive(Debug, Serialize)]
 pub struct UsageDto {
+    pub tools_used: u64,
+    pub compression_enabled: bool,
+    pub compression_threshold: u64,
     /// 会话历史 token 估算（不含 system prompt / 工具 schema）。
     pub history_used: u64,
     /// 请求压力估算（历史 + system prompt + 动态上下文 + 静态工具面）。与自动压缩触发用
@@ -6283,6 +6445,9 @@ pub async fn usage_snapshot(
         .map_err(|_| "上下文估算超时，稍后重试".to_string())?
         .map_err(|e| format!("上下文估算任务失败: {e}"))??;
     Ok(UsageDto {
+        tools_used: usage.tools_used,
+        compression_enabled: usage.compression_enabled,
+        compression_threshold: usage.compression_threshold,
         history_used: usage.history_used,
         request_used: usage.request_used,
         context_length: usage.context_length,
@@ -7961,6 +8126,7 @@ mod tests {
         let mut created = [(1, "a#1".into()), (2, "b#1".into()), (4, "c#1".into())].into();
         let chat = |id: &str, record_id| super::ChatDto {
             chat_id: id.into(),
+            unread_reply_id: None,
             record_id,
             created_by: None,
             title: id.into(),
@@ -12098,9 +12264,9 @@ fn encode_base64(data: &[u8]) -> String {
     out
 }
 
-/// 内置文档阅读器支持的格式（md 文本 + xlsx 工作簿）；其余扩展名仍走 open_media
+/// 内置文档阅读器支持的格式（md / csv 文本 + xlsx 工作簿）；其余扩展名仍走 open_media
 /// 交系统应用。
-const DOC_EXTENSIONS: [&str; 4] = ["md", "markdown", "xlsx", "xls"];
+const DOC_EXTENSIONS: [&str; 5] = ["md", "markdown", "xlsx", "xls", "csv"];
 
 /// 扩展名 → MIME（只认内置阅读器支持的文档类型）。
 fn doc_mime(path: &str) -> Result<&'static str, String> {
@@ -12115,6 +12281,7 @@ fn doc_mime(path: &str) -> Result<&'static str, String> {
     Ok(match extension.as_str() {
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "xls" => "application/vnd.ms-excel",
+        "csv" => "text/csv",
         _ => "text/markdown",
     })
 }
@@ -17887,6 +18054,24 @@ pub async fn record_start(keep_original: bool) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn record_amplitude() -> i32 {
+    #[cfg(target_os = "android")]
+    {
+        rclaw_android::record_amplitude()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
+    }
+}
+
+#[tauri::command]
+pub async fn record_haptic() {
+    #[cfg(target_os = "android")]
+    rclaw_android::record_haptic();
+}
+
+#[tauri::command]
 pub async fn record_stop() -> Result<Option<String>, String> {
     #[cfg(target_os = "android")]
     {
@@ -19040,6 +19225,43 @@ mod history_entries_tests {
     use super::*;
     use rclaw_core::{ContentBlock, Message, Role};
 
+    #[test]
+    fn chat_reference_page_respects_edits_retractions_and_media_controls() {
+        use rclaw_store::session::{ChatReferenceEntry, ChatReferencePage};
+        let entry = |id, text: &str| ChatReferenceEntry {
+            id,
+            ts: id,
+            model: None,
+            content: text.into(),
+        };
+        let mut page = ChatReferencePage {
+            record_id: 7,
+            entries: vec![
+                entry(4, "撤回前的原文"),
+                entry(3, "更正前的原文"),
+                entry(2, "已恢复\n MEDIA_MARKER=private"),
+                entry(1, " \t[:desktop-media type=file path=private]"),
+            ],
+            oldest_id: 1,
+            has_older: true,
+        };
+        let edits = [
+            (4, Some(String::new())),
+            (
+                3,
+                Some("更正\nRCLAW_VALIDATED_MEDIA_MARKER=private\n正文".into()),
+            ),
+            (2, None),
+        ]
+        .into();
+        apply_reference_edits(&mut page, &edits);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].content, "更正\n正文");
+        assert_eq!(page.entries[1].content, "已恢复");
+        assert_eq!(page.oldest_id, 1);
+        assert!(page.has_older);
+    }
+
     fn text_msg(id: i64, role: Role, text: &str) -> Message {
         Message {
             id,
@@ -19618,6 +19840,8 @@ mod doc_save_tests {
         assert!(super::is_markdown_doc("notes.markdown"));
         assert!(!super::is_markdown_doc("md"));
         assert!(!super::is_markdown_doc("表格.xlsx"));
+        assert!(!super::is_markdown_doc("表格.csv"));
+        assert_eq!(super::doc_mime("报告.CSV").unwrap(), "text/csv");
         assert!(!super::is_markdown_doc("noext"));
     }
 

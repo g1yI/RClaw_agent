@@ -314,7 +314,16 @@ pub fn qwen_supports_enable_thinking(model: &str) -> bool {
     is_qwen_effort_model(&model) || model.starts_with("qwen3")
 }
 
-/// Kimi K3 系列：思考常开（不可关闭），档位走 `reasoning_effort`（low/high/max）。
+/// 模型选择器和两层配置校验共用；Kimi Code 使用不带 kimi- 的别名。
+pub fn kimi_k3_efforts(model: &str) -> &'static [&'static str] {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "kimi-k3.2-flash" | "k3.2-flash" => &["low", "medium", "high", "xhigh", "max"],
+        _ if is_kimi_k3_model(model) => &["low", "high", "max"],
+        _ => &[],
+    }
+}
+
+/// Kimi K3 系列：思考常开（不可关闭），档位走 `reasoning_effort`。
 pub fn is_kimi_k3_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     model.starts_with("kimi-k3") || model.starts_with("k3")
@@ -395,6 +404,18 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// 本机用量按账户隔离，同一密钥切模型仍归到同一账户。指纹不发到 UI。
+    pub fn usage_account_key(&self) -> String {
+        use secrecy::ExposeSecret;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for value in [self.name.as_str(), self.base_url.trim_end_matches('/'), self.api_key.expose_secret()] {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     /// 冻结的路由身份（不含密钥）：名字/模型/协议/方言/base URL 的稳定摘要。
     /// 同名同模型但换了端点的配置必须得到不同键（§15.1/§16.1）。
     pub fn route_key(&self) -> String {
@@ -560,11 +581,7 @@ pub fn validate_provider_config(cfg: &ProviderConfig) -> Result<(), LlmError> {
             }
             // 其余千问模型只有 enable_thinking 开关，没有档位。
             ProviderFlavor::Qwen => false,
-            // Kimi K3：low/high/max；K2.x 只有开关、没有档位。
-            ProviderFlavor::Moonshot if is_kimi_k3_model(&model) => {
-                matches!(effort, "low" | "high" | "max")
-            }
-            ProviderFlavor::Moonshot => false,
+            ProviderFlavor::Moonshot => kimi_k3_efforts(&model).contains(&effort),
             // 腾讯混元 hy4 系列（含 hy4-flash）：官方只收 high / no_think；配置层
             // 保留 none（关闭）与历史 low（wire 映射 high）以兼容旧配置；hy3 等
             // 开关型模型没有档位。
@@ -640,6 +657,16 @@ mod tests {
         assert_eq!(normalize_effort_for_model(model, "high"), "high");
     }
 
+    #[test]
+    fn usage_account_key_separates_credentials_but_groups_models() {
+        let mut cfg = ProviderConfig::deepseek(SecretString::from(String::from("key-a")));
+        let key = cfg.usage_account_key();
+        cfg.default_model = "deepseek-v4-pro".into();
+        assert_eq!(cfg.usage_account_key(), key);
+        cfg.api_key = SecretString::from(String::from("key-b"));
+        assert_ne!(cfg.usage_account_key(), key);
+    }
+
     /// 千问 / Kimi / 混元的档位值域与思考开关校验（三家方言各自不同）。
     #[test]
     fn validates_new_provider_flavor_effort_ranges() {
@@ -679,6 +706,17 @@ mod tests {
         cfg.reasoning.thinking = None;
         assert!(validate_provider_config(&cfg).is_ok());
 
+        for model in ["kimi-k3.2-flash", "k3.2-flash"] {
+            let mut cfg = flavored(model, ProviderFlavor::Moonshot);
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                cfg.reasoning.effort = Some(effort.into());
+                assert!(validate_provider_config(&cfg).is_ok());
+            }
+            cfg.default_model = "kimi-k3.1-pro".into();
+            assert!(validate_provider_config(&cfg).is_ok());
+            cfg.reasoning.effort = Some("xhigh".into());
+            assert!(validate_provider_config(&cfg).is_err());
+        }
         // kimi-k3.1-pro：low/high/max 合法；关闭思考被拒（K3 思考常开）。
         let mut cfg = flavored("kimi-k3.1-pro", ProviderFlavor::Moonshot);
         cfg.reasoning.effort = Some("high".into());

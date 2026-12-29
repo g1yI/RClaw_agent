@@ -2315,6 +2315,7 @@ impl AgentToolRuntime {
                 spec,
             },
         );
+        let mut turn_usage = rclaw_store::usage::TurnUsage::default();
         for iter in 0..spec.max_tool_iter {
             run.begin_iteration(iter + 1);
             if control.is_some_and(|control| control.cancel.is_cancelled()) {
@@ -2505,6 +2506,8 @@ impl AgentToolRuntime {
                 };
                 match outcome_result {
                     Ok(result) => {
+                        let input = crate::turn::usage::InputEstimate::request(&req, true);
+                        turn_usage.add(input.record(&self.transcript, provider.as_ref(), &result));
                         outcome = Some(result);
                         break;
                     }
@@ -2692,7 +2695,10 @@ impl AgentToolRuntime {
                         let model_meta = crate::thinking::model_meta_for(
                             provider.as_ref(),
                             crate::turn::slice_executed_web_search(&messages),
-                        );
+                        ).map(|mut meta| {
+                            meta.usage = Some(std::mem::take(&mut turn_usage));
+                            meta
+                        });
                         self.persist_transcript_answer(
                             &control.agent_id,
                             &reply,

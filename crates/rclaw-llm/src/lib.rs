@@ -20,7 +20,7 @@ pub mod web;
 // 顶层 re-export。
 pub use config::{
     is_hunyuan_effort_model, is_kimi_k2_model, is_kimi_k3_model, is_qwen_effort_model,
-    model_supports_multimodal, normalize_effort_for_model, official_flavor_host,
+    kimi_k3_efforts, model_supports_multimodal, normalize_effort_for_model, official_flavor_host,
     qwen_supports_enable_thinking, AuthScheme, Dialect, MaxTokensKey, MediaWire, ProtocolKind,
     ProviderConfig, ProviderFlavor, ReasoningConfig, ReasoningField,
 };

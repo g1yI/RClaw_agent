@@ -18,6 +18,7 @@ import {
   PuzzleIcon,
   SlidersIcon,
   SyncIcon,
+  WalletIcon,
   WrenchIcon,
 } from "./NavIcons";
 
@@ -29,6 +30,7 @@ import type {
   SloganPrefs,
 } from "../lib/api";
 import type { ThemeId } from "../lib/themeTypes";
+import AccountsPanel from "./AccountsPanel";
 import AppearanceSection, { type ThemeChoice } from "./AppearanceSection";
 import BotsPanel from "./BotsPanel";
 import ConfigPanel from "./ConfigPanel";
@@ -43,6 +45,7 @@ import ToolsPanel from "./ToolsPanel";
 export type SettingsSection =
   | "appearance"
   | "models"
+  | "accounts"
   | "bots"
   | "tools"
   | "skills"
@@ -66,6 +69,7 @@ const SECTION_META: Array<{
 }> = [
   { id: "appearance", label: "通用与外观", desc: "主题、会话文字大小、会话名滚动", icon: PaletteIcon },
   { id: "models", label: "模型与配置", desc: isAndroidDevice() ? "录音、模型、搜索、压缩与主配置" : "provider、模型、搜索、压缩与主配置", icon: SlidersIcon },
+  { id: "accounts", label: "账户与用量", desc: "余额、充值与 Token 明细", icon: WalletIcon },
   { id: "bots", label: "智能体", desc: "bot 花名册与群聊管理", icon: BotIcon },
   { id: "tools", label: "工具", desc: "工具开关与说明", icon: WrenchIcon },
   { id: "skills", label: "技能", desc: "技能列表与操作", icon: PuzzleIcon },
@@ -200,6 +204,8 @@ export default function SettingsOverlay({
             onImportRaw={onImportRaw}
           />
         );
+      case "accounts":
+        return ready ? <AccountsPanel /> : <p className="p-4 text-sm text-gray-400">服务启动后可查询账户。</p>;
       case "bots":
         return ready ? (
           <BotsPanel

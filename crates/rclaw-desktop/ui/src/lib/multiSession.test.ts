@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activeMemberGroup, groupOf, groupTargets, readGroup } from "./multiSession.ts";
+import { activeMemberGroup, groupOf, groupTargets, readGroup, sidebarSessions } from "./multiSession.ts";
 import type { LlmState } from "./api";
 
 const members = [1, 2, 3].map((index) => ({
@@ -52,4 +52,47 @@ test("冲突副本和原分组共用独立会话，返回时优先来源分组",
   assert.equal(activeMemberGroup(id, [copy, group], null), group);
   assert.equal(activeMemberGroup(id, [copy, other], other.id), copy);
   assert.equal(activeMemberGroup("main", [copy, group], copy.id), undefined);
+});
+
+test("侧栏将四个成员归拢为一个分组，保留普通会话，按最近成员活动排序", () => {
+  const group = { id: "ms-123-abcdef", participants: 4, updated_ts: 1, title: "四个会话" };
+  const other = { ...group, id: "ms-123-ffff", updated_ts: 2 };
+  const main = { ...chats[0], chat_id: "main" };
+  const fourth = { ...chats[0], chat_id: group.id + "-4", updated_at: 2500 };
+  const rows = [main, { ...chats[0], pinned: true }, { ...chats[1], archived: true }, chats[2], fourth];
+  const grouped = sidebarSessions(rows, [other, group]);
+  assert.deepEqual(grouped.chats, [main]);
+  assert.deepEqual(grouped.groups.map((g) => g.id), [group.id, other.id]);
+  assert.deepEqual(grouped.groups[0].members, rows.slice(1));
+  assert.equal(grouped.groups[0].updated_at, 2500);
+  assert.equal(grouped.groups[1].updated_at, 2000);
+});
+
+test("多会话按未读成员数显示，读完或删除成员后只保留仍有未读的成员", () => {
+  const group = { id: "ms-123-abcdef", participants: 4, updated_ts: 0, title: "分组" };
+  const copy = { ...group, id: group.id + "_copy_" + "a".repeat(32) };
+  const main = { ...chats[0], chat_id: "main", unread_reply_id: 123 };
+  const pinned = { ...chats[0], pinned: true, unread_reply_id: 321 };
+  const archived = { ...chats[1], archived: true, unread_reply_id: 456 };
+  const rows = [main, pinned, archived, chats[2]];
+  const grouped = sidebarSessions(rows, [group, copy]);
+  assert.deepEqual(grouped.groups.map((g) => g.unreadCount), [2, 2]);
+  assert.deepEqual(grouped.chats, [main]);
+  const read = { ...pinned, unread_reply_id: null };
+  assert.equal(sidebarSessions([main, read, archived], [group]).groups[0].unreadCount, 1);
+  assert.equal(sidebarSessions([main, read], [group]).groups[0].unreadCount, 0);
+  assert.deepEqual(sidebarSessions(rows, []).chats, rows);
+});
+
+test("删除分组后未选成员回到原列表，冲突副本存在时仍归拢，已删记录不会重建", () => {
+  const group = { id: "ms-123-abcdef", participants: 3, updated_ts: 0, title: "分组" };
+  const copy = { ...group, id: group.id + "_copy_" + "a".repeat(32) };
+  const remaining = [chats[0], chats[2]];
+  assert.deepEqual(sidebarSessions(remaining, [copy]).chats, []);
+  assert.deepEqual(sidebarSessions(remaining, [copy]).groups[0].members, remaining);
+  assert.deepEqual(sidebarSessions(remaining, []).chats, remaining);
+  assert.deepEqual(sidebarSessions([], []), { chats: [], groups: [] });
+  const short = { ...group, participants: 2 };
+  assert.deepEqual(sidebarSessions(chats, [short]).chats, [chats[2]]);
+  assert.equal(activeMemberGroup(chats[2].chat_id, [short], null), undefined);
 });

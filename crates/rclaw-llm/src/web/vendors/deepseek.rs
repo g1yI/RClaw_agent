@@ -431,6 +431,7 @@ impl StreamState {
                         prompt_tokens: 0,
                         completion_tokens: total,
                         total_tokens: total,
+                        ..Default::default()
                     });
                 }
             }

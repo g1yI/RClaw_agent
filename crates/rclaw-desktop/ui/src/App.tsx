@@ -1,4 +1,5 @@
 import { activeMemberGroup } from "./lib/multiSession";
+import type { ChatExcerpt } from "./lib/chatReferences";
 import { watchPreferences } from "./lib/syncPreferences";
 import {
   useCallback,
@@ -111,6 +112,7 @@ import SettingsOverlay, {
 import ActivityOverlay, { type ActivityState } from "./components/ActivityOverlay";
 import GroupRoomView from "./components/GroupRoomView";
 import MultiChatView from "./components/MultiChatView";
+import MultiChatDeleteDialog from "./components/MultiChatDeleteDialog";
 import GroupCreateDialog from "./components/GroupCreateDialog";
 import ExecutionPage from "./components/ExecutionPage";
 import { CompactLayoutProvider } from "./lib/compactLayout";
@@ -326,6 +328,19 @@ function ResizeHandle({ onDrag }: { onDrag: (clientX: number) => void }) {
   );
 }
 
+/** 同一消息可比屏幕长，只需其中一段在列表视口内且没有被其它弹层挡住。 */
+function replyVisible(root: HTMLElement | null, id: number): boolean {
+  const reply = root?.querySelector(`[data-reply-id="${id}"]`);
+  const list = reply?.closest(".chat-msg-list");
+  if (!reply || !list) return false;
+  const row = reply.getBoundingClientRect();
+  const bounds = list.getBoundingClientRect();
+  const top = Math.max(row.top, bounds.top, 0);
+  const bottom = Math.min(row.bottom, bounds.bottom, window.innerHeight);
+  if (bottom - top < Math.min(row.height, 28) || row.height <= 0) return false;
+  return reply.contains(document.elementFromPoint(row.left + row.width / 2, (top + bottom) / 2));
+}
+
 /** 应用壳：向导模式 / agent 启动中 / 主界面三态。
  *
  * 会话转录与忙碌状态按 chat_id 提升到本层持有——切换页面 / 会话都不会丢失；
@@ -427,6 +442,7 @@ export default function App() {
   const [docReaders, setDocReaders] = useState<Array<{
     target: DocTarget;
     minimized: boolean;
+    minimizeRequested?: boolean;
     /** 本篇阅读器的编辑状态（DocViewer 上报）：任务窗接管/自动收起/移除的
      *  脏稿保护判据（codex R1 P1-10）。 */
     hasUnsaved: boolean;
@@ -961,7 +977,7 @@ export default function App() {
   const minimizeDocReader = useCallback((id: string) => {
     setDocReaders((prev) =>
       prev.map((r) =>
-        readerId(r.target) === id && !r.minimized ? { ...r, minimized: true } : r,
+        readerId(r.target) === id && !r.minimized ? { ...r, minimized: true, minimizeRequested: false } : r,
       ),
     );
   }, [readerId]);
@@ -974,6 +990,7 @@ export default function App() {
     [readerId],
   );
   const [multiTarget, setMultiTarget] = useState<string | null>(null);
+  const [multiVisit, setMultiVisit] = useState(0);
   /** 前景导航代次（codex r2 P2）：所有**显式**前景入口（侧栏会话/Bot 行、
    *  新建对话、群聊、对比会话/新建对比）各 +1。异步回执（Bot revive、
    *  仅本机落库）据此判断「发起后用户是否已有更新的导航意图」——有则放弃
@@ -989,14 +1006,18 @@ export default function App() {
   /** 侧栏的对比会话摘要（multi_chat_list_brief；onSessionChanged 等时机刷新）。 */
   const [multiChats, setMultiChats] = useState<MultiChatBrief[]>([]);
   const multiBriefSeqRef = useRef(0);
+  const multiBriefFailed = useRef(false);
   const loadMultiChats = useCallback(async () => {
     const seq = ++multiBriefSeqRef.current;
     try {
       const briefs = await api.multiChatListBrief();
       // 旧请求的回执不覆盖新请求（请求序号防旧列表覆盖）。
-      if (seq === multiBriefSeqRef.current) setMultiChats(briefs);
+      if (seq === multiBriefSeqRef.current) {
+        multiBriefFailed.current = false;
+        setMultiChats(briefs);
+      }
     } catch {
-      // 摘要失败不阻塞主流程：侧栏分组留空，用户仍可从对比页顶部「会话」操作。
+      if (seq === multiBriefSeqRef.current) multiBriefFailed.current = true;
     }
   }, []);
   const returnGroupRef = useRef<string | null>(null);
@@ -1009,22 +1030,13 @@ export default function App() {
     setRoomId(null);
     setDrawerOpen(false);
     setMultiTarget(id);
+    setMultiVisit(fgEpochRef.current);
     setMultiOpen(true);
   }, []);
   const openNewMultiChat = useCallback(() => openMultiChatSession(null), [openMultiChatSession]);
 
   const [groupDelete, setGroupDelete] = useState<{ id: string; title: string } | null>(null);
   const deleteMultiChat = (id: string, title: string) => setGroupDelete({ id, title });
-  const confirmGroupDelete = async (id: string) => {
-    setGroupDelete(null);
-    try {
-      await api.multiChatDelete(id);
-      setMultiTarget((current) => current === id ? null : current);
-      await loadMultiChats();
-    } catch (error) {
-      setErrorToast(String(error));
-    }
-  };
 
   // 成员使用普通会话调度，离开分组时无需取消。在异步导航期间保护新打开的页面。
   const requestMultiNav = useCallback(async (
@@ -1150,6 +1162,9 @@ ${event.payload.command}
   const compactLayoutRef = useRef(compactLayout);
   compactLayoutRef.current = compactLayout;
   const [drawerOpen, setDrawerOpen] = useState(false);
+  useEffect(() => {
+    if (drawerOpen && multiBriefFailed.current) void loadMultiChats();
+  }, [drawerOpen, loadMultiChats]);
   // 抽屉收起（安卓左滑/返回）：清 App 层的群聊菜单与未消费的改名请求——
   // 否则请求会留到下次打开抽屉才被消费，编辑的对象可能已经变了（codex r1 P2）。
   useEffect(() => {
@@ -1345,6 +1360,17 @@ ${event.payload.command}
     else current.onCancel?.();
   }, []);
 
+  const backFromMulti = useCallback(() => {
+    fgEpochRef.current += 1;
+    setMultiOpen(false);
+    if (compactLayout) {
+      drawerViaBack.current = true;
+      setDrawerOpen(true);
+    } else {
+      setSidebarCollapsed(false);
+    }
+  }, [compactLayout]);
+
   const handleBack = useCallback((): boolean => {
     const s = settingsRef.current;
     if (s) {
@@ -1380,7 +1406,7 @@ ${event.payload.command}
       return true;
     }
     if (multiOpenRef.current) {
-      setMultiOpen(false);
+      backFromMulti();
       return true;
     }
     if (roomIdRef.current) {
@@ -1395,7 +1421,7 @@ ${event.payload.command}
     drawerViaBack.current = true;
     setDrawerOpen(true);
     return true;
-  }, [backActivityDetail, compactLayout, closeDrawer, openMultiChatSession]);
+  }, [backActivityDetail, backFromMulti, compactLayout, closeDrawer, openMultiChatSession]);
   const backNavArmed = isAndroidDevice() && compactLayout && !!status && !status.wizard_needed;
   useEffect(() => {
     if (!backNavArmed) return;
@@ -1853,6 +1879,18 @@ ${event.payload.command}
   >(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
   const draftByChat = useRef<Map<string, string>>(new Map());
+  const [excerptDrafts, setExcerptDrafts] = useState(new Map<string, ChatExcerpt[]>());
+  const excerptDraftsRef = useRef(excerptDrafts);
+  excerptDraftsRef.current = excerptDrafts;
+  const changeExcerpts = useCallback((id: string, items: ChatExcerpt[]) => {
+    setExcerptDrafts((prev) => {
+      if (!items.length && !prev.has(id)) return prev;
+      const next = new Map(prev);
+      if (items.length) next.set(id, items);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   const [photo, setPhoto] = useState<PhotoDraft | null>(null);
   const photoChatId = useRef<string | undefined>();
   photoChatId.current = photo?.chatId;
@@ -2088,6 +2126,7 @@ ${event.payload.command}
     cursorByChat.current.delete(chatId);
     snapshotTokens.current.delete(chatId);
     draftByChat.current.delete(chatId);
+    changeExcerpts(chatId, []);
     setPhoto((current) => current?.chatId === chatId ? null : current);
     // 旧记录的向前翻页游标/代次/进行中标记同样作废（新记录必须重新装载快照）。
     oldestCursorByChat.current.delete(chatId);
@@ -2150,7 +2189,7 @@ ${event.payload.command}
       }
     }
     seenChatIds.current.delete(chatId);
-  }, []);
+  }, [changeExcerpts]);
 
   /** 会话列表刷新串行化：每个调用都等到自己的请求完成；最新结果同步写入
    *  `chatsRef`（调用方随后立即读取也能看到），再发布 React 状态。 */
@@ -2188,7 +2227,7 @@ ${event.payload.command}
           askStateRef.current.chatRecordMax.get(c.chat_id) ?? 0,
         );
         if (c.record_id !== undefined && floor > 0 && c.record_id < floor) {
-          return { ...c, record_id: floor };
+          return { ...c, record_id: floor, unread_reply_id: old?.record_id === floor ? old.unread_reply_id : null };
         }
         return c;
       });
@@ -2224,7 +2263,7 @@ ${event.payload.command}
             !c.archived &&
             ((localChatIds.current.has(c.chat_id) &&
               (c.chat_id === activeIdRef.current || c.chat_id === photoChatId.current ||
-                draftByChat.current.get(c.chat_id))) ||
+                draftByChat.current.get(c.chat_id) || excerptDraftsRef.current.has(c.chat_id))) ||
               pendingFirstSend.current.has(c.chat_id)),
         )
         // 占位会话的**显式**标题以本地记账为准：在途回读比 React 提交先返回时，`prev`
@@ -3696,9 +3735,8 @@ ${event.payload.command}
       if (document.visibilityState !== "visible") return;
       void resyncChat(activeId);
       notifyFocus();
-      // 项目待归属补跑（r6-P2-c）：凭据回读失败被静默吞掉后，恢复可见时补一次
-      // 列表刷新——扫描凭据已持久登记，这里只需触发。
-      if (pendingProjectRef.current.size > 0) void refreshChats();
+      // 后台事件可能被系统丢弃。所有会话的未读状态与待归属都从列表恢复。
+      void refreshChats();
     };
     document.addEventListener("visibilitychange", onVisible);
     // 桌面上窗口重新获得焦点时不一定有 visibilitychange（没最小化，只是被别的窗口盖住）。
@@ -3874,28 +3912,6 @@ ${event.payload.command}
   );
 
   openChatRef.current = openChat;
-
-  // agent 就绪后拉取会话列表，并定位最近一个会话。
-  useEffect(() => {
-    if (agentState !== "ready") return;
-    void refreshChats().then(() => {
-      setChats((list) => {
-        if (!list.some((c) => c.chat_id === activeId) && list.length > 0) {
-          // 「最近一个」与侧栏的置顶优先排序无关——启动不该因为某个旧会话被
-          // 置顶而打开它（见 mostRecentChat）。
-          const latest = mostRecentChat(list);
-          if (latest) void openChat(latest.chat_id);
-        } else if (!restoredChats.current.has(activeId)) {
-          // 初始定位到最近会话；列表为空（全新库）也要初始化默认会话——
-          // 否则它的首批消息永远拿不到游标与 fork 锚点。
-          void openChat(activeId);
-        }
-        return list;
-      });
-    });
-    // 仅在就绪时执行一次。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentState]);
 
   // 原型属性名防护（P1-8）：合法导入的会话 ID 可能是 `constructor` 这类原型
   // 属性名——普通对象下标读到继承函数会误判忙碌。忙表读数一律走本助手
@@ -5679,7 +5695,7 @@ ${event.payload.command}
     targets: ChatsBulkChatRef[];
   } | null>(null);
   bulkOpenRef.current =
-    bulkCleanupOpen || batchDeleteConfirm !== null || batchArchiveConfirm !== null;
+    bulkCleanupOpen || batchDeleteConfirm !== null || batchArchiveConfirm !== null || !!groupDelete;
   // 模式与勾选收在同一个状态对象里：回执收敛、侧栏勾选、自动退出都以函数式
   // 更新排队（React 按 `prev` 合并），交错更新不再整对象互相覆盖。round 是选择
   // 轮次：手动「取消」/重新进入多选各 +1，批量请求发起时捕获——回执只收敛发起
@@ -5900,13 +5916,13 @@ ${event.payload.command}
   // forgetChat 清的是同一批东西，按行主键匹配——批量期间同键重建的会话不动），
   // 当前会话被删/被归档时在刷新后的列表里选下一条。
   const runBulkCleanup = useCallback(
-    (action: "archive" | "delete", includePinned: boolean, targets?: ChatsBulkChatRef[]) => {
+    (action: "archive" | "delete", includePinned: boolean, targets?: ChatsBulkChatRef[], groupId?: string) => {
       // 轮次在【点击确认的同一刻】固定（与调用方固定 targets 同步）：requestLeave
       // 可能因「未保存修改」确认框延后执行，若等放行后才读镜像，等待期间用户
       // 取消/重进多选会让旧清单绑定到新轮次，迟到回执又会清掉新一轮的勾选。
       const submitRound = bulkSelectRef.current.round;
       // 安卓抽屉里发起的批量先收抽屉：结果提示条不能被抽屉盖住（同层 z-50 之下）。
-      closeDrawer();
+      if (!groupId) closeDrawer();
       requestLeave(() => {
         void (async () => {
           if (bundleImportInFlight.current) {
@@ -5934,7 +5950,9 @@ ${event.payload.command}
           if (action === "delete") bulkDeleteInFlightRef.current = true;
           setBulkBusy(true);
           try {
-            const report = await api.chatsBulkCleanup(action, includePinned, targets);
+            const { cleanup: report, group_error } = groupId
+              ? await api.multiChatDelete(groupId, targets ?? [])
+              : { cleanup: await api.chatsBulkCleanup(action, includePinned, targets), group_error: null };
             const done = action === "delete" ? report.deleted : report.archived;
             const doneSet = new Set(done.map((e) => e.chat_id));
             // 记录身份复核：只清理「仍是回执那一行」的本地状态（列表里已无该会话
@@ -6153,7 +6171,16 @@ ${event.payload.command}
             if (report.skipped_pinned > 0) skipped.push(`跳过 ${report.skipped_pinned} 个已置顶`);
             if (report.skipped_failed > 0) skipped.push(`${report.skipped_failed} 个处理失败`);
             const skippedNote = skipped.length > 0 ? `（${skipped.join("，")}）` : "";
-            if (doneCount === 0 && report.skipped_failed > 0) {
+            if (groupId) {
+              if (group_error) {
+                setErrorToast(`已删除 ${doneCount} 个子会话${skippedNote}。${group_error}`);
+              } else {
+                setMultiTarget((current) => current === groupId ? null : current);
+                setMultiChats((groups) => groups.filter((g) => g.id !== groupId));
+                showNotice(doneCount ? `已删除分组及 ${doneCount} 个子会话` : "已删除分组");
+              }
+              void loadMultiChats();
+            } else if (doneCount === 0 && report.skipped_failed > 0) {
               setErrorToast(`批量${action === "delete" ? "清空" : "归档"}未完成${skippedNote}`);
             } else if (action === "delete") {
               showNotice(`已删除 ${doneCount} 个会话${skippedNote}`);
@@ -6175,6 +6202,7 @@ ${event.payload.command}
     [
       bumpChatEpoch,
       closeDrawer,
+      loadMultiChats,
       openChat,
       prepareChat,
       refreshChats,
@@ -7438,14 +7466,23 @@ ${event.payload.command}
     [closeCaptureDialog],
   );
 
-  // 识别可能跨越会话切换，按开始录音时的记录代次把纯文本追加到原草稿。
+  // 切换会话与转写回执可能被 React 合并提交。等目标草稿就位，再按录音时的
+  // 会话与记录代次分发，避免旧 activeIdRef 把转写追加到刚切入的会话。
+  const [transcripts, setTranscripts] = useState<{ chatId: string; epoch: number; text: string }[]>([]);
   const appendTranscript = (chatId: string, epoch: number, text: string) => {
-    if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) return;
-    ensureCaptureDraft(chatId);
-    const append = (prev: string) => prev ? prev + "\n" + text : text;
-    if (activeIdRef.current === chatId) setChatDraft(append);
-    else draftByChat.current.set(chatId, append(draftByChat.current.get(chatId) ?? ""));
+    setTranscripts((prev) => [...prev, { chatId, epoch, text }]);
   };
+  useLayoutEffect(() => {
+    if (!transcripts.length) return;
+    setTranscripts([]);
+    for (const { chatId, epoch, text } of transcripts) {
+      if ((chatEpochLiveRef.current.get(chatId) ?? 0) !== epoch) continue;
+      ensureCaptureDraft(chatId);
+      const append = (prev: string) => prev ? prev + "\n" + text : text;
+      if (activeId === chatId) setChatDraft(append);
+      else draftByChat.current.set(chatId, append(draftByChat.current.get(chatId) ?? ""));
+    }
+  }, [transcripts, activeId, ensureCaptureDraft]);
 
   // 系统返回键关一层弹层（与视觉层级无关，按打开先后响应；未注册的弹层
   // 返回键落到抽屉逻辑）。授权弹窗返回 = 拒绝（不响应会卡住队列，后端超时
@@ -7508,13 +7545,18 @@ ${event.payload.command}
         skipMultiLeave?: boolean;
         skipLeaveGuard?: boolean;
         returnToGroup?: string | null;
+        notificationRecord?: number;
       },
     ) => {
+      // 通知可能跨进程保留，旧通知不能打开同名重建的新记录。
+      const targetExists = () => opts?.notificationRecord
+        ? chatsRef.current.some((c) => c.chat_id === id && c.record_id === opts.notificationRecord)
+        : id.startsWith("bot-") || chatsRef.current.some((c) => c.chat_id === id);
       // 显式前景导航：推进代次（receive 回执用它判断导航意图是否已被更新
       // 的点击取代；codex r2 P2）。递归重入再 +1 无副作用（回执在递归前
       // 已结算）。
       fgEpochRef.current += 1;
-      if (!id.startsWith("bot-") && !chatsRef.current.some((c) => c.chat_id === id)) {
+      if (!targetExists()) {
         setErrorToast("会话已经不存在了");
         void refreshChats();
         return;
@@ -7524,7 +7566,7 @@ ${event.payload.command}
         // 过的旧脏不重复弹窗（版本变化视为新脏）。
         const dirtyAtEntry = fileDirtyRef.current;
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
-        if (!id.startsWith("bot-") && !chatsRef.current.some((c) => c.chat_id === id)) {
+        if (!targetExists()) {
           setErrorToast("会话已经不存在了");
           void refreshChats();
           return;
@@ -7576,18 +7618,13 @@ ${event.payload.command}
           // 不关对比页。
           const admitted = await requestMultiNav(
             undefined,
-            () =>
-              id.startsWith("bot-") ||
-              chatsRef.current.some((c) => c.chat_id === id),
+            targetExists,
             // 关页前的脏文件终判（codex r13 dsh P1）。
             makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry),
           );
           if (!admitted) {
             // 终判/许可失败时目标可能已消失（codex r13 dsh P2）：可见提示。
-            if (
-              !id.startsWith("bot-") &&
-              !chatsRef.current.some((c) => c.chat_id === id)
-            ) {
+            if (!targetExists()) {
               setErrorToast("会话已经不存在了");
               void refreshChats();
             }
@@ -7595,17 +7632,30 @@ ${event.payload.command}
           }
           // 等待取消回执期间目标可能已被删除（codex r11 P2）：提交导航前
           // 重新核对身份。
-          if (
-            !id.startsWith("bot-") &&
-            !chatsRef.current.some((c) => c.chat_id === id)
-          ) {
+          if (!targetExists()) {
             setErrorToast("会话已经不存在了");
             void refreshChats();
             return;
           }
         }
+        if (opts?.notificationRecord) {
+          setDocReaders((prev) => prev.map((r) =>
+            r.minimized ? r : { ...r, minimizeRequested: true }));
+        }
         returnGroupRef.current = opts?.returnToGroup ?? null;
-        void openChat(id);
+        const unread = chatsRef.current.find((c) => c.chat_id === id)?.unread_reply_id;
+        void openChat(id).then(async () => {
+          if (!unread) return;
+          // 后台已打开过的会话有缓存，切回仍需补读丢失的尾部事件。
+          await resyncChat(id);
+          if (!opts?.notificationRecord) return;
+          requestAnimationFrame(() => {
+            if (activeIdRef.current === id && fgEpochRef.current === epoch && targetExists()) {
+              chatWrapRef.current?.querySelector(`[data-reply-id="${unread}"]`)
+                ?.scrollIntoView({ block: "nearest" });
+            }
+          });
+        });
         })();
       };
       // revive 递归重入时入口守卫已由调用方按最新状态终判（codex r13
@@ -7619,8 +7669,94 @@ ${event.payload.command}
       openChat,
       refreshChats,
       requestMultiNav,
+      resyncChat,
     ],
   );
+
+  // 冷启动优先定位通知目标。只消费原生返回的点击，不从启动参数猜测会话。
+  const openChatCheckedRef = useRef(openChatChecked);
+  openChatCheckedRef.current = openChatChecked;
+  const openingNotification = useRef(0);
+  useEffect(() => {
+    if (agentState !== "ready") return;
+    const android = isAndroidDevice();
+    const locate = async (initial: boolean) => {
+      const epoch = fgEpochRef.current;
+      openingNotification.current++;
+      try {
+        const target = android ? await api.takeDoneChat().catch(() => null) : null;
+        if (!initial && !target) return;
+        const list = await refreshChatsRef.current();
+        if (fgEpochRef.current !== epoch) return;
+        if (target) {
+          const chat = list.find((c) => c.chat_id === target.chat_id);
+          if (chat && target.record_id > 0 && chat.record_id === target.record_id) {
+            openChatCheckedRef.current(target.chat_id, { notificationRecord: chat.record_id });
+            return;
+          }
+          setErrorToast("通知对应的会话已不存在");
+        }
+        if (!initial) return;
+        const active = activeIdRef.current;
+        const latest = !list.some((c) => c.chat_id === active) && mostRecentChat(list);
+        // 启动定位不受置顶排序影响，空库也需要初始化默认会话游标。
+        void openChatRef.current?.(latest ? latest.chat_id : active);
+      } finally {
+        openingNotification.current--;
+      }
+    };
+    void locate(true);
+    if (!android) return;
+    const resume = () => {
+      if (document.visibilityState === "visible") void locate(false);
+    };
+    window.addEventListener("rclaw-turn-done-open", resume);
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.removeEventListener("rclaw-turn-done-open", resume);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [agentState]);
+
+  const currentChat = chats.find((c) => c.chat_id === activeId);
+  const unreadReply = currentChat?.unread_reply_id;
+  const currentRecord = currentChat?.record_id;
+  const canRead = agentState === "ready" && askDialogAvailable && !otherOverlayOpen && !docsVisible;
+  useEffect(() => {
+    if (!unreadReply || !currentRecord || !canRead) return;
+    // 仅在本会话有未读时检查。回复连续可见后再确认，避免切页、遮罩和快速滚过误读。
+    let visible = false;
+    let sending = false;
+    const check = () => {
+      if (sending) return;
+      if (openingNotification.current || document.visibilityState !== "visible" ||
+          !document.hasFocus() || !replyVisible(chatWrapRef.current, unreadReply)) {
+        visible = false;
+        return;
+      }
+      if (!visible) {
+        visible = true;
+        return;
+      }
+      sending = true;
+      void api.chatReplyRead(activeId, currentRecord, unreadReply)
+        .then(() => refreshChatsRef.current())
+        .catch(() => { visible = false; })
+        .finally(() => { sending = false; });
+    };
+    // Android 可能在后台冻结计时器。回到前台时重新计算可见时间。
+    const reset = () => { visible = false; };
+    const timer = window.setInterval(check, 400);
+    window.addEventListener("blur", reset);
+    document.addEventListener("visibilitychange", reset);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("blur", reset);
+      document.removeEventListener("visibilitychange", reset);
+    };
+  }, [activeId, currentRecord, unreadReply, canRead]);
 
   /** 打开活动覆盖层（可选直达某条执行详情）。 */
   const openActivity = useCallback(
@@ -8039,7 +8175,7 @@ ${event.payload.command}
           {!multiOpen && !otherOverlayOpen && !docsVisible && activeGroup && (
             <button onClick={() => openMultiChatSession(activeGroup.id)}
               className="truncate border-b border-[#2a2f3a] bg-[#141821] px-4 py-2 text-left text-xs text-indigo-300">
-              ← 返回多会话 · {activeGroup.title}
+              ← 返回并行对话 · {activeGroup.title}
             </button>
           )}
           {!multiOpen && (
@@ -8105,8 +8241,13 @@ ${event.payload.command}
                 onOpenDoc={openDocReader}
               workspacePendingFor={workspacePendingFor}
                 draft={chatDraft}
+                referenceChats={chats}
+                referenceGroups={multiChats}
+                excerpts={excerptDrafts.get(activeId)}
+                onExcerptsChange={changeExcerpts}
                 onDraftChange={setChatDraft}
                 onCapture={isAndroidDevice() ? startCapture : undefined}
+                recordingBlocked={!askDialogAvailable}
                 captureInFlight={captureInFlight}
                 photo={photo}
                 onPhotoClose={(rel) => setPhoto((current) => current?.rel === rel ? null : current)}
@@ -8168,11 +8309,14 @@ ${event.payload.command}
               <MultiChatView
                 key={multiTarget ?? "new"}
                 groupId={multiTarget}
+                visit={multiVisit}
                 briefs={multiChats}
                 chats={chats}
+                pendingAskChats={pendingAskChats}
                 entries={entriesByChat}
                 isBusy={(id) => isBusyTrue(busyByChat, id)}
-                onClose={() => setMultiOpen(false)}
+                onRestore={restoreChat}
+                onClose={backFromMulti}
                 onError={setErrorToast}
                 onOpen={(id) => {
                   // 新建分组的回执不能关闭等待期间打开的设置或文档。
@@ -8182,7 +8326,8 @@ ${event.payload.command}
                 onMember={(id) => {
                   openChatChecked(id, { returnToGroup: multiTarget });
                 }}
-                onRefresh={async () => {
+                onRefresh={async (created) => {
+                  if (created) setMultiChats((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
                   const [rows] = await Promise.all([refreshChats({ throwOnError: true }), loadMultiChats()]);
                   return rows;
                 }}
@@ -8192,7 +8337,7 @@ ${event.payload.command}
                     { expectedRecordId: recordId },
                   ))
                 }
-                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible}
+                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible || !!groupDelete}
                 blockPointer={drawerOpen}
               />
             )}
@@ -8484,7 +8629,7 @@ ${event.payload.command}
               doc={entry.target}
               minimized={entry.minimized}
               forceMinimize={
-                (otherOverlayOpen && !docBrowserOpen) ||
+                entry.minimizeRequested || (otherOverlayOpen && !docBrowserOpen) ||
                 (!entry.minimized && id !== newestVisibleReaderId)
               }
               onEditingStateChange={(editing, dirty, confirmOpen) => {
@@ -9064,18 +9209,15 @@ ${event.payload.command}
       )}
 
       {groupDelete && permQueue.length === 0 && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div role="alertdialog" aria-label="删除分组" className="mx-4 w-96 rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 text-sm text-gray-200">
-            <h2 className="break-words font-semibold">删除「{groupDelete.title}」？</h2>
-            <p className="my-3 text-gray-400">{groupDelete.id.startsWith("ms-")
-              ? "分组和总结将删除，独立会话仍保留在侧栏。"
-              : "旧版对比记录和总结将一并删除。"}</p>
-            <div className="flex justify-end gap-3">
-              <button className="px-3 py-2" onClick={() => setGroupDelete(null)}>取消</button>
-              <button className="rounded-lg bg-red-500 px-3 py-2 text-white" onClick={() => void confirmGroupDelete(groupDelete.id)}>删除</button>
-            </div>
-          </div>
-        </div>
+        <MultiChatDeleteDialog key={groupDelete.id} {...groupDelete}
+          groups={multiChats} chats={chats} refreshChats={refreshChats}
+          busy={bulkBusy} isBusy={(id) => isBusyTrue(busyByChat, id)}
+          onCancel={() => setGroupDelete(null)}
+          onConfirm={(targets) => {
+            setGroupDelete(null);
+            runBulkCleanup("delete", true, targets, groupDelete.id);
+          }}
+        />
       )}
       {/* 删除会话确认（不可恢复；区别于可撤销的「归档」）。 */}
       {deleteConfirm && permQueue.length === 0 && (
@@ -9242,7 +9384,7 @@ ${event.payload.command}
           >
             <h2 className="text-sm font-semibold text-gray-100">清空 / 归档全部会话</h2>
             <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
-              范围包括侧栏里的多会话成员。分组及总结需单独删除。
+              范围包括并行对话中的子会话。分组及总结需单独删除。
             </p>
             <div className="mt-3 space-y-1.5">
               <label className="flex cursor-pointer items-start gap-2">

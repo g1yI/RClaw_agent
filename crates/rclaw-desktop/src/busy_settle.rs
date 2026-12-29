@@ -61,7 +61,7 @@ impl TurnObserver for BusySettleObserver {
         }
     }
 
-    fn turn_terminal(&self, _msg: &rclaw_core::BusMessage, _reply: &str) {}
+    fn turn_terminal(&self, _msg: &rclaw_core::BusMessage, _reply: &str, _saved: Option<(i64, i64)>) {}
 
     // 不参与工具事件组装过滤（r11 P2）：让 Composite 沿用 ToolEventObserver 的
     // 通道/GUI 就绪判断。

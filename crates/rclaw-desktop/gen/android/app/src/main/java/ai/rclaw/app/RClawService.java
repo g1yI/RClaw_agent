@@ -658,7 +658,7 @@ public final class RClawService extends Service {
                 stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        Notification.Builder builder = AppNotifications.builder(this, CHANNEL_ID)
+        Notification.Builder builder = AppNotifications.builder(this, CHANNEL_ID, busy)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(bigText))

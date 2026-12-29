@@ -17,6 +17,7 @@ class MainActivity : TauriActivity() {
     // GUI 装配依赖 filesDir，必须在 tauri app setup 前就绪），再拉起前台服务——
     // 服务负责安装内置 skill、组装启动配置并 nativeStart（含无头共享运行时）。
     NativeBridge.setContext(application)
+    TurnNotifications.accept(this, intent)
     NativeBridge.init(filesDir)
     // C2 §8.15 首迁见证：必须在任何装配（GUI setup / 服务 nativeStart）之前落盘，
     // 门禁只在首次迁移时读它（R17 P1-09）。
@@ -66,6 +67,7 @@ class MainActivity : TauriActivity() {
    *  → 呼出侧边栏 → 退出应用；前端未装载（向导/启动期）时按系统默认退出。 */
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    notificationWebView = webView
     // C2：登记本代 WebView 的 JNI 身份；Rust 的页面完成回调只认同一实例。
     NativeBridge.hostWebViewCreated(hostGeneration, webView)
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -90,6 +92,12 @@ class MainActivity : TauriActivity() {
   /** 系统分享（应用已在前台时经 onNewIntent 送达，singleTask 不会重建 Activity）。 */
   override fun onNewIntent(intent: Intent) {
     AppConfig.trace(this, "activity-onNewIntent action=${intent.action}")
+    // 前台拉下通知栏点进来时 WebView 可能没有 visibilitychange。事件只负责唤醒，
+    // 会话标识经已校验的一次性 JNI 入口领取，不拼进脚本。
+    if (TurnNotifications.accept(this, intent)) {
+      notificationWebView?.evaluateJavascript(
+        "window.dispatchEvent(new Event('rclaw-turn-done-open'))", null)
+    }
     ShareReceiver.handle(this, intent)
     // Activity 存活路径：webview 必已就绪，直接展开。
     if (intent?.getBooleanExtra("open_browser", false) == true) {
@@ -112,6 +120,7 @@ class MainActivity : TauriActivity() {
   }
 
   private var pendingOpenBrowser = false
+  private var notificationWebView: WebView? = null
   /** C2 宿主代次（onCreate 登记，onDestroy 撤销；0 = 未登记）。 */
   private var hostGeneration: Long = 0L
 
@@ -151,6 +160,7 @@ class MainActivity : TauriActivity() {
   override fun onRetainCustomNonConfigurationInstance(): Any = CONFIG_REBUILD_TOKEN
 
   override fun onDestroy() {
+    notificationWebView = null
     AppConfig.trace(this, "activity-onDestroy isFinishing=$isFinishing")
     // C2：只撤销自己这一代（新代先登记、旧代后销毁是配置重建的固定时序）。
     // 与 Tao/wry 的窗口移除条件一致：非配置重建的销毁都会移除 Rust 主窗

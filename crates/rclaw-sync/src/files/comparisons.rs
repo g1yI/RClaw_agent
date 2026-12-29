@@ -300,17 +300,36 @@ fn clean(spec: &Rows, value: &mut Value) {
     }
 }
 
+fn deleted(tx: &Connection, key: &str) -> Result<bool> {
+    Ok(matches!(
+        super::row(tx, records::REGISTER, key)?.map(|r| r.op),
+        Some(crate::op::Op::RecordSet {
+            value: Value::Null,
+            ..
+        })
+    ))
+}
+
 // 先在同一事务里重建完整的离线分支。新行只携带可移植字段，不复制发送授权。
 fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
     let mut rows = Vec::new();
-    let mut changed = records::unseen_local(tx,s,"comparison",&format!("chats/{chat}/{chat}"))? || tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE json_extract(op,'$.domain')='comparison' AND json_extract(op,'$.key') GLOB ?1)",
-        [format!("*/{chat}/*")],|r|r.get::<_,bool>(0))?;
+    // 同一总结的新增和删除可能还一起留在发件箱。只为仍存在的新增保留分支。
+    let mut changed = records::unseen_local(tx, s, "comparison", &format!("chats/{chat}/{chat}"))?
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE json_extract(op,'$.domain')='comparison'
+               AND json_extract(op,'$.key') GLOB ?1 AND (json_extract(op,'$.key') NOT GLOB 'summaries/*'
+               OR json_extract(op,'$.value[0]') IN (SELECT id FROM free_multi_summaries WHERE chat_id=?2)))",
+            rusqlite::params![format!("*/{chat}/*"), chat],
+            |r| r.get::<_, bool>(0),
+        )?;
     for spec in &TABLES {
         for (id, text) in spec.read(tx, chat)? {
             let mut v: Value = serde_json::from_str(&text)?;
             clean(spec, &mut v);
             let key = format!("comparison/{}/{chat}/{id}", spec.name);
+            if spec.name == "summaries" && deleted(tx, &key)? {
+                continue;
+            }
             if !changed {
                 let hash = crate::crypto::sha256_hex(v.to_string().as_bytes());
                 changed = db::state_get(tx, records::BASE, &key)?.and_then(|base| base.hash)
@@ -392,18 +411,7 @@ fn sync_chat(
     if busy {
         return Ok(());
     }
-    if matches!(
-        super::row(
-            tx,
-            records::REGISTER,
-            &format!("comparison/chats/{chat}/{chat}")
-        )?
-        .map(|r| r.op),
-        Some(crate::op::Op::RecordSet {
-            value: Value::Null,
-            ..
-        })
-    ) {
+    if deleted(tx, &format!("comparison/chats/{chat}/{chat}"))? {
         keep_followup(tx, s, chat)?;
     }
     let mut table = Table {
@@ -444,6 +452,18 @@ mod tests {
     use crate::testing::Device;
     use records::exchange;
 
+    fn summary(chat: &str, id: &str, ts: i64) -> rclaw_store::web_store::MultiSummary {
+        rclaw_store::web_store::MultiSummary {
+            id: id.into(),
+            chat_id: chat.into(),
+            round_id: None,
+            summarizer: "local".into(),
+            template: "standard".into(),
+            content: id.into(),
+            ts,
+        }
+    }
+
     #[test]
     fn synced_followup_supersedes_the_previous_local_answer() {
         use rclaw_core::{Message, Role};
@@ -474,6 +494,77 @@ mod tests {
             .unwrap();
         exchange(&b, &a);
         assert!(store.latest_group_answer(member).unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_a_summary_preserves_concurrent_additions_and_rejects_stale_copies() {
+        use rclaw_store::web_store::FreeMultiStore;
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.comparisons = true;
+        b.settings.scopes.comparisons = true;
+        let left = FreeMultiStore::new(a.ctx.env.sessions.clone());
+        let right = FreeMultiStore::new(b.ctx.env.sessions.clone());
+        let chat = "ms-123-abcdef";
+        left.create_session_group(chat, "比较", 2, 1).unwrap();
+        let removed = summary(chat, "summary-1", 2);
+        let kept = summary(chat, "summary-2", 3);
+        let added = summary(chat, "summary-3", 4);
+        left.append_summary(&removed).unwrap();
+        left.append_summary(&kept).unwrap();
+        exchange(&a, &b);
+        assert_eq!(right.summaries(chat).unwrap().len(), 2);
+        left.delete_summaries(chat, std::slice::from_ref(&removed.id))
+            .unwrap();
+        right.append_summary(&added).unwrap();
+        exchange(&a, &b);
+        exchange(&b, &a);
+        assert_eq!(
+            right.summaries(chat).unwrap(),
+            [kept.clone(), added.clone()]
+        );
+
+        // 恢复了旧本地数据的设备重新同步，不能把删掉的总结当作新增再次发布。
+        right.append_summary(&removed).unwrap();
+        exchange(&b, &a);
+        exchange(&a, &b);
+        for store in [left, right] {
+            assert_eq!(
+                store.summaries(chat).unwrap(),
+                [kept.clone(), added.clone()]
+            );
+            assert_eq!(store.participants(chat).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn summary_deletions_alone_do_not_resurrect_a_deleted_group() {
+        use rclaw_store::web_store::FreeMultiStore;
+        for sealed in [false, true] {
+            let (mut a, mut b) = (Device::new(), Device::new());
+            a.settings.scopes.comparisons = true;
+            b.settings.scopes.comparisons = true;
+            let left = FreeMultiStore::new(a.ctx.env.sessions.clone());
+            let right = FreeMultiStore::new(b.ctx.env.sessions.clone());
+            let chat = "ms-123-abcdef";
+            left.create_session_group(chat, "比较", 2, 1).unwrap();
+            left.append_summary(&summary(chat, "old", 2)).unwrap();
+            exchange(&a, &b);
+            right.append_summary(&summary(chat, "draft", 3)).unwrap();
+            reconcile(&b.ctx, &b.settings, &mut FilesReport::default()).unwrap();
+            right
+                .delete_summaries(chat, &["old".into(), "draft".into()])
+                .unwrap();
+            reconcile(&b.ctx, &b.settings, &mut FilesReport::default()).unwrap();
+            if sealed {
+                crate::testing::seal_all(&b);
+            }
+            left.delete_chat(chat).unwrap();
+            exchange(&a, &b);
+            exchange(&b, &a);
+            for store in [left, right] {
+                assert!(store.list_chat_briefs().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

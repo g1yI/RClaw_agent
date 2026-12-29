@@ -336,6 +336,14 @@ fn model_state_lists_three_models_and_current() {
     assert_eq!(state.model, "glm-5.3");
     assert_eq!(state.provider, "zhipu");
     assert_eq!(state.models.len(), 12);
+    assert!(state
+        .models
+        .iter()
+        .any(|m| m.model == "qwen3.8-omni-flash" && m.supports_audio));
+    assert!(state
+        .models
+        .iter()
+        .any(|m| m.model == "deepseek-flash" && !m.supports_audio));
     // 新增三家 provider 的候选模型 + 档位集（与 MODEL_PROFILES / thinking.rs 同口径）。
     let efforts_of = |model: &str| -> Vec<String> {
         let found = state
@@ -389,7 +397,10 @@ fn model_state_lists_three_models_and_current() {
         efforts_of("qwen3.8-flash")
     );
     // qwen3.5（不在选择器白名单，无候选）；kimi-k3 / k3.1-pro：low/high/max。
-    assert_eq!(efforts_of("kimi-k3.2-flash"), vec!["low", "high", "max"]);
+    assert_eq!(
+        efforts_of("kimi-k3.2-flash"),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
     assert_eq!(efforts_of("kimi-k3.1-pro"), vec!["low", "high", "max"]);
     assert_eq!(efforts_of("kimi-k3"), vec!["low", "high", "max"]);
     // hy4 / hy4-flash：官方仅 high / no_think（关闭由 disabled 表达）；

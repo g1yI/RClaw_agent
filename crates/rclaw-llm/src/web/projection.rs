@@ -335,7 +335,7 @@ fn estimate_tokens(text: &str) -> usize {
     ascii.div_ceil(4).saturating_add(non_ascii)
 }
 
-const MEDIA_TOKEN_COST: usize = 1024;
+pub const MEDIA_TOKEN_COST: usize = 1024;
 #[allow(dead_code)]
 const TURN_OVERHEAD_TOKENS: usize = 16;
 

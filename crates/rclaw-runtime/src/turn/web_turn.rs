@@ -1198,6 +1198,7 @@ impl TurnManager {
             // Web 轮内的取消确认：可证明的 Web 来源，走专用事务置 1 并推进版本；
             // 模型元数据与确认行**同一事务**落库（与付费路径同口径）。
             let model_meta = rclaw_store::ModelMetaRecord {
+                usage: None,
                 provider: model.vendor().id().to_string(),
                 model: model.label.clone(),
                 effort: effort.clone(),
@@ -1268,6 +1269,10 @@ impl TurnManager {
                         None => {}
                     }
                 }
+                let usage = rclaw_store::usage::TurnUsage {
+                    web: true,
+                    ..super::usage::InputEstimate::web(&projection).finish(&outcome)
+                };
                 let reply = outcome.text;
                 let mut blocks = vec![ContentBlock::text(reply.clone())];
                 if let Some(reasoning) = outcome.reasoning.as_ref() {
@@ -1308,6 +1313,7 @@ impl TurnManager {
                 // 模型元数据与答复**同一事务**落库：免费网页模型的档位/搜索是会话
                 // 选择的直接事实，display 用目录里的 label。
                 let model_meta = rclaw_store::ModelMetaRecord {
+                    usage: Some(usage),
                     provider: model.vendor().id().to_string(),
                     model: model.label.clone(),
                     effort: effort.clone(),
@@ -1331,12 +1337,13 @@ impl TurnManager {
                         Some(&model_meta),
                     )
                 });
-                match committed {
-                    Some(Ok(_)) => {
+                let saved = match committed {
+                    Some(Ok(ids)) => {
                         // 答复与票据收尾同事务成功：解除 Drop 的拒绝责任。
                         if let Some(scope) = pending_scope.as_mut() {
                             scope.armed = false;
                         }
+                        ids
                     }
                     Some(Err(error)) => {
                         self.reject_ticket(Some(&ticket)).await;
@@ -1350,8 +1357,8 @@ impl TurnManager {
                             .await;
                         return super::drain_leftovers(&mut event_rx);
                     }
-                }
-                self.observe_terminal(&msg, &reply);
+                };
+                self.observe_result(&msg, &reply, true, Some(saved));
                 let mut reply_msg =
                     BusMessage::new(msg.channel.clone(), msg.chat_id.clone(), reply);
                 // 终态回执带原提交的 client_ref（r7 P1，同 turn.rs 终局口径）。

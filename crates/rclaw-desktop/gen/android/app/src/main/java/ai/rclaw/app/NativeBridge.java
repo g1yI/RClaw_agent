@@ -929,6 +929,14 @@ public final class NativeBridge {
         return true;
     }
 
+    static int recordAmplitude() {
+        return CaptureBridge.recordAmplitude();
+    }
+
+    static boolean recordHaptic() {
+        return CaptureBridge.recordHaptic();
+    }
+
     /** 保存到系统相册（MediaStore；kind: photo|video|audio）。 */
     static String saveToGallery(String absPath, String kind) {
         return CaptureBridge.saveToGallery(absPath, kind);
@@ -973,8 +981,6 @@ public final class NativeBridge {
     // turn 完成提醒、GUI 前后台门闸。
     // ------------------------------------------------------------------
 
-    private static final String DONE_CHANNEL_ID = "rclaw_done";
-    private static final int DONE_NOTIFICATION_ID = 1002;
     /** ask_user 待应答通知渠道（与「任务完成」分离；每问一个通知，散列 ID）。 */
     private static final String ASK_USER_CHANNEL_ID = "rclaw_ask_user";
     private static final int ASK_USER_NOTIFICATION_ID_BASE = 2000;
@@ -1065,42 +1071,20 @@ public final class NativeBridge {
         return context != null && KeepAliveGuide.openOemSettings(context);
     }
 
-    /** turn 收尾提醒（独立「任务完成」通道，有声/横幅；autoCancel 点开进应用）。
-     *  调用方（Rust）已按前台门闸过滤。 */
-    static void notifyTurnDone(String text) {
-        android.content.Context context = appContext;
-        if (context == null || text == null || text.isEmpty()) {
-            return;
+    static void notifyTurnDone(String channel, String chatId, long recordId, long replyId, String text) {
+        if (appContext != null) {
+            TurnNotifications.post(appContext, channel, chatId, recordId, replyId, text);
         }
-        try {
-            android.app.NotificationManager manager =
-                    context.getSystemService(android.app.NotificationManager.class);
-            if (manager == null) {
-                return;
-            }
-            manager.createNotificationChannel(new android.app.NotificationChannel(
-                    DONE_CHANNEL_ID,
-                    context.getString(R.string.done_channel),
-                    android.app.NotificationManager.IMPORTANCE_DEFAULT));
-            android.content.Intent open = new android.content.Intent(context, MainActivity.class);
-            android.app.PendingIntent openIntent = android.app.PendingIntent.getActivity(
-                    context,
-                    2,
-                    open,
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                            | android.app.PendingIntent.FLAG_IMMUTABLE);
-            android.app.Notification notification =
-                    AppNotifications.builder(context, DONE_CHANNEL_ID)
-                            .setContentTitle(context.getString(R.string.turn_done_title))
-                            .setContentText(text)
-                            .setStyle(new android.app.Notification.BigTextStyle().bigText(text))
-                            .setContentIntent(openIntent)
-                            .setAutoCancel(true)
-                            .build();
-            manager.notify(DONE_NOTIFICATION_ID, notification);
-        } catch (RuntimeException error) {
-            android.util.Log.e("NativeBridge", "notifyTurnDone failed", error);
+    }
+
+    static void cancelTurnDone(String chatId, long recordId, long replyId) {
+        if (appContext != null) {
+            TurnNotifications.read(appContext, chatId, recordId, replyId);
         }
+    }
+
+    static String takeDoneChat() {
+        return TurnNotifications.take();
     }
 
     /** ask_user 待应答通知（独立「提问确认」通道，有声/横幅；autoCancel 点开进应用）。

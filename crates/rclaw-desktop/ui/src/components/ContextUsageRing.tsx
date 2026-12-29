@@ -21,8 +21,7 @@ function ringColor(ratio: number): string {
  *
  * - 24×24 viewBox、半径 10、线宽 4：底环 25% 透明，进度环 dasharray/dashoffset
  *   从 12 点方向顺时针增长（`-rotate-90`）。
- * - 点击弹出“上下文容量”：已用/总量/百分比、进度条，以及「历史消息 / 系统与工具」
- *   两个来源拆分（RClaw 的 usage_snapshot 提供 history_used 与 request_used）。
+ * - 点击弹出“上下文容量”：已用/总量/百分比、进度条，以及历史、系统和工具占用及压缩阈值。
  * - 数据由 App 每 5s 轮询 `usage_snapshot` 传入；没有快照时整体隐藏。
  */
 export default function ContextUsageRing({
@@ -56,7 +55,7 @@ export default function ContextUsageRing({
       const viewportTop = vv?.offsetTop ?? 0;
       const viewportWidth = vv?.width ?? window.innerWidth;
       const viewportHeight = vv?.height ?? window.innerHeight;
-      const width = Math.max(0, Math.min(256, viewportWidth - 16));
+      const width = Math.max(0, Math.min(320, viewportWidth - 16));
       // 锚点与可视视口求交：锚点完全不可见（或被软键盘压到屏外）时不再按
       // 锚点坐标推算方向，直接隐藏；监听器会在锚点重新可见时恢复。
       const anchorVisible =
@@ -125,9 +124,14 @@ export default function ContextUsageRing({
   const radius = 10;
   const circumference = 2 * Math.PI * radius;
   const history = Math.min(Math.max(usage.history_used, 0), used);
-  const overhead = Math.max(used - history, 0);
-  const historyPercent = total > 0 ? (history / total) * 100 : 0;
-  const overheadPercent = total > 0 ? (overhead / total) * 100 : 0;
+  const tools = Math.min(used - history, Math.max(usage.tools_used, 0));
+  const parts = [
+    { label: "历史消息", value: history, color: "bg-indigo-400" },
+    { label: "系统与动态上下文", value: used - history - tools, color: "bg-sky-400" },
+    { label: "工具定义", value: tools, color: "bg-amber-400" },
+  ];
+  const threshold = usage.compression_threshold;
+  const count = (n: number) => n.toLocaleString("zh-CN");
 
   return (
     <div ref={rootRef} className="relative">
@@ -173,62 +177,42 @@ export default function ContextUsageRing({
         <div
           role="dialog"
           aria-label="上下文容量"
-          style={
-            pos
-              ? {
-                  position: "fixed",
-                  left: pos.left,
-                  top: pos.top,
-                  bottom: pos.bottom,
-                  width: pos.width,
-                  maxHeight: pos.maxHeight,
-                }
-              : {
-                  position: "fixed",
-                  left: 8,
-                  bottom: 56,
-                  width: Math.min(256, window.innerWidth - 16),
-                }
-          }
-          className="z-50 overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#161a22] p-3 text-xs shadow-2xl"
+          style={{ position: "fixed", ...pos }}
+          className="z-50 overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#161a22] p-4 text-xs text-gray-300 shadow-2xl"
         >
-          <div className="mb-2 flex items-center gap-3">
-            <span className="text-[13px] font-medium text-gray-200">上下文容量</span>
-            <span className="ml-auto font-mono text-[11px] text-gray-400">
-              {formatTokens(used)}/{formatTokens(total)}（{percent}%）
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <h3 className="font-medium text-gray-100">上下文窗口</h3>
+            <strong className={ringColor(ratio)}>已用 {percent}%</strong>
+          </div>
+          <div className="mt-2 flex flex-wrap items-baseline justify-between gap-1 tabular-nums">
+            <span>{count(used)} / {count(total)}</span>
+            <span className={used > total ? "text-red-400" : "text-gray-400"}>
+              {used > total ? "超出" : "剩余"} {count(Math.abs(total - used))} Token
             </span>
           </div>
-          <div className="h-2 overflow-hidden rounded-full bg-[#232937]">
-            <div
-              className={`h-full rounded-full ${
-                ratio >= 0.85
-                  ? "bg-red-400"
-                  : ratio >= 0.6
-                    ? "bg-amber-400"
-                    : "bg-indigo-400"
-              }`}
-              style={{ width: `${Math.max(ratio * 100, 1)}%` }}
-            />
+          <div className="my-3 flex h-2 overflow-hidden rounded-full bg-[#232937]">
+            {parts.map(({ label, value, color }) => (
+              <span key={label} className={color} style={{ width: `${100 * value / Math.max(used, total)}%` }} />
+            ))}
           </div>
-          <div className="mt-2 space-y-1">
-            <div className="flex items-center gap-2 text-gray-400">
-              <span className="h-2 w-2 shrink-0 rounded-sm bg-indigo-400" />
-              <span className="min-w-0 truncate">历史消息</span>
-              <span className="ml-auto shrink-0 font-mono text-gray-300">
-                {formatTokens(history)}（{historyPercent.toFixed(1)}%）
-              </span>
-            </div>
-            <div className="flex items-center gap-2 text-gray-400">
-              <span className="h-2 w-2 shrink-0 rounded-sm bg-sky-400" />
-              <span className="min-w-0 truncate">系统与工具</span>
-              <span className="ml-auto shrink-0 font-mono text-gray-300">
-                {formatTokens(overhead)}（{overheadPercent.toFixed(1)}%）
-              </span>
-            </div>
+          <dl className="space-y-1.5">
+            {parts.map(({ label, value, color }) => (
+              <div key={label} className="flex items-center gap-2">
+                <dt className="flex items-center gap-2">
+                  <span className={`h-2 w-2 shrink-0 rounded-sm ${color}`} />
+                  {label}
+                </dt>
+                <dd className="ml-auto tabular-nums">{count(value)}</dd>
+              </div>
+            ))}
+          </dl>
+          <div className="mt-3 border-t border-[#2a2f3a] pt-2 text-[11px] leading-relaxed text-gray-400">
+            {!usage.compression_enabled ? "自动摘要已关闭，超出窗口时将裁剪历史。"
+              : threshold <= 0 ? "未设置自动摘要阈值。"
+              : used >= threshold ? "已达自动摘要阈值，将在符合条件时压缩历史。"
+              : `距自动摘要阈值还剩 ${count(threshold - used)} Token。`}
+            <p>按当前运行预算估算，包含下一次请求会带上的内容。多次请求的用量另行累计。</p>
           </div>
-          <p className="mt-2 border-t border-[#252b36] pt-2 text-[10px] leading-relaxed text-gray-500">
-            提示词、工具调用和回复都会共享上下文窗口。容量是启动期预算（切换模型/重启后更新），数值为估算。
-          </p>
         </div>
       )}
     </div>

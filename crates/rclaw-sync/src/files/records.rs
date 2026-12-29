@@ -88,39 +88,43 @@ pub(crate) fn enabled(range: &Range, domain: &str) -> bool {
     }
 }
 
-// 房间实例和多模型对比的原标识不可复用。恢复必须有新标识，迟到的写入不能复活旧实例。
+// 房间、对比分组及每份总结的标识都不可复用。迟到的写入不能复活旧记录。
 fn final_delete(domain: &str, key: &str) -> bool {
-    domain == "group" || (domain == "comparison" && key.starts_with("chats/"))
+    domain == "group"
+        || (domain == "comparison" && (key.starts_with("chats/") || key.starts_with("summaries/")))
 }
 
 // 只以本机确实落地的变更作为删除依据，收件箱及尚未写入群文件的发言不算。
-fn observed(conn: &Connection, domain: &str, key: &str) -> Result<Vec<String>> {
-    let (sql, pattern) = if domain == "group" {
+fn observed(conn: &Connection, domain: &str, key: &str, live_only: bool) -> Result<Vec<String>> {
+    // 总结是独立的叶子记录，没有需要保留为离线分支的子项。
+    if domain == "comparison" && key.starts_with("summaries/") {
+        return Ok(Vec::new());
+    }
+    let (sql, pattern, filter) = if domain == "group" {
         (
             "SELECT max(hlc) FROM (
             SELECT hlc FROM sync_state WHERE scope='record' AND key GLOB ?1 AND hash IS NOT NULL
             UNION ALL SELECT hlc FROM sync_state WHERE scope='record-base' AND key=?2
          ) GROUP BY substr(hlc,-16)",
             format!("group-line/{key}/*"),
+            Some(format!("group/{key}")),
         )
     } else {
+        // 发送分组删除时记录曾见过的全部版本。接收删除时，已删的总结不算离线新增。
+        let chat = key.rsplit('/').next().unwrap_or_default();
         (
             "SELECT max(hlc) FROM sync_state WHERE scope='record-base' AND key GLOB ?1
+             AND (?2 IS NULL OR key NOT GLOB 'comparison/summaries/*' OR key IN (
+               SELECT 'comparison/summaries/'||chat_id||'/'||id FROM free_multi_summaries WHERE chat_id=?2
+             ))
          GROUP BY substr(hlc,-16)",
-            format!(
-                "comparison/*/{}/*",
-                key.rsplit('/').next().unwrap_or_default()
-            ),
+            format!("comparison/*/{chat}/*"),
+            live_only.then(|| chat.to_owned()),
         )
     };
     let mut stmt = conn.prepare(sql)?;
-    stmt.raw_bind_parameter(1, pattern)?;
-    if domain == "group" {
-        stmt.raw_bind_parameter(2, format!("group/{key}"))?;
-    }
     let rows = stmt
-        .raw_query()
-        .mapped(|r| r.get(0))
+        .query_map(rusqlite::params![pattern, filter], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -143,7 +147,7 @@ pub(super) fn unseen_local(
     if seen.is_empty() {
         return Ok(false);
     }
-    Ok(observed(conn, domain, key)?.iter().any(|clock| {
+    Ok(observed(conn, domain, key, true)?.iter().any(|clock| {
         clock.rsplit_once('-').is_some_and(|(_, id)| {
             s.is_me(id)
                 && !seen
@@ -485,7 +489,7 @@ impl Table<'_> {
         let name = format!("{}/{key}", self.domain);
         let op = Op::RecordSet {
             seen: if local.is_null() && final_delete(self.domain, key) {
-                observed(self.conn, self.domain, key)?
+                observed(self.conn, self.domain, key, false)?
             } else {
                 Vec::new()
             },

@@ -74,6 +74,7 @@ pub(super) async fn verify_candidate_patch(
             stream: false,
         };
         crate::turn::request_budget::fit(&mut req, &runtime.opts, None);
+        let input = crate::turn::usage::InputEstimate::request(&req, false);
         let outcome = match tokio::time::timeout(
             std::time::Duration::from_secs(VERIFY_TIMEOUT_SECS),
             provider.chat(req),
@@ -90,6 +91,7 @@ pub(super) async fn verify_candidate_patch(
                 return None;
             }
         };
+        input.record(&runtime.transcript, provider, &outcome);
         if !outcome.wants_tools() {
             let verdict = outcome.text.trim();
             if verdict.is_empty() || !verdict.contains("VERIFIED") && !verdict.contains("ISSUES") {

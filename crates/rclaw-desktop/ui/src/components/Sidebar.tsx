@@ -18,13 +18,25 @@ import type {
   UsageSnapshot,
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
+import { sidebarSessions, type SidebarGroup } from "../lib/multiSession";
 import { formatRelativeTime } from "../lib/projectTime";
 import type { PendingProjects } from "../lib/projectView";
 import { syncTitle } from "../lib/syncUi";
 import { SyncMarkTags } from "./SyncBits";
+import { UnreadBadge } from "./UnreadBadge";
 import ScrollingTitle from "./ScrollingTitle";
 import { ActivityIcon, BotIcon, FilterIcon, GlobeIcon, ImportIcon, PlusIcon, SearchIcon, SweepIcon, UsersIcon } from "./NavIcons";
 import SidebarProjects, { CHAT_DRAG_TYPE } from "./SidebarProjects";
+
+function MultiChatIcon() {
+  return (
+    <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 3h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2Z" />
+      <path d="M21 8v13l-5-4H9m-2-9h6" />
+    </svg>
+  );
+}
 
 function DocIcon() {
   return (
@@ -150,7 +162,7 @@ export interface SidebarProps {
   onOpenBotChat: (name: string) => void;
   onOpenGroupCreate: () => void;
   onOpenMultiChat: () => void;
-  /** 多会话分组摘要（侧栏分组行；App 持有并刷新）。 */
+  /** 并行对话分组摘要（侧栏分组行；App 持有并刷新）。 */
   multiChats: MultiChatBrief[];
   /** 打开某个已存对比会话（App 设目标并拉起对比页）。 */
   onOpenMultiChatSession: (id: string) => void;
@@ -253,7 +265,7 @@ export default function Sidebar({
   compact,
   collapsed,
   onToggleCollapse,
-  chats,
+  chats: allChats,
   rooms,
   activeId,
   activeRoomId,
@@ -317,6 +329,7 @@ export default function Sidebar({
   onOpenProjectManagement,
   pendingAskChats,
 }: SidebarProps) {
+  const { chats, groups } = useMemo(() => sidebarSessions(allChats, multiChats), [allChats, multiChats]);
   const [search, setSearch] = useState("");
   // 视图切换（按类型 / 按项目；docs/projects-sidebar-design.md §5.2）。
   // localStorage 持有：compact 抽屉卸载重开后恢复（保存过的选择）。
@@ -562,9 +575,9 @@ export default function Sidebar({
   const query = search.trim().toLowerCase();
   const match = (text: string) => !query || text.toLowerCase().includes(query);
   const bySearch = (c: ChatMeta) => match(c.title || c.chat_id) || match(c.chat_id);
-  // 多会话行：搜索时按标题/ID 过滤（与普通会话同一 match 口径）。
-  const visibleMulti = multiChats.filter(
-    (item) => match(item.title) || match(item.id),
+  // 搜到成员也只展示其分组。
+  const visibleMulti = !query ? groups : groups.filter(
+    (item) => match(item.title) || match(item.id) || item.members.some(bySearch),
   );
   const showMulti = visibleMulti.length > 0;
 
@@ -736,7 +749,6 @@ export default function Sidebar({
           />
         )}
         {renamingId !== chat.chat_id && <SessionStatusIndicator busy={busy} />}
-        {member && <span title="多会话成员" className="shrink-0 text-xs text-indigo-300">▥ {member[1]}</span>}
         {pendingAskChats.includes(chat.chat_id) && (
           <span
             title="有提问等待你的应答（进入会话在输入框上方作答）"
@@ -799,8 +811,8 @@ export default function Sidebar({
             className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
             title={`${title}（双击重命名，右键更多操作）`}
           >
-            <div className="flex items-center gap-1.5">
-              <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 [&>span]:max-w-full">
+              <span className={`flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px] ${chat.unread_reply_id ? "grow basis-10 font-medium" : ""}`}>
                 {chat.pinned && (
                   <span title="已置顶" className="shrink-0 text-[10px] text-amber-400/90">
                     📌
@@ -820,13 +832,14 @@ export default function Sidebar({
                 />
               </span>
               <SyncMarkTags mark={syncMarks[chat.chat_id]} />
+              {!!chat.unread_reply_id && <UnreadBadge />}
             </div>
           </button>
         )}
         {projectView && renamingId !== chat.chat_id && (
           <span
             title={`更新于 ${formatRelativeTime(chat.updated_at, timeNow)}`}
-            className="mr-0.5 shrink-0 text-[10px] leading-none text-gray-600"
+            className={`mr-0.5 shrink-0 text-[10px] leading-none text-gray-600 ${chat.unread_reply_id && !busy ? "group-hover:hidden" : ""}`}
           >
             {formatRelativeTime(chat.updated_at, timeNow)}
           </span>
@@ -932,24 +945,9 @@ export default function Sidebar({
     </div>
   );
 
-  /** 多会话分组行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
-  const multiRow = (item: MultiChatBrief) => (
-    <div key={item.id} className={rowClass(false)}>
-      <span title="多会话" className="ml-3 shrink-0 text-gray-500">
-        <svg
-          width={14}
-          height={14}
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth={1.3}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="1.8" y="3" width="5.4" height="10" rx="1.2" />
-          <rect x="8.8" y="3" width="5.4" height="10" rx="1.2" />
-        </svg>
-      </span>
+  /** 并行对话分组行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
+  const multiRow = (item: SidebarGroup) => (
+    <div key={`multi:${item.id}`} className={rowClass(item.members.some((c) => c.chat_id === activeId))}>
       {kindedRename?.kind === "multi" && kindedRename.id === item.id ? (
         <input
           ref={renameInputRef}
@@ -969,7 +967,7 @@ export default function Sidebar({
             }
           }}
           onBlur={() => void commitKindedRename()}
-          placeholder={item.title || "多会话"}
+          placeholder={item.title || "并行对话"}
           className="min-w-0 flex-1 rounded-md border border-indigo-500/50 bg-[#161a22] px-2 py-1 text-xs text-gray-200 outline-none"
         />
       ) : (
@@ -977,24 +975,30 @@ export default function Sidebar({
           onClick={() => onOpenMultiChatSession(item.id)}
           onFocus={() => setFocusedRow(`multi:${item.id}`)}
           onBlur={() => setFocusedRow(null)}
-          className="min-w-0 flex-1 px-2 py-1.5 text-left max-md:py-2.5"
-          title={`${item.title || "多会话"}（${item.participants} 个会话，✎ 可重命名）`}
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-2 py-1.5 text-left max-md:py-2.5"
+          title={`${item.title || "并行对话"}（${item.participants} 个会话，✎ 可重命名）`}
         >
-          <span className="flex min-w-0 items-center gap-1 truncate text-xs max-md:text-[13px]">
+          <span title="并行对话" className="shrink-0 text-indigo-400"><MultiChatIcon /></span>
+          {item.members.some((c) => isBusy(c.chat_id)) && <SessionStatusIndicator busy />}
+          {item.members.some((c) => pendingAskChats.includes(c.chat_id)) && (
+            <span title="有子会话等待应答" className="text-xs text-amber-400">?</span>
+          )}
+          <span className="flex min-w-0 grow basis-8 items-center gap-1 truncate text-xs max-md:text-[13px]">
             <ScrollingTitle
-              text={item.title || "多会话"}
+              text={item.title || "并行对话"}
               enabled={titleScroll}
-              active={false}
+              active={item.members.some((c) => c.chat_id === activeId)}
               engaged={focusedRow === `multi:${item.id}`}
-              className="min-w-0 flex-1"
+              className={item.unreadCount ? "min-w-0 flex-1 font-medium" : "min-w-0 flex-1"}
             />
           </span>
+          <UnreadBadge count={item.unreadCount} />
         </button>
       )}
       <button
         onClick={(e) => {
           e.stopPropagation();
-          const initial = item.title || "多会话";
+          const initial = item.title || "并行对话";
           kindedEditSeqRef.current += 1;
           renameSeq.current += 1;
           setKindedRename({ kind: "multi", id: item.id, initial });
@@ -1006,7 +1010,7 @@ export default function Sidebar({
         ✎
       </button>
       <button
-        onClick={() => onDeleteMultiChat(item.id, item.title || "多会话")}
+        onClick={() => onDeleteMultiChat(item.id, item.title || "并行对话")}
         title="删除此分组"
         className="mr-1 shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
       >
@@ -1188,7 +1192,7 @@ export default function Sidebar({
             onOpenMultiChat();
           }}
         >
-          多会话…
+          并行对话…
         </button>
         {onOpenDocuments && (
           <button
@@ -1370,26 +1374,14 @@ export default function Sidebar({
           >
             <ImportIcon />
           </button>
-          {/* 多会话（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
+          {/* 并行对话（设计稿 §25）：会话列表侧栏顶部直达入口（与新建对话同排）。 */}
           <button
             onClick={onOpenMultiChat}
-            title="多会话（向多个独立会话同时提问并总结回答）"
-            aria-label="多会话"
+            title="并行对话（向多个独立会话同时提问并总结回答）"
+            aria-label="并行对话"
             className={actionClass}
           >
-            <svg
-              width={18}
-              height={18}
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={1.3}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="1.8" y="3" width="5.4" height="10" rx="1.2" />
-              <rect x="8.8" y="3" width="5.4" height="10" rx="1.2" />
-            </svg>
+            <MultiChatIcon />
           </button>
         </div>
       )}
@@ -1588,6 +1580,8 @@ export default function Sidebar({
           // 项目 → 任务。会话行复用 chatRow 的项目形态（相对时间 + 可拖拽）。
           <SidebarProjects
             chats={chats}
+            groups={visibleMulti}
+            renderGroupRow={multiRow}
             projects={projects}
             pending={pendingProjectByChat}
             query={query}
@@ -1633,7 +1627,7 @@ export default function Sidebar({
         )}
         {showMulti && (
           <>
-            {groupHeader("multi", "多会话", visibleMulti.length)}
+            {groupHeader("multi", "并行对话", visibleMulti.length)}
             {!collapsedGroups.multi || query ? (
               <div className="space-y-0.5">{visibleMulti.map(multiRow)}</div>
             ) : null}
@@ -1671,13 +1665,14 @@ export default function Sidebar({
                         className="ml-2.5 h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:opacity-40"
                       />
                     )}
-                    <div className="min-w-0 flex-1 px-2 py-1.5">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-2 py-1.5">
                       <ScrollingTitle
                         text={chat.title || chat.chat_id}
                         enabled={titleScroll}
                         active={false}
-                        className="text-xs text-gray-400"
+                        className="min-w-0 grow basis-8 text-xs text-gray-400"
                       />
+                      {!!chat.unread_reply_id && <UnreadBadge />}
                     </div>
                     <button
                       onClick={() => onRestore(chat.chat_id, chat.record_id)}

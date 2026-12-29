@@ -71,6 +71,8 @@ pub struct ModelOption {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
     pub media: bool,
+    #[serde(default)]
+    pub supports_audio: bool,
     pub efforts: Vec<ThinkingOption>,
     pub supports_search: bool,
     /// 模型列表是否为内置 fallback/已过期（免费模型；UI 标注「模型列表未刷新」）。
@@ -165,9 +167,9 @@ pub fn options_for(config: &ProviderConfig) -> Vec<ThinkingOption> {
         }
         ProviderFlavor::Qwen if qwen_supports_enable_thinking(&model) => &["disabled", "enabled"],
         ProviderFlavor::Qwen => &[],
-        // Kimi：K3 思考常开 + 档位 low/high/max；K2.x 只有开关；旧 Moonshot 模型
+        // Kimi：K3 思考常开 + 按型号提供档位；K2.x 只有开关；旧 Moonshot 模型
         //（moonshot-v1-* / kimi-for-coding 等）不认 thinking 开关。
-        ProviderFlavor::Moonshot if is_kimi_k3_model(&model) => &["low", "high", "max"],
+        ProviderFlavor::Moonshot if is_kimi_k3_model(&model) => rclaw_llm::kimi_k3_efforts(&model),
         ProviderFlavor::Moonshot if is_kimi_k2_model(&model) => &["disabled", "enabled"],
         ProviderFlavor::Moonshot => &[],
         // 腾讯混元：hy4 系列（含 hy4-flash）官方只支持 high / no_think（「关闭」
@@ -194,7 +196,7 @@ pub fn options_for_model(model: &str) -> Vec<ThinkingOption> {
         // 旧千问模型（qwen-vl / qwen-plus 等）没有 enable_thinking 开关。
         &[]
     } else if is_kimi_k3_model(&model) {
-        &["low", "high", "max"]
+        rclaw_llm::kimi_k3_efforts(&model)
     } else if is_kimi_k2_model(&model) {
         &["disabled", "enabled"]
     } else if model.starts_with("hy4") {
@@ -253,6 +255,7 @@ pub fn model_meta_for(
 ) -> Option<rclaw_store::ModelMetaRecord> {
     let config = provider.config_snapshot()?;
     Some(rclaw_store::ModelMetaRecord {
+        usage: None,
         provider: config.name.clone(),
         model: config.default_model.clone(),
         effort: current_for(&config),
@@ -380,6 +383,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        cfg.default_model = "kimi-k3.2-flash".into();
+        assert_eq!(values(&cfg), "low,medium,high,xhigh,max");
         cfg.default_model = "kimi-k3.1-pro".into();
         assert_eq!(values(&cfg), "low,high,max");
         cfg.default_model = "kimi-k2.6".into();

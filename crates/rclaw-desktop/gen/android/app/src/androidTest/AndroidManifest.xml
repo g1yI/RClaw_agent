@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Gradle 会将第一个 instrumentation 替换成项目的默认测试入口。 -->
+    <instrumentation
+        android:name="ai.rclaw.app.SkillScriptInstrumentation"
+        android:targetPackage="ai.rclaw.app" />
+    <instrumentation
+        android:name="ai.rclaw.app.NotificationInstrumentation"
+        android:targetPackage="ai.rclaw.app" />
+</manifest>

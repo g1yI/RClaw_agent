@@ -1242,6 +1242,249 @@ fn in_turn_compaction_keeps_current_turn_rows() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn chat_reference_page_only_returns_saved_assistant_text_without_read_receipt() {
+    let (_dir, s) = store();
+    let (channel, chat) = ("desktop", "ms-123-abc-2");
+    let reply = |text: &str| Message::plain(Role::Assistant, text);
+    s.append(channel, chat, &Message::plain(Role::User, "用户指令"))
+        .unwrap();
+    let sid = s.session_row_id(channel, chat).unwrap().unwrap();
+    let synced = s
+        .db()
+        .transaction(|tx| {
+            let raw = r#"{"role":"assistant","content":"另一台设备的回答"}"#;
+            raw::insert_raw_message(tx, sid, "assistant", 123, raw, None, &[])
+        })
+        .unwrap();
+    s.append_fork_notice(channel, chat, "parent", synced, "内部指令")
+        .unwrap();
+    let mut tool = tool_use_assistant("tool");
+    tool.content.push(ContentBlock::text("工具轮附带的文本"));
+    s.append(channel, chat, &tool).unwrap();
+    let mut invalid = tool_result_carrier("tool");
+    invalid.role = Role::Assistant;
+    invalid
+        .content
+        .push(ContentBlock::text("工具结果附带的文本"));
+    raw_insert_msg(&s, channel, chat, &invalid);
+    for kind in ["goal_stage", "assistant_internal"] {
+        s.append_conditioned_with_meta_model(
+            channel,
+            chat,
+            sid,
+            &reply("内部行"),
+            Some(kind),
+            None,
+        )
+        .unwrap();
+    }
+    for hidden in ["（已停止当前任务）", "（这条消息的内容无法同步）", " \n"]
+    {
+        s.append(channel, chat, &reply(hidden)).unwrap();
+    }
+    s.append(channel, "other", &reply("其他会话")).unwrap();
+    let mut answer = reply("可见");
+    answer.content.push(ContentBlock::reasoning("内部思考"));
+    answer.content.push(ContentBlock::text("正文"));
+    let model = ModelMetaRecord {
+        provider: "kimi".into(),
+        model: "kimi-k3.2-flash".into(),
+        effort: None,
+        web_search: false,
+        usage: None,
+    };
+    let latest = s
+        .append_conditioned_with_meta_model_and_stage_rows(
+            channel,
+            chat,
+            sid,
+            &answer,
+            Some("assistant_chat"),
+            Some(&model),
+            &[],
+            true,
+        )
+        .unwrap();
+    s.set_archived(channel, chat, true).unwrap();
+    let summary = s.session_summary(channel, chat).unwrap().unwrap();
+    assert_eq!(summary.unread_reply_id, Some(latest));
+    let page = s.load_chat_reference_page(chat, sid, None).unwrap();
+    assert_eq!(page.record_id, sid);
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].id, latest);
+    assert_eq!(page.entries[0].content, "可见正文");
+    assert_eq!(page.entries[0].model.as_deref(), Some("kimi-k3.2-flash"));
+    assert_eq!(page.entries[1].id, synced);
+    assert_eq!(page.entries[1].ts, 123);
+    assert_eq!(page.entries[1].content, "另一台设备的回答");
+    assert_eq!(page.entries[1].model, None);
+    assert!(!page.has_older);
+    assert_eq!(s.session_summary(channel, chat).unwrap().unwrap(), summary);
+    assert!(s.load_chat_reference_page("other", sid, None).is_err());
+}
+
+#[test]
+fn chat_reference_page_reaches_older_rows_and_rejects_replacement() {
+    let (_dir, s) = store();
+    let (channel, chat) = ("desktop", "bot-editor");
+    let msg = Message::plain(Role::Assistant, "已完成");
+    let ids: Vec<_> = (0..85)
+        .map(|_| s.append(channel, chat, &msg).unwrap())
+        .collect();
+    let sid = s.session_row_id(channel, chat).unwrap().unwrap();
+    // 工具行占满扫描窗口时，空页仍需给出有效的下一页下界。
+    s.db()
+        .transaction(|tx| {
+            let tool = tool_use_assistant("tool");
+            for _ in 0..512 {
+                insert_message(tx, sid, &tool, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let head = s.load_chat_reference_page(chat, sid, None).unwrap();
+    assert!(head.entries.is_empty() && head.has_older);
+    let mut before = head.oldest_id;
+    let mut seen = Vec::new();
+    loop {
+        let page = s.load_chat_reference_page(chat, sid, Some(before)).unwrap();
+        assert!(page.oldest_id > 0 && page.oldest_id < before);
+        seen.extend(page.entries.into_iter().map(|e| e.id));
+        if !page.has_older {
+            break;
+        }
+        before = page.oldest_id;
+    }
+    assert_eq!(seen, ids.into_iter().rev().collect::<Vec<_>>());
+    s.delete_session(channel, chat).unwrap();
+    s.append(channel, chat, &msg).unwrap();
+    assert!(s.load_chat_reference_page(chat, sid, None).is_err());
+    assert!(s.load_chat_reference_page(chat, sid, Some(before)).is_err());
+}
+
+#[test]
+fn unread_reply_acknowledges_only_latest_local_final_in_same_record() {
+    let (_dir, s) = store();
+    let chat = "c1";
+    let author = Message::plain(Role::User, "提问");
+    let reply = Message::plain(Role::Assistant, "回复");
+    let summary = || s.session_summary("desktop", chat).unwrap().unwrap();
+    let append = |sid| {
+        s.append_conditioned_with_meta_model_and_stage_rows(
+            "desktop",
+            chat,
+            sid,
+            &reply,
+            Some("assistant_chat"),
+            None,
+            &[],
+            true,
+        )
+    };
+    s.append("desktop", chat, &author).unwrap();
+    let sid = summary().row_id;
+    let first = append(sid).unwrap();
+    let stage = s
+        .append_conditioned_with_meta_model_and_stage_rows(
+            "desktop",
+            chat,
+            sid,
+            &reply,
+            Some("goal_stage"),
+            None,
+            &[],
+            false,
+        )
+        .unwrap();
+    s.append_conditioned_with_meta_model("desktop", chat, sid, &reply, None, None)
+        .unwrap();
+    let (_, _, rows, _) = s.session_list_snapshot("desktop").unwrap();
+    assert_eq!(rows[0].unread_reply_id, Some(first));
+    let last = s
+        .append_conditioned_with_meta_model_and_stage_rows(
+            "desktop",
+            chat,
+            sid,
+            &reply,
+            Some("assistant_chat"),
+            None,
+            &[stage],
+            true,
+        )
+        .unwrap();
+    assert!(!s.mark_reply_read(chat, sid, first).unwrap());
+    assert!(!s.mark_reply_read("other", sid, last).unwrap());
+    assert_eq!(summary().unread_reply_id, Some(last));
+    assert!(s.mark_reply_read(chat, sid, last).unwrap());
+    assert!(!s.mark_reply_read(chat, sid, last).unwrap());
+    assert_eq!(summary().unread_reply_id, None);
+
+    let stale = append(sid).unwrap();
+    s.delete_session("desktop", chat).unwrap();
+    s.append("desktop", chat, &author).unwrap();
+    let replacement = summary().row_id;
+    assert_ne!(replacement, sid);
+    assert!(append(sid).is_err());
+    assert_eq!(summary().unread_reply_id, None);
+    let fresh = append(replacement).unwrap();
+    assert!(!s.mark_reply_read(chat, sid, stale).unwrap());
+    assert!(!s.mark_reply_read(chat, sid, fresh).unwrap());
+    assert_eq!(summary().unread_reply_id, Some(fresh));
+    s.clear_all_sessions().unwrap();
+    let count: i64 = s
+        .db()
+        .with(|conn| Ok(conn.query_row("SELECT count(*) FROM local_unread", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn unread_reply_is_not_copied_by_fork_sync_or_external_channels() {
+    let (_dir, s) = store();
+    for (channel, chat) in [
+        ("cli", "source"),
+        ("desktop", "grp-hidden"),
+        ("desktop", "source"),
+    ] {
+        s.append(channel, chat, &Message::plain(Role::User, "问"))
+            .unwrap();
+        let sid = s.session_row_id(channel, chat).unwrap().unwrap();
+        let id = s
+            .append_conditioned_with_meta_model_and_stage_rows(
+                channel,
+                chat,
+                sid,
+                &Message::plain(Role::Assistant, "答"),
+                Some("assistant_chat"),
+                None,
+                &[],
+                true,
+            )
+            .unwrap();
+        if channel == "desktop" && chat == "source" {
+            s.fork_session(channel, chat, id, "fork").unwrap();
+            s.db()
+                .transaction(|tx| {
+                    let dst = raw::create_session(tx, channel, "synced", 0)?;
+                    raw::copy_raw_prefix(tx, sid, id, dst, "", "")?;
+                    Ok(())
+                })
+                .unwrap();
+            let summary = s.session_summary(channel, chat).unwrap().unwrap();
+            assert_eq!(summary.unread_reply_id, Some(id));
+        }
+    }
+    let rows = s.list_sessions(None).unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.unread_reply_id.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn list_archive_delete_and_stats() {
     let (_g, s) = store();
     assert!(s.list_sessions(None).unwrap().is_empty());
@@ -2138,7 +2381,17 @@ fn fork_copies_active_view_prefix_and_keeps_source_untouched() {
 #[test]
 fn fork_and_raw_prefix_preserve_model_meta_with_new_row_ids() {
     let (_g, s) = store();
+    let usage = crate::usage::TurnUsage {
+        calls: 1,
+        total_tokens: 200,
+        cached_tokens: 80,
+        ..Default::default()
+    };
+    s.add_provider_usage("qwen", "qwen4-max", usage).unwrap();
+    s.add_provider_usage("qwen", "qwen4-max", usage).unwrap();
+    s.add_provider_usage("other", "qwen4-max", usage).unwrap();
     let meta = ModelMetaRecord {
+        usage: Some(usage),
         provider: "qwen".into(),
         model: "qwen4-max".into(),
         effort: Some("xhigh".into()),
@@ -2191,6 +2444,12 @@ fn fork_and_raw_prefix_preserve_model_meta_with_new_row_ids() {
     // 源会话元数据原样。
     let source = s.load_model_metas("cli", "c", 0, i64::MAX).unwrap();
     assert_eq!(source.get(&answer), Some(&meta));
+    let totals = s.provider_usage("qwen").unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0].usage.total_tokens, 400);
+    assert_eq!(totals[0].usage.cached_tokens, 160);
+    assert_eq!(s.provider_usage("other").unwrap()[0].usage, usage);
+    assert!(s.provider_usage("unconfigured").unwrap().is_empty());
 }
 
 #[test]

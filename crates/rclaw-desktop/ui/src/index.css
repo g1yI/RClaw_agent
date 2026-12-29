@@ -1150,3 +1150,172 @@ html.theme-light.theme-salt button:focus-visible {
     animation: none;
   }
 }
+
+/* 录音浮层。弧面和两个滑动区共用底部基线，触点仍由原输入框接收。 */
+.voice-overlay {
+  --voice: #8be993;
+  --arc: clamp(88px, 16vh, 142px);
+  --wing: clamp(78px, 13vh, 108px);
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 50;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  padding-top: env(safe-area-inset-top);
+  overflow: hidden;
+  color: #fff;
+  background: linear-gradient(rgba(12,15,21,.7), rgba(17,20,26,.82) 65%, #202228);
+  backdrop-filter: blur(4px);
+  touch-action: none;
+  user-select: none;
+}
+.voice-overlay[data-voice-target="cancel"] { --voice: #ff8880; }
+.voice-overlay[data-voice-target="alternate"] { --voice: #afaaff; }
+.voice-stage {
+  align-self: center;
+  justify-self: center;
+  padding-top: 10vh;
+  text-align: center;
+}
+.voice-time {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 16px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-time i {
+  width: 7px; height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--voice);
+}
+.voice-time span { margin-left: 8px; }
+.voice-bubble {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: clamp(210px, 72vw, 298px);
+  height: clamp(78px, 13vh, 104px);
+  border-radius: 24px;
+  background: var(--voice);
+  transition: background-color .16s;
+}
+.voice-bubble::after {
+  content: "";
+  position: absolute;
+  bottom: -7px; left: calc(50% - 10px);
+  width: 20px; height: 20px;
+  border-radius: 4px;
+  background: inherit;
+  transform: rotate(45deg);
+}
+.voice-wave {
+  width: 73%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.voice-wave i {
+  width: 3px;
+  border-radius: 3px;
+  background: #172526;
+  opacity: .8;
+  transition: height 85ms linear;
+}
+.voice-hint {
+  margin-top: 26px;
+  font-size: 17px;
+  font-weight: 500;
+}
+.voice-dock {
+  position: relative;
+  justify-self: center;
+  width: min(100%, 560px);
+  height: calc(var(--arc) + var(--wing) + env(safe-area-inset-bottom));
+}
+.voice-wings {
+  display: flex;
+  justify-content: space-between;
+}
+.voice-wings button {
+  position: relative;
+  width: 48%;
+  height: var(--wing);
+  color: white;
+  transition: color .16s;
+}
+.voice-wings button > svg {
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%; height: 100%;
+  fill: rgba(255,255,255,.17);
+  pointer-events: none;
+  transition: fill .16s, top .16s, height .16s;
+}
+.voice-wings span {
+  position: absolute;
+  top: 45%; left: 52%;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 500;
+  pointer-events: none;
+  transition: top .16s;
+  transform: translate(-50%, -50%) rotate(-9deg);
+}
+/* 长按期间键盘焦点在取消按钮上，手势高亮只跟随实际触点。 */
+.voice-overlay[data-hold="true"] .voice-wings button:focus-visible { outline: none; }
+.voice-wings span svg, .voice-wings small { margin-right: 6px; }
+.voice-wings small { font-size: 14px; }
+.voice-wings button:last-child > svg { transform: scaleX(-1); }
+.voice-wings button:last-child span { left: 48%; transform: translate(-50%, -50%) rotate(9deg); }
+[data-voice-target="cancel"] .voice-wings button:first-child,
+[data-voice-target="alternate"] .voice-wings button:last-child {
+  color: #191c25;
+}
+[data-voice-target="cancel"] .voice-wings button:first-child span,
+[data-voice-target="alternate"] .voice-wings button:last-child span { top: 39%; }
+[data-voice-target="cancel"] .voice-wings button:first-child > svg,
+[data-voice-target="alternate"] .voice-wings button:last-child > svg { fill: var(--voice); top: -10%; height: 110%; }
+.voice-arc {
+  position: absolute;
+  top: var(--wing); left: 0;
+  width: 100%; height: var(--arc);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: calc(var(--arc) * .34);
+  color: #30343a;
+  transition: opacity .16s;
+  isolation: isolate;
+}
+.voice-arc::before {
+  content: "";
+  position: absolute;
+  top: 0; left: -25%;
+  z-index: -1;
+  width: 150%; height: calc(100% + env(safe-area-inset-bottom));
+  pointer-events: none;
+  border-radius: 50% 50% 0 0 / calc(var(--wing) * .94) calc(var(--wing) * .94) 0 0;
+  background: linear-gradient(#dcdee2, #a6a8ae);
+  box-shadow: inset 0 3px 0 #ffffff66;
+}
+.voice-arc svg { width: 30px; height: 30px; }
+.voice-arc span { margin-left: 8px; font-size: 18px; line-height: 30px; }
+.voice-overlay:not([data-voice-target="primary"]) .voice-arc { opacity: .65; }
+@media (min-width: 561px) {
+  .voice-wings button > svg { border-radius: 35px; }
+}
+@media (max-height: 480px) {
+  .voice-overlay { --arc: 66px; --wing: 68px; }
+  .voice-stage { padding-top: 0; }
+  .voice-bubble { height: 58px; border-radius: 17px; }
+  .voice-time { margin-bottom: 6px; }
+  .voice-hint { margin-top: 14px; font-size: 15px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-overlay * { transition: none !important; }
+}

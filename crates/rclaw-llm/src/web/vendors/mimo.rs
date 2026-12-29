@@ -210,6 +210,7 @@ impl StreamState {
                     prompt_tokens,
                     completion_tokens,
                     total_tokens: prompt_tokens + completion_tokens,
+                    ..Default::default()
                 });
             }
             "message" | "" if !self.done => {

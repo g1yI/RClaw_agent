@@ -544,7 +544,7 @@ pub fn model_meta(
 ) -> Result<Option<ModelMetaRecord>> {
     Ok(conn
         .query_row(
-            "SELECT provider, model, effort, web_search FROM message_model_meta \
+            "SELECT provider, model, effort, web_search, usage FROM message_model_meta \
              WHERE session_id = ?1 AND message_id = ?2",
             params![session_id, message_id],
             |row| {
@@ -553,6 +553,8 @@ pub fn model_meta(
                     model: row.get(1)?,
                     effort: row.get(2)?,
                     web_search: row.get::<_, i64>(3)? != 0,
+                    usage: row.get::<_, Option<String>>(4)?.as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
                 })
             },
         )
@@ -642,8 +644,8 @@ pub fn copy_raw_prefix(
         // 出自哪个模型」。列序 (message_id, session_id) 对应参数 [dst_session, new_id]
         // → SELECT ?2, ?1（dsh r9 P0）。
         conn.execute(
-            "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search) \
-             SELECT ?2, ?1, provider, model, effort, web_search FROM message_model_meta \
+            "INSERT OR REPLACE INTO message_model_meta(message_id, session_id, provider, model, effort, web_search, usage) \
+             SELECT ?2, ?1, provider, model, effort, web_search, usage FROM message_model_meta \
              WHERE session_id = ?3 AND message_id = ?4",
             params![dst_session, new_id, src_session, row.id],
         )?;

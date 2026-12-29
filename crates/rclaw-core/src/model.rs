@@ -479,6 +479,11 @@ pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// 缓存命中、思考分别是输入和输出的子集。未上报与实际为零要区分。
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl TokenUsage {
@@ -506,6 +511,12 @@ impl TokenUsage {
             prompt_tokens: get("prompt_tokens"),
             completion_tokens: get("completion_tokens"),
             total_tokens: get("total_tokens"),
+            cached_tokens: ["/prompt_tokens_details/cached_tokens", "/prompt_cache_hit_tokens", "/cached_tokens"]
+                .iter()
+                .find_map(|path| value.pointer(path)?.as_u64()),
+            reasoning_tokens: ["/completion_tokens_details/reasoning_tokens", "/reasoning_tokens"]
+                .iter()
+                .find_map(|path| value.pointer(path)?.as_u64()),
         })
     }
 

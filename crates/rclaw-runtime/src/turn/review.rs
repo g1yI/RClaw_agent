@@ -250,6 +250,7 @@ struct ReviewState {
 
 /// post-turn review 的完整生命周期：到期判定、受限执行、持久化、回报与空闲维护。
 pub(crate) struct ReviewLifecycle {
+    session: SessionStore,
     review_state: Mutex<HashMap<TurnKey, ReviewState>>,
     provider: Arc<dyn Provider>,
     /// 评审专用辅助 provider（`[llm] review_provider`，可缺省）。
@@ -272,6 +273,7 @@ pub(crate) struct ReviewLifecycle {
 impl ReviewLifecycle {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        session: SessionStore,
         provider: Arc<dyn Provider>,
         review_provider: Option<Arc<dyn Provider>>,
         memory: &MemoryStore,
@@ -283,6 +285,7 @@ impl ReviewLifecycle {
         bots: Arc<crate::bots::BotRegistry>,
     ) -> Self {
         Self {
+            session,
             review_state: Mutex::new(HashMap::new()),
             provider,
             review_provider,
@@ -497,10 +500,11 @@ impl ReviewLifecycle {
         };
 
         request_budget::fit(&mut req, &self.opts, None);
-        let provider = self.provider.clone();
+        let provider = self.provider.snapshot().unwrap_or_else(|| self.provider.clone());
+        let input = usage::InputEstimate::request(&req, true);
         let outcome = match tokio::time::timeout(
             std::time::Duration::from_secs(POST_TURN_REVIEW_TIMEOUT_SECS),
-            async move { provider.chat(req).await },
+            provider.chat(req),
         )
         .await
         {
@@ -514,6 +518,7 @@ impl ReviewLifecycle {
                 return;
             }
         };
+        input.record(&self.session, provider.as_ref(), &outcome);
         let Some(json_text) = extract_json_object(&outcome.text) else {
             tracing::warn!("post-turn review 未返回 JSON，已忽略");
             return;
@@ -639,6 +644,7 @@ impl ReviewLifecycle {
             .review_provider
             .clone()
             .unwrap_or_else(|| self.provider.clone());
+        let provider = provider.snapshot().unwrap_or(provider);
         // 当前可用会话历史作为对话上下文（conversation_history），评审指令作为末尾 user 消息
         // （user_message）。不再把历史渲染成截断的 transcript 字符串——保留消息结构
         // （角色 / 工具调用）与近期上下文；不再额外做 review 专属条数截断。
@@ -735,6 +741,7 @@ impl ReviewLifecycle {
                 break;
             }
             input_tokens_used = input_tokens_used.saturating_add(estimated.max(1));
+            let input = usage::InputEstimate::request(&req, true);
             let outcome = match tokio::time::timeout(
                 std::time::Duration::from_secs(TOOLED_REVIEW_TIMEOUT_SECS),
                 provider.chat(req),
@@ -754,6 +761,7 @@ impl ReviewLifecycle {
                     return;
                 }
             };
+            input.record(&self.session, provider.as_ref(), &outcome);
             // provider 返回真实 prompt usage 时以实数替换估算值（校准预算）。
             if let Some(usage) = outcome.usage.as_ref() {
                 let real = usage.prompt_tokens;

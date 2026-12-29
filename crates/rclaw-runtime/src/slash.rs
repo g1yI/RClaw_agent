@@ -68,7 +68,7 @@ struct ModelProfile {
 /// - `qwen4-max` / `qwen3.8-flash` / `qwen3.8-omni-flash`：阿里云百炼多模态（1M），
 ///   档位直传 reasoning_effort（low/medium/xhigh），Omni 支持录音输入；
 /// - `kimi-k3.2-flash` / `kimi-k3.1-pro` / `kimi-k3`：Moonshot K3（1M，多模态），思考常开，
-///   effort low/high/max；
+///   effort low/high/max（K3.2 Flash 另支持 medium/xhigh）；
 /// - `hy4` / `hy4-flash` / `hy3`：腾讯混元 TokenHub（1M），hy4 与 hy4-flash 多模态、
 ///   思考默认 high（支持高/关闭），hy3 纯文本、思考开关。
 ///
@@ -633,6 +633,7 @@ impl SlashRegistry {
                 tier: "paid".to_string(),
                 vendor: None,
                 media: false,
+                supports_audio: rclaw_llm::config::model_supports_audio_input(profile.model),
                 efforts: crate::thinking::options_for_model(profile.model),
                 supports_search: self.web_search_control.is_some(),
                 catalog_stale: false,
@@ -729,6 +730,7 @@ impl SlashRegistry {
                     tier: "free".to_string(),
                     vendor: Some(vendor.id().to_string()),
                     media: model.vision,
+                    supports_audio: false,
                     efforts: model
                         .thinking_levels
                         .iter()

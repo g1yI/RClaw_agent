@@ -434,15 +434,46 @@ pub fn update_runtime_status(text: &str, busy: bool) -> Result<()> {
 
 /// turn 收尾提醒通知（独立「任务完成」通道；调用方负责前台门闸过滤）。
 /// 桌面平台 no-op。
-pub fn notify_turn_done(text: &str) -> Result<()> {
+pub fn notify_turn_done(
+    channel: &str,
+    chat_id: &str,
+    record_id: i64,
+    reply_id: i64,
+    text: &str,
+) -> Result<()> {
     #[cfg(target_os = "android")]
     {
-        jni_bridge::notify_turn_done(text)
+        jni_bridge::notify_turn_done(channel, chat_id, record_id, reply_id, text)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = text;
+        let _ = (channel, chat_id, record_id, reply_id, text);
         Ok(())
+    }
+}
+
+/// 撤销 desktop 同一会话记录中已查看的回复。i64::MAX 仅用于该记录已删除。
+pub fn cancel_turn_done(chat_id: &str, record_id: i64, reply_id: i64) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::cancel_turn_done(chat_id, record_id, reply_id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (chat_id, record_id, reply_id);
+        Ok(())
+    }
+}
+
+/// 一次性领取任务完成通知的会话导航（JSON 包含 chat_id、record_id、reply_id）。
+pub fn take_done_chat() -> Result<Option<String>> {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::take_done_chat()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(None)
     }
 }
 
@@ -558,6 +589,22 @@ pub fn record_cancel() -> Result<bool> {
     {
         Err(anyhow!("录音仅 Android 宿主支持"))
     }
+}
+
+pub fn record_amplitude() -> i32 {
+    #[cfg(target_os = "android")]
+    {
+        jni_bridge::record_amplitude().unwrap_or(0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
+    }
+}
+
+pub fn record_haptic() {
+    #[cfg(target_os = "android")]
+    let _ = jni_bridge::record_haptic();
 }
 
 /// 保存到系统相册（MediaStore）。kind: photo|video|audio。
@@ -4227,25 +4274,67 @@ pub mod jni_bridge {
     }
 
     /// turn 收尾提醒通知（NativeBridge.notifyTurnDone，独立「任务完成」通道）。
-    pub(super) fn notify_turn_done(text: &str) -> Result<()> {
+    pub(super) fn notify_turn_done(
+        channel: &str,
+        chat_id: &str,
+        record_id: i64,
+        reply_id: i64,
+        text: &str,
+    ) -> Result<()> {
         let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
         let mut env = vm
             .attach_current_thread()
             .context("附加完成通知线程到 JavaVM 失败")?;
         let class =
             native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let jchannel = env.new_string(channel)?;
+        let jchat = env.new_string(chat_id)?;
         let jtext = env.new_string(text)?;
         env.call_static_method(
             class,
             "notifyTurnDone",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&JObject::from(jtext))],
+            "(Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;)V",
+            &[
+                JValue::Object(&jchannel),
+                JValue::Object(&jchat),
+                JValue::Long(record_id),
+                JValue::Long(reply_id),
+                JValue::Object(&jtext),
+            ],
         )
         .map_err(|error| {
             let _ = env.exception_clear();
             anyhow!("调用 NativeBridge.notifyTurnDone 失败: {error}")
         })?;
         Ok(())
+    }
+
+    pub(super) fn cancel_turn_done(chat_id: &str, record_id: i64, reply_id: i64) -> Result<()> {
+        let vm = JAVA_VM.get().ok_or_else(|| anyhow!("JavaVM 尚未初始化"))?;
+        let mut env = vm.attach_current_thread().context("附加通知撤销线程失败")?;
+        let class =
+            native_bridge_class(&mut env).map_err(|e| anyhow!("获取 NativeBridge 类失败: {e}"))?;
+        let chat = env.new_string(chat_id)?;
+        env.call_static_method(
+            class,
+            "cancelTurnDone",
+            "(Ljava/lang/String;JJ)V",
+            &[
+                JValue::Object(&chat),
+                JValue::Long(record_id),
+                JValue::Long(reply_id),
+            ],
+        )
+        .map_err(|error| {
+            let _ = env.exception_clear();
+            anyhow!("调用 NativeBridge.cancelTurnDone 失败: {error}")
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn take_done_chat() -> Result<Option<String>> {
+        let value = call_static_string("takeDoneChat", "()Ljava/lang/String;", &[])?;
+        Ok((!value.is_empty()).then_some(value))
     }
 
     /// ask_user 待应答通知（NativeBridge.notifyAskUser，独立「提问确认」通道）。
@@ -4980,6 +5069,24 @@ pub mod jni_bridge {
                 anyhow!("调用 NativeBridge.recordCancel 失败: {error}")
             })?;
         Ok(value.z()?)
+    }
+
+    pub(super) fn record_amplitude() -> Option<i32> {
+        let mut env = JAVA_VM.get()?.attach_current_thread().ok()?;
+        let class = native_bridge_class(&mut env).ok()?;
+        // 连续采样时，及时释放附加线程上的类引用。
+        let class = env.auto_local(class);
+        let value = env
+            .call_static_method(class, "recordAmplitude", "()I", &[])
+            .map_err(|_| {
+                let _ = env.exception_clear();
+            })
+            .ok()?;
+        value.i().ok()
+    }
+
+    pub(super) fn record_haptic() -> Result<bool> {
+        call_static_bool("recordHaptic")
     }
 
     pub(super) fn save_to_gallery(abs_path: &str, kind: &str) -> Result<String> {

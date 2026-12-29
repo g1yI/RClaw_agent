@@ -1,5 +1,6 @@
 //! 多会话仅保存分组和总结。每个成员都是普通会话，复用其签票、授权、调度和历史。
 
+use crate::commands::{chats_bulk_cleanup, ChatsBulkChatRef, ChatsBulkReport};
 use crate::state::AppState;
 use rclaw_core::{ChatRequest, Message, Role};
 use rclaw_llm::web::projection::WebChatInput;
@@ -39,7 +40,7 @@ const STANDARD_BODY: &str = "请对以下多个会话的最后一条回答进行
 
 请按以下格式输出总结：
 
-# 多会话总结
+# 并行对话总结
 
 ## 一、结论摘要
 [按问题归纳整体结论。各会话提问不同时分别说明]
@@ -432,7 +433,11 @@ pub async fn multi_chat_create(
     if title.chars().count() > 120 || outbound_text_has_pairing_code(title) {
         return Err("分组名过长或含配对码".into());
     }
-    let title = if title.is_empty() { "多会话" } else { title };
+    let title = if title.is_empty() {
+        "并行对话"
+    } else {
+        title
+    };
     store
         .create_session_group(&id, title, count, now())
         .map_err(|e| e.to_string())?;
@@ -476,7 +481,28 @@ pub struct Member {
 pub struct GroupDetail {
     members: Vec<Member>,
     legacy: Vec<(String, String)>,
-    summaries: Vec<(String, String)>,
+    summaries: Vec<SummaryDto>,
+}
+
+#[derive(Serialize)]
+pub struct SummaryDto {
+    id: String,
+    model: String,
+    template: String,
+    content: String,
+    ts: i64,
+}
+
+impl From<MultiSummary> for SummaryDto {
+    fn from(row: MultiSummary) -> Self {
+        Self {
+            id: row.id,
+            model: row.summarizer,
+            template: row.template,
+            content: row.content,
+            ts: row.ts,
+        }
+    }
 }
 
 // A synced group must never be able to point at an unrelated local conversation.
@@ -486,14 +512,14 @@ fn members(store: &FreeMultiStore, id: &str) -> Result<Vec<String>, String> {
     }
     let participants = store.participants(id).map_err(|e| e.to_string())?;
     if !(2..=8).contains(&participants.len()) {
-        return Err("多会话成员记录不完整".into());
+        return Err("并行对话成员记录不完整".into());
     }
     participants
         .into_iter()
         .enumerate()
         .map(|(index, p)| {
             if p.id != format!("{id}-{}", index + 1) || p.vendor != "session" {
-                return Err("多会话成员记录无效".into());
+                return Err("并行对话成员记录无效".into());
             }
             // 离线副本有独立的分组行，但仍关联原分组的普通会话。
             Ok(format!(
@@ -545,7 +571,7 @@ pub async fn multi_chat_get(state: State<'_, AppState>, id: String) -> Result<Gr
         .summaries(&id)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|s| (s.summarizer, s.content))
+        .map(SummaryDto::from)
         .collect();
     Ok(GroupDetail {
         members: rows,
@@ -554,14 +580,73 @@ pub async fn multi_chat_get(state: State<'_, AppState>, id: String) -> Result<Gr
     })
 }
 
+#[derive(Serialize)]
+pub struct GroupDeleteReport {
+    cleanup: ChatsBulkReport,
+    group_error: Option<String>,
+}
+
+fn check_delete_targets(
+    store: &FreeMultiStore,
+    id: &str,
+    targets: &[ChatsBulkChatRef],
+) -> Result<(), String> {
+    if !targets.is_empty() {
+        let mut allowed: HashSet<_> = members(store, id)?.into_iter().collect();
+        for target in targets {
+            if !allowed.remove(&target.chat_id) {
+                return Err("分组成员已变化，请重新确认".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub async fn multi_chat_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn multi_chat_delete(
+    state: State<'_, AppState>,
+    id: String,
+    targets: Option<Vec<ChatsBulkChatRef>>,
+) -> Result<GroupDeleteReport, String> {
     let (store, _) = components(&state)?;
     let _guard = state
         .multi_runs
         .try_delete_guard(&id)
         .ok_or("请先等待总结完成")?;
-    store.delete_chat(&id).map_err(|e| e.to_string())
+    let targets = targets.unwrap_or_default();
+    check_delete_targets(&store, &id, &targets)?;
+    let selected = targets.len();
+    // 必须传 Some，空清单表示仅删除分组。复用普通会话的行主键校验、工作锁和同步删除。
+    let cleanup = chats_bulk_cleanup(state.clone(), "delete".into(), true, Some(targets)).await?;
+    // 已经删除的成员始终回执给 UI。部分失败时保留分组，用户可以重试剩余成员。
+    let group_error = if cleanup.deleted.len() != selected {
+        Some("部分子会话未删除，已保留分组，请稍后重试".into())
+    } else {
+        store.delete_chat(&id).err().map(|e| e.to_string())
+    };
+    Ok(GroupDeleteReport {
+        cleanup,
+        group_error,
+    })
+}
+
+#[tauri::command]
+pub async fn multi_chat_delete_summaries(
+    state: State<'_, AppState>,
+    chat_id: String,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    if !chat_id.starts_with("ms-") {
+        return Err("旧版对比记录只读".into());
+    }
+    let (store, _) = components(&state)?;
+    let _guard = state
+        .multi_runs
+        .try_delete_guard(&chat_id)
+        .ok_or("分组正在使用，请稍后重试")?;
+    store
+        .delete_summaries(&chat_id, &ids)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -854,7 +939,7 @@ pub async fn multi_chat_summarize(
     summarizer_model: String,
     template: String,
     preview_id: String,
-) -> Result<String, String> {
+) -> Result<SummaryDto, String> {
     if !summarizer_target_is_paid(&summarizer_model) {
         crate::c2_entry::require_entry(&webview)?;
     }
@@ -909,10 +994,14 @@ pub async fn multi_chat_summarize(
             Message::plain(Role::User, prompt),
             provider.max_tokens(),
         );
+        let input = rclaw_runtime::turn::usage::InputEstimate::request(&request, false);
         let call = provider.chat_stream_reasoning(request, on_text, Arc::new(|_| {}));
         let result = tokio::time::timeout(std::time::Duration::from_secs(300), call)
             .await
             .map_err(|_| failure_reason("timeout"))?;
+        if let (Ok(answer), Some(session)) = (&result, state.session()) {
+            input.record(&session, provider.as_ref(), answer);
+        }
         result
             .map_err(|error| failure_reason(paid_error_code(&error)).to_string())
             .and_then(summary_text)?
@@ -973,29 +1062,31 @@ pub async fn multi_chat_summarize(
         text
     };
     // 免费总结的落库也在厂商锁内复核代际（撤销后不再写入）。
-    let append = |store: &FreeMultiStore| {
-        store.append_summary(&MultiSummary {
-            id: summary_id.clone(),
-            chat_id: chat_id.clone(),
-            round_id: None,
-            summarizer: payload.resolved_model_label.clone(),
-            template: payload.template.clone(),
-            content: content.clone(),
-            ts: now(),
-        })
+    let summary = MultiSummary {
+        id: summary_id,
+        chat_id,
+        round_id: None,
+        summarizer: payload.resolved_model_label,
+        template: payload.template,
+        content,
+        ts: now(),
     };
 
     let saved = match summary_gate {
         Some((vendor, generation)) => web
             .as_ref()
-            .and_then(|web| web.commit_with(vendor, generation, || append(&store).is_ok()))
+            .and_then(|web| {
+                web.commit_with(vendor, generation, || {
+                    store.append_summary(&summary).is_ok()
+                })
+            })
             .unwrap_or(false),
-        None => append(&store).is_ok(),
+        None => store.append_summary(&summary).is_ok(),
     };
     if !saved {
         return Err("总结未保存，请检查登录状态和存储空间".into());
     }
-    Ok(content)
+    Ok(summary.into())
 }
 
 #[cfg(test)]

@@ -1997,6 +1997,13 @@ fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
     let kimi = "[llm]\nprovider = \"kimi\"\n\n[[llm.providers]]\nname = \"kimi\"\n\
                 base_url = \"https://api.moonshot.cn/v1\"\nmodel = \"kimi-k3.1-pro\"\n\
                 api_key = \"sk\"\nthinking = \"disabled\"\n";
+    for effort in ["medium", "xhigh"] {
+        let flash = kimi.replace("kimi-k3.1-pro", "kimi-k3.2-flash").replace(
+            "thinking = \"disabled\"", &format!("reasoning_effort = \"{effort}\""),
+        );
+        let provider = Config::from_toml(&flash).unwrap().build_provider_config().unwrap();
+        assert_eq!(provider.reasoning.effort.as_deref(), Some(effort));
+    }
     let cfg = Config::from_toml(kimi).unwrap();
     let err = cfg.build_provider_config().unwrap_err().to_string();
     assert!(err.contains("思考常开"), "{err}");

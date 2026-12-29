@@ -31,6 +31,7 @@ pub mod skills;
 pub mod soul;
 pub mod sync_db;
 pub mod toml_file;
+pub mod usage;
 pub mod web_store;
 pub mod workflow_copy;
 pub mod workflow_home;
