@@ -135,9 +135,10 @@ fn after_numbered_excerpts<'a>(mut text: &'a str, prefix: &str) -> &'a str {
         }
         // 回放 trim 后末尾的空引文行可能只剩一个 >。
         let start = rest.len();
-        while rest.strip_prefix(prefix).is_some_and(|line| {
-            line.starts_with("> ") || line.starts_with(">\n") || line == ">"
-        }) {
+        while rest
+            .strip_prefix(prefix)
+            .is_some_and(|line| line.starts_with("> ") || line.starts_with(">\n") || line == ">")
+        {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
         if rest.len() == start {
@@ -179,7 +180,8 @@ pub(crate) fn reference_texts(data: &str) -> Vec<String> {
         // 本会话引用会给每一行再加一级 "> "。400 字的截断限制下不会达到 32 层。
         for _ in 0..32 {
             body = after_numbered_excerpts(body, &prefix);
-            let Some(inner) = body.strip_prefix(&format!("{prefix}> 引用用户消息：\n")) else {
+            let Some(inner) = body.strip_prefix(&format!("{prefix}> 引用用户消息：\n"))
+            else {
                 break;
             };
             prefix.push_str("> ");
@@ -1810,7 +1812,13 @@ mod tests {
         let quotes = "> 引用 1 · 助手回复\n> uploads/private.jpg\n> \n> > 嵌套引用\n\n\
                       > 引用 2 · 并行对话 · 会话 8\n> [:image-media path=\"<<RCLAW_AGENT_ROOT>>/media/private.png\"]\n\n\
                       > 引用 3 · 并行对话总结\n> output/private.txt\n>";
-        for suffix in ["", "\n[附件] report.pdf", "\n[引用媒体] file", "\n[图片]", "\n[录音]"] {
+        for suffix in [
+            "",
+            "\n[附件] report.pdf",
+            "\n[引用媒体] file",
+            "\n[图片]",
+            "\n[录音]",
+        ] {
             let data = serde_json::json!({
                 "role": "user",
                 "content": [{"type": "text", "text": format!("{quotes}{suffix}")}]
@@ -1841,15 +1849,21 @@ mod tests {
         let requote = |s: &str| format!("> 引用用户消息：\n> {}", s.replace('\n', "\n> "));
         for nested in [
             requote(&format!("{quote}\n\nmedia/new.png")),
-            requote(&format!("{quote}…（正文过长已截断）\n[引用媒体] media/new.png")),
-            requote(&format!("{quote}\n…（正文过长已截断）\n[引用媒体] media/new.png")),
+            requote(&format!(
+                "{quote}…（正文过长已截断）\n[引用媒体] media/new.png"
+            )),
+            requote(&format!(
+                "{quote}\n…（正文过长已截断）\n[引用媒体] media/new.png"
+            )),
             requote(&requote(&format!("{quote}\n\nmedia/new.png"))),
             requote("media/new.png"),
         ] {
-            let text = format!("{quote}\n\n{nested}\n\noutput/body.txt <<RCLAW_ARTIFACTS>>/body.txt");
+            let text =
+                format!("{quote}\n\n{nested}\n\noutput/body.txt <<RCLAW_ARTIFACTS>>/body.txt");
             let data = serde_json::json!({
                 "role":"user", "content":[{"type":"text","text":text}]
-            }).to_string();
+            })
+            .to_string();
             let refs = extract_refs(&ctx.env, &keys, &data, 1 << 20);
             let paths: Vec<_> = refs.iter().map(|(file, _)| file.path.as_str()).collect();
             assert_eq!(paths, ["media/new.png", "output/body.txt"], "{data}");

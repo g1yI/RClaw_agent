@@ -2695,7 +2695,8 @@ impl AgentToolRuntime {
                         let model_meta = crate::thinking::model_meta_for(
                             provider.as_ref(),
                             crate::turn::slice_executed_web_search(&messages),
-                        ).map(|mut meta| {
+                        )
+                        .map(|mut meta| {
                             meta.usage = Some(std::mem::take(&mut turn_usage));
                             meta
                         });

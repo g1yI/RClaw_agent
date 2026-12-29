@@ -1999,9 +1999,13 @@ fn check_thinking_effort_covers_new_provider_rules_in_cli_layer() {
                 api_key = \"sk\"\nthinking = \"disabled\"\n";
     for effort in ["medium", "xhigh"] {
         let flash = kimi.replace("kimi-k3.1-pro", "kimi-k3.2-flash").replace(
-            "thinking = \"disabled\"", &format!("reasoning_effort = \"{effort}\""),
+            "thinking = \"disabled\"",
+            &format!("reasoning_effort = \"{effort}\""),
         );
-        let provider = Config::from_toml(&flash).unwrap().build_provider_config().unwrap();
+        let provider = Config::from_toml(&flash)
+            .unwrap()
+            .build_provider_config()
+            .unwrap();
         assert_eq!(provider.reasoning.effort.as_deref(), Some(effort));
     }
     let cfg = Config::from_toml(kimi).unwrap();

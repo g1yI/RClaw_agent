@@ -85,7 +85,9 @@ impl InputEstimate {
         let raw = out.usage.unwrap_or_default();
         let input = self.history + self.system + self.tools + self.current;
         // 模型可能只上报思考 token，不返回思考正文。估算缺失的总数时保留已知子项。
-        let reasoning = raw.reasoning_tokens.unwrap_or_else(|| out.reasoning.as_deref().map_or(0, tokens));
+        let reasoning = raw
+            .reasoning_tokens
+            .unwrap_or_else(|| out.reasoning.as_deref().map_or(0, tokens));
         let cached = raw.cached_tokens.unwrap_or_default();
         let tools: u64 = out
             .tool_calls
@@ -104,7 +106,14 @@ impl InputEstimate {
                 (p, reported - p)
             }
             (0, 0) => (input.max(cached), output),
-            (0, c) => (if reported > c { reported - c } else { input.max(cached) }, c),
+            (0, c) => (
+                if reported > c {
+                    reported - c
+                } else {
+                    input.max(cached)
+                },
+                c,
+            ),
             (p, 0) => (p, if reported > p { reported - p } else { output }),
             (p, c) => (p, c),
         };
@@ -198,17 +207,26 @@ mod tests {
 
     #[test]
     fn partial_reports_keep_hidden_reasoning_and_cache_counts() {
-        let estimate = |raw| InputEstimate { current: 10, ..Default::default() }.finish(&ChatOutcome {
-            text: "答".into(),
-            usage: Some(raw),
-            ..Default::default()
-        });
+        let estimate = |raw| {
+            InputEstimate {
+                current: 10,
+                ..Default::default()
+            }
+            .finish(&ChatOutcome {
+                text: "答".into(),
+                usage: Some(raw),
+                ..Default::default()
+            })
+        };
         let usage = estimate(TokenUsage {
             prompt_tokens: 16,
             reasoning_tokens: Some(100),
             ..Default::default()
         });
-        assert_eq!((usage.completion_tokens, usage.reasoning_tokens), (101, 100));
+        assert_eq!(
+            (usage.completion_tokens, usage.reasoning_tokens),
+            (101, 100)
+        );
         let usage = estimate(TokenUsage {
             total_tokens: 150,
             reasoning_tokens: Some(100),

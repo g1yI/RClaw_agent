@@ -1218,14 +1218,19 @@ impl StreamParser for OpenAiSseParser {
         if let Some(usage) = root.get("usage").and_then(TokenUsage::from_openai) {
             let previous = self.usage.unwrap_or_default();
             let counts = &root["usage"];
-            let prompt_tokens = counts["prompt_tokens"].as_u64().unwrap_or(previous.prompt_tokens);
-            let completion_tokens = counts["completion_tokens"].as_u64().unwrap_or(previous.completion_tokens);
+            let prompt_tokens = counts["prompt_tokens"]
+                .as_u64()
+                .unwrap_or(previous.prompt_tokens);
+            let completion_tokens = counts["completion_tokens"]
+                .as_u64()
+                .unwrap_or(previous.completion_tokens);
             // 新一帧的输入、输出超过旧总量时，让 total() 用两项之和。
-            let previous_total = if previous.total_tokens >= prompt_tokens.saturating_add(completion_tokens) {
-                previous.total_tokens
-            } else {
-                0
-            };
+            let previous_total =
+                if previous.total_tokens >= prompt_tokens.saturating_add(completion_tokens) {
+                    previous.total_tokens
+                } else {
+                    0
+                };
             self.usage = Some(TokenUsage {
                 prompt_tokens,
                 completion_tokens,

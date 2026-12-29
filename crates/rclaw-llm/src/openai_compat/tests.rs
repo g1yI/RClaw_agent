@@ -820,8 +820,10 @@ fn stream_parser_keeps_usage_details_reported_in_separate_chunks() {
         .unwrap();
     p.feed(r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":8}}"#)
         .unwrap();
-    p.feed(r#"{"choices":[],"usage":{"reasoning_tokens":6}}"#).unwrap();
-    p.feed(r#"{"choices":[],"usage":{"total_tokens":18}}"#).unwrap();
+    p.feed(r#"{"choices":[],"usage":{"reasoning_tokens":6}}"#)
+        .unwrap();
+    p.feed(r#"{"choices":[],"usage":{"total_tokens":18}}"#)
+        .unwrap();
     p.finish().unwrap();
     let usage = p.into_outcome().usage.unwrap();
     assert_eq!(usage.total(), 18);

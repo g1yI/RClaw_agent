@@ -409,7 +409,11 @@ impl ProviderConfig {
         use secrecy::ExposeSecret;
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for value in [self.name.as_str(), self.base_url.trim_end_matches('/'), self.api_key.expose_secret()] {
+        for value in [
+            self.name.as_str(),
+            self.base_url.trim_end_matches('/'),
+            self.api_key.expose_secret(),
+        ] {
             hash.update((value.len() as u64).to_le_bytes());
             hash.update(value.as_bytes());
         }

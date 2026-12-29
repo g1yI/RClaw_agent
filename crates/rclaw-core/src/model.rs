@@ -505,12 +505,19 @@ impl TokenUsage {
             prompt_tokens: get("prompt_tokens"),
             completion_tokens: get("completion_tokens"),
             total_tokens: get("total_tokens"),
-            cached_tokens: ["/prompt_tokens_details/cached_tokens", "/prompt_cache_hit_tokens", "/cached_tokens"]
-                .iter()
-                .find_map(|path| value.pointer(path)?.as_u64()),
-            reasoning_tokens: ["/completion_tokens_details/reasoning_tokens", "/reasoning_tokens"]
-                .iter()
-                .find_map(|path| value.pointer(path)?.as_u64()),
+            cached_tokens: [
+                "/prompt_tokens_details/cached_tokens",
+                "/prompt_cache_hit_tokens",
+                "/cached_tokens",
+            ]
+            .iter()
+            .find_map(|path| value.pointer(path)?.as_u64()),
+            reasoning_tokens: [
+                "/completion_tokens_details/reasoning_tokens",
+                "/reasoning_tokens",
+            ]
+            .iter()
+            .find_map(|path| value.pointer(path)?.as_u64()),
         };
         let has_any = usage.cached_tokens.is_some()
             || usage.reasoning_tokens.is_some()

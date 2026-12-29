@@ -300,9 +300,9 @@ fn emit_done_notification(msg: &BusMessage, reply: &str, saved: Option<(i64, i64
             excerpt.push('…');
         }
         let (record, id) = saved.unwrap_or((msg.expected_record_id().unwrap_or_default(), 0));
-        if let Err(e) = rclaw_android::notify_turn_done(
-            &msg.channel, &msg.chat_id, record, id, &excerpt,
-        ) {
+        if let Err(e) =
+            rclaw_android::notify_turn_done(&msg.channel, &msg.chat_id, record, id, &excerpt)
+        {
             tracing::debug!("完成通知发送失败: {e}");
         }
     }

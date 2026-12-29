@@ -5693,7 +5693,10 @@ async fn distinct_cron_jobs_for_same_external_session_run_concurrently() {
 
 #[tokio::test]
 async fn first_send_reports_created_record_before_reply_only_on_success() {
-    struct Observer(mpsc::UnboundedSender<(String, i64)>, mpsc::UnboundedSender<(i64, i64)>);
+    struct Observer(
+        mpsc::UnboundedSender<(String, i64)>,
+        mpsc::UnboundedSender<(i64, i64)>,
+    );
     impl TurnObserver for Observer {
         fn turn_begun(&self, _: &BusMessage) {}
         fn session_created(&self, msg: &BusMessage, record_id: i64) {
@@ -5769,11 +5772,27 @@ async fn first_send_reports_created_record_before_reply_only_on_success() {
     assert!(receipts.try_recv().is_err());
 
     // Web 首发已通过票据建行。若派发前模型切回付费，失败通知仍应指向该行。
-    session.create_web_send(
-        "desktop", "web", &Message::plain(Role::User, "分析"),
-        &rclaw_store::web_store::MessageMeta::user_chat(), "send1", "web:model",
-        0, 0, None, true, "account", "", "", "", "{}", 0, 1,
-    ).unwrap();
+    session
+        .create_web_send(
+            "desktop",
+            "web",
+            &Message::plain(Role::User, "分析"),
+            &rclaw_store::web_store::MessageMeta::user_chat(),
+            "send1",
+            "web:model",
+            0,
+            0,
+            None,
+            true,
+            "account",
+            "",
+            "",
+            "",
+            "{}",
+            0,
+            1,
+        )
+        .unwrap();
     let web_row = session.session_row_id("desktop", "web").unwrap().unwrap();
     let web = BusMessage::new("desktop", "web", "分析")
         .with_web_send_id(Some("send1".into()))
@@ -6230,12 +6249,18 @@ async fn auxiliary_inferences_also_receive_dynamic_status_tail() {
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    let usage = mgr.session.provider_usage(&zhipu_fixture().usage_account_key()).unwrap();
+    let usage = mgr
+        .session
+        .provider_usage(&zhipu_fixture().usage_account_key())
+        .unwrap();
     assert_eq!(usage[0].usage.calls, 2);
-    let system_tokens = requests.iter().map(|req| {
-        estimate_text_tokens(req.system.as_deref().unwrap())
-            + estimate_message_tokens(req.messages.last().unwrap())
-    }).sum::<usize>();
+    let system_tokens = requests
+        .iter()
+        .map(|req| {
+            estimate_text_tokens(req.system.as_deref().unwrap())
+                + estimate_message_tokens(req.messages.last().unwrap())
+        })
+        .sum::<usize>();
     assert_eq!(usage[0].usage.system_tokens, system_tokens as u64);
     for request in requests.iter() {
         let tail = request

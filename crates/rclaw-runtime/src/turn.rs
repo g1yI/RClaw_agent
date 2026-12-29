@@ -91,10 +91,10 @@ pub(crate) use tool_execution::{
 };
 
 mod compression;
-pub mod usage;
 mod in_turn;
 mod output;
 pub(crate) mod request_budget;
+pub mod usage;
 pub(crate) use in_turn::error_indicates_context_exceeded;
 mod review;
 pub mod rewind;
@@ -8718,8 +8718,12 @@ pub fn estimate_context_usage(
     ));
     // 工具面与 turn 实际发出的静态工具面同一口径（用户禁用项 / 关掉的搜索 backend 不计）。
     let schemas = static_request_schemas(tools, search, None);
-    let tools_used = schemas.iter().map(compression::estimate_tool_schema_tokens).sum::<usize>() as u64;
-    let request_used = estimate_request_tokens(Some(&system), &request_messages, &[]) as u64 + tools_used;
+    let tools_used = schemas
+        .iter()
+        .map(compression::estimate_tool_schema_tokens)
+        .sum::<usize>() as u64;
+    let request_used =
+        estimate_request_tokens(Some(&system), &request_messages, &[]) as u64 + tools_used;
     let context_length = if opts.context_length > 0 {
         opts.context_length
     } else {
@@ -13516,7 +13520,11 @@ impl TurnManager {
         // Web 首发已在提交事务建行。领取或拒绝后无法再查 pending 票，
         // 先绑定票据中用户消息所属的会话，失败通知也不能跳转到同名新行。
         if let (None, Some(send_id)) = (msg.expected_record_id(), msg.web_send_id()) {
-            if let Some(row) = self.session.pending_turn_binding(send_id).ok().flatten()
+            if let Some(row) = self
+                .session
+                .pending_turn_binding(send_id)
+                .ok()
+                .flatten()
                 .filter(|ticket| ticket.channel == msg.channel && ticket.chat_id == msg.chat_id)
                 .and_then(|ticket| ticket.session_row_id)
             {
@@ -15265,7 +15273,11 @@ impl TurnManager {
 
                     match res {
                         Ok(oc) => {
-                            turn_usage.add(input.record(&self.session, turn_provider.as_ref(), &oc));
+                            turn_usage.add(input.record(
+                                &self.session,
+                                turn_provider.as_ref(),
+                                &oc,
+                            ));
                             // A1 usage 锚定：每次成功调用都刷新真实用量锚点（后到覆盖）。
                             // 下一轮历史加载用「锚点真实值 + 增量启发式」代替纯启发式，
                             // 避免估算漂移导致自动压缩触发时机失准。
@@ -17081,7 +17093,8 @@ impl TurnManager {
                 let model_meta = turn_model_meta(
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
-                ).map(|mut meta| {
+                )
+                .map(|mut meta| {
                     meta.usage = (turn_usage.calls > 0).then_some(turn_usage);
                     meta
                 });
@@ -17161,7 +17174,8 @@ impl TurnManager {
                 let model_meta = turn_model_meta(
                     &turn_provider,
                     turn_executed_web_search(&messages, turn_start),
-                ).map(|mut meta| {
+                )
+                .map(|mut meta| {
                     meta.usage = (turn_usage.calls > 0).then_some(turn_usage);
                     meta
                 });

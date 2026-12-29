@@ -553,7 +553,9 @@ pub fn model_meta(
                     model: row.get(1)?,
                     effort: row.get(2)?,
                     web_search: row.get::<_, i64>(3)? != 0,
-                    usage: row.get::<_, Option<String>>(4)?.as_deref()
+                    usage: row
+                        .get::<_, Option<String>>(4)?
+                        .as_deref()
                         .and_then(|s| serde_json::from_str(s).ok()),
                 })
             },
