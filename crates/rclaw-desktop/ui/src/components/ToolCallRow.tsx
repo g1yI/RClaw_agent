@@ -178,9 +178,9 @@ function ToolCallRow({
         }}
         aria-expanded={open}
         title={title}
-        className="flex min-h-8 max-w-full items-center gap-1.5 rounded-xl px-3 py-1.5 text-left text-xs text-gray-400 hover:text-gray-200 max-md:min-h-10"
+        className="flex min-h-8 max-w-full items-center gap-2 rounded-xl py-1.5 text-left text-xs text-gray-400 hover:text-gray-200 max-md:min-h-10"
       >
-        <span className="shrink-0 text-gray-500">{toolIcon(call)}</span>
+        <span className="w-4 shrink-0 text-gray-500">{toolIcon(call)}</span>
         {/* 摘要整体省略，优先保留动作和文件名；耗时、状态和箭头始终可见。 */}
         <span className="min-w-0 truncate text-gray-300">
           {verb}
@@ -208,7 +208,7 @@ function ToolCallRow({
         <ChevronIcon open={open} />
       </button>
       {open && (
-        <div className="w-full max-w-full px-3 py-2 text-xs text-gray-300">
+        <div className="w-full max-w-full py-2 text-xs text-gray-300">
           <ToolCallDetailPanel chatId={chatId} msgId={msgId} call={call} detailLoader={detailLoader} />
         </div>
       )}

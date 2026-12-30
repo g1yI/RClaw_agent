@@ -48,8 +48,11 @@ export function sidebarSessions(all: ChatMeta[], briefs: MultiChatBrief[]) {
   return { chats: all.filter((c) => !hidden.has(c.chat_id)), groups };
 }
 
-export async function readGroup(id: string, bridge: Pick<typeof api, "multiChatGet" | "chatLlmState">) {
+export async function readGroup(id: string, bridge: Pick<typeof api, "multiChatGet" | "chatLlmState">,
+  onDetail?: (group: MultiChatDto) => void) {
   const group = await bridge.multiChatGet(id);
+  // 总结记录不依赖子会话当前的模型。展示时先交付分组，广播预检仍要等所有模型读完。
+  onDetail?.(group);
   const states = await Promise.all(group.members.map(async ({ id }) =>
     [id, await bridge.chatLlmState(id)] as const));
   return { group, models: Object.fromEntries(states) };

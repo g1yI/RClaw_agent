@@ -571,7 +571,7 @@ function RecordingCard() {
   return (
     <section className="mb-4 rounded-xl border border-[#2a2f3a] bg-[#141821] p-4">
       <h2 className="mb-1 text-sm font-medium text-gray-200">录音</h2>
-      <p className="mb-2 text-[11px] text-gray-500">长按输入框录音，松手使用默认操作。向左上滑取消，向右上滑切换操作。</p>
+      <p className="mb-2 text-[11px] text-gray-500">长按输入框录音，松手使用默认操作。向左上滑取消，向右上滑切换操作。编辑时长按可粘贴文字，录音请点附件菜单。</p>
       {([
         ["local", "本地转文字", "松手后将文字追加到输入框。首次使用会准备语音模型。右上滑发送原音需确认。"],
         ["llm", "直接发送给模型", "松手发送原录音，需要模型支持音频输入。右上滑可改为本地转文字。"],

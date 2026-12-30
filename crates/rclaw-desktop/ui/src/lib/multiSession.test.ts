@@ -22,6 +22,19 @@ test("同款模型按独立会话和选择版本签票，不按模型去重", ()
   assert.equal(groupOf("main"), undefined);
 });
 
+test("子会话模型读取失败仍能看到已保存的总结，广播预检保持失败", async () => {
+  const saved = { id: "s1", ts: 1, content: "保留的总结", model: "model", template: "standard" };
+  const group = { members, legacy: [], summaries: [saved] };
+  const bridge = {
+    async multiChatGet() { return group; },
+    async chatLlmState() { throw new Error("模型不可用"); },
+  };
+  let detail;
+  await assert.rejects(readGroup("ms-123-abcdef", bridge, (value) => { detail = value; }), /模型不可用/);
+  assert.deepEqual(detail, group);
+  await assert.rejects(readGroup("ms-123-abcdef", bridge), /模型不可用/);
+});
+
 test("删除或归档成员后不重新创建，不影响其他成员", () => {
   const targets = groupTargets(members, [chats[0], { ...chats[1], archived: true }], models);
   assert.deepEqual(targets.map((t) => t.id), [members[0].id]);

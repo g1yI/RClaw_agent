@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { MultiChatSummary, SummaryPreview } from "../lib/api";
+import type { SummaryJob } from "../lib/useSummaryJobs";
 import { useFocusTrap } from "../lib/focusTrap";
 import { writeClipboard } from "../lib/syncUi";
 import { AssistantMarkdown } from "./Markdown";
@@ -13,6 +14,13 @@ const templates = [
 ];
 
 const panel = "rounded-xl border border-[#2a2f3a] bg-[#141821]";
+
+export function SummaryStatus({ job }: { job?: SummaryJob }) {
+  if (!job) return null;
+  return <span role="status" className={`shrink-0 text-xs ${job.state === "failed" ? "text-amber-400" : "text-indigo-300"}`}>
+    {job.state === "running" ? "正在总结" : job.state === "saved" ? "总结完成" : "总结失败"}
+  </span>;
+}
 
 export function SummaryIcon() {
   return (

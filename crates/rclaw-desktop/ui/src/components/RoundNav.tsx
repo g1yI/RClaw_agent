@@ -447,7 +447,7 @@ export function RoundNavButton({
         <path d="M4 12h16" />
         <path d="M4 18h10" />
       </svg>
-      <span aria-hidden className="text-[10px] leading-none tabular-nums">
+      <span aria-hidden className="round-count text-[10px] leading-none tabular-nums">
         {count}
       </span>
     </button>

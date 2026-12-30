@@ -468,12 +468,12 @@ export default function ModelThinkingPicker({
       >
         <span className="min-w-0 truncate">{displayModelLabel}</span>
         {reasonLabel && (
-          <span className="shrink-0 rounded bg-[#3a2a2a] px-1 py-0.5 text-[10px] leading-none text-amber-300">
+          <span className="model-warning shrink-0 rounded bg-[#3a2a2a] px-1 py-0.5 text-[10px] leading-none text-amber-300">
             {reasonLabel}
           </span>
         )}
         {effortLabel && (
-          <span className="shrink-0 rounded bg-[#232937] px-1 py-0.5 text-[10px] leading-none text-gray-300">
+          <span className="model-effort shrink-0 rounded bg-[#232937] px-1 py-0.5 text-[10px] leading-none text-gray-300">
             {compact ? shortEffort(state.thinking.current) : effortLabel}
           </span>
         )}

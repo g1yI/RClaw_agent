@@ -19,6 +19,8 @@ import type {
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import { sidebarSessions, type SidebarGroup } from "../lib/multiSession";
+import type { SummaryJob } from "../lib/useSummaryJobs";
+import { SummaryStatus } from "./MultiChatSummary";
 import { formatRelativeTime } from "../lib/projectTime";
 import type { PendingProjects } from "../lib/projectView";
 import { syncTitle } from "../lib/syncUi";
@@ -164,6 +166,7 @@ export interface SidebarProps {
   onOpenMultiChat: () => void;
   /** 并行对话分组摘要（侧栏分组行；App 持有并刷新）。 */
   multiChats: MultiChatBrief[];
+  summaryJobs: ReadonlyMap<string, SummaryJob>;
   /** 打开某个已存对比会话（App 设目标并拉起对比页）。 */
   onOpenMultiChatSession: (id: string) => void;
   /** 删除某个对比会话（App 弹确认并级联删除）。 */
@@ -304,6 +307,7 @@ export default function Sidebar({
   onOpenGroupCreate,
   onOpenMultiChat,
   multiChats,
+  summaryJobs,
   onOpenMultiChatSession,
   onDeleteMultiChat,
   onRoomRename,
@@ -979,7 +983,7 @@ export default function Sidebar({
           title={`${item.title || "并行对话"}（${item.participants} 个会话，✎ 可重命名）`}
         >
           <span title="并行对话" className="shrink-0 text-indigo-400"><MultiChatIcon /></span>
-          {item.members.some((c) => isBusy(c.chat_id)) && <SessionStatusIndicator busy />}
+          {(summaryJobs.get(item.id)?.state === "running" || item.members.some((c) => isBusy(c.chat_id))) && <SessionStatusIndicator busy />}
           {item.members.some((c) => pendingAskChats.includes(c.chat_id)) && (
             <span title="有子会话等待应答" className="text-xs text-amber-400">?</span>
           )}
@@ -992,6 +996,7 @@ export default function Sidebar({
               className={item.unreadCount ? "min-w-0 flex-1 font-medium" : "min-w-0 flex-1"}
             />
           </span>
+          <SummaryStatus job={summaryJobs.get(item.id)} />
           <UnreadBadge count={item.unreadCount} />
         </button>
       )}
@@ -1011,6 +1016,7 @@ export default function Sidebar({
       </button>
       <button
         onClick={() => onDeleteMultiChat(item.id, item.title || "并行对话")}
+        disabled={summaryJobs.get(item.id)?.state === "running"}
         title="删除此分组"
         className="mr-1 shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
       >
@@ -1132,16 +1138,16 @@ export default function Sidebar({
     );
   }
 
-  /** 新建菜单。compact（安卓抽屉）已把新建/仅本机/导入提到外面，菜单只留
+  /** 新建菜单。compact（安卓抽屉）已把新建/仅本机/导入/并行对话/文档提到外面，菜单只留
    *  群聊与智能体入口，触发器也换成机器人图标；固定宽度防止长名字撑出抽屉。 */
-  function newMenu(showCreate = true, narrow = false) {
+  function newMenu() {
     const item =
       "block w-full whitespace-nowrap rounded-md px-3 py-1.5 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100";
     return (
       <div
-        className={`${narrow ? "w-full" : "min-w-44"} rounded-xl border border-[#2a2f3a] bg-[#141821] py-1 shadow-2xl`}
+        className={`${compact ? "w-full" : "min-w-44"} rounded-xl border border-[#2a2f3a] bg-[#141821] py-1 shadow-2xl`}
       >
-        {showCreate && (
+        {!compact && (
           <>
             <button
               className={item}
@@ -1185,16 +1191,18 @@ export default function Sidebar({
         >
           发起群聊…
         </button>
-        <button
-          className={item}
-          onClick={() => {
-            setNewMenuOpen(false);
-            onOpenMultiChat();
-          }}
-        >
-          并行对话…
-        </button>
-        {onOpenDocuments && (
+        {!compact && (
+          <button
+            className={item}
+            onClick={() => {
+              setNewMenuOpen(false);
+              onOpenMultiChat();
+            }}
+          >
+            并行对话…
+          </button>
+        )}
+        {!compact && onOpenDocuments && (
           <button
             className={item}
             onClick={() => {
@@ -1215,17 +1223,17 @@ export default function Sidebar({
                 <button
                   key={bot.name}
                   className={item}
-                  title={narrow ? `${bot.title} @${bot.name}` : undefined}
+                  title={compact ? `${bot.title} @${bot.name}` : undefined}
                   onClick={() => {
                     setNewMenuOpen(false);
                     onOpenBotChat(bot.name);
                   }}
                 >
-                  <span className={narrow ? "flex min-w-0 items-start gap-1.5" : "inline-flex items-center gap-1.5"}>
-                    <span className={narrow ? "mt-px shrink-0 text-gray-500" : ""}>
+                  <span className={compact ? "flex min-w-0 items-start gap-1.5" : "inline-flex items-center gap-1.5"}>
+                    <span className={compact ? "mt-px shrink-0 text-gray-500" : ""}>
                       <BotIcon />
                     </span>
-                    {narrow ? (
+                    {compact ? (
                       <span className="min-w-0 flex-1">
                         <span className="block truncate">{bot.title}</span>
                         <span className="block whitespace-normal break-words text-xs leading-4 text-gray-400">
@@ -1344,7 +1352,7 @@ export default function Sidebar({
             compact ? "right-3 top-14 w-[15rem] max-w-[calc(100%_-_1.5rem)]" : "left-3 top-12"
           }`}
         >
-          {newMenu(!compact, compact)}
+          {newMenu()}
         </div>
       )}
       {compact && (

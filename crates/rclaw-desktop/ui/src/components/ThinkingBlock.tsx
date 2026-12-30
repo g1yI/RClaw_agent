@@ -150,7 +150,7 @@ export default memo(function ThinkingBlock({
           setOpen(next);
           onToggle?.(!next);
         }}
-        className="flex min-h-9 w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs text-gray-400 max-md:min-h-11"
+        className="flex min-h-9 w-full items-center gap-2 rounded-xl py-2 text-left text-xs text-gray-400 max-md:min-h-11"
       >
         <span aria-hidden="true" className={`shrink-0 text-indigo-300 ${live ? "motion-safe:animate-pulse" : ""}`}>
           <ThinkingIcon />
@@ -164,7 +164,7 @@ export default memo(function ThinkingBlock({
       </button>
       {expanded && body && (
         <div
-          className={`thinking-body whitespace-pre-wrap px-3 pb-3 text-gray-400 ${selectable ? "text-selectable" : ""}`}
+          className={`thinking-body whitespace-pre-wrap pb-3 text-gray-400 ${selectable ? "text-selectable" : ""}`}
         >
           {body}
         </div>

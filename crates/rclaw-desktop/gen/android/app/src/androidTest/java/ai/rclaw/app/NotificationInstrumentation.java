@@ -6,7 +6,6 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.drawable.AnimationDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -33,15 +32,7 @@ public final class NotificationInstrumentation extends Instrumentation {
         int code = Activity.RESULT_CANCELED;
         try {
             Context context = getTargetContext();
-            Notification idle = AppNotifications.builder(context, "test").build();
-            Notification busy = AppNotifications.builder(context, "test", true).build();
-            if (idle.getSmallIcon().loadDrawable(context) instanceof AnimationDrawable
-                    || !(busy.getSmallIcon().loadDrawable(context) instanceof AnimationDrawable frames)
-                    || frames.isOneShot() || frames.getNumberOfFrames() < 2
-                    || !(busy.publicVersion.getSmallIcon().loadDrawable(context) instanceof AnimationDrawable)
-                    || busy.publicVersion.iconLevel != busy.iconLevel) {
-                throw new AssertionError("busy / idle / lock-screen icons");
-            }
+            NotificationIconTest.verify(context);
             NativeBridge.setContext(context);
             NotificationManager manager = context.getSystemService(NotificationManager.class);
             if (!manager.areNotificationsEnabled()) {

@@ -114,6 +114,29 @@ body,
   color: var(--color-gray-400, #9ca3af);
 }
 
+/* 安卓输入区只用一排。小屏保留导航按钮，轮次仍可在面板中查看。
+   模型不可用时优先显示原因，避免状态标签挤到发送/停止按钮上。 */
+html.android-app .chat-composer .round-count,
+html.android-app .chat-composer .model-warning {
+  max-width: min(100%, 3rem);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+html.android-app .chat-composer .model-warning + .model-effort {
+  display: none;
+}
+@media (max-width: 399px) {
+  html.android-app .chat-composer .round-count {
+    display: none;
+  }
+}
+@media (max-width: 359px) {
+  html.android-app .chat-composer button:disabled .model-effort {
+    display: none;
+  }
+}
+
 /* 细滚动条（聊天流 / 面板） */
 *::-webkit-scrollbar {
   width: 8px;

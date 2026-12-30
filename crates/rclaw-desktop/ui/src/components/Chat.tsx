@@ -229,6 +229,9 @@ const ACTION_BTN =
 const MENU_ITEM =
   "block w-full px-3 py-2 text-left text-xs text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100";
 
+const ATTACH_MENU_ITEM =
+  "flex w-full items-center gap-1 rounded-lg px-3 py-2.5 text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100 disabled:opacity-40";
+
 /** 统一消息菜单里的媒体引用（长按媒体卡时携带，提供下载/转发/打开等动作）。 */
 interface MenuMedia {
   path: string;
@@ -944,7 +947,7 @@ export default function Chat({
   // 工具权限模式（null = 尚未加载到，隐藏选择器）。
   const [permMode, setPermMode] = useState<PermissionMode | null>(null);
   const [permOpen, setPermOpen] = useState(false);
-  // 附件功能菜单（安卓：上传/拍照/拍视频/录音）。
+  // 附件功能菜单（安卓：引用/上传/拍照/拍视频/录音）。
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   // 思考块批量开合的代次：每次一键展开/折叠 +1，强制所有 ThinkingBlock 按新
   // 默认态重挂载（initialOpen 只在挂载时生效，仅改 prop 不影响已挂载的块）。
@@ -2231,6 +2234,8 @@ export default function Chat({
     onError: (message) => onError?.(message),
   });
   const referencesLocked = sending || recorder.active || captureInFlight;
+  // 运行中仍允许为排队消息选引用，附件菜单里的文件和采集操作保持禁用。
+  const mediaLocked = referencesLocked || busy || uploading;
   const captureDraftRef = useRef(false);
   captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.processing || !!referenceView;
 
@@ -3346,10 +3351,25 @@ export default function Chat({
   const railVisible = navEnabled && !isAndroidDevice() && widePointer;
   const fabVisible = navEnabled && !railVisible;
   // 输入框底栏控件尺寸：桌面收紧到 32px（图标行不再比正文行高一头），
-  // 窄窗/触屏保持 40px 触控目标。
+  // 窄窗/触屏保持 40px 高度，安卓小屏收紧宽度给排队和模型按钮留空间。
   const toolH = isMobile ? "h-10" : "h-8";
-  const toolW = isMobile ? "w-10" : "w-8";
+  const toolW = onCapture ? "w-10 shrink-0 max-[360px]:w-8" : isMobile ? "w-10" : "w-8";
   const toolIcon = isMobile ? 18 : 16;
+  const referenceButton = (
+    <button
+      aria-label="引用对话" title="引用其他对话的回复或并行对话总结"
+      onClick={() => {
+        setAttachMenuOpen(false);
+        setReferenceView("pick");
+      }}
+      disabled={referencesLocked}
+      className={onCapture ? ATTACH_MENU_ITEM :
+        `flex ${toolH} ${isMobile ? toolW : "gap-1 px-2"} items-center justify-center rounded-lg text-xs transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${excerpts.length ? "text-indigo-300" : "text-gray-400"}`}
+    >
+      <ReferenceIcon />
+      {(onCapture || !isMobile) && <span>引用对话</span>}
+    </button>
+  );
   const immediateGoal = !hasQuote && !attachments.length && !activePhoto &&
     /^\/\s*goal(?:\s+(?:pause|resume|clear|done|暂停|恢复|完成|清除))?$/i.test(draft.trim());
   // 待恢复草稿（R19-12/R20-09）：通知到达时编辑器忙则**逐条**保留任务（多条
@@ -4393,7 +4413,7 @@ export default function Chat({
                   ? "输入消息，点「排队」稍后发送"
                   : "按 Enter 排队发送，可选「立即」插队"
                 : isMobile
-                  ? onCapture ? "输入消息或长按录音" : "输入消息…"
+                  ? onCapture ? "轻点输入或长按录音" : "输入消息…"
                   : isAndroidDevice()
                     ? "输入消息…  Enter 换行，↑↓ 历史，/ 命令"
                     : "输入消息…  Enter 发送，↑↓ 历史，/ 命令"
@@ -4401,7 +4421,7 @@ export default function Chat({
             className="block w-full resize-none bg-transparent px-4 pb-2 pt-3.5 text-sm text-gray-200 outline-none max-md:px-3.5 max-md:text-[15px]"
           />
           <div
-            className={`flex flex-wrap items-center pb-2 ${
+            className={`flex ${onCapture ? "flex-nowrap" : "flex-wrap"} items-center pb-2 ${
               isMobile ? "gap-y-1 pl-1 pr-1.5" : "gap-1 px-2"
             }`}
           >
@@ -4457,16 +4477,17 @@ export default function Chat({
                 )}
               </div>
             )}
-            {/* 附件按钮：安卓提供上传/拍照/拍视频/录音菜单；桌面保持纯文件上传。
+            {/* 附件按钮：安卓提供上传/拍照/拍视频/录音和引用菜单；桌面保持纯文件上传。
                 文件经后端落入 agent 工作区 uploads/，随消息以路径引用发给模型。 */}
             <div className="relative">
               {onCapture ? (
                 <>
                   <button
                     onClick={() => setAttachMenuOpen((v) => !v)}
-                    disabled={busy || uploading || sending || recorder.active || captureInFlight}
-                    title="附件 / 拍照 / 录音"
+                    disabled={referencesLocked}
+                    title="附件 / 拍照 / 录音 / 引用对话"
                     aria-label="附件功能菜单"
+                    aria-expanded={attachMenuOpen}
                     className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40`}
                   >
                     <svg
@@ -4488,17 +4509,26 @@ export default function Chat({
                         className="fixed inset-0 z-30"
                         onClick={() => setAttachMenuOpen(false)}
                       />
-                      <div className="absolute bottom-full left-0 z-40 mb-2 w-44 rounded-xl border border-[#2a2f3a] bg-[#141821] p-1 shadow-xl">
+                      <div className="absolute bottom-full left-0 z-40 mb-2 max-h-[calc(100vh-5rem)] w-44 overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#141821] p-1 shadow-xl">
+                        {referenceButton}
+                        {hasThinkingEntries && (
+                          <button className={`${ATTACH_MENU_ITEM} min-[320px]:hidden`}
+                            onClick={() => { setAttachMenuOpen(false); toggleAllThinking(); }}>
+                            {futureThinkingCollapsed ? "展开全部思考过程" : "折叠全部思考过程"}
+                          </button>
+                        )}
                         <button
+                          disabled={mediaLocked}
                           onClick={() => {
                             setAttachMenuOpen(false);
                             pickFiles();
                           }}
-                          className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+                          className={ATTACH_MENU_ITEM}
                         >
                           📎 上传文件
                         </button>
                         <button
+                          disabled={mediaLocked}
                           onClick={() => {
                             setAttachMenuOpen(false);
                             if (photo) onError?.(activePhoto
@@ -4506,26 +4536,28 @@ export default function Chat({
                               : "另一会话有待发送的照片，请先返回该会话发送或移除照片");
                             else onCapture("photo");
                           }}
-                          className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+                          className={ATTACH_MENU_ITEM}
                         >
                           📷 拍照
                         </button>
                         <button
+                          disabled={mediaLocked}
                           onClick={() => {
                             setAttachMenuOpen(false);
                             onCapture("video");
                           }}
-                          className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+                          className={ATTACH_MENU_ITEM}
                         >
                           🎬 拍视频
                         </button>
                         <button
+                          disabled={mediaLocked}
                           onClick={() => {
                             setAttachMenuOpen(false);
                             if (recorder.processing) onError?.("上一段录音正在处理，请稍后再录");
                             else recorder.start();
                           }}
-                          className="block w-full rounded-lg px-3 py-2.5 text-left text-sm text-gray-300 transition hover:bg-[#1a1f29] hover:text-gray-100"
+                          className={ATTACH_MENU_ITEM}
                         >
                           🎙️ 录音
                         </button>
@@ -4556,16 +4588,8 @@ export default function Chat({
                 </button>
               )}
             </div>
-            <button
-              aria-label="引用对话" title="引用其他对话的回复或并行对话总结"
-              onClick={() => setReferenceView("pick")}
-              disabled={referencesLocked}
-              className={`flex ${toolH} ${isMobile ? toolW : "gap-1 px-2"} items-center justify-center rounded-lg transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40 ${excerpts.length ? "text-indigo-300" : "text-gray-400"}`}
-            >
-              <ReferenceIcon />
-              {!isMobile && <span className="text-xs">引用对话</span>}
-            </button>
-            {/* 思考块一键开合（引用按钮右边）：会话里有思考条目才出现；动作 =
+            {!onCapture && referenceButton}
+            {/* 思考块一键开合：会话里有思考条目才出现；动作 =
                 当前新块默认态取反（默认展开 → 全部折叠，默认折叠 → 全部展开），
                 并把默认态一并翻转，之后新到的块跟随。 */}
             {hasThinkingEntries && (
@@ -4573,7 +4597,7 @@ export default function Chat({
                 onClick={toggleAllThinking}
                 title={futureThinkingCollapsed ? "展开全部思考过程" : "折叠全部思考过程"}
                 aria-label={futureThinkingCollapsed ? "展开全部思考过程" : "折叠全部思考过程"}
-                className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300`}
+                className={`${onCapture ? "hidden min-[320px]:flex" : "flex"} ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300`}
               >
                 <svg
                   width={toolIcon}
@@ -4623,7 +4647,7 @@ export default function Chat({
                 {immediateGoal ? "立即" : "排队"}
               </button>
             )}
-            {/* 窄窗放不下时右侧整组换行，避免挤掉发送 / 停止按钮。 */}
+            {/* 安卓同排优先给发送 / 停止留空间，桌面窄窗保留整组换行。 */}
             <div className={`ml-auto flex min-w-0 max-w-full items-center ${isMobile ? "gap-0.5" : "gap-1"}`}>
               {!webOnly && <ContextUsageRing usage={usage ?? null} dense={!isMobile} />}
               {modelPicker}

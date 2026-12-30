@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { api, type ChatMeta, type LlmState, type MultiChatBrief, type MultiChatDto, type MultiChatSummary,
   type SendExpectation, type SummaryPreview } from "../lib/api";
 import { groupOf, groupTargets, readGroup, sidebarSessions } from "../lib/multiSession";
+import type { useSummaryJobs } from "../lib/useSummaryJobs";
 import { useBackClose } from "../lib/backNav";
 import type { Entry } from "./Chat";
 import { AssistantMarkdown } from "./Markdown";
 import { FolderIcon, PlusIcon, TrashIcon } from "./NavIcons";
-import { SummaryDeleteDialog, SummaryForm, SummaryIcon, SummaryRecord } from "./MultiChatSummary";
+import { SummaryDeleteDialog, SummaryForm, SummaryIcon, SummaryRecord, SummaryStatus } from "./MultiChatSummary";
 import { UnreadBadge } from "./UnreadBadge";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import WebLoginDialog from "./WebLoginDialog";
@@ -17,6 +18,7 @@ interface Props {
   groupId: string | null;
   visit: number;
   briefs: MultiChatBrief[];
+  summariesState: ReturnType<typeof useSummaryJobs>;
   chats: ChatMeta[];
   pendingAskChats: readonly string[];
   entries: Map<string, Entry[]>;
@@ -47,7 +49,7 @@ async function settleAll<T>(requests: Promise<T>[]) {
 }
 
 export default function MultiChatView({
-  groupId, visit, briefs, chats, pendingAskChats, entries, isBusy, onMember, onOpen, onRefresh, onSend,
+  groupId, visit, briefs, summariesState, chats, pendingAskChats, entries, isBusy, onMember, onOpen, onRefresh, onSend,
   onDelete, onClose, onError, onRestore, suspendBack, blockPointer,
 }: Props) {
   const [count, setCount] = useState(2);
@@ -65,20 +67,28 @@ export default function MultiChatView({
   const previewRequest = useRef(0);
   const [login, setLogin] = useState<{ vendor: string; label: string }>();
   const [phone, setPhone] = useState(false);
-  const [operation, setOperation] = useState<"working" | "summarizing">();
-  const pending = !!operation;
+  const [working, setWorking] = useState(false);
+  const { jobs, summarize, dismiss } = summariesState;
+  const job = groupId ? jobs.get(groupId) : undefined;
+  const summarizing = job?.state === "running";
+  const pending = working || summarizing;
   const [confirm, setConfirm] = useState<{ body: string; rows: string[]; accept: () => Promise<void> }>();
   const [failed, setFailed] = useState<string[]>([]);
   const [loadError, setLoadError] = useState("");
+  const [modelError, setModelError] = useState("");
   const alive = useRef(true);
   const lock = useRef(false);
   const members = detail?.members ?? [];
   const targets = groupTargets(members, chats, models);
+  const modelsReady = !modelError && members.every((member) => !!models[member.id]);
   const title = briefs.find((b) => b.id === groupId)?.title || "并行对话";
   const busyIds = members.filter((m) => isBusy(m.id)).map((m) => m.id).join(",");
   const busy = !!busyIds || pending;
   const legacy = groupId && !groupId.startsWith("ms-");
   const summaries = detail?.summaries ?? [];
+  const latestSummary = summaries[summaries.length - 1];
+  const savedJob = job?.state === "saved" ? job : undefined;
+  const awaitingSaved = savedJob && !summaries.some((s) => s.id === savedJob.id);
   const selected = selection ? summaries.filter((item) => selection.has(item.id)) : [];
   const allSelected = selected.length > 0 && selected.length === summaries.length;
   const current = deletion && new Map(summaries.map((item) => [item.id, item]));
@@ -116,20 +126,39 @@ export default function MultiChatView({
   }, [visit]);
 
   useEffect(() => {
+    if (groupId && !suspendBack && page === "records" && savedJob && !awaitingSaved) {
+      dismiss(groupId, savedJob);
+    }
+  }, [groupId, page, suspendBack, savedJob, awaitingSaved, dismiss]);
+
+  useEffect(() => {
     if (!groupId || !reload) return;
     let cancelled = false;
+    let received = false;
     void (async () => {
-      const { group, models: states } = await readGroup(groupId, api);
+      const { models: states } = await readGroup(groupId, api, (group) => {
+        if (cancelled) return;
+        received = true;
+        setDetail(group);
+        // 只以保存后发起的回读为准，兼容另一台设备已删除这份总结。
+        if (savedJob && !group.summaries.some((s) => s.id === savedJob.id)) dismiss(groupId, savedJob);
+        if (!group.summaries.length) setSelection(undefined);
+        setLoadError("");
+      });
       if (cancelled) return;
-      setDetail(group);
-      if (!group.summaries.length) setSelection(undefined);
       setModels((current) => Object.fromEntries(Object.entries(states).map(([id, state]) =>
         [id, current[id]?.revision > state.revision ? current[id] : state])));
-      setLoadError("");
+      setModelError("");
     })().catch((error) => {
       if (cancelled) return;
+      if (received) {
+        setModelError(String(error));
+        return;
+      }
       setDetail(undefined);
       previewRequest.current++;
+      // 后台刷新使预览失效时退回分组，避免任务成功后仍停在空白的第一步。
+      setPage((current) => current === "summary" ? "group" : current);
       setPreview(undefined);
       setConfirm(undefined);
       setSelection(undefined);
@@ -137,7 +166,7 @@ export default function MultiChatView({
       setLoadError(String(error));
     });
     return () => { cancelled = true; };
-  }, [groupId, reload, busyIds, briefs]);
+  }, [groupId, reload, busyIds, briefs, savedJob, dismiss]);
 
   useEffect(() => {
     if (!groupId) return;
@@ -168,17 +197,17 @@ export default function MultiChatView({
     };
   }, [groupId]);
 
-  async function run(action: () => Promise<void>, summarizing = false) {
-    if (lock.current) return;
+  async function run(action: () => Promise<void>) {
+    if (lock.current || summarizing) return;
     lock.current = true;
-    setOperation(summarizing ? "summarizing" : "working");
+    setWorking(true);
     try {
       await action();
     } catch (error) {
       onError(String(error));
     } finally {
       lock.current = false;
-      if (alive.current) setOperation(undefined);
+      if (alive.current) setWorking(false);
     }
   }
 
@@ -192,7 +221,7 @@ export default function MultiChatView({
   // 签票时冻结每个会话自己的记录、模型和版本。先完成所有外发预检，再并行投递。
   async function broadcast() {
     const body = text.trim();
-    if (!body || busy || !targets.length) return;
+    if (!body || busy || !modelsReady || !targets.length) return;
     const request = ++previewRequest.current;
     const kind = await api.classifyMessage(body);
     if (kind !== "ordinary") {
@@ -254,7 +283,7 @@ export default function MultiChatView({
       return;
     }
     try {
-      const saved = await api.multiChatSummarize(groupId, summarizer, template, preview.preview_id);
+      const saved = await summarize(groupId, summarizer, template, preview.preview_id);
       if (alive.current) {
         setDetail((old) => !old || old.summaries.some((s) => s.id === saved.id)
           ? old : { ...old, summaries: [...old.summaries, saved] });
@@ -262,9 +291,9 @@ export default function MultiChatView({
           setPreview(undefined);
           setPage("records");
         }
-        refresh();
       }
-      await onRefresh();
+    } catch (error) {
+      onError(`${title} · 总结失败 · ${String(error)}`);
     } finally {
       if (alive.current) setPreview(undefined);
     }
@@ -313,7 +342,7 @@ export default function MultiChatView({
           {(summaryPage || page === "records") && <p className="truncate text-xs text-gray-400" title={title}>{title}</p>}
         </div>
         {page === "group" && <button className="flex h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 text-sm text-gray-300 hover:bg-[#1a2030] disabled:opacity-50"
-          disabled={pending} onClick={() => { setPage("groups"); void onRefresh().catch((error) => onError(String(error))); }}>
+          disabled={working && !summarizing} onClick={() => { setPage("groups"); void onRefresh().catch((error) => onError(String(error))); }}>
           <span className="hidden sm:inline"><FolderIcon /></span>全部分组
         </button>}
         {page === "groups" && <button className={button + " flex items-center gap-1"} onClick={() => { setPage("group"); onOpen(null); }}><PlusIcon />新建</button>}
@@ -327,10 +356,17 @@ export default function MultiChatView({
       </header>
       <div key={preview ? "preview" : selection ? "select" : page} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className={`mx-auto flex w-full flex-col ${summaryPage ? "max-w-2xl gap-4 p-4 sm:pt-8" : "max-w-3xl gap-3 p-4"}`}>
-          {(page === "group" || page === "records") && operation === "summarizing" && <p role="status" className="flex items-center gap-2 text-sm text-indigo-300">
+          {(page === "group" || page === "records") && summarizing && <p role="status" className="flex items-center gap-2 text-sm text-indigo-300">
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />
             正在生成总结…
           </p>}
+          {page === "records" && awaitingSaved && !loadError &&
+            <p role="status" className="text-sm text-indigo-300">正在读取最新总结…</p>}
+          {page !== "groups" && groupId && job?.state === "failed" &&
+            <div role="alert" className="flex items-center gap-2 break-words text-sm text-amber-400">
+              <span className="min-w-0 flex-1">总结失败 · {job.message}</span>
+              <button className={button} onClick={() => dismiss(groupId, job)}>关闭</button>
+            </div>}
           {page === "groups" ? <>
             {!briefs.length && <p className="text-sm text-gray-400">暂无分组</p>}
             {sidebarSessions(chats, briefs).groups.map((item) =>
@@ -340,9 +376,11 @@ export default function MultiChatView({
                     <span className="block truncate text-sm font-semibold">{item.title || "并行对话"}</span>
                     <span className="mt-1 block text-xs text-gray-400">{item.participants} 个会话 · {new Date(item.updated_at).toLocaleString()}</span>
                   </span>
+                  <SummaryStatus job={jobs.get(item.id)} />
                   <UnreadBadge count={item.unreadCount} />
                 </button>
                 <button className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-gray-400 hover:bg-[#1a2030] hover:text-red-400"
+                  disabled={jobs.get(item.id)?.state === "running"}
                   aria-label={`删除分组 ${item.title}`} title="删除分组" onClick={() => onDelete(item.id, item.title)}><TrashIcon /></button>
               </div>)}
           </> : !groupId ? <>
@@ -361,7 +399,7 @@ export default function MultiChatView({
               options={options} pending={pending} answers={answers} total={members.length} preview={preview} />
             <div className="sticky bottom-0 flex gap-2 bg-[#0f131b] py-3">
               {preview && !pending && <button className={button} onClick={back}>返回修改</button>}
-              <button className={primary + " flex min-h-11 flex-1 items-center justify-center gap-2"} disabled={busy || (!preview && (!answers || !selectedModel))} onClick={() => void run(summary, !!preview)}>
+              <button className={primary + " flex min-h-11 flex-1 items-center justify-center gap-2"} disabled={busy || (!preview && (!answers || !selectedModel))} onClick={() => void run(summary)}>
                 {pending && <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden="true" />}
                 {preview ? pending ? "正在生成总结…" : "确认发送并总结" : pending ? "正在准备预览…" : "预览发送内容"}
               </button>
@@ -375,13 +413,18 @@ export default function MultiChatView({
                   if (!next.delete(item.id)) next.add(item.id);
                   setSelection(next);
                 }} />)}
-            {!summaries.length && <p className="text-sm text-gray-400">暂无总结记录</p>}
+            {!summaries.length && !summarizing && !awaitingSaved && <p className="text-sm text-gray-400">暂无总结记录</p>}
           </> : <>
-            {detail.summaries.length > 0 &&
-              <button className="flex items-center gap-2 rounded-xl bg-indigo-500/10 px-3 py-3 text-sm font-medium text-indigo-200 hover:bg-indigo-500/15"
+            {(latestSummary || summarizing || savedJob) &&
+              <button className="rounded-xl bg-indigo-500/10 p-3 text-left text-sm font-medium text-indigo-200 hover:bg-indigo-500/15"
                 onClick={() => setPage("records")}>
-                <SummaryIcon />总结记录<span className="ml-auto text-xs">{detail.summaries.length} 份 ›</span>
+                <span className="flex items-center gap-2"><SummaryIcon />查看总结
+                  {savedJob && <SummaryStatus job={savedJob} />}
+                  <span className="ml-auto text-xs">{awaitingSaved ? "正在读取…" : `总结记录 · ${summaries.length} 份 ›`}</span>
+                </span>
+                {!awaitingSaved && latestSummary && <span className="mt-1.5 line-clamp-2 break-words font-normal text-gray-300">{latestSummary.content.slice(0, 180)}</span>}
               </button>}
+            {modelError && <button className={button} onClick={refresh}>模型读取失败 · {modelError} · 重试</button>}
             {legacy && <p className="text-xs text-gray-400">旧版对比记录 · 只读</p>}
             {detail.legacy.map(([who, content], i) => <article key={i}>
               <h3 className="text-sm font-semibold">{who}</h3><AssistantMarkdown content={content} />
@@ -453,7 +496,7 @@ export default function MultiChatView({
       {page === "group" && members.length > 0 && <div className="mx-auto flex w-full max-w-3xl items-end gap-2 p-3">
         <textarea rows={2} className={field + " flex-1 resize-none"} value={text} disabled={pending}
           onChange={(e) => setText(e.target.value)} placeholder={`同时发给 ${targets.length} 个会话…`} />
-        <button className={primary} onClick={() => void run(broadcast)} disabled={busy || !targets.length || !text.trim()}>发送</button>
+        <button className={primary} onClick={() => void run(broadcast)} disabled={busy || !modelsReady || !targets.length || !text.trim()}>发送</button>
       </div>}
       </fieldset>
       {deletion && <SummaryDeleteDialog items={deletion} pending={pending} stale={staleDelete}

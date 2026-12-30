@@ -146,17 +146,18 @@ export function useRecording({
     let finger: Touch | undefined;
     let lastMove: Touch | undefined;
     let choice: VoiceTarget = "primary";
+    // 编辑中把整次手势留给系统选词/粘贴，不能先屏蔽命中再等计时结束。
+    const canHold = () => el.isConnected && !document.hidden && document.activeElement !== el;
     const guard = createLongPressGuard({
       getScrollTop: () => el.scrollTop,
-      isStillValid: () => el.isConnected && !document.hidden && !!finger,
+      isStillValid: () => !!finger && canHold(),
       onFire: () => {
-        el.blur();
         holding = startRef.current(true);
         if (holding) window.addEventListener("touchstart", multiTouch, { capture: true, passive: false });
       },
     });
     const down = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || current.current) return;
+      if (e.touches.length !== 1 || current.current || !canHold()) return;
       finger = e.touches[0];
       choice = "primary";
       // WebView 会在已有文本上开始原生选词并发出 touchcancel。保留本次触点的
@@ -175,6 +176,9 @@ export function useRecording({
     const touchCancel = () => {
       if (holding) cancel(holding);
       reset();
+    };
+    const focus = () => {
+      if (finger && !holding) reset();
     };
     const interrupt = () => {
       reset();
@@ -226,6 +230,7 @@ export function useRecording({
     const hide = () => { if (document.hidden) interrupt(); };
     const context = (e: Event) => { if (holding) e.preventDefault(); };
     el.addEventListener("touchstart", down);
+    el.addEventListener("focus", focus);
     el.addEventListener("touchmove", move, { passive: false });
     el.addEventListener("touchend", up, { passive: false });
     el.addEventListener("touchcancel", touchCancel);
@@ -235,6 +240,7 @@ export function useRecording({
     return () => {
       interrupt();
       el.removeEventListener("touchstart", down);
+      el.removeEventListener("focus", focus);
       el.removeEventListener("touchmove", move);
       el.removeEventListener("touchend", up);
       el.removeEventListener("touchcancel", touchCancel);

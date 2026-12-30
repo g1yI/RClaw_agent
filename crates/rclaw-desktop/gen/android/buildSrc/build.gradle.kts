@@ -19,5 +19,6 @@ repositories {
 dependencies {
     compileOnly(gradleApi())
     implementation("com.android.tools.build:gradle:9.3.1")
+    implementation("com.github.weisj:jsvg:1.7.1")
 }
 

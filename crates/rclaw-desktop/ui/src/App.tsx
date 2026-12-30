@@ -1,4 +1,5 @@
 import { activeMemberGroup } from "./lib/multiSession";
+import { useSummaryJobs } from "./lib/useSummaryJobs";
 import type { ChatExcerpt } from "./lib/chatReferences";
 import { watchPreferences } from "./lib/syncPreferences";
 import {
@@ -1020,6 +1021,7 @@ export default function App() {
       if (seq === multiBriefSeqRef.current) multiBriefFailed.current = true;
     }
   }, []);
+  const summaries = useSummaryJobs(loadMultiChats);
   const returnGroupRef = useRef<string | null>(null);
   const openMultiChatSession = useCallback((id: string | null) => {
     returnGroupRef.current = null;
@@ -8067,6 +8069,7 @@ ${event.payload.command}
                 }}
                 onOpenMultiChat={() => leaveSettings(openNewMultiChat)}
                 multiChats={multiChats}
+                summaryJobs={summaries.jobs}
                 onOpenMultiChatSession={(id) => leaveSettings(() => openMultiChatSession(id))}
                 onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
                 onRoomRename={renameRoom}
@@ -8166,6 +8169,7 @@ ${event.payload.command}
                 }}
               onOpenMultiChat={() => leaveSettings(openNewMultiChat)}
               multiChats={multiChats}
+              summaryJobs={summaries.jobs}
               onOpenMultiChatSession={(id) => leaveSettings(() => openMultiChatSession(id))}
               onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
               onRoomRename={renameRoom}
@@ -8335,6 +8339,7 @@ ${event.payload.command}
                 groupId={multiTarget}
                 visit={multiVisit}
                 briefs={multiChats}
+                summariesState={summaries}
                 chats={chats}
                 pendingAskChats={pendingAskChats}
                 entries={entriesByChat}
