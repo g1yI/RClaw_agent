@@ -8,8 +8,14 @@
 #>
 
 param(
-    [switch]$UseChinaMirror
+    [switch]$UseChinaMirror,
+    [switch]$Install
 )
+
+if (-not $Install) {
+    Write-Error "This script installs dependencies and fonts. Run with -Install only after authorization."
+    exit 2
+}
 
 $ErrorActionPreference = "Continue"
 
@@ -220,7 +226,7 @@ try {
 }
 Write-Host ""
 
-# ── Step 2g: LibreOffice (install-on-demand, NOT substitutable) ──
+# ── Step 2g: LibreOffice (on demand) ──
 Write-Host "--- [7/9] LibreOffice (Office->PDF conversion) ---"
 $SofficePath = "C:\Program Files\LibreOffice\program\soffice.exe"
 if (Test-Path $SofficePath) {
@@ -229,26 +235,7 @@ if (Test-Path $SofficePath) {
     Write-Ok "libreoffice (in PATH)"
 } else {
     Write-Warn "libreoffice not installed - REQUIRED for any .docx/.xlsx/.pptx -> PDF task"
-    Write-Info "You MUST install it. FORBIDDEN: using Word/WPS/Keynote/Pages instead of"
-    Write-Info "installing. A large download is NOT a reason to skip - it is expected to be large."
-    Write-Info "REQUIRED: explain the necessity to the user, say the package is large, THEN install."
-    Write-Info "PREFERRED source (fast in China, current build): Tsinghua TUNA mirror"
-    Write-Info "  https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/"
-    Write-Info "  Windows x64:   win/x86_64/LibreOffice_26.8.0_Win_x86-64.msi"
-    Write-Info "  Windows ARM64: win/aarch64/LibreOffice_26.8.0_Win_aarch64.msi"
-    Write-Info "  Then: msiexec /i <file>.msi /qn   (needs admin)"
-    Write-Info "  If 26.8.0 is gone, pick the newest version under .../libreoffice/stable/"
-    Write-Info "FALLBACK (only if the mirror is unreachable):"
-    Write-Info "  winget install TheDocumentFoundation.LibreOffice"
-    Write-Info "  or: https://www.libreoffice.org/download/"
-    Write-Info "AFTER installing, REGISTER it on PATH (Windows method - differs per OS):"
-    Write-Info '  setx PATH "$([Environment]::GetEnvironmentVariable(''PATH'',''User''));C:\Program Files\LibreOffice\program"'
-    Write-Info "  setx affects NEW shells only - for this session use the full soffice.exe path."
-    Write-Info '  then re-verify: & "C:\Program Files\LibreOffice\program\soffice.exe" --version'
-    Write-Info "An install left off PATH looks 'not installed' next run and gets reinstalled"
-    Write-Info "needlessly. If soffice already exists on disk but is off PATH, just register it."
-    Write-Info "Another program is allowed ONLY after an install attempt has FAILED. Report it."
-    Write-Info "No install attempt = no substitute program."
+    Write-Info "Check existing installations first; install only with authorization. See env_setup/setup.md."
 }
 Write-Host ""
 

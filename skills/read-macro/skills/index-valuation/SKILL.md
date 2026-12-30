@@ -1,21 +1,20 @@
 ---
 name: index-valuation
-description: Where an index's valuation sits inside its own history — PE/PB/PS with stated-window historical percentiles, weighted 成份股 earnings, and a 盈利 vs 估值 decomposition of a period's return. Triggers on "估值分位", "指数贵不贵", "沪深300 PE", "指数估值历史位置", "盈利与估值拆分", "index valuation", "valuation percentile".
+description: 分析指数 PE、PB 估值位置，复核分位窗口和盈利、估值对涨跌的影响。 Triggers on "估值分位", "指数贵不贵", "沪深300 PE", "指数估值历史位置", "盈利与估值拆分", "index valuation", "valuation percentile".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`hexin-index__index_data` 水平值 + `wind-index__get_index_fundamentals` 分位 +
-`wind-index__get_index_basicinfo` 编制信息);无 MCP 配置时用兜底脚本(包根规范):
+`wind-index__get_index_basicinfo` 编制信息);无 MCP 配置时用包内动态工具(包根规范):
 
-```bash
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" index-value --symbol 沪深300
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" index-hist --symbol 000300 --start 2024-09-04 --end 2026-09-04
-```
+- `skill__read_macro__index_value`  `{"symbol":"沪深300"}`
+- `skill__read_macro__index_hist`  `{"symbol":"000300","start":"2026-01-01","end":"2026-09-04"}`
 
-兜底轨 `index-value` 返回指数 PE/PB 及其**历史序列**——分位由历史序列自算,标 `[测算]`
-并写明回看窗口与起始日(窗口纪律与下文完全一致);编制信息(基日/基点/成分数量)兜底轨
-没有,记 `源不可用`;价格序列兜底轨走 `index-hist`。
+`index_hist` 按最多 1 个自然年分段。检查退出码和截断标志，遇到 `stdout=true` 或超限提示按季度重取，按日期去重并核对区间。
+
+兜底轨 `index-value` 提供近一年、近三年及全部历史 PE 分位和最新 PB。PE 分位标 `[测算]`，写明回看窗口与起始日。
+其他窗口和 PB 分位须另取数据。缺失的编制信息记 `源不可用`，价格序列用 `index-hist`。
 
 # Index Valuation
 

@@ -1,6 +1,6 @@
 ---
 name: taobao-scrape
-description: 采集淘宝/天猫商品搜索结果并整理成 CSV 表格——搜淘宝商品、淘宝比价、看销量排行、商品调研、监控价格时用。驱动应用内 CDP 浏览器（browser_navigate/snapshot/click/type/scroll/screenshot），支持扫码登录协作与风控等待。不做交易操作、不做批量高频抓取；京东商品请用 jd-scrape 技能。
+description: 淘宝和天猫商品搜索、比价、销量排行及 CSV 导出。需应用内浏览器，不下单。
 ---
 
 # 淘宝商品搜索采集

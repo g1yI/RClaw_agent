@@ -1,17 +1,15 @@
 ---
 name: macro-dashboard
-description: Five-block read of the macro state — 增长 / 通胀 / 货币与流动性 / 信用 / 外部 — built from 同花顺 EDB series (`wind-economic`), each with its 口径, release lag, and next release date. Triggers on "宏观怎么看", "经济现在什么状态", "流动性松不松", "社融怎么样", "宏观仪表盘", "macro dashboard", "macro state".
+description: 宏观仪表盘，按统计期分析增长、通胀、流动性、信用与外部市场。 Triggers on "宏观怎么看", "经济现在什么状态", "流动性松不松", "社融怎么样", "宏观仪表盘", "macro dashboard", "macro state".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`wind-economic__search_economic_indicator` + `wind-economic__query_economic_indicator_data`);
-无 MCP 配置时用兜底脚本(包根规范):
+无 MCP 配置时用包内动态工具(包根规范):
 
-```bash
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" macro --series cpi,ppi,pmi,gdp,m2,shrzgm,lpr
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" rate
-```
+- `skill__read_macro__macro`  `{"series":"cpi,ppi,pmi,gdp,m2,shrzgm,lpr,reserves"}`
+- `skill__read_macro__rate`  `{"rows":12}`
 
 兜底轨序列为东财/公开口径(来源写实际数据方,不标万得);发布日历接口不给时按技能内
 降级规则处理;DR007、信用利差、省级 EDB 等兜底轨没有的序列记 `源不可用`,货币轴按

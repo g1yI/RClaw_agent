@@ -15,6 +15,9 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val repositoryRoot = rootProject.projectDir.parentFile.parentFile.parentFile.parentFile
+val privateSkillConfig = providers.environmentVariable("RCLAW_DEBUG_SKILL_CONFIG_DIR").orNull
+    ?.takeIf { it.isNotBlank() }
 val notificationIcons = layout.buildDirectory.dir("generated/notificationIcons")
 val generateNotificationIcons = tasks.register("generateNotificationIcons") {
     val logo = rootProject.file("../../icons/rclaw-tree.svg")
@@ -45,6 +48,11 @@ android {
         }
     }
     sourceSets {
+        if (privateSkillConfig != null) {
+            getByName("debug").assets.directories.add(
+                layout.buildDirectory.dir("generated/rclawDebugAssets").get().asFile.absolutePath,
+            )
+        }
         getByName("main") {
             res.directories.add(notificationIcons.get().asFile.absolutePath)
             // 内置 skill 资产（syncBundledSkills 产物）作为额外 assets 目录。
@@ -192,61 +200,58 @@ chaquopy {
     }
 }
 
-// 内置 skill 资产：从仓库 skills/ 同步（D1 五个降级包已整体删除，无需 exclude 特例）。
+// 公共资产只接受空凭据模板。私用配置仅在显式指定目录时叠加到 debug 源集。
 val bundledAssets = layout.buildDirectory.dir("generated/rclawAssets")
 
-val syncBundledSkills by tasks.registering(Sync::class) {
-    val repositoryRoot = rootProject.projectDir.parentFile.parentFile.parentFile.parentFile
-    // 凭据叠加层与仓库 skills/ 同名时以后者为准：INCLUDE 让后声明的 from 覆盖先前的。
-    duplicatesStrategy = DuplicatesStrategy.INCLUDE
-    from(repositoryRoot.resolve("skills"))
-    // 本机凭据叠加层：仓库里的 key 模板（ark_key.toml 等）入库时保持空值，
-    // 真实 key 放 conf/skills（本机与仓库同级的目录，在 git 仓库之外，key
-    // 物理上进不了 git）。目录存在时把 key 文件与各 skill 的 config 覆盖进
-    // 内置资产——构建出的 APK 自带可用 key；目录不存在（如全新克隆）则跳过，
-    // 打包行为不变。
-    val credentialOverlay = listOf(
-        repositoryRoot.parentFile.resolve("conf/skills"),
-        repositoryRoot.resolve("conf/skills"),
-    ).firstOrNull { it.isDirectory }
-    if (credentialOverlay != null) {
-        from(credentialOverlay) {
-            include(
-                "ark_key.toml",
-                "happyhorse_key.toml",
-                "*/config.toml",
-                "*/.env",
-                "*/config.env",
-                "*/config.json",
-            )
-        }
+if (privateSkillConfig != null) {
+    val syncDebugSkillConfigs = tasks.register<Sync>("syncDebugSkillConfigs") {
+        from(file(privateSkillConfig))
+        include("ark_key.toml", "happyhorse_key.toml", "*/config.toml", "*/.env", "*/config.env", "*/config.json")
+        into(layout.buildDirectory.dir("generated/rclawDebugAssets/rclaw-skills"))
     }
+    tasks.matching { it.name.startsWith("pre") && it.name.endsWith("DebugBuild") }.configureEach {
+        dependsOn(syncDebugSkillConfigs)
+    }
+}
+
+val syncBundledSkills = tasks.register<Sync>("syncBundledSkills") {
+    from(repositoryRoot.resolve("skills"))
+    isCaseSensitive = false
+    include(
+        "**/*.md", "**/*.py", "**/LICENSE", "**/LICENSE.txt",
+        "ark_key.toml", "happyhorse_key.toml", "*/config.toml", "*/skill.toml",
+        "*/agents/openai.yaml", "*/env_setup/font_list.txt", "docx/scripts/templates/*.xml",
+        "ai-berkshire/data/fundamentals.json", "ai-berkshire/data/watchlist.json",
+        "pdf/references/*.tex", "watch-positions/skills/report-render/references/canary.png",
+    )
     exclude(
-        "**/setup.sh",
-        "**/setup.ps1",
-        "**/run.sh",
-        "**/run.ps1",
-        "**/sync.sh",
-        "**/*.mjs",
-        "**/*.js",
-        "**/package.json",
-        "**/package-lock.json",
-        "**/requirements*.txt",
-        "**/last-report.json",
-        "**/last-run.json",
+        "**/local/**",
+        "**/.*/**",
+        "**/.env*",
+        "**/config.env",
+        "**/config.json",
+        "**/config.toml.*",
+        "**/*_key.toml.*",
+        "**/config.env.*",
+        "**/config.json.*",
         "**/reports/**",
         "**/venv/**",
         "**/node_modules/**",
         "**/__pycache__/**",
-        "**/*.pyc",
-        "**/.git/**",
         "**/tmp/**",
     )
     into(bundledAssets.map { it.dir("rclaw-skills") })
 }
 
+val verifyBundledSkills = tasks.register<Exec>("verifyBundledSkills") {
+    dependsOn(syncBundledSkills)
+    val python = providers.environmentVariable("RCLAW_BUILD_PYTHON").orNull
+    if (python.isNullOrBlank()) commandLine("py", "-3.12") else commandLine(python)
+    args(repositoryRoot.resolve("scripts/skill_assets.py"), bundledAssets.get().dir("rclaw-skills").asFile)
+}
+
 tasks.named("preBuild").configure {
-    dependsOn(syncBundledSkills, generateNotificationIcons)
+    dependsOn(verifyBundledSkills, generateNotificationIcons)
 }
 
 dependencies {

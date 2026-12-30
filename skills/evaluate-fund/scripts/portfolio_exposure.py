@@ -207,11 +207,14 @@ def actual_weight(
     dimension: str,
     category: str,
     exposure_maps: dict[str, dict[str, float]],
-    fund_weights: dict[str, float],
+    fund_rows: list[dict[str, Any]],
     securities: dict[str, dict[str, Any]],
 ) -> float:
     if dimension == "fund":
-        return fund_weights.get(category, 0.0)
+        matches = [row for row in fund_rows if category in (row["label"], row["code"])]
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous fund code: {category}; use the complete fund label")
+        return matches[0]["weight"] if matches else 0.0
     if dimension == "underlying_security":
         key = category.upper()
         if key in securities:
@@ -223,11 +226,19 @@ def actual_weight(
     return exposure_maps[dimension].get(category, 0.0)
 
 
+def _weight_upper_bound(dimension: str, category: str, actual: float, unknown: float) -> float:
+    # The size of each disclosure bucket is known even when its contents are not.
+    if dimension not in {"fund", "underlying_security"} and category in {UNKNOWN, "未知", "未配置"}:
+        return actual
+    return min(1.0, actual + unknown)
+
+
 def evaluate_targets(
     targets: Any,
     exposure_maps: dict[str, dict[str, float]],
-    fund_weights: dict[str, float],
+    fund_rows: list[dict[str, Any]],
     securities: dict[str, dict[str, Any]],
+    undisclosed: dict[str, float],
 ) -> list[dict[str, Any]]:
     if targets in (None, {}):
         return []
@@ -250,7 +261,22 @@ def evaluate_targets(
             maximum = ratio(band.get("max", 1), f"targets.{dimension}.{category}.max")
             if minimum > maximum:
                 raise ValueError(f"targets.{dimension}.{category} min exceeds max")
-            actual = actual_weight(dimension, category, exposure_maps, fund_weights, securities)
+            actual = actual_weight(dimension, category, exposure_maps, fund_rows, securities)
+            upper = _weight_upper_bound(dimension, category, actual, undisclosed.get(dimension, 0.0))
+            if upper > actual + EPSILON:
+                if actual < minimum - EPSILON or upper > maximum + EPSILON:
+                    gap = {
+                        "dimension": dimension, "category": category,
+                        "actual": None, "known_weight": actual, "upper_bound": upper,
+                        "minimum": minimum, "maximum": maximum,
+                        "status": "insufficient_data", "adjustment_to_nearest_bound": None,
+                    }
+                    if actual > maximum + EPSILON:
+                        gap.update(status="above", minimum_excess=actual - maximum, maximum_excess=upper - maximum)
+                    elif upper < minimum - EPSILON:
+                        gap.update(status="below", minimum_shortfall=minimum - upper, maximum_shortfall=minimum - actual)
+                    gaps.append(gap)
+                continue
             if actual < minimum - EPSILON:
                 gaps.append(
                     {
@@ -281,14 +307,16 @@ def evaluate_targets(
 def evaluate_limits(
     limits: Any,
     exposure_maps: dict[str, dict[str, float]],
-    fund_weights: dict[str, float],
+    fund_rows: list[dict[str, Any]],
     securities: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
+    undisclosed: dict[str, float],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if limits in (None, []):
-        return []
+        return [], []
     if not isinstance(limits, list):
         raise ValueError("limits must be an array")
     breaches: list[dict[str, Any]] = []
+    uncertain: list[dict[str, Any]] = []
     for index, item in enumerate(limits):
         if not isinstance(item, dict) or "dimension" not in item or "max" not in item:
             raise ValueError(f"limits[{index}] needs dimension and max")
@@ -305,7 +333,7 @@ def evaluate_limits(
             category = category.strip()
         if category is None:
             if dimension == "fund":
-                candidates = fund_weights.items()
+                candidates = ((row["label"], row["weight"]) for row in fund_rows)
             elif dimension == "underlying_security":
                 candidates = ((key, float(value["weight"])) for key, value in securities.items())
             elif dimension in exposure_maps:
@@ -320,21 +348,34 @@ def evaluate_limits(
             candidates = [
                 (
                     str(category),
-                    actual_weight(dimension, str(category), exposure_maps, fund_weights, securities),
+                    actual_weight(dimension, str(category), exposure_maps, fund_rows, securities),
                 )
             ]
+        unknown = undisclosed.get(dimension, 0.0)
+        if category is None and unknown > maximum + EPSILON:
+            uncertain.append({
+                "dimension": dimension, "category": None, "maximum": maximum,
+                "known_weight": 0.0, "upper_bound": unknown,
+            })
         for candidate, actual in candidates:
+            upper = _weight_upper_bound(dimension, candidate, actual, unknown)
             if actual > maximum + EPSILON:
-                breaches.append(
-                    {
-                        "dimension": dimension,
-                        "category": candidate,
-                        "actual": actual,
-                        "maximum": maximum,
-                        "excess": actual - maximum,
-                    }
-                )
-    return sorted(breaches, key=lambda item: -float(item["excess"]))
+                breach = {
+                    "dimension": dimension, "category": candidate, "maximum": maximum,
+                    "actual": actual, "excess": actual - maximum,
+                }
+                if upper > actual + EPSILON:
+                    breach.update(
+                        actual=None, excess=None, known_weight=actual, upper_bound=upper,
+                        minimum_excess=actual - maximum, maximum_excess=upper - maximum,
+                    )
+                breaches.append(breach)
+            elif upper > maximum + EPSILON:
+                uncertain.append({
+                    "dimension": dimension, "category": candidate, "maximum": maximum,
+                    "known_weight": actual, "upper_bound": upper,
+                })
+    return sorted(breaches, key=lambda item: -item.get("minimum_excess", item["excess"])), uncertain
 
 
 def _collect_call(errors: list[str], callback) -> Any:
@@ -747,6 +788,7 @@ def analyze_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
     fund_rows: list[dict[str, Any]] = []
     risk_score_total = 0.0
     risk_score_coverage = 0.0
+    risk_tag_uncovered = 0.0
     warnings: list[str] = []
 
     for fund_index, (fund, fund_weight) in enumerate(resolved):
@@ -905,6 +947,9 @@ def analyze_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
                     add_exposure(exposures["risk_tag"], tag, fund_weight * holding_weight)
         if holdings_total > 1 + EPSILON:
             raise ValueError(f"funds[{fund_index}].holdings weights exceed 1")
+        if not has_direct_risk_tags:
+            tagged = sum(float(h["weight"]) for h in holdings if h.get("risk_tags") is not None)
+            risk_tag_uncovered += fund_weight * (1 - tagged)
 
         as_of = fund.get("holdings_as_of")
         if as_of is not None:
@@ -954,8 +999,16 @@ def analyze_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
         for dimension, values in exposure_maps.items()
         if dimension != "risk_tag"
     }
-    targets = evaluate_targets(payload.get("targets"), exposure_maps, fund_weights, securities)
-    breaches = evaluate_limits(payload.get("limits"), exposure_maps, fund_weights, securities)
+    undisclosed = {
+        dimension: values.get(UNKNOWN, 0.0) + values.get("未知", 0.0)
+        for dimension, values in exposure_maps.items()
+    }
+    undisclosed["underlying_security"] = max(0.0, fund_weight_total - underlying_security_coverage)
+    undisclosed["risk_tag"] = risk_tag_uncovered
+    targets = evaluate_targets(payload.get("targets"), exposure_maps, fund_rows, securities, undisclosed)
+    breaches, uncertain = evaluate_limits(
+        payload.get("limits"), exposure_maps, fund_rows, securities, undisclosed
+    )
 
     return {
         "metadata": {
@@ -994,6 +1047,7 @@ def analyze_portfolio(payload: dict[str, Any]) -> dict[str, Any]:
         "overlapping_securities": overlap_rows,
         "target_gaps": targets,
         "limit_breaches": breaches,
+        "uncertain_limits": uncertain,
         "warnings": [
             *warnings,
             "Underlying holdings reflect disclosed report dates, not real-time positions.",
@@ -1258,7 +1312,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 0
     if args.portfolio_json is None:
         raise ValueError("portfolio_json is required unless --self-test is used")
-    if args.output and args.output.expanduser().resolve() == args.portfolio_json.expanduser().resolve():
+    if args.output and args.output.exists() and args.output.samefile(args.portfolio_json):
         raise ValueError("--output must be different from the portfolio input JSON")
     if args.output:
         try:

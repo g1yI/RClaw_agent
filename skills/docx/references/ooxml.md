@@ -12,16 +12,11 @@ Use the `Document` class from `"$DOCX_SCRIPTS/document.py"` for all edits, track
 
 ### Setup
 
-```bash
-# Find the docx skill root
-find /mnt/skills -name "document.py" -path "*/docx/scripts/*" 2>/dev/null | head -1
-# Skill root = parent of scripts/
-
-# Run with PYTHONPATH
-PYTHONPATH=/mnt/skills/docx python your_script.py
-```
+Set the module search path to the skill root (the parent of `scripts/`) in the editing script:
 
 ```python
+import sys
+sys.path.insert(0, "<skill_directory>")  # Absolute path to skills/docx
 from scripts.document import Document, DocxXMLEditor
 
 # Basic init (auto-creates temp copy, sets up infrastructure)

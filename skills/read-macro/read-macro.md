@@ -26,7 +26,7 @@
 
 **优先级:已配置的 MCP 工具优先,akshare 兜底脚本次之,通用网络搜索最后。**
 本 turn 工具清单里有没有 `wind-economic__*` / `wind-index__*` / `hexin-index__*` 等
-MCP 工具,直接决定走哪一轨;未配置时兜底轨是唯一可用轨,「源不可用」不得拿来跳过兜底轨。
+MCP 工具,直接决定走哪一轨;未配置时兜底轨是优先数据轨,「源不可用」不得拿来跳过兜底轨。
 
 ### 轨道一:ZCode 金融 MCP(配置了 `rclaw.toml` `[mcp]` 段时可用)
 
@@ -45,20 +45,20 @@ MCP 工具,直接决定走哪一轨;未配置时兜底轨是唯一可用轨,「�
 的分位一律当窗口退化信号灯。长窗口分位:用 `wind-index`,或取日频 PE 序列自算并标 `[测算]`。
 **两家厂商的分位不得放进同一张表**——同一指数同一天可差 12 个点。
 
-### 轨道二:akshare 兜底脚本(无 MCP 配置时唯一数据轨)
+### 轨道二：公开数据动态工具
 
-调用方式(脚本位于本包 `scripts/macro_fallback.py`,输出 JSON 到 stdout):
+读取包内技能后调用以下已激活的工具，参数示例中的代码和日期按任务替换。不要改用 shell 拼接命令。
+桌面和 Termux 使用本机依赖。Android APK 使用内置 Python，工具未注册或缺少依赖时，不在 APK 内安装包或执行脚本。可从权威网页核实可查字段，未取得的数据标记 `源不可用`。
 
-```bash
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" macro --series cpi,ppi,pmi,gdp,m2,shrzgm,lpr,fx
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" rate
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" index-value --symbol 沪深300
-python "{skills_dir}/read-macro/scripts/macro_fallback.py" index-hist --symbol 000300 --start 2024-09-04 --end 2026-09-04
-```
+- `skill__read_macro__macro`  `{"series":"cpi,ppi,pmi,gdp,m2,shrzgm,lpr,reserves"}`
+- `skill__read_macro__rate`  `{"rows":12}`
+- `skill__read_macro__index_value`  `{"symbol":"沪深300"}`
+- `skill__read_macro__index_hist`  `{"symbol":"000300","start":"2026-01-01","end":"2026-09-04"}`
 
-- `macro` 覆盖 五板块常用序列的东财/公开口径(CPI/PPI/PMI/GDP/M1M2/社融增量/LPR/外储/汇率,
+- `index_hist` 按最多 1 个自然年分段，每段含首尾不超过 366 天。检查退出码和输出截断标志，若超限、`stdout=true` 或 JSON 不完整，改按季度重取。按交易日合并去重并核对覆盖区间。宏观序列超限时拆分 `series` 或减少 `rows`。
+- `macro` 覆盖 五板块常用序列的东财/公开口径(CPI/PPI/PMI/GDP/M1M2/社融增量/LPR/外储,
   以脚本内实际支持列表为准);`rate` 给中美国债关键期限收益率;`index-value` 给主要指数的
-  PE/PB 及其**历史序列**(可自算任意窗口分位,标 `[测算]` 并写明窗口)。
+  近一年、近三年及全部历史 PE 分位与最新 PB。分位标 `[测算]` 并写明窗口，未返回 PB 序列。
 - 兜底轨口径与 Wind EDB 不同:来源写实际数据方(国家统计局经东方财富/乐咕乐股等),
   **不得标成万得/同花顺**;发布滞后与下次发布日如接口未给,按 `源不可用`+观测滞后 `[测算]` 处理。
 - 兜底轨没有的序列(如 DR007、中债信用利差、省级 EDB):如实 `源不可用`,货币-信用象限

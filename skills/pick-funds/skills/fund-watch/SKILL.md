@@ -1,19 +1,17 @@
 ---
 name: fund-watch
-description: Ongoing monitoring of held or shortlisted funds over a window — manager changes, size and flow shocks, 仓位 shifts, style drift, and performance/rank deviation — graded by what a holder must act on. Triggers on "基金跟踪", "持仓基金有没有问题", "基金预警", "盯一下这几只基金", "经理换人了吗", "fund watch", "规模异动".
+description: 跟踪持有或候选基金的经理、规模、风格和业绩变动。账户调仓用 evaluate-fund。 Triggers on "基金跟踪", "持仓基金有没有问题", "基金预警", "盯一下这几只基金", "经理换人了吗", "fund watch", "规模异动".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`wind-docs__get_company_announcements` 变更公告 + `wind-fund__get_fund_info`
-历任名册 + `hexin-fund__get_fund_ownership` 持有人结构);无 MCP 配置时用兜底脚本
+历任名册 + `hexin-fund__get_fund_ownership` 持有人结构);无 MCP 配置时用包内动态工具
 (包根规范):
 
-```bash
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" profile --code <代码>      # 规模/经理现状
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" nav --code <代码> --rows 250
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" holdings --code <代码> --year <年>
-```
+- `skill__pick_funds__profile`  `{"code":"000001"}`
+- `skill__pick_funds__nav`  `{"code":"000001","rows":250}`
+- `skill__pick_funds__holdings`  `{"code":"000001","year":2025}`
 
 兜底轨可执行:净值与规模现状对照、业绩偏离、前十大持仓的漂移(跨报告期)。兜底轨没有的:
 经理变更**公告**(原因不可得——变更本身用现任经理名变化 + 网络检索佐证,保持 `[媒体]`

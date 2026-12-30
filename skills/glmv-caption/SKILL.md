@@ -1,14 +1,9 @@
 ---
 name: glmv-caption
-description:
-  Generate captions (descriptions) for images, videos, and documents using ZhiPu
-  GLM-V multimodal model series. Use this skill whenever the user wants to describe,
-  caption, summarize, or get a high-level overview of images, videos, or files.
-  Use glm5v-multimodal instead for targeted visual questions, multi-image comparison,
-  chart/document analysis, or custom extraction; use glmocr skills for precise OCR.
-  Supports local/remote images and remote video/file URLs; route local videos and
-  documents through the shared GLM-5V-Turbo script. Do not caption an attachment merely
-  because it was sent; ask first when the current message and recent context lack a goal.
+description: >
+  描述图片、视频或概括文档内容。具体问答和多图对比用 glm5v-multimodal，精确识字用 OCR。
+  Caption or summarize visual content. Route local videos and documents through the shared GLM-5V client.
+  Ask first if an attachment has no stated goal.
 ---
 
 # GLM-V Caption Skill

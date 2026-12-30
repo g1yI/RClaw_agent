@@ -21,7 +21,7 @@ silently treated a workbook full of #REF! as a pass):
 
     0  success              every formula evaluated, no errors
     1  failed               usage error, missing file, timeout, LibreOffice error
-    2  errors_found         formulas evaluated, at least one Excel error
+    2  errors_found         Excel errors or missing formula caches
     3  recalc_unavailable   LibreOffice missing; static lint only, NOT a pass
 
 Output JSON (stdout):
@@ -89,7 +89,7 @@ def libreoffice_recalc(soffice: str, xlsx: Path, workdir: Path, timeout: float) 
     outdir.mkdir()
     cmd = [
         soffice,
-        f"-env:UserInstallation=file://{profile}",
+        f"-env:UserInstallation={profile.as_uri()}",
         "--headless", "--norestore",
         "--convert-to", "xlsx",
         "--outdir", str(outdir),
@@ -123,12 +123,44 @@ def scan_workbook(xlsx: Path) -> tuple[int, dict]:
                 if cell_f.data_type == "f":
                     total_formulas += 1
                 val = cell_v.value
-                if isinstance(val, str) and val in EXCEL_ERRORS:
+                # openpyxl returns None for a cached empty string (t="str") too.
+                if cell_f.data_type == "f" and val is None and cell_v.data_type != "str":
+                    val = "MISSING_FORMULA_CACHE"
+                elif cell_v.data_type != "e" and val not in EXCEL_ERRORS:
+                    continue
+                if val is not None:
                     entry = summary.setdefault(val, {"count": 0, "locations": []})
                     entry["count"] += 1
                     if len(entry["locations"]) < MAX_LOCATIONS:
                         entry["locations"].append(f"{ws_f.title}!{cell_f.coordinate}")
     return total_formulas, summary
+
+
+def write_back(source: Path, converted: Path) -> Path:
+    """Only replace a verified workbook once its backup is safely written."""
+    with tempfile.NamedTemporaryFile(dir=source.parent, suffix=".tmp", delete=False) as staged:
+        replacement = Path(staged.name)
+    try:
+        shutil.copyfile(converted, replacement)
+        backup = source.with_suffix(source.suffix + ".bak")
+        index = 0
+        while True:
+            try:
+                destination = backup.open("xb")
+                break
+            except FileExistsError:
+                index += 1
+                backup = source.with_suffix(f"{source.suffix}.bak.{index}")
+        try:
+            with destination, source.open("rb") as original:
+                shutil.copyfileobj(original, destination)
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
+        replacement.replace(source)
+        return backup
+    finally:
+        replacement.unlink(missing_ok=True)
 
 
 def static_lint(xlsx: Path) -> dict:
@@ -166,6 +198,9 @@ def static_lint(xlsx: Path) -> dict:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--help"]:
+        print("usage: recalc.py <path_to_xlsx> [timeout_seconds] [--write-back]")
+        return
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
     unknown = flags - {"--write-back"}
@@ -201,10 +236,11 @@ def main() -> None:
 
         total_formulas, summary = scan_workbook(recalculated)
         backup = None
-        if "--write-back" in flags:
-            backup = xlsx.with_suffix(xlsx.suffix + ".bak")
-            shutil.copyfile(xlsx, backup)
-            shutil.copyfile(recalculated, xlsx)
+        if "--write-back" in flags and not summary:
+            try:
+                backup = write_back(xlsx, recalculated)
+            except OSError as exc:
+                fail(f"workbook write-back failed: {exc}")
 
     total_errors = sum(e["count"] for e in summary.values())
     result = {

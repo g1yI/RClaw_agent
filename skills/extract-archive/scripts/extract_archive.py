@@ -3,8 +3,7 @@
 
 只用标准库，桌面 CPython 与 APK（Chaquopy）通用：
 - zip：zipfile（Windows GBK 文件名修正 + zip-slip 防护）
-- tar / tar.gz / tgz / tar.bz2 / tbz2 / tar.xz / txz：tarfile（data 过滤器防
-  路径穿越；旧解释器无 filter 参数时回退手动校验后解压）
+- tar / tar.gz / tgz / tar.bz2 / tbz2 / tar.xz / txz：只写普通文件和目录
 - .gz / .bz2 / .xz（单文件）：gzip / bz2 / lzma 解包
 7z / rar 等无标准库支持，明确报错，不做半吊子解压。
 """
@@ -58,10 +57,12 @@ def default_dest(archive: str) -> str:
 
 def unsafe_parts(name: str) -> list[str] | None:
     """拆路径部件；绝对路径 / .. / Windows 盘符返回 None（zip-slip 防护）。"""
+    if name.startswith(("/", "\\")):
+        return None
     parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
         return None
-    if any(len(p) == 2 and p[1] == ":" and p[0].isalpha() for p in parts):
+    if any(":" in p for p in parts):
         return None
     return parts
 
@@ -82,66 +83,51 @@ def zip_member_name(info: zipfile.ZipInfo) -> str:
     return info.filename
 
 
-def extract_zip(archive: str, dest: str):
-    files = 0
-    total = 0
+def copy_member(src, target: str):
+    # Keep creation outside the cleanup block. A collision must never delete an existing file.
+    out = open(target, "xb")
+    try:
+        with out:
+            shutil.copyfileobj(src, out)
+    except Exception:
+        os.remove(target)
+        raise
+
+
+def process_archive(archive: str, dest: str | None, is_zip: bool):
+    """dest=None only enumerates members. Never open a member stream in list mode."""
+    files = total = 0
     skipped = []
     tops = set()
-    with zipfile.ZipFile(archive) as zf:
-        for info in zf.infolist():
-            name = zip_member_name(info)
+    with (zipfile.ZipFile(archive) if is_zip else tarfile.open(archive, "r:*")) as bundle:
+        for info in (bundle.infolist() if is_zip else bundle):
+            name = zip_member_name(info) if is_zip else info.name
+            if dest is None:
+                print(name)
+                continue
             parts = unsafe_parts(name)
-            if parts is None:
+            is_dir = info.is_dir() if is_zip else info.isdir()
+            if parts is None or (not is_zip and not is_dir and not info.isfile()):
                 skipped.append(name)
                 continue
             tops.add(parts[0])
             target = os.path.join(dest, *parts)
-            if info.is_dir():
+            if is_dir:
                 os.makedirs(target, exist_ok=True)
                 continue
-            os.makedirs(os.path.dirname(target) or dest, exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with (bundle.open(info) if is_zip else bundle.extractfile(info)) as src:
+                copy_member(src, target)
             files += 1
-            total += info.file_size
-    return files, total, sorted(tops), skipped
-
-
-def extract_tar(archive: str, dest: str):
-    files = 0
-    total = 0
-    tops = set()
-    skipped = []
-    with tarfile.open(archive, "r:*") as tf:
-        members = tf.getmembers()
-        try:
-            tf.extractall(dest, filter="data")  # 3.12+：拒路径穿越/外部链接/设备文件
-        except TypeError:
-            # 旧解释器无 data 过滤器：手动校验每个成员的路径与类型后解压
-            # （符号/硬链接可借道把后续条目写出目标目录，设备文件无意义且危险）。
-            for member in members:
-                if unsafe_parts(member.name) is None:
-                    raise ValueError(f"tar 内含不安全路径: {member.name}") from None
-                if member.issym() or member.islnk() or member.isdev():
-                    raise ValueError(f"tar 内含链接/设备条目: {member.name}") from None
-            tf.extractall(dest)
-        for member in members:
-            parts = unsafe_parts(member.name)
-            if parts is None:
-                skipped.append(member.name)
-                continue
-            tops.add(parts[0])
-            if member.isfile():
-                files += 1
-                total += member.size
+            total += info.file_size if is_zip else info.size
     return files, total, sorted(tops), skipped
 
 
 def extract_single(archive: str, dest: str, kind: str) -> str:
     module = SINGLE_SUFFIXES[kind]
     target = os.path.join(dest, archive_stem(os.path.basename(archive)))
-    with module.open(archive, "rb") as src, open(target, "wb") as out:
-        shutil.copyfileobj(src, out)
+    with module.open(archive, "rb") as src:
+        copy_member(src, target)
     return target
 
 
@@ -157,6 +143,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="解压常见格式压缩包")
     parser.add_argument("archive", help="压缩包路径")
     parser.add_argument("--dest", default=None, help="目标目录（缺省：压缩包旁同名子目录）")
+    parser.add_argument("--list", action="store_true", help="只列成员，不写入磁盘")
     args = parser.parse_args()
 
     archive = args.archive
@@ -173,31 +160,46 @@ def main() -> int:
         )
         return 1
 
-    dest = args.dest or default_dest(archive)
-    os.makedirs(dest, exist_ok=True)
+    is_zip = lower.endswith(".zip")
+    is_bundle = is_zip or lower.endswith(TAR_SUFFIXES)
+    if not is_bundle and not lower.endswith(tuple(SINGLE_SUFFIXES)):
+        print("error: 无法识别的压缩格式。支持 zip、tar 系列和单文件 gz/bz2/xz")
+        return 1
 
     try:
-        if lower.endswith(".zip"):
-            files, total, tops, skipped = extract_zip(archive, dest)
-            kind = "zip"
-        elif lower.endswith(TAR_SUFFIXES):
-            files, total, tops, skipped = extract_tar(archive, dest)
-            kind = "tar"
-        elif lower.endswith(tuple(SINGLE_SUFFIXES)):
+        if not is_bundle:
+            if os.path.getsize(archive) == 0:
+                raise ValueError("压缩文件为空")
+            if args.list:
+                # A suffix alone cannot establish the file format.
+                with SINGLE_SUFFIXES[os.path.splitext(lower)[1]].open(archive, "rb") as src:
+                    src.read(1)
+        if args.list:
+            if is_bundle:
+                process_archive(archive, None, is_zip)
+            else:
+                print(archive_stem(os.path.basename(archive)))
+            return 0
+
+        dest = args.dest or default_dest(archive)
+        if os.path.lexists(dest):
+            if os.path.islink(dest) or not os.path.isdir(dest) or os.listdir(dest):
+                print(f"error: 请指定新目录或空目录，已停止解压: {dest}")
+                return 1
+        else:
+            os.makedirs(dest)
+        if is_bundle:
+            files, total, tops, skipped = process_archive(archive, dest, is_zip)
+            kind = "zip" if is_zip else "tar"
+        else:
             target = extract_single(archive, dest, os.path.splitext(lower)[1])
             kind = "单文件解包"
             files, total, tops, skipped = 1, os.path.getsize(target), [target], []
-        else:
-            print(
-                "error: 无法识别的压缩格式。支持：zip / tar / tar.gz / tgz / "
-                "tar.bz2 / tbz2 / tar.xz / txz / .gz / .bz2 / .xz"
-            )
-            return 1
     except ModuleNotFoundError as e:
         print(f"error: 当前环境缺少 {e.name} 模块，无法解压该压缩格式")
         return 1
-    except (zipfile.BadZipFile, tarfile.TarError, ValueError, OSError, EOFError) as e:
-        print(f"error: 解压失败: {e}")
+    except (zipfile.BadZipFile, tarfile.TarError, ValueError, OSError, EOFError, RuntimeError, lzma.LZMAError) as e:
+        print(f"error: 压缩包读取失败: {e}")
         return 1
 
     print(f"解压完成（{kind}）")

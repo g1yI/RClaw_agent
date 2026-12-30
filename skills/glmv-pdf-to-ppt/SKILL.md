@@ -1,13 +1,13 @@
 ---
 name: glmv-pdf-to-ppt
-description:
-  Convert a PDF (research paper, report, or any document) into a polished PowerPoint
-  presentation (.pptx) with a structured outline JSON and summary markdown. Trigger this
-  skill when the user mentions making slides or a PPT from a PDF — in Chinese or English.
-  A PDF attachment by itself is not a conversion request; ask first if recent context has no goal.
+description: >
+  将 PDF 转为可编辑的 PowerPoint 幻灯片。桌面或 Termux 可生成 PPTX，APK 仅渲染和裁剪。
+  Convert a PDF to slides. Ask first if an attachment has no stated goal.
 ---
 
 # PDF → PowerPoint Skill
+
+> **先确认可用工具。** Android APK 仅支持 PDF 渲染和裁剪，无法运行 Node.js 生成 PPTX。若用户需要成品而工具列表缺少 `generate_presentation`，先说明限制，避免为无法完成的转换上传文档或调用付费模型。仅当用户明确需要中间结果时继续渲染或裁剪。下列完整流程适用于桌面和 Termux。
 
 > **RClaw 移植说明（基于上游提交 `2ecd31c`）：** 读取本 Skill 后只调用
 > Manifest 动态激活的 `skill__glmv_pdf_to_ppt__render_pdf`、
@@ -20,19 +20,20 @@ description:
 > `media_type=file`。没有有效 `MEDIA_MARKER=` 时，只报告本地产物路径，不得声称已发送。
 
 > **附件意图门禁（强制）：** 仅收到 PDF、且当前消息与紧邻上下文没有“转成 PPT/幻灯片”
-> 等明确目标时，不解析 PDF、不渲染页面、不调用动态工具或 API；先询问用户。目标明确时直接生成 `.pptx`。
+> 等明确目标时，不解析 PDF、不渲染页面、不调用动态工具或 API。先询问用户。目标和工具都明确时生成 `.pptx`。
 
 Convert any PDF into a real `.pptx` presentation. Pages are converted to images at DPI 120,
 analyzed through the GLM-5V-Turbo dynamic tool, summarized into `outline.json`/`slides.json`, and
-then packaged by `skill__glmv_pdf_to_ppt__generate_presentation`. Crops remain local and the `<pdf_stem>_summary.md` accompanies the deck.
+then packaged by `skill__glmv_pdf_to_ppt__generate_presentation`. Crops are saved in the task directory and the `<pdf_stem>_summary.md` accompanies the deck.
 
 脚本入口与参数以同目录 `skill.toml` 为唯一事实源，只通过本 Skill 激活的动态工具调用。
 
 ## Dependencies
 
-Python packages (install once):
+Desktop dependencies (Python and Node.js with npm installed):
 ```bash
-pip install pymupdf pillow
+python -m pip install pymupdf pillow requests
+npm install --prefix skills/glmv-pdf-to-ppt/scripts
 ```
 
 Termux-compatible setup:
@@ -202,26 +203,17 @@ Field notes:
 - `visual_description`: what the visual shows, including figure/table number if available
 - `usage_reason`: why this visual belongs on this particular slide
 
-- For images that need cropping, note the approximate region — exact crop boxes are determined in Phase 4
+- Record the source page for each required image. Use the whole page unless the user supplied exact coordinates.
 
 Save the resulting UTF-8 JSON as `<out_dir>/outline.json`.
 
 ---
 
-### Phase 4 — Crop Required Images with GLM Grounding
+### Phase 4 — Prepare Page Images
 
-以文本方式读取 `outline.json`，按源页面对裁剪目标分组。宿主 Agent 不得自行查看页面像素，
-也不得把视觉解释委派给另一个 Agent。目标定位技能（`glmv-grounding`）已随跨端清理删除；
-裁剪阶段降级为按 `outline.json` 的页码直接使用整页渲染图，不再做 bbox 目标裁剪（用户需要
-局部图时可提示在查看器中手动裁剪）：
-
-```json
-{"image":"<page_image_path>","prompt":"Locate these named elements: <name and description list>. Return an objects-detection list with label and bbox_2d. Coordinates must be normalized 0-1000 and tightly include each complete element."}
-```
-
-只使用工具返回的 JSON。确认 `ok` 为 true，并把每个请求名称匹配到一个
-四元素 `bbox_2d`；目标缺失时不得编造坐标。需要时用文件工具保存返回的 JSON。通过
-`skill__glmv_pdf_to_ppt__crop_image` 裁剪每个已接受的框：
+读取 `outline.json` 中的页码，复用第一步返回的页面路径。调用
+`skill__glmv_pdf_to_ppt__crop_image`，用 `[0,0,1000,1000]` 保留整页。
+仅在用户明确提供归一化坐标时局部裁剪。不要自行查看页面、猜测坐标或委派视觉分析。
 
 ```json
 {"path":"<page_image_path>","box":[0,0,1000,1000],"name":"slide<N>_<descriptive_name>","out_dir":"<out_dir>/crops"}
@@ -233,10 +225,10 @@ Save the resulting UTF-8 JSON as `<out_dir>/outline.json`.
 应通过 `skill__glm5v_multimodal__analyze_images` 验证：
 
 ```json
-{"images":["<out_dir>/crops/<crop_name>_crop.png"],"prompt":"Does this crop contain the complete target '<target description>' with little unrelated content? Answer PASS or FAIL and explain any missing edge or excess region.","output":"<out_dir>/crops/<crop_name>_review.md"}
+{"images":["<out_dir>/crops/<crop_name>_crop.png"],"prompt":"Is '<target description>' fully visible on this page? Answer PASS or FAIL and describe any missing content.","output":"<out_dir>/crops/<crop_name>_review.md"}
 ```
 
-On `FAIL`, rerun grounding with the review text in the prompt, crop again, and recheck.
+On `FAIL`, check the source page against the page analysis. Omit the image and report the limitation if no page contains the full target.
 Build `slide_index → [crop filename, ...]` only from verified crops.
 
 ---
@@ -368,7 +360,7 @@ Each slide is a **standalone HTML file** — full `<html>…</html>` with embedd
 - [ ] Output directory named `<pdf_stem>_<timestamp>/`
 - [ ] `outline.json` saved with valid SlidesPlan schema
 - [ ] `slides.json` saved and every referenced image exists
-- [ ] All crops saved to `crops/` (local only, no cloud upload)
+- [ ] All crops saved to `crops/` and verified with the GLM-5V tool
 - [ ] The `<pdf_stem>_presentation.pptx` opens and has the expected slide count
 - [ ] No slide content overflows the 16:9 canvas
 - [ ] Consistent theme across all slides

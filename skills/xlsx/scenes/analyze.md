@@ -74,8 +74,8 @@ Place 4-6 KPI metrics at the top of Dashboard sheet (row 3-4), each spaced 3 col
 
 | Situation | Use |
 |-----------|-----|
-| Need interactive PivotTable in Excel | `"$XLSX_SKILL_DIR/xlsx.py" pivot` |
-| Just need a summary table (static) | pandas `pivot_table` → openpyxl |
+| Need interactive PivotTable in Excel | Requires another tool. Confirm before offering a static summary. |
+| Just need a summary table (static) | `xlsx.py pivot` or pandas `pivot_table` → openpyxl |
 | Simple aggregation (1 dimension) | pandas `groupby` → openpyxl |
 
 **Trigger phrases**: summarize, aggregate, group by, categorize, breakdown, distribution, tally, totals per, cross-tab, 汇总, 透视, 分类统计, 交叉分析

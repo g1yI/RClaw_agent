@@ -34,7 +34,6 @@ Exit 0 clean, 1 if any check fails, 3 if a DOCX could not be paginated.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import re
 import shutil
@@ -282,6 +281,10 @@ def _ink(pdf_path: Path,
     try:
         if render_dir:
             render_dir.mkdir(parents=True, exist_ok=True)
+            for index in range(len(doc)):
+                out = render_dir / f"p{index + 1:02d}.png"
+                if out.exists() or out.is_symlink():
+                    raise FileExistsError(f"{out} already exists. Use a new render directory.")
         for index in range(len(doc)):
             source = doc[index]
             page = source.render(scale=RENDER_SCALE).to_pil().convert("RGB")
@@ -293,7 +296,8 @@ def _ink(pdf_path: Path,
             gaps.append(_foot_gap(grey, *source.get_size()))
             if render_dir:
                 out = render_dir / f"p{index + 1:02d}.png"
-                page.save(out)
+                with out.open("xb") as image:
+                    page.save(image, format="PNG")
                 written.append(str(out))
     finally:
         doc.close()
@@ -958,8 +962,14 @@ def verify(pdf: str | Path, render_dir: str | Path | None = None,
     report.markers = len(set(re.findall(r"\[(\d{1,3})\]", text)))
     report.links_internal, report.links_external = _links(reader)
     report.embedded_fonts, report.unembedded_fonts = _fonts(reader)
-    report.ink, report.foot_gaps, report.rendered = _ink(
-        path, Path(render_dir) if render_dir else None)
+    try:
+        report.ink, report.foot_gaps, report.rendered = _ink(
+            path, Path(render_dir) if render_dir else None)
+    except OSError as exc:
+        report.failures.append(f"Page rendering failed: {exc}")
+        return report
+    if render_dir and len(report.rendered) != report.pages:
+        report.failures.append("Page rendering incomplete. Check pypdfium2 and the output directory.")
 
     if report.pages == 0:
         report.failures.append("the PDF has no pages")
@@ -1659,13 +1669,13 @@ def _docx_to_pdf(soffice: str, docx: Path, outdir: Path, timeout: float) -> Path
     profile = outdir / "profile"
     (profile / "user").mkdir(parents=True, exist_ok=True)
     cmd = [
-        soffice, f"-env:UserInstallation=file://{profile}",
+        soffice, f"-env:UserInstallation={profile.resolve().as_uri()}",
         "--headless", "--norestore", "--convert-to", "pdf",
         "--outdir", str(outdir), str(docx),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     converted = outdir / (docx.stem + ".pdf")
-    if proc.returncode != 0 or not converted.is_file():
+    if proc.returncode != 0 or not converted.is_file() or not converted.stat().st_size:
         raise RuntimeError(
             f"LibreOffice conversion failed (rc={proc.returncode}): "
             f"{(proc.stderr or proc.stdout).strip()[:400]}"
@@ -2016,8 +2026,7 @@ def _docx_layout(report: Report, path: Path, render_dir: str | Path | None,
                  timeout: float) -> None:
     """Measure layout on a LibreOffice conversion, or say that it was not measured.
 
-    The conversion is scaffolding: it lands in the QA directory, never beside the
-    deliverable, and Step 5 of the skill removes that directory whole. Only geometry
+    Each conversion runs in a fresh temporary directory. Only geometry
     is taken from it — ink share, blank pages, foot gaps, the final-page stub, and
     the per-page renders the visual gate needs. The citation and font findings stay
     the package's own: those are the deliverable's contract, and the conversion's
@@ -2047,10 +2056,8 @@ def _docx_layout(report: Report, path: Path, render_dir: str | Path | None,
             "accepting the layout"
         )
     with tempfile.TemporaryDirectory(prefix="docx-verify-") as tmp:
-        outdir = target or Path(tmp)
-        outdir.mkdir(parents=True, exist_ok=True)
         try:
-            converted = _docx_to_pdf(soffice, path, outdir, timeout)
+            converted = _docx_to_pdf(soffice, path, Path(tmp), timeout)
         except subprocess.TimeoutExpired:
             report.status = STATUS_NO_PAGINATION
             report.failures.append(
@@ -2071,13 +2078,10 @@ def _docx_layout(report: Report, path: Path, render_dir: str | Path | None,
         report.warnings += geometry.warnings
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("pdf", metavar="FILE", help="the built .pdf or .docx")
-    ap.add_argument("--render", metavar="DIR", help="also save each page as a PNG")
-    ap.add_argument("--no-cjk", action="store_true", help="the deliverable is not Chinese")
-    ap.add_argument("--json", action="store_true", help="emit the full report as JSON")
-    args = ap.parse_args()
+def main(args=None) -> int:
+    if args is None:
+        from verify_report import parse_args
+        args = parse_args()
 
     report = verify(args.pdf, args.render, expect_cjk=not args.no_cjk)
 

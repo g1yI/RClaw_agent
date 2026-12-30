@@ -1,0 +1,219 @@
+manifest_version = 1
+
+[skill]
+name = "watch-positions"
+
+[[entrypoints]]
+name = "quotes"
+description = "查询股票延迟快照，区分报价与检索时间。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "quotes"]
+
+[[entrypoints.arguments]]
+name = "codes"
+type = "string"
+description = "英文逗号分隔的标的代码，如 600519.SH,00700.HK。"
+required = true
+flag = "--codes"
+
+[[entrypoints]]
+name = "hist"
+description = "查询股票日线。按最多 1 个自然年分段，含首尾不超过 366 天。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "hist"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "带市场后缀的股票代码，如 600519.SH。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "start"
+type = "string"
+description = "开始日期 YYYY-MM-DD。"
+required = true
+flag = "--start"
+
+[[entrypoints.arguments]]
+name = "end"
+type = "string"
+description = "结束日期 YYYY-MM-DD。"
+required = true
+flag = "--end"
+
+[[entrypoints.arguments]]
+name = "adjust"
+type = "enum"
+description = "复权口径，省略时不复权。"
+flag = "--adjust"
+values = ["qfq", "hfq"]
+
+[[entrypoints]]
+name = "index"
+description = "查询指数延迟快照。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "index"]
+
+[[entrypoints.arguments]]
+name = "codes"
+type = "string"
+description = "英文逗号分隔的指数代码，如 000300,000001。"
+required = true
+flag = "--codes"
+
+[[entrypoints]]
+name = "index-hist"
+description = "查询指数日线。按最多 1 个自然年分段，含首尾不超过 366 天。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "index_hist"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "指数代码，如 000300。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "start"
+type = "string"
+description = "开始日期 YYYY-MM-DD。"
+required = true
+flag = "--start"
+
+[[entrypoints.arguments]]
+name = "end"
+type = "string"
+description = "结束日期 YYYY-MM-DD。"
+required = true
+flag = "--end"
+
+[[entrypoints]]
+name = "events"
+description = "查询沪深 A 股质押比例与待解禁队列。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "events"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "带市场后缀的股票代码，如 600519.SH。"
+required = true
+flag = "--code"
+
+[[entrypoints]]
+name = "announcements"
+description = "查询沪深或港股公告。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "announcements"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "带市场后缀的股票代码，如 600519.SH。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "days"
+type = "integer"
+description = "回看天数，默认 30。"
+flag = "--days"
+minimum = 1
+
+[[entrypoints.arguments]]
+name = "limit"
+type = "integer"
+description = "返回条数上限，默认 20。"
+flag = "--limit"
+minimum = 1
+
+[[entrypoints]]
+name = "news"
+description = "查询个股新闻。"
+runtime = "python"
+script = "scripts/ak_fallback.py"
+fixed_args = ["--skill-output", "news"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "带市场后缀的股票代码，如 600519.SH。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "limit"
+type = "integer"
+description = "返回条数上限，默认 15。"
+flag = "--limit"
+minimum = 1
+
+[[entrypoints]]
+name = "recalc"
+exclude_from_apk = true
+description = "重算金融工作簿并检查公式。没有 LibreOffice 时只做静态检查并返回退出码 3。"
+runtime = "python"
+script = "skills/xlsx-author/scripts/recalc.py"
+
+[[entrypoints.arguments]]
+name = "workbook"
+type = "path"
+description = "待校验的 XLSX 工作簿。"
+required = true
+position = 0
+must_exist = true
+
+[[entrypoints.arguments]]
+name = "timeout_seconds"
+type = "integer"
+description = "LibreOffice 重算超时秒数，默认 30。"
+position = 1
+minimum = 1
+
+[[entrypoints.arguments]]
+name = "write_back"
+type = "boolean"
+description = "仅在用户要求写回时启用，写回前备份原文件。"
+flag = "--write-back"
+
+[[entrypoints]]
+name = "verify-report"
+exclude_from_apk = true
+description = "检查金融 PDF 或 DOCX 报告，按需渲染页面。DOCX 无法分页时返回退出码 3。"
+runtime = "python"
+script = "skills/report-render/scripts/verify_report.py"
+
+[[entrypoints.arguments]]
+name = "report"
+type = "path"
+description = "待检查的 PDF 或 DOCX 报告。"
+required = true
+position = 0
+must_exist = true
+
+[[entrypoints.arguments]]
+name = "render"
+type = "directory"
+description = "逐页 PNG 预览输出目录。"
+flag = "--render"
+
+[[entrypoints.arguments]]
+name = "no_cjk"
+type = "boolean"
+description = "仅用于非中文报告，省略中文字符检查。"
+flag = "--no-cjk"
+
+[[entrypoints.arguments]]
+name = "json"
+type = "boolean"
+description = "返回完整 JSON 验收结果。"
+flag = "--json"

@@ -1,0 +1,113 @@
+manifest_version = 1
+
+[skill]
+name = "pick-funds"
+
+[[entrypoints]]
+name = "rank"
+description = "按基金简称包含词和区间累计收益初筛。规模由 profile 逐一补查。"
+runtime = "python"
+script = "scripts/fund_fallback.py"
+fixed_args = ["--skill-output", "rank"]
+
+[[entrypoints.arguments]]
+name = "type"
+type = "string"
+description = "基金简称包含词，如债券、混合。省略时不限类型。"
+flag = "--type"
+
+[[entrypoints.arguments]]
+name = "exclude_words"
+type = "string"
+description = "英文逗号分隔的名称排除词，省略时不排除。"
+flag = "--exclude-words"
+
+[[entrypoints.arguments]]
+name = "sort"
+type = "enum"
+description = "累计收益排序列，默认近1年。"
+flag = "--sort"
+values = ["近1周", "近1月", "近3月", "近6月", "近1年", "近2年", "近3年", "今年来", "成立来"]
+
+[[entrypoints.arguments]]
+name = "min_return"
+type = "number"
+description = "排序列收益下限，25 表示 25%。"
+flag = "--min-return"
+
+[[entrypoints.arguments]]
+name = "order"
+type = "enum"
+description = "排序方向，默认降序。"
+flag = "--order"
+values = ["asc", "desc"]
+
+[[entrypoints.arguments]]
+name = "top"
+type = "integer"
+description = "返回条数，默认 15。"
+flag = "--top"
+minimum = 1
+
+[[entrypoints]]
+name = "profile"
+description = "查询基金档案、最新净值和现任经理。"
+runtime = "python"
+script = "scripts/fund_fallback.py"
+fixed_args = ["--skill-output", "profile"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "基金六位代码，保留前导零。"
+required = true
+flag = "--code"
+
+[[entrypoints]]
+name = "nav"
+description = "获取指定基金的净值或收益序列。"
+runtime = "python"
+script = "scripts/fund_fallback.py"
+fixed_args = ["--skill-output", "nav"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "基金六位代码，保留前导零。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "indicator"
+type = "enum"
+description = "默认累计净值走势。"
+flag = "--indicator"
+values = ["累计净值走势", "单位净值走势", "累计收益率走势"]
+
+[[entrypoints.arguments]]
+name = "rows"
+type = "integer"
+description = "最近行数，默认 500。"
+flag = "--rows"
+minimum = 1
+
+[[entrypoints]]
+name = "holdings"
+description = "按报告期查询基金股票持仓。"
+runtime = "python"
+script = "scripts/fund_fallback.py"
+fixed_args = ["--skill-output", "holdings"]
+
+[[entrypoints.arguments]]
+name = "code"
+type = "string"
+description = "基金六位代码，保留前导零。"
+required = true
+flag = "--code"
+
+[[entrypoints.arguments]]
+name = "year"
+type = "integer"
+description = "报告年份，默认当年。"
+flag = "--year"
+minimum = 1

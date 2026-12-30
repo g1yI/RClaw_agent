@@ -22,7 +22,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync, spawnSync } = require('child_process');
+const { execSync } = require('child_process');
+const { randomUUID } = require('crypto');
+const { pathToFileURL } = require('url');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -65,7 +67,7 @@ function loadPdfLib() {
   throw new Error('pdf-lib not found. Install: npm install -g pdf-lib');
 }
 
-function resolveChromium(chromiumObj, allowInstall = false) {
+function resolveChromium(chromiumObj) {
   let exe;
   try { exe = chromiumObj.executablePath(); } catch (_) { exe = null; }
 
@@ -85,14 +87,6 @@ function resolveChromium(chromiumObj, allowInstall = false) {
     if (fs.existsSync(c)) return { status: 'fallback', executablePath: c };
   }
 
-  if (allowInstall) {
-    const r = spawnSync('npx', ['playwright', 'install', 'chromium'], { stdio: 'inherit', shell: true });
-    if (r.status === 0) {
-      try { exe = chromiumObj.executablePath(); } catch (_) {}
-      if (exe && fs.existsSync(exe)) return { status: 'installed', executablePath: exe };
-    }
-  }
-
   return { status: 'missing', executablePath: exe || '' };
 }
 
@@ -107,7 +101,8 @@ function cli() {
 Usage: node html2pdf-next.js <input.html> [options]
 
 Options:
-  --output, -o <file>   Output PDF path (default: <input>.pdf)
+  --output, -o <file>   Output PDF path (default: <input>.pdf, never overwrite by default)
+  --no-clobber          Refuse to replace an existing output
   --css <file>          Inject extra stylesheet
   --width <px>          Custom page width  (e.g. 720px)
   --height <px>         Custom page height (e.g. 960px)
@@ -121,18 +116,23 @@ Options:
 
   const inputFile = tokens[0];
   let outputFile = null, customCSS = null, width = null, height = null;
-  let mergeFiles = [], title = null;
+  let mergeFiles = [], title = null, noClobber = false;
 
   for (let i = 1; i < tokens.length; i++) {
     const t = tokens[i];
+    if (['--output', '-o', '--css', '--merge'].includes(t) &&
+        (!tokens[i + 1] || tokens[i + 1].startsWith('--') || tokens[i + 1] === '-o')) {
+      throw new Error(`${t} requires a file path`);
+    }
     if (t === '--output' || t === '-o') outputFile = tokens[++i];
+    else if (t === '--no-clobber') noClobber = true;
     else if (t === '--css') customCSS = tokens[++i];
     else if (t === '--width') width = tokens[++i];
     else if (t === '--height') height = tokens[++i];
     else if (t === '--direct') { /* no-op, always direct */ }
     else if (t === '--title') title = tokens[++i];
     else if (t === '--merge') {
-      while (i + 1 < tokens.length && !tokens[i + 1].startsWith('--')) {
+      while (i + 1 < tokens.length && !tokens[i + 1].startsWith('--') && tokens[i + 1] !== '-o') {
         mergeFiles.push(tokens[++i]);
       }
     }
@@ -141,9 +141,10 @@ Options:
   if (!outputFile) {
     const p = path.parse(inputFile);
     outputFile = path.join(p.dir || '.', p.name + '.pdf');
+    noClobber = true;
   }
 
-  return { inputFile, outputFile, customCSS, width, height, mergeFiles, title };
+  return { inputFile, outputFile, customCSS, width, height, mergeFiles, title, noClobber };
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -155,6 +156,12 @@ function prettyBytes(n) {
   let u = 0;
   while (n >= 1024 && u < units.length - 1) { n /= 1024; u++; }
   return `${n.toFixed(1)} ${units[u]}`;
+}
+
+function reserveSibling(file, extension) {
+  const temporary = path.join(path.dirname(file), `.html2pdf-${randomUUID()}${extension}`);
+  fs.closeSync(fs.openSync(temporary, 'wx', 0o600));
+  return temporary;
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -520,14 +527,11 @@ async function postProcess(pdfPath, options = {}) {
   doc.setCreationDate(new Date());
 
   const pageCount = doc.getPageCount();
+  if (!pageCount) throw new Error('Rendered PDF contains no pages');
 
   // Merge additional PDFs
   if (options.mergeFiles && options.mergeFiles.length) {
     for (const mf of options.mergeFiles) {
-      if (!fs.existsSync(mf)) {
-        console.log(`  ⚠ Merge file not found: ${mf}`);
-        continue;
-      }
       console.log(`  📎 Merging: ${path.basename(mf)}`);
       const donorBytes = fs.readFileSync(mf);
       const donorDoc = await PDFDocument.load(donorBytes);
@@ -548,19 +552,24 @@ async function postProcess(pdfPath, options = {}) {
 // ═══════════════════════════════════════════════════════════════════
 
 async function convert(inputFile, outputFile, customCSS, options = {}) {
-  const { width, height, mergeFiles, title } = options;
+  const { width, height, mergeFiles, title, noClobber } = options;
 
-  if (!fs.existsSync(inputFile)) {
-    console.error(`✗ File not found: ${inputFile}`);
-    process.exit(1);
+  const absIn = path.resolve(inputFile);
+  const absOut = path.resolve(outputFile);
+  const output = fs.statSync(absOut, { bigint: true, throwIfNoEntry: false });
+  if (noClobber && output) throw new Error(`Output exists: ${absOut}. Specify a new path with -o.`);
+  for (const file of [absIn, customCSS, ...mergeFiles].filter(Boolean)) {
+    const source = fs.statSync(file, { bigint: true });
+    if (output && source.dev === output.dev && source.ino === output.ino) {
+      throw new Error(`Output must differ from input: ${file}`);
+    }
   }
 
   const playwright = loadPlaywright();
   const { chromium } = playwright;
 
   // Resolve browser
-  const canInstall = process.env.PDF_SKIP_BROWSER_INSTALL !== '1';
-  const bInfo = resolveChromium(chromium, canInstall);
+  const bInfo = resolveChromium(chromium);
 
   if (bInfo.status === 'missing') {
     console.error('\n✗ Chromium not found. Run: npx playwright install chromium\n');
@@ -570,26 +579,8 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
     console.log(`⚠ Using fallback Chromium: ${bInfo.executablePath}`);
   }
 
-  const absIn = path.resolve(inputFile);
-  const absOut = path.resolve(outputFile);
-
   console.log(`\n🔄 Converting ${path.basename(inputFile)}...`);
   console.log(`   Engine: Playwright + Chromium native @page (no Paged.js)`);
-
-  // Read and optionally inject CSS
-  let html = fs.readFileSync(absIn, 'utf-8');
-  if (customCSS) {
-    if (!fs.existsSync(customCSS)) {
-      console.error(`✗ CSS file not found: ${customCSS}`);
-      process.exit(1);
-    }
-    const tag = `<style>${fs.readFileSync(customCSS, 'utf-8')}</style>`;
-    html = html.includes('</head>') ? html.replace('</head>', tag + '\n</head>') : tag + '\n' + html;
-    // Write modified HTML for Playwright to load
-    const tmpHtml = absIn + '.tmp.html';
-    fs.writeFileSync(tmpHtml, html);
-    // We'll clean up later
-  }
 
   // Launch browser
   let browser;
@@ -607,10 +598,17 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
     process.exit(1);
   }
 
+  let tmpHtml, tmpPdf;
   try {
+    if (customCSS) {
+      let html = fs.readFileSync(absIn, 'utf-8');
+      const tag = `<style>${fs.readFileSync(customCSS, 'utf-8')}</style>`;
+      html = html.includes('</head>') ? html.replace('</head>', tag + '\n</head>') : tag + '\n' + html;
+      tmpHtml = reserveSibling(absIn, '.html'); // Keep relative asset URLs valid.
+      fs.writeFileSync(tmpHtml, html);
+    }
     const page = await browser.newPage();
-    const loadFile = customCSS ? absIn + '.tmp.html' : absIn;
-    await page.goto('file://' + loadFile, { waitUntil: 'networkidle' });
+    await page.goto(pathToFileURL(tmpHtml || absIn).href, { waitUntil: 'networkidle' });
 
     // ── Pre-render hooks ──
     console.log('\n📋 Pre-render checks:');
@@ -630,11 +628,13 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
       };
     });
 
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    tmpPdf = reserveSibling(absOut, '.pdf');
     if (continuousInfo) {
       // Creative PDF: seamless multi-page canvas
       console.log(`\n🎨 Continuous canvas: ${continuousInfo.pages} pages @ ${continuousInfo.width} × ${continuousInfo.height}`);
       await page.pdf({
-        path: absOut,
+        path: tmpPdf,
         printBackground: true,
         margin: { top: 0, right: 0, bottom: 0, left: 0 },
         width: continuousInfo.width,
@@ -644,7 +644,7 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
       // Standard document
       console.log('\n📄 Rendering PDF...');
       const pdfOpts = {
-        path: absOut,
+        path: tmpPdf,
         printBackground: true,
         preferCSSPageSize: true,
         tagged: true,
@@ -690,14 +690,18 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
 
     // ── pdf-lib post-processing ──
     console.log('\n🔧 Post-processing (pdf-lib):');
-    const postResult = await postProcess(absOut, { mergeFiles, title });
-
-    // Clean up temp HTML
-    const tmpHtml = absIn + '.tmp.html';
-    if (fs.existsSync(tmpHtml)) fs.unlinkSync(tmpHtml);
+    const postResult = await postProcess(tmpPdf, { mergeFiles, title });
+    await browser.close();
+    browser = null;
+    const sz = fs.statSync(tmpPdf).size;
+    if (noClobber) {
+      fs.linkSync(tmpPdf, absOut); // Also protects files created while Chromium was rendering.
+    } else {
+      fs.renameSync(tmpPdf, absOut);
+      tmpPdf = null;
+    }
 
     // ── Report ──
-    const sz = fs.statSync(absOut).size;
     console.log('\n' + '═'.repeat(40));
     console.log('  PDF Generated Successfully');
     console.log('═'.repeat(40));
@@ -726,11 +730,10 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
       }
     }
 
-  } catch (err) {
-    console.error('\n✗ Conversion failed:', err.message);
-    process.exit(1);
   } finally {
-    await browser.close();
+    if (tmpHtml) fs.rmSync(tmpHtml, { force: true });
+    if (tmpPdf) fs.rmSync(tmpPdf, { force: true });
+    if (browser) await browser.close();
   }
 }
 
@@ -741,12 +744,7 @@ async function convert(inputFile, outputFile, customCSS, options = {}) {
 (async () => {
   try {
     const args = cli();
-    await convert(args.inputFile, args.outputFile, args.customCSS, {
-      width: args.width,
-      height: args.height,
-      mergeFiles: args.mergeFiles,
-      title: args.title,
-    });
+    await convert(args.inputFile, args.outputFile, args.customCSS, args);
   } catch (err) {
     console.error('Error:', err.message);
     process.exit(1);

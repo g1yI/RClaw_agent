@@ -1,12 +1,8 @@
 ---
 name: sd25-pe
-description:
-  Optimize Seedance 2.5 video prompts per the official Volcano Ark prompt
-  engineering skill: compile rough text, stories, and optional multimodal
-  references (images/videos/audios) into a submission-ready prompt with asset
-  role mapping, task-type gating, and edit/extend templates. Use when the user
-  wants to optimize, rewrite, or complete Seedance prompts, 优化提示词, 改写
-  prompt, 提示词调优, 生成视频提示词, prompt engineering for video.
+description: >
+  编写、优化 Seedance 2.5 视频提示词。实际生成或编辑视频用 seedance-video。
+  Optimize prompts for video generation, editing and extension. No video submission.
 ---
 
 # Seedance 2.5 Prompt Optimizer

@@ -4,7 +4,7 @@
 
 仓库 `skills/` 下共 **39 个顶层技能**（含 4 个多子技能包），按类别：智谱 GLM 官方族 15、图像视频生成 7、投研金融 7、办公文档 4、电商与社媒抓取 4、工具类 2。技能机制见 [技能系统](skills.md)。GLM 族、图像视频、投研金融与 `cron-task-patterns` 的详细说明在 `skills/doc/<名称>.md`；办公文档、抓取与 `extract-archive` 直接看各自的 `SKILL.md`。
 
-**Key 文件标记**（这些文件以空占位入库、未 gitignore，填入 Key 后勿提交）：
+**Key 文件标记**。仓库的 TOML 模板由 Git 跟踪，须保留空凭据。请在运行目录或应用配置页填入私用值，Android 的调试配置见[技能系统](skills.md#验证技能)。
 
 | 标记 | 文件 | 说明 |
 |---|---|---|
@@ -14,7 +14,7 @@
 | KH | `skills/happyhorse_key.toml` | 阿里百炼 `[happyhorse].api_key` |
 | KM | `rclaw.toml` 的 ZCode 金融 MCP 条目 | 可选，见 [MCP 扩展](mcp.md) |
 
-技能目录每轮只以标题 + 60 字符描述进系统提示（渐进披露），模型按需读取 `SKILL.md` 后才激活其工具。
+技能目录每轮以路径、最多 60 字符的描述和可选的参与记录进入系统提示（渐进披露），模型按需读取 `SKILL.md` 后才激活其工具。
 
 ## 智谱 GLM 官方技能族（15：全部移植自 zai-org/GLM-skills）
 
@@ -29,11 +29,11 @@
 | `glm5v-multimodal` | GLM-5V 通用多模态分析：视觉问答、多图对比、图表 / 文档问答、结构化提取 | KZ | requests；视频需 ffmpeg |
 | `glmv-caption` | 图片 / 视频 / 文档内容描述与摘要 | KZ | requests |
 | `glmv-doc-based-writing` | 基于文档写作：读入 PDF / DOCX 产出 Markdown 文章 | KZ | requests |
-| `glmv-pdf-to-ppt` | PDF 转结构化 PowerPoint | KZ | PyMuPDF / Pillow / requests、Poppler、Node + pptxgenjs |
+| `glmv-pdf-to-ppt` | PDF 转结构化 PowerPoint。APK 仅支持渲染和裁剪，生成 PPTX 需 Node | KZ | PyMuPDF / Pillow / requests、Poppler、Node + pptxgenjs |
 | `glmv-pdf-to-web` | PDF 转单页学术 / 项目网站 | KZ | PyMuPDF / Pillow / requests、Poppler |
 | `glmv-prompt-gen` | 从图片 / 视频反推专业提示词 | KZ | requests |
 | `glmv-resume-screen` | 多简历批量筛选，输出对比表 | KZ | requests |
-| `glmv-stock-analyst` | 股票多维综合分析（港股 / A 股 / 美股），产出图文报告 | KS | pandas / numpy / matplotlib / akshare / yfinance / tushare / PyMuPDF / fpdf2 等 |
+| `glmv-stock-analyst` | 股票多维综合分析（港股 / A 股 / 美股），产出图文报告。APK 仅启用 Python 工具 | KS | pandas / numpy / matplotlib / akshare / yfinance / tushare / PyMuPDF / fpdf2 等 |
 | `glm-image-gen` | GLM-Image 文生图（科学插画、人像、海报） | KZ | Python 标准库 |
 
 > 智谱 Coding Plan 额度查询已由内置工具 `provider_quota` 承接（2026-12-18 起，原
@@ -56,7 +56,7 @@
 | 技能 / 包 | 用途 | Key | 运行依赖 |
 |---|---|---|---|
 | `ai-berkshire`（包） | 四大师价值投资研究包，23 个子技能：`bottleneck-hunter` `daily-stock-analysis` `deep-company-series` `dyp-ask` `earnings-review` `earnings-team` `era-alpha` `financial-data` `income-investment` `industry-funnel` `industry-research` `investment-checklist` `investment-memo-craft` `investment-research` `investment-team` `management-deep-dive` `news-pulse` `portfolio-review` `private-company-research` `quality-screen` `thesis-drift` `thesis-tracker` `wechat-article`，配 A 股行情 / 财务 / 估值数据入口 | 台股数据可选 FinMind token（环境变量 `FINMIND_TOKEN` 或 `local/finmind_token.txt`） | 标准库，可选 Playwright |
-| `evaluate-fund` | 公募基金 / ETF / FOF / QDII / REIT 系统评估与持仓分析，产出 Markdown / 自包含 HTML 报告 | 可选 KS（识图） | Python 标准库 |
+| `evaluate-fund` | 公募基金 / ETF / FOF / QDII / REIT 系统评估与持仓分析，产出 Markdown / 自包含 HTML 报告 | 识图优先用自身配置，缺省回退 KZ | Python 标准库 |
 | `screen-funds` | 全市场基金候选池：硬过滤 + 分类评分 + 稳健性检查 | — | Python 标准库 |
 | `analyze-gold-market` | 人民币金价与黄金行情评估，情景化操作计划（不代客下单） | — | 联网工具 |
 | `pick-funds`（包） | 基金研究包，5 个子技能：`fund-profile` `fund-screen` `fund-watch` `holdings-style` `manager-profile` | KM | akshare 兜底 |
@@ -87,7 +87,7 @@
 
 | 技能 | 用途 | Key | 运行依赖 |
 |---|---|---|---|
-| `extract-archive` | 解压 zip / tar 全家桶与单文件 .gz / .bz2 / .xz，防 zip-slip、修 Windows 中文乱码 | — | Python 标准库 |
+| `extract-archive` | 只读列出成员或解压 zip / tar 系列与单文件 .gz / .bz2 / .xz，防 zip-slip、修 Windows 中文乱码 | — | Python 标准库 |
 | `cron-task-patterns` | 定时任务的书写模式与范例 | — | 无 |
 
 ## 不入库的运行期技能

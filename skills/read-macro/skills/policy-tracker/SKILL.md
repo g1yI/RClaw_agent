@@ -1,6 +1,6 @@
 ---
 name: policy-tracker
-description: Tracks policy and industrial plans — 十五五规划、产业体系、地区产业口号、重点概念 — maps a named plan onto the industry-chain nodes it touches, and gathers implementation signals, separating a published plan target from our read of what it implies. Triggers on "十五五规划", "产业政策", "地方产业体系", "N+N 产业格局", "政策落地情况", "policy tracker", "industrial plan".
+description: 跟踪产业政策、规划原文与落地进度，区分规划目标和已实施措施。 Triggers on "十五五规划", "产业政策", "地方产业体系", "N+N 产业格局", "政策落地情况", "policy tracker", "industrial plan".
 ---
 
 ## 数据轨(本技能)

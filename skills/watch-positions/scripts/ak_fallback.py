@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import sys
 import time
@@ -36,12 +37,18 @@ def _emit(data) -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    print(json.dumps(data, ensure_ascii=False, default=str))
+    limited = sys.argv[1:2] == ["--skill-output"]
+    payload = json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":") if limited else None)
+    # Reserve CRLF inside the runner's default 64 KiB stdout budget.
+    if limited and len(payload.encode("utf-8")) + 2 > 65_536:
+        print(json.dumps({"error": "结果超过 64 KiB。历史行情请按季度分段，快照请拆分 codes，公告和新闻请减少 limit。"}, ensure_ascii=False))
+        raise SystemExit(2)
+    print(payload)
 
 
-def _fail(message: str, code: int = 2) -> None:
-    _emit({"error": message})
-    raise SystemExit(code)
+def _fail(message: str, exit_code: int = 2, **details) -> None:
+    _emit({"error": message, **details})
+    raise SystemExit(exit_code)
 
 
 def _patch_requests_ua() -> None:
@@ -103,6 +110,8 @@ def _norm_code(code: str) -> tuple[str, str]:
         symbol, market = code, ""
     if not market:
         if symbol.isdigit() and len(symbol) == 6:
+            if symbol.startswith(("4", "8", "920")):
+                _fail(f"不支持北交所裸代码 {symbol}，请先核对市场，再使用支持北交所的行情源")
             market = "SH" if symbol.startswith(("6", "9", "5")) else "SZ"
         elif symbol.isdigit() and len(symbol) == 5:
             market = "HK"
@@ -122,12 +131,23 @@ _UA = (
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 # push2 单标的快照字段 -> 输出键名(值为百分数的字段在 meta 里注明口径)
-_PUSH2_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f60,f168,f169,f170"
+_BEIJING = _dt.timezone(_dt.timedelta(hours=8))
+_PUSH2_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f60,f86,f168,f169,f170"
 _PUSH2_KEYS = {
     "f57": "代码", "f58": "名称", "f43": "最新价", "f44": "最高", "f45": "最低",
     "f46": "今开", "f60": "昨收", "f47": "成交量", "f48": "成交额",
     "f168": "换手率", "f169": "涨跌额", "f170": "涨跌幅",
 }
+
+
+def _latest_price(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
 
 
 def _push2_quote(secid: str, retries: int = 4) -> dict | None:
@@ -154,7 +174,16 @@ def _push2_quote(secid: str, retries: int = 4) -> dict | None:
         except Exception:  # noqa: BLE001 — 空回复/断连时轮换重试
             data = None
         if data and data.get("f57") not in (None, "-"):
-            return {_PUSH2_KEYS[k]: data[k] for k in _PUSH2_KEYS if data.get(k) not in (None, "-")}
+            price = _latest_price(data.get("f43"))
+            if price is None:
+                return None
+            quote = {_PUSH2_KEYS[k]: data[k] for k in _PUSH2_KEYS if data.get(k) not in (None, "-")}
+            try:
+                seconds = int(data.get("f86"))
+                stamp = _dt.datetime.fromtimestamp(seconds, _BEIJING).isoformat() if seconds > 0 else None
+            except (TypeError, ValueError, OSError, OverflowError):
+                stamp = None
+            return {**quote, "最新价": price, "source": "东方财富 push2", "quote_time": stamp}
         if attempt + 1 < retries:
             time.sleep(0.8)
     return None
@@ -181,11 +210,19 @@ def _tencent_quote(secid: str) -> dict | None:
         if len(payload) < 2:
             return None
         parts = payload[1].split("~")
-        if len(parts) < 39 or not parts[3]:
+        if len(parts) < 39:
+            return None
+        price = _latest_price(parts[3])
+        if price is None:
             return None
         turnover = _num(37)
+        try:
+            stamp = _dt.datetime.strptime(parts[30], "%Y%m%d%H%M%S").replace(tzinfo=_BEIJING)
+        except ValueError:
+            stamp = None
         return {
-            "代码": parts[2], "名称": parts[1], "最新价": _num(3), "最高": _num(33),
+            "source": "腾讯行情", "quote_time": stamp.isoformat() if stamp else None,
+            "代码": parts[2], "名称": parts[1], "最新价": price, "最高": _num(33),
             "最低": _num(34), "今开": _num(5), "昨收": _num(4),
             "成交量": _num(36), "成交额": turnover * 1e4 if turnover is not None else None,
             "换手率": _num(38), "涨跌额": _num(31), "涨跌幅": _num(32),
@@ -217,9 +254,11 @@ def _cmd_quotes(args) -> None:
         if quote is None and market in {"SH", "SZ"}:
             quote = _tencent_quote(f"{market.lower()}{symbol}")
         result[f"{symbol}.{market}"] = quote
+    if not any(result.values()):
+        _fail("未获取到任何标的的行情", quotes=result)
     _emit({
         "source": "东方财富 push2(经 ak_fallback);push2 不可达时 SH/SZ 单标的回退腾讯 qt.gtimg.cn",
-        "as_of": _dt.datetime.now().isoformat(timespec="seconds"),
+        "retrieved_at": _dt.datetime.now(_BEIJING).isoformat(timespec="seconds"),
         "unit_note": "涨跌幅/换手率为百分数口径:2.57 表示 +2.57%",
         "quotes": result,
     })
@@ -258,10 +297,15 @@ def _tencent_klines(secid: str, start: str, end: str, adjust: str, rows: int = 8
                 out = []
                 for item in raw:
                     # 行格式: [日期, 开盘, 收盘, 最高, 最低, 成交量, ...]
+                    prices = [float(value) for value in item[1:5]]
+                    if len(prices) != 4 or not all(math.isfinite(value) for value in prices):
+                        raise ValueError("腾讯行情返回无效 K 线价格")
+                    volume = float(item[5]) if len(item) > 5 else None
+                    if volume is not None and not math.isfinite(volume):
+                        raise ValueError("腾讯行情返回无效成交量")
                     out.append({
-                        "日期": item[0], "开盘": float(item[1]), "收盘": float(item[2]),
-                        "最高": float(item[3]), "最低": float(item[4]),
-                        "成交量": float(item[5]) if len(item) > 5 else None,
+                        "日期": item[0], "开盘": prices[0], "收盘": prices[1],
+                        "最高": prices[2], "最低": prices[3], "成交量": volume,
                     })
                 return out
             last_exc = RuntimeError("腾讯行情返回空载荷(疑似限流)")
@@ -325,9 +369,11 @@ def _cmd_index(args) -> None:
         result[code] = _push2_quote(secid)
         if result[code] is None and secid[:2] in {"1.", "0."}:
             result[code] = _tencent_quote(f"{'sh' if secid.startswith('1.') else 'sz'}{code}")
+    if not any(result.values()):
+        _fail("未获取到任何指数的行情", index=result)
     _emit({
         "source": "东方财富 push2(经 ak_fallback);push2 不可达时沪深指数回退腾讯 qt.gtimg.cn",
-        "as_of": _dt.datetime.now().isoformat(timespec="seconds"),
+        "retrieved_at": _dt.datetime.now(_BEIJING).isoformat(timespec="seconds"),
         "unit_note": "涨跌幅为百分数口径:-0.09 表示 -0.09%",
         "index": result,
     })
@@ -375,6 +421,8 @@ def _cmd_events(args) -> None:
     except Exception as exc:  # noqa: BLE001
         out["restricted_release_error"] = str(exc)[:200]
     out["source"] = "东方财富(经 akshare)"
+    if "pledge_ratio_error" in out and "restricted_release_error" in out:
+        _fail("质押和解禁接口均查询失败", **out)
     _emit(out)
 
 
@@ -437,6 +485,7 @@ def _cmd_news(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="watch-positions akshare 兜底数据脚本")
+    parser.add_argument("--skill-output", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("quotes", help="实时/最新快照")
@@ -478,6 +527,10 @@ def main() -> None:
 
     args = parser.parse_args()
     try:
+        if args.skill_output and args.command in {"hist", "index_hist"}:
+            span = _dt.date.fromisoformat(args.end) - _dt.date.fromisoformat(args.start)
+            if not 0 <= span.days < 366:
+                _fail("请按起止日期正序查询，长区间按最多 1 个自然年分段，每段含首尾不超过 366 天。")
         args.func(args)
     except SystemExit:
         raise

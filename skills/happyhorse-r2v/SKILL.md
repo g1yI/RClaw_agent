@@ -1,18 +1,8 @@
 ---
 name: happyhorse-r2v
-description:
-  Generate videos from 1-9 reference images plus a text prompt using Alibaba Cloud Bailian
-  HappyHorse-1.1-R2V (reference-to-video). The prompt references each image as [Image 1],
-  [Image 2], ... in submission order to control subjects, scenes and styles; aspect ratio is
-  an explicit parameter (not derived from images). Accepts public image URLs or local image
-  files (auto base64 upload); produces MP4 clips (3-15 seconds).
-  Use when the user wants reference-to-video, 参考生视频, 多图合成视频, 用这几张图生成视频,
-  keep the same character/outfit across shots, or combine several images into one video.
-  Do NOT use for a single first-frame image animation (use the happyhorse-i2v skill),
-  pure text-to-video (use the happyhorse-t2v skill), or static image generation
-  (use the glm-image-gen skill).
-  Requires network, an Alibaba Cloud API key, paid per-second billing, and a long runtime
-  (usually 1-5 minutes per clip); confirm resolution, ratio and duration with the user first.
+description: >
+  HappyHorse 参考生视频，按提示词组合 1 至 9 张主体、场景或风格参考图。固定首帧用 i2v。
+  Generate video from reference images. Confirm resolution and duration before paid generation.
 ---
 
 # HappyHorse-1.1-R2V 参考生视频技能
@@ -58,7 +48,7 @@ description:
 
 ## 参考图要求
 
-- **数量**：1-9 张；`--image` 顺序即 prompt 中 `[Image 1]`、`[Image 2]` 的编号
+- **数量**：1-9 张。`images` 数组顺序即 prompt 中 `[Image 1]`、`[Image 2]` 的编号
 - **格式**：JPG / JPEG / PNG / WEBP
 - **分辨率**：短边 ≥ 400 像素（推荐 720P 以上素材）
 - **大小**：单张不超过 20MB
@@ -69,13 +59,13 @@ description:
 ### 用图片 URL 生成
 
 ```json
-{"prompt":"[Image 1]中身着红色旗袍的女性缓缓展开[Image 2]中的折扇，镜头推近至面部特写","image":["https://example.com/qipao.jpg","https://example.com/fan.jpg"],"save":"output/r2v-demo.mp4"}
+{"prompt":"[Image 1]中身着红色旗袍的女性缓缓展开[Image 2]中的折扇，镜头推近至面部特写","images":["https://example.com/qipao.jpg","https://example.com/fan.jpg"],"save":"output/r2v-demo.mp4"}
 ```
 
 ### 用本地图片生成（可与 URL 混用）
 
 ```json
-{"prompt":"[Image 1]中的人物穿上[Image 2]中的盔甲，转身面对镜头","image":["input/portrait.png","input/armor.png"],"save":"output/knight.mp4"}
+{"prompt":"[Image 1]中的人物穿上[Image 2]中的盔甲，转身面对镜头","images":["input/portrait.png","input/armor.png"],"save":"output/knight.mp4"}
 ```
 
 省略的参数使用 `config.toml` 默认值（当前：480P / 16:9 / 5 秒 / 不加水印）。
@@ -83,7 +73,7 @@ description:
 ### 指定比例、分辨率、时长、水印与种子
 
 ```json
-{"prompt":"[Image 1]中的角色在[Image 2]的场景中奔跑，镜头跟随","image":["input/role.png","input/scene.png"],"save":"output/run.mp4","ratio":"21:9","resolution":"1080P","duration":10,"watermark":true,"seed":42}
+{"prompt":"[Image 1]中的角色在[Image 2]的场景中奔跑，镜头跟随","images":["input/role.png","input/scene.png"],"save":"output/run.mp4","ratio":"21:9","resolution":"1080P","duration":10,"watermark":true,"seed":42}
 ```
 
 `prompt` 必填且必须用 `[Image N]` 指代参考图并写明动作与运镜，这是 R2V 的核心用法；
@@ -94,7 +84,7 @@ description:
 | Parameter    | Required | Description |
 | ------------ | -------- | ----------- |
 | `prompt`     | 是       | 用 `[Image N]` 引用参考图并描述动作运镜，中文上限 2500 字符 |
-| `image`      | 是       | 参考图列表，重复传 1-9 个；顺序即 `[Image N]` 编号；URL 或本地路径 |
+| `images`     | 是       | 参考图数组，含 1-9 个 URL 或本地路径，顺序即 `[Image N]` 编号 |
 | `save`       | 是       | workspace 内的视频保存路径；扩展名自动规范化为 `.mp4` |
 | `resolution` | 否       | `480P` / `720P` / `1080P` |
 | `ratio`      | 否       | `16:9` / `9:16` / `1:1` / `4:3` / `3:4` / `4:5` / `5:4` / `9:21` / `21:9`（显式指定） |

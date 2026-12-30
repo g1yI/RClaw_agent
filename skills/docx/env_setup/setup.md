@@ -32,12 +32,12 @@ $env:DOCX_SKILL_DIR = "<skill_directory>"
 
 ## Step 2: Dependency Check & Install
 
-Run the platform-appropriate setup script:
+Check available tools first using `env_setup/env_check.sh` (Bash) or inspect the required commands and Python modules individually on Windows. These installers can download packages and fonts and change local settings. Run them only if the user has authorized those changes. For a single dependency, prefer a targeted install in the project environment. Verify just the required tools after installation.
 
 | Platform | Command |
 |----------|---------|
-| macOS / Linux | `bash "$DOCX_SKILL_DIR/env_setup/setup_mac_linux.sh"` |
-| Windows | `powershell -ExecutionPolicy Bypass -File "$env:DOCX_SKILL_DIR\env_setup\setup_windows.ps1"` |
+| macOS / Linux | `bash "$DOCX_SKILL_DIR/env_setup/setup_mac_linux.sh" --install` |
+| Windows | `powershell -ExecutionPolicy Bypass -File "$env:DOCX_SKILL_DIR\env_setup\setup_windows.ps1" -Install` |
 
 ### Required Dependencies
 
@@ -47,7 +47,7 @@ Run the platform-appropriate setup script:
 | npm pkg | docx | Word document creation library |
 | Runtime | Python 3 + pip | Post-processing scripts |
 | Python pkg | defusedxml | Safe XML parsing for validation |
-| On demand (not substitutable) | LibreOffice | `.doc`→`.docx`, DOCX→PDF, visual verification — install it; do not swap in local Word/WPS/Pages |
+| On demand | LibreOffice | `.doc`→`.docx`, DOCX→PDF, visual verification |
 | Font | CJK fonts (from CDN) | Chinese text in documents |
 
 ### Manual Install by Platform
@@ -58,7 +58,7 @@ Run the platform-appropriate setup script:
 brew install node python3
 npm install -g docx
 python3 -m pip install defusedxml
-# On demand, not substitutable: LibreOffice (prefer the Tsinghua mirror below)
+# On demand: LibreOffice (prefer the Tsinghua mirror below)
 brew install --cask libreoffice
 ```
 
@@ -68,7 +68,7 @@ brew install --cask libreoffice
 sudo apt install nodejs npm python3 python3-pip
 npm install -g docx
 python3 -m pip install defusedxml
-# On demand, not substitutable: LibreOffice (prefer the Tsinghua mirror below)
+# On demand: LibreOffice (prefer the Tsinghua mirror below)
 sudo apt install libreoffice-core
 ```
 
@@ -79,7 +79,7 @@ winget install OpenJS.NodeJS.LTS
 winget install Python.Python.3.11
 npm install -g docx
 python -m pip install defusedxml
-# On demand, not substitutable: LibreOffice (prefer the Tsinghua mirror below)
+# On demand: LibreOffice (prefer the Tsinghua mirror below)
 winget install TheDocumentFoundation.LibreOffice
 ```
 
@@ -275,16 +275,10 @@ Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn" -Wait   # silent insta
 
 `winget install TheDocumentFoundation.LibreOffice` is the fallback if the mirror is unreachable.
 
-### Register the binary on PATH (do this immediately after install)
+### Register the binary on PATH (optional)
 
-**Do this as part of the install, not as an afterthought.** A LibreOffice that is installed but whose
-`soffice` binary is not on the executable search path is indistinguishable from "not installed" to
-the next `command -v soffice` probe — which re-triggers the HARD REQUIREMENT and makes you download
-several hundred MB you already have. **The mechanism differs per OS; use the one for the platform you
-are on.**
-
-Before installing anything, probe first — if the binary already exists somewhere on disk, you need
-only the registration step below, **not** a reinstall:
+Check whether an existing binary can be used by its full path before installing.
+Modify PATH or system links only with specific authorization. Prefer setting PATH for the current session.
 
 ```bash
 command -v soffice || ls -d /opt/libreoffice*/program/soffice /Applications/LibreOffice.app/Contents/MacOS/soffice 2>/dev/null

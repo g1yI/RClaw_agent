@@ -3,30 +3,22 @@ name: docx
 metadata:
   author: Z.AI
   version: "1.1"
-description: "Complete DOCX document creation, editing, and analysis capabilities with support for revisions, comments, formatting preservation, and text extraction. Also handles Word format conversion: legacy .doc → .docx, DOCX → PDF, DOCX → images (PNG/JPG) for visual review or previews, and DOCX → Markdown/plain text extraction. Use for creating new documents, modifying content, handling revisions, adding comments, other professional Word document tasks, or when the user asks to convert, export, or render a Word document to another format (e.g. 'Word转PDF', 'doc转docx', 'export this docx as PDF/images')."
+description: Word 文档编写、修订、批注、提取和格式转换（doc/docx）。桌面需对应工具，APK 无 shell。
 license: Proprietary. LICENSE.txt has complete terms
 ---
 
-> **RClaw 移植说明（源自 ZCode 官方生产力技能包 v1.1，原 LICENSE 随包保留）：**
-> - 本技能是纯 Markdown 指令包：按 SKILL.md 指引用 shell / 文件工具直接执行，无插件沙箱。
-> - `{SKILL_DIR}` = `skills/docx`（shell 默认 cwd 即 agent 工作区根，路径不要加 `agent/` 前缀）；
->   文中 `$SKILL_DIR` / `<skill_directory>` / 脚本示例路径一律替换为该实际相对路径。
-> - 开工先跑 `bash skills/docx/setup.sh` 自检环境（LibreOffice / Node / Python 及字体）；
->   缺依赖按 `env_setup/setup.md` 补装，不得静默换用本机 Word/WPS 降级（原技能的替换禁令照常生效）。
-> - 交付物写到工作区输出目录（`docx_output/…`），不要写回技能目录。
-> - 原文的「visual-judge 子代理」在 RClaw 不存在：把渲染出的页面/幻灯片图片直接读进上下文自行目检。
+# DOCX · RClaw
 
-# DOCX Creation, Editing, and Analysis
+原技能来自 Z.AI 生产力技能包 v1.1，随附 `LICENSE.txt` 含商用限制。
 
-## Quick Setup
+- 桌面用 shell 和文件工具。`<skill_directory>` 指本文件所在的绝对目录，默认位于 agent 存储根下的 `skills/docx`。项目模式下 shell 相对路径指向当前项目，先核实技能根和输入文件。
+- APK 没有 shell。可以提供文本方案，或用当前已授权且可用的工具完成支持的步骤。需要本地脚本、Office 转换或渲染时说明限制，不声称已生成或检查文件。
+- 只检查本次需要的依赖。安装软件、下载字体、修改系统配置前确认已有对应授权，未授权先说明用途和影响并征得同意。缺少工具时可以使用已授权的等效方案，说明差异和未验证项。
+- 新文件放在工作区 `docx_output/`，编辑默认另存为输入旁的 `<stem>_updated.docx`。选用未占用的文件名。只有明确要求原地修改时才先在输入旁备份。不要写回技能目录。
 
-```bash
-bash "$SKILL_DIR/setup.sh"    # Interactive environment check + install
-```
+## 环境与路径
 
-> **Local-font-first.** Inspect fonts available in the user's local environment and prefer a suitable
-> installed font. Use bundled or downloaded fonts only as fallbacks; do not install fonts without the
-> user's confirmation.
+Bash 只读检查用 `bash "<skill_directory>/env_setup/env_check.sh"`。编辑脚本 `scripts/document.py` 需要 Python 3.11+。Windows 按需验证 `python -c "import defusedxml"`、`node -e "require('docx')"` 等。先使用已有字体，确认获准安装后才运行 `setup.sh` 或按 `env_setup/setup.md` 安装。
 
 ## Overview
 
@@ -58,7 +50,7 @@ Workflow: (1) Call `selectCoverRecipe(docType, industry)` to get recipe + palett
 All CLI tools live in `scripts/` relative to this skill's directory. Before calling any script, resolve the absolute path once:
 
 ```bash
-DOCX_SCRIPTS="<skill_directory>/scripts"   # ← parent directory of this SKILL.md
+DOCX_SCRIPTS="<skill_directory>/scripts"
 
 # Then all commands use $DOCX_SCRIPTS:
 python3 "$DOCX_SCRIPTS/postcheck.py" output.docx
@@ -69,9 +61,10 @@ python3 "$DOCX_SCRIPTS/add_toc_placeholders.py" output.docx --auto
 
 ```python
 import sys, os
-DOCX_SCRIPTS = os.path.join("<skill_directory>", "scripts")
-if DOCX_SCRIPTS not in sys.path:
-    sys.path.insert(0, DOCX_SCRIPTS)
+DOCX_SKILL_DIR = os.path.abspath("<skill_directory>")
+if DOCX_SKILL_DIR not in sys.path:
+    sys.path.insert(0, DOCX_SKILL_DIR)
+from scripts.document import Document
 ```
 
 **⚠️ NEVER use bare `python3 scripts/...`** — it only works if cwd happens to be the skill directory. Always use the absolute `$DOCX_SCRIPTS` path.
@@ -220,66 +213,16 @@ See `references/chart-templates.md`.
 
 - **pandoc**: Text extraction
 - **docx**: `bun add docx` or `npm install docx` (creating)
-- **LibreOffice**: PDF conversion, .doc support — install from the Tsinghua mirror
-  (`https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/`, see below)
+- **LibreOffice**: PDF conversion, .doc support
 - **Poppler**: PDF to image (`pdftoppm`)
 - **defusedxml**: Secure XML parsing
 - **python-docx**: Simple comment operations
-
-### 🔴 HARD REQUIREMENT — LibreOffice is missing
-
-Any step that calls `libreoffice`/`soffice` (`.doc` → `.docx`, DOCX → PDF, visual verification)
-depends on LibreOffice.
-
-**If LibreOffice is not installed, you MUST install it. This is not a choice.**
-
-**FORBIDDEN — do not do any of these:**
-- ❌ Using Microsoft Word, WPS Office, Pages, or any other program already on the user's machine
-  *instead of* installing LibreOffice.
-- ❌ Deciding on the user's behalf that the download is "too large", "too slow", or "not worth it".
-  **The package being large is NOT a reason to skip the install.** It is expected to be large.
-- ❌ Asking the user "should I use Word instead to save time?" — that is the same violation dressed
-  up as a question. Do not offer the substitution.
-- ❌ Silently degrading (skipping the PDF check, skipping visual verification) to avoid installing.
-
-**REQUIRED sequence — no steps skipped, in this order:**
-
-1. **Explain the necessity to the user.** LibreOffice is the conversion engine that preserves the
-   document's styles, layout, fonts, and page breaks faithfully — no other tool reproduces the same
-   output, so substituting it degrades fidelity.
-2. **Tell them the download is large** (roughly several hundred MB) and may take a while. This is
-   information for the user, **not** a decision point for you — state it and proceed to install.
-3. **Install it now.** **Preferred source — Tsinghua TUNA mirror** (fast in China, current build):
-   `https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/` — pick the
-   subdirectory for the platform/arch (`deb/x86_64`, `deb/aarch64`, `rpm/x86_64`, `mac/aarch64`,
-   `mac/x86_64`, `win/x86_64`, `win/aarch64`) and download the main package from it. If 26.8.0 is no
-   longer there, list `https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/` and take
-   the newest version. Full per-platform download-and-install commands: `env_setup/setup.md` →
-   *"LibreOffice — Recommended Download Source"*.
-   Package-manager fallback, only if the mirror is unreachable:
-   - macOS: `brew install --cask libreoffice`
-   - Linux (Debian/Ubuntu): `sudo apt install libreoffice-core`
-   - Windows: `winget install TheDocumentFoundation.LibreOffice`
-4. **Register the binary on `PATH`, then re-verify.** An install that leaves `soffice` off the
-   executable search path looks identical to "not installed" on the next probe — that is what causes
-   the same several-hundred-MB package to be downloaded twice. **The mechanism differs per OS**
-   (Linux/macOS: symlink into `/usr/local/bin`; Windows: append the program dir to the user `PATH`
-   with `setx`). Full per-OS commands: `env_setup/setup.md` → *"Register the binary on PATH"*.
-   Re-run `soffice --version` and only continue once it prints a version. Corollary: **probe before
-   installing** — if the binary already exists on disk but off-`PATH`, register it instead of
-   reinstalling.
-5. **Only after that install has actually been attempted AND failed** may you use software already
-   on the user's machine (Word, WPS, Pages). Report the install failure and what you switched to,
-   and warn that output fidelity may differ.
-
-> **The gate is simple: no install attempt = no substitute program.** If you have not run the
-> install command and seen it fail, using Word/WPS/Pages/Keynote is a violation of this skill.
 
 ## Final response conventions（RClaw 版）
 
 RClaw 不渲染 `::zcode-file-citation` 指令，按以下约定报告结果：
 
-- 交付 / 引用文件一律给出【工作区相对路径】的普通 Markdown 链接（如 [报告.docx](docx_output/report.docx)），内联在正文里，不要堆成结尾清单；每个最终文件只报一次。
+- 交付 / 引用文件一律给出【工作区相对路径】的普通 Markdown 链接（如 `docx_output/report.docx`），内联在正文里，不要堆成结尾清单；每个最终文件只报一次。
 - 汇报代表性改动与结论本身；不要逐页 / 逐张罗列，也不要把中间产物（渲染 PNG、临时脚本、QA 报告）当交付物报出，除非用户点名要。
 - 问答类任务（不改文件）不要顺手重导出或改写源文件。
 - 源文件保持只读：非就地编辑时另存副本交付（`<stem>_updated.<ext>` 放在源文件旁），不经确认不覆盖用户原文件。

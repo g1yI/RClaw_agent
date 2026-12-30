@@ -11,6 +11,7 @@ API Docs: https://docs.bigmodel.cn/api-reference/%E6%A8%A1%E5%9E%8B-api/%E5%9B%B
 import argparse
 import json
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -163,8 +164,9 @@ def download_image(
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return None
         with urllib.request.urlopen(url, timeout=timeout_sec) as response:
+            expected_size = getattr(response, "length", None)
             data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
+        if len(data) > max_bytes or (expected_size is not None and len(data) != expected_size):
             return None
         path = Path(save_path).resolve()
         actual_suffix = _image_suffix(data)
@@ -177,7 +179,10 @@ def download_image(
         ):
             path = path.with_suffix(actual_suffix)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / "image"
+            staged.write_bytes(data)
+            staged.replace(path)
         return str(path)
     except Exception:
         return None

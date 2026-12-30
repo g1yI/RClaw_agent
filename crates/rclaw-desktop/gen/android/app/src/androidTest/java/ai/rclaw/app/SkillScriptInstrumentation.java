@@ -42,10 +42,9 @@ public final class SkillScriptInstrumentation extends Instrumentation {
         try {
             Context context = getTargetContext();
             RuntimeAssets.installBundledSkills(context);
-            File agentRoot = new File(context.getFilesDir(), "agent").getCanonicalFile();
+            File resultRoot = new File(context.getFilesDir(), "agent").getCanonicalFile();
+            File agentRoot = resultRoot;
             String scriptRelative = required("script");
-            prepareAgentSkill(context, agentRoot, scriptRelative);
-            File script = resolveScript(agentRoot, scriptRelative);
             String resultId = required("result_id");
             if (!RESULT_ID.matcher(resultId).matches()) {
                 throw new IllegalArgumentException("invalid result_id");
@@ -55,8 +54,18 @@ public final class SkillScriptInstrumentation extends Instrumentation {
             isolatedConfigRoot = new File(
                     context.getCacheDir(), "rclaw-skill-test-configs").getCanonicalFile();
             recreateDirectory(isolatedConfigRoot, context.getCacheDir().getCanonicalFile());
-            prepareSkillConfigs(context, isolatedConfigRoot);
-            applyConfigOverride(context, isolatedConfigRoot);
+            boolean bundledOnly = "1".equals(arguments.getString("bundled_only"));
+            if (bundledOnly) {
+                // A developer's installed/edited skill must not mask broken packaged assets.
+                agentRoot = new File(isolatedConfigRoot, "workspace");
+                copyTree(new File(context.getFilesDir(), "runtime/bundled-skills"),
+                        new File(agentRoot, "skills"));
+            } else {
+                prepareAgentSkill(context, agentRoot, scriptRelative);
+                prepareSkillConfigs(context, isolatedConfigRoot);
+                applyConfigOverride(context, isolatedConfigRoot);
+            }
+            File script = resolveScript(agentRoot, scriptRelative);
 
             Os.setenv("RCLAW_SKILL_CONFIG_ROOT", isolatedConfigRoot.getAbsolutePath(), true);
             Os.setenv("RCLAW_ANDROID", "1", true);
@@ -76,7 +85,8 @@ public final class SkillScriptInstrumentation extends Instrumentation {
             execution.put("script", relativePath(agentRoot, script));
             execution.put("duration_ms", durationMs);
             execution.put("result_id", resultId);
-            File resultFile = writeResult(agentRoot, resultId, execution);
+            execution.put("bundled_only", bundledOnly);
+            File resultFile = writeResult(resultRoot, resultId, execution);
 
             result.putString("result_path", resultFile.getAbsolutePath());
             result.putInt("exit_code", execution.optInt("exit_code", -1));

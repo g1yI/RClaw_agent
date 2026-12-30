@@ -182,7 +182,7 @@ When the user asks to "make it look better" or "format nicely":
 |-----------|------|-----------|
 | `load_workbook(data_only=True)` then save | Formulas permanently lost | Never save after data_only read |
 | Delete rows/cols with formula dependencies | #REF! errors | Run audit after deletion |
-| Modify pivot table output with openpyxl | Corrupt pivotCache | Never — regenerate via xlsx.py pivot |
+| Modify the source after generating a static summary | Stale totals | Regenerate the summary after edits |
 | Overwrite merged cells | Layout breaks | Check `ws.merged_cells.ranges` first |
 | Manual row sort (swap row data) | Formulas still reference old row numbers | **Regenerate formula strings with target row number** (see Common Patterns → Sort with Formula Rewrite) |
 | Write SUM formula → verify with data_only | Get `None` — formula not evaluated | Compute value in Python for verification; write computed value or use recalc |

@@ -20,9 +20,11 @@ import argparse
 import base64
 import json
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 
 import tomllib
@@ -398,7 +400,7 @@ def build_request(args, config: dict) -> dict:
         "resolution": resolution,
         "ratio": ratio,
         "duration": duration,
-        "generate_audio": not args.mute,
+        "generate_audio": config["generate_audio"] and not args.mute,
         "watermark": args.watermark or bool(config["watermark"]),
         "output_format": args.output_format or str(config["output_format"]),
     }
@@ -516,45 +518,54 @@ def poll_task(config: dict, task_id: str) -> dict:
         time.sleep(config["poll_interval_sec"])
 
 
+class DownloadError(Exception):
+    """由调用方保留已提交的任务 ID 和成功保存的文件。"""
+
+
 def download_media(url: str, target: Path, timeout_sec: int, max_bytes: int, kind: str) -> Path:
     """流式下载视频/图片并按魔数确认内容。视频校验 ftyp 盒，图片校验 JPEG/PNG。"""
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as response:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp, urllib.request.urlopen(url, timeout=timeout_sec) as response:
+            staged = Path(tmp) / "download"
+            expected_size = getattr(response, "length", None)
             received = 0
             first_chunk = True
-            with target.open("wb") as output:
+            with staged.open("wb") as output:
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
                     if first_chunk:
                         if kind == "video" and chunk[4:8] != b"ftyp":
-                            output.close()
-                            target.unlink(missing_ok=True)
-                            fail("DOWNLOAD_FAILED", "响应不是有效的 MP4/MOV 视频文件")
+                            raise DownloadError("响应不是有效的 MP4/MOV 视频文件")
                         if kind == "image" and not (
                             chunk.startswith(b"\x89PNG\r\n\x1a\n") or chunk.startswith(b"\xff\xd8\xff")
                         ):
-                            output.close()
-                            target.unlink(missing_ok=True)
-                            fail("DOWNLOAD_FAILED", "响应不是有效的 JPEG/PNG 图片")
+                            raise DownloadError("响应不是有效的 JPEG/PNG 图片")
                         first_chunk = False
                     received += len(chunk)
                     if received > max_bytes:
-                        output.close()
-                        target.unlink(missing_ok=True)
-                        fail("DOWNLOAD_FAILED", f"文件超过下载上限（>{max_bytes} 字节），已中止")
+                        raise DownloadError(f"文件超过下载上限（>{max_bytes} 字节），已中止")
                     output.write(chunk)
             if received == 0:
-                target.unlink(missing_ok=True)
-                fail("DOWNLOAD_FAILED", "下载内容为空")
+                raise DownloadError("下载内容为空")
+            if expected_size is not None and received != expected_size:
+                raise DownloadError("下载内容不完整")
+            staged.replace(target)
             return target
-    except urllib.error.URLError as exc:
-        fail("DOWNLOAD_FAILED", f"下载失败: {exc}")
+    except (urllib.error.URLError, HTTPException, ValueError) as exc:
+        raise DownloadError(f"下载失败: {exc}") from exc
     except OSError as exc:
         # URLError 是 OSError 子类，须在其后捕获；覆盖磁盘满、权限不足等写盘失败。
-        fail("DOWNLOAD_FAILED", f"写入本地文件失败: {exc}")
+        raise DownloadError(f"写入本地文件失败: {exc}") from exc
+
+
+def save_video(config: dict, task_id: str, url: str, target: Path) -> Path:
+    try:
+        return download_media(url, target, config["download_timeout_sec"], config["max_download_bytes"], "video")
+    except DownloadError as exc:
+        fail("DOWNLOAD_FAILED", f"{exc}。请使用 check_task 重新下载，勿重复生成。", task_id=task_id)
 
 
 def summarize_task(result: dict) -> dict:
@@ -582,6 +593,15 @@ def summarize_task(result: dict) -> dict:
 def run_generate(args, config: dict):
     built = build_request(args, config)
     payload = built["payload"]
+    save_path = Path(args.save)
+    ext = "." + str(payload.get("output_format") or "mp4")
+    target = save_path if save_path.suffix.lower() == ext else save_path.with_suffix(ext)
+    frame_target = target.parent / f"{target.stem}_last_frame.jpg"
+    if args.return_last_frame and frame_target.exists():
+        for raw in [*(args.image or []), args.first_frame, args.last_frame]:
+            if raw and not raw.startswith(("http://", "https://", "asset://")):
+                if frame_target.samefile(Path(raw).expanduser()):
+                    fail("INVALID_PARAMS", f"输出尾帧会覆盖本地参考图，请更换 --save: {frame_target}")
     for note in built["notes"]:
         print(f"note: {note}", file=sys.stderr)
 
@@ -604,20 +624,21 @@ def run_generate(args, config: dict):
 
     result = poll_task(config, task_id)
     summary = summarize_task(result)
+    summary["task_id"] = task_id
     video_url = summary["video_url"]
     if not video_url:
         fail("MISSING_VIDEO_URL", f"任务成功但响应中没有 video_url（task_id={task_id}）", task_id=task_id)
 
-    save_path = Path(args.save)
-    ext = "." + str(payload.get("output_format") or "mp4")
-    target = save_path if save_path.suffix.lower() == ext else save_path.with_suffix(ext)
-    saved = download_media(video_url, target, config["download_timeout_sec"], config["max_download_bytes"], "video")
-    summary["saved_file"] = str(saved)
-    if summary["last_frame_url"]:
-        frame_target = saved.parent / f"{saved.stem}_last_frame.jpg"
-        summary["saved_last_frame"] = str(
-            download_media(summary["last_frame_url"], frame_target, config["download_timeout_sec"], config["max_download_bytes"], "image")
-        )
+    summary["saved_file"] = str(save_video(config, task_id, video_url, target))
+    if args.return_last_frame and summary["last_frame_url"]:
+        try:
+            summary["saved_last_frame"] = str(
+                download_media(summary["last_frame_url"], frame_target, config["download_timeout_sec"], config["max_download_bytes"], "image")
+            )
+        except DownloadError as exc:
+            summary["last_frame_error"] = {"code": "DOWNLOAD_FAILED", "message": str(exc)}
+    elif args.return_last_frame:
+        summary["last_frame_error"] = {"code": "MISSING_FRAME_URL", "message": "任务未返回尾帧地址"}
 
     output = {
         "ok": True,
@@ -690,9 +711,7 @@ def run_check(args, config: dict):
     save_path = Path(args.save)
     ext = "." + str(summary.get("output_format") or "mp4")
     target = save_path if save_path.suffix.lower() == ext else save_path.with_suffix(ext)
-    output["saved_file"] = str(
-        download_media(summary["video_url"], target, config["download_timeout_sec"], config["max_download_bytes"], "video")
-    )
+    output["saved_file"] = str(save_video(config, task_id, summary["video_url"], target))
     output["saved"] = True
     print(json.dumps(output, ensure_ascii=False))
 

@@ -32,12 +32,12 @@ $env:XLSX_SKILL_DIR = "<skill_directory>"
 
 ## Step 2: Dependency Check & Install
 
-Run the platform-appropriate setup script:
+Check available tools first using `env_setup/env_check.sh` (Bash) or inspect the required commands and Python modules individually on Windows. These installers can download packages and fonts and change local settings. Run them only if the user has authorized those changes. For a single dependency, prefer a targeted install in the project environment. Verify just the required tools after installation.
 
 | Platform | Command |
 |----------|---------|
-| macOS / Linux | `bash "$XLSX_SKILL_DIR/env_setup/setup_mac_linux.sh"` |
-| Windows | `powershell -ExecutionPolicy Bypass -File "$env:XLSX_SKILL_DIR\env_setup\setup_windows.ps1"` |
+| macOS / Linux | `bash "$XLSX_SKILL_DIR/env_setup/setup_mac_linux.sh" --install` |
+| Windows | `powershell -ExecutionPolicy Bypass -File "$env:XLSX_SKILL_DIR\env_setup\setup_windows.ps1" -Install` |
 
 ### Required Dependencies
 
@@ -46,7 +46,7 @@ Run the platform-appropriate setup script:
 | Runtime | Python 3 + pip | Spreadsheet generation and processing |
 | Python pkg | openpyxl | Read/write .xlsx files |
 | Python pkg | XlsxWriter | High-performance .xlsx creation |
-| On demand (not substitutable) | LibreOffice | recalc, .xlsx-to-PDF, .csv-to-.xlsx — install it; do not swap in local Excel/WPS |
+| On demand | LibreOffice | recalc, .xlsx-to-PDF, .csv-to-.xlsx |
 | Font | CJK fonts (pre-installed in /usr/share/fonts) | Chinese text in spreadsheets |
 
 ### Manual Install by Platform
@@ -56,7 +56,7 @@ Run the platform-appropriate setup script:
 ```bash
 brew install python3
 python3 -m pip install openpyxl XlsxWriter
-brew install --cask libreoffice   # on demand (not substitutable) — prefer the Tsinghua mirror below
+brew install --cask libreoffice   # on demand — prefer the Tsinghua mirror below
 ```
 
 #### Linux (Debian/Ubuntu)
@@ -64,7 +64,7 @@ brew install --cask libreoffice   # on demand (not substitutable) — prefer the
 ```bash
 sudo apt install python3 python3-pip
 python3 -m pip install openpyxl XlsxWriter
-sudo apt install libreoffice-core   # on demand (not substitutable) — prefer the Tsinghua mirror below
+sudo apt install libreoffice-core   # on demand — prefer the Tsinghua mirror below
 ```
 
 #### Windows (PowerShell)
@@ -72,45 +72,14 @@ sudo apt install libreoffice-core   # on demand (not substitutable) — prefer t
 ```powershell
 winget install Python.Python.3.11
 python -m pip install openpyxl XlsxWriter
-winget install TheDocumentFoundation.LibreOffice   # on demand (not substitutable) — prefer the Tsinghua mirror below
+winget install TheDocumentFoundation.LibreOffice   # on demand — prefer the Tsinghua mirror below
 ```
 
 Alternative Windows package managers:
 - `choco install python3`
 - `scoop install python`
 
-> 🔴 **HARD REQUIREMENT.** LibreOffice is "on demand" only in the sense that it is installed when a
-> task needs it. Once a task does need it (formula recalculation via `recalc`, .xlsx→PDF, .csv→.xlsx),
-> **you MUST install it. This is not a choice.**
->
-> **FORBIDDEN:**
-> - ❌ Using Microsoft Excel, WPS Office, Numbers, or any other program already on the user's machine
->   *instead of* installing LibreOffice.
-> - ❌ Deciding on the user's behalf that the download is "too large" or "too slow".
->   **The package being large is NOT a reason to skip the install** — it is expected to be large.
-> - ❌ Asking "should I just use Excel instead to save time?" — same violation, phrased as a question.
-> - ❌ Skipping recalculation/verification altogether to avoid installing.
->
-> **REQUIRED sequence, no steps skipped:**
->
-> 1. **Explain the necessity to the user.** LibreOffice is the engine that recalculates formulas and
->    renders the workbook faithfully — without it, formula results cannot be verified and PDF output
->    loses layout fidelity.
-> 2. **Tell them the download is large** (several hundred MB) and may take a while — information for
->    the user, **not** a decision point for you. State it and proceed.
-> 3. **Install it now** — prefer the **Tsinghua TUNA mirror** documented in *"LibreOffice —
->    Recommended Download Source"* at the end of this file
->    (`https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/`); fall back to the
->    platform package manager command above if the mirror is unreachable.
-> 4. **Register the binary on `PATH`, then re-verify `soffice --version`.** An install left off the
->    executable search path reads as "not installed" to the next probe and causes the same
->    several-hundred-MB package to be downloaded twice. The mechanism differs per OS — see
->    *"Register the binary on PATH"* at the end of this file. **Probe before installing**: a binary
->    already on disk but off-`PATH` needs registering, not reinstalling.
-> 5. **Only after that install has actually been attempted AND failed** may you use software already
->    on the user's machine (Excel, WPS, Numbers). Report the failure and which checks were skipped.
->
-> **The gate is simple: no install attempt = no substitute program.**
+> Use LibreOffice for this operation. If unavailable, install only with authorization or report the skipped checks and any differences in an authorized alternative.
 
 ---
 
@@ -275,16 +244,10 @@ Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn" -Wait   # silent insta
 
 `winget install TheDocumentFoundation.LibreOffice` is the fallback if the mirror is unreachable.
 
-### Register the binary on PATH (do this immediately after install)
+### Register the binary on PATH (optional)
 
-**Do this as part of the install, not as an afterthought.** A LibreOffice that is installed but whose
-`soffice` binary is not on the executable search path is indistinguishable from "not installed" to
-the next `command -v soffice` probe — which re-triggers the HARD REQUIREMENT and makes you download
-several hundred MB you already have. **The mechanism differs per OS; use the one for the platform you
-are on.**
-
-Before installing anything, probe first — if the binary already exists somewhere on disk, you need
-only the registration step below, **not** a reinstall:
+Check whether an existing binary can be used by its full path before installing.
+Modify PATH or system links only with specific authorization. Prefer setting PATH for the current session.
 
 ```bash
 command -v soffice || ls -d /opt/libreoffice*/program/soffice /Applications/LibreOffice.app/Contents/MacOS/soffice 2>/dev/null

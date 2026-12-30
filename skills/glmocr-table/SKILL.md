@@ -1,11 +1,8 @@
 ---
 name: glmocr-table
-description:
-  Official skill for recognizing and extracting tables from images and PDFs into Markdown format using
-  ZhiPu GLM-OCR API. Supports complex tables, merged cells, and multi-page documents.
-  Use this skill when the user wants to extract tables, recognize spreadsheets,
-  or convert table images to editable format. Do not invoke it for an attachment alone;
-  ask first when the current message and recent context do not specify a processing goal.
+description: >
+  表格 OCR，把图片或扫描 PDF 中的表格转为 Markdown。已有工作簿的编辑用 xlsx。
+  Extract tables from images and PDFs. Ask first if an attachment has no stated goal.
 ---
 
 # GLM-OCR Table Recognition Skill / GLM-OCR 表格识别技能

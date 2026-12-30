@@ -80,6 +80,8 @@ pub fn build_summaries_in(skills_dir: &Path) -> Vec<SkillSummary> {
             }
         }
     }
+    // 顶层 read_dir 顺序由文件系统决定，保持每轮索引和上下文版本稳定。
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
@@ -125,8 +127,7 @@ pub fn summaries_to_text(items: &[SkillSummary]) -> String {
     summaries_to_text_with_stats(items, &SkillStatSamples::default())
 }
 
-/// 同 [`summaries_to_text`]，但样本充足的技能行附带可靠性标注
-/// （`近N次:S成F败`），让模型在选型时能感知「该技能近期持续失败」。
+/// 样本是参与任务的累计结果，不等于技能调用本身的成败。
 pub fn summaries_to_text_with_stats(items: &[SkillSummary], stats: &SkillStatSamples) -> String {
     let mut buf = String::new();
     for s in items {
@@ -134,7 +135,9 @@ pub fn summaries_to_text_with_stats(items: &[SkillSummary], stats: &SkillStatSam
         let reliability = top_level_skill_dir_name(&s.path)
             .and_then(|name| stats.get(&name))
             .filter(|(_, total)| *total >= INDEX_RELIABILITY_MIN_SAMPLES)
-            .map(|(success, total)| format!("（近{total}次：{success}成{}败）", total - success));
+            .map(|(success, total)| {
+                format!("（累计参与{total}轮：{success}成{}败）", total - success)
+            });
         match reliability {
             Some(tag) => buf.push_str(&format!(
                 "- **{}**: {} {} (read with: read {})\n",
@@ -477,11 +480,11 @@ mod tests {
         let mut stats = SkillStatSamples::new();
         stats.insert("demo".to_string(), (1, 2));
         let text = summaries_to_text_with_stats(&items, &stats);
-        assert!(!text.contains("近2次"), "小样本不得标注: {text}");
+        assert!(!text.contains("累计参与"), "小样本不得标注: {text}");
         // 样本充足：标注成功/失败计数。
         stats.insert("demo".to_string(), (7, 9));
         let text = summaries_to_text_with_stats(&items, &stats);
-        assert!(text.contains("近9次：7成2败"), "{text}");
+        assert!(text.contains("累计参与9轮：7成2败"), "{text}");
         // 无样本技能不受影响。
         let items2 = vec![SkillSummary {
             title: "other".into(),
@@ -490,7 +493,45 @@ mod tests {
         }];
         let text = summaries_to_text_with_stats(&items2, &stats);
         assert!(text.contains("(read with: read"), "{text}");
-        assert!(!text.contains("近"), "{text}");
+        assert!(!text.contains("累计参与"), "{text}");
+    }
+
+    #[test]
+    fn bundled_skill_index_exposes_routing_cues_before_truncation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let items = build_summaries_in(&root);
+        assert!(items.windows(2).all(|w| w[0].path < w[1].path));
+        // 只检查模型选型前能看到的索引，不用完整说明来替代路由信息。
+        for (request, skill, cues) in [
+            (
+                "按评分卡做全市场分组排名",
+                "screen-funds",
+                ["评分卡", "分组排名"],
+            ),
+            ("按给定条件找候选基金", "fund-screen", ["条件", "候选"]),
+            ("体检我自己的基金仓位", "evaluate-fund", ["持仓", "体检"]),
+            ("基金画像和同类对标", "fund-profile", ["画像", "同类"]),
+            ("盘中查看自选股", "intraday-watch", ["盘中", "行情时点"]),
+            ("收盘后复盘", "close-recap", ["盘后", "复盘"]),
+            ("看看 ZIP 有哪些文件", "extract-archive", ["查看", "list"]),
+            ("合并 PDF", "pdf", ["合并", "PDF"]),
+            ("将 PDF 转成幻灯片", "glmv-pdf-to-ppt", ["PDF", "幻灯片"]),
+            ("只识别表格", "glmocr-table", ["表格", "OCR"]),
+            ("批量识别图片", "glmocr-sdk", ["批量", "OCR"]),
+            ("优化视频提示词", "sd25-pe", ["优化", "提示词"]),
+            ("延长现有视频", "seedance-video", ["视频编辑", "延长"]),
+        ] {
+            let matches = items
+                .iter()
+                .filter(|item| item.title == skill)
+                .collect::<Vec<_>>();
+            assert_eq!(matches.len(), 1, "{request}: {skill}");
+            let visible = truncate_chars(&matches[0].description, INDEX_DESC_MAX_CHARS);
+            assert!(
+                cues.iter().all(|cue| visible.contains(cue)),
+                "{request} → {skill}: {visible}"
+            );
+        }
     }
 
     #[test]

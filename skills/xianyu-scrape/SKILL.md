@@ -1,6 +1,6 @@
 ---
 name: xianyu-scrape
-description: 采集闲鱼（Goofish）二手商品搜索结果并整理成表格——搜闲鱼商品、闲鱼比价、看某个二手物的行情与卖家报价、监控出闲置时用。闲鱼 web 搜索通常需要登录（未登录时部分页面仍可直接采集，以实际页面判定为准）；命中登录墙时由用户在应用内浏览器面板完成登录。驱动应用内 CDP 浏览器（browser_navigate/snapshot/media 等）。不做卖家私信、下单、支付；淘宝/天猫用 taobao-scrape，京东用 jd-scrape。
+description: 闲鱼二手商品搜索、卖家报价和比价表。需应用内浏览器，可能需登录，不发私信。
 ---
 
 # 闲鱼二手商品搜索采集

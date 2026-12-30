@@ -15,7 +15,7 @@
 | `skills/index-valuation` | 指数估值分位(带窗口)与盈利/估值拆分;附 `references/hexin-index-traps.md` 字段陷阱 |
 | `skills/asset-allocation` | 跨资产观点:宏观主线 → 五条传导链 → 每资产观点+证伪路标;股债性价比(ERP) |
 | `skills/policy-tracker` | 政策与产业规划:规划目标 [披露] / 口号 / 我们解读 [推断] 三分离;通稿措辞 diff |
-| `scripts/macro_fallback.py` | akshare 兜底:macro(CPI/PPI/PMI/GDP/M2/社融/LPR/外储)、rate(中美国债)、index-value(指数 PE 分位自算)、index-hist |
+| `skill.toml` | 公开数据入口 macro（CPI/PPI/PMI/GDP/M2/社融/LPR/外储）、rate（中美国债）、index-value（指数 PE 分位自算）、index-hist |
 
 产出类技能(report-render / xlsx-author)由 `watch-positions` 包统一承载,跨包复用。
 
@@ -27,10 +27,12 @@
   (`Authorization` ZCode JWT + `X-Bigmodel-Authorization` bigmodel OAuth 令牌)。;
   令牌随 ZCode 登录态轮换,`python scripts/zcode_tokens.py --write <rclaw.toml路径> --probe`
   一键解密提取并回写配置。
-- **兜底轨**:未配置 MCP 时自动走 `scripts/macro_fallback.py`(公开接口口径,来源标注
+- **兜底轨**:未配置 MCP 时调用 `skill__read_macro__*` 动态工具(公开接口口径,来源标注
   实际数据方)。DR007/信用利差/省级 EDB 等兜底轨没有的序列如实 `源不可用`。
 
 ## 平台支持
+
+Android APK 使用内置 Python 执行数据入口，缺依赖时改查可信网页并披露缺口。
 
 Windows 桌面版与 Termux(rclaw-cli)均可用;`pkg install python numpy pandas` 后
 `pip install akshare` 即接通兜底轨。无重渲染依赖(长文档跨包走 report-render,

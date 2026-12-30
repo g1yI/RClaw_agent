@@ -8,6 +8,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+MASTER_SCRIPTS = Path(__file__).resolve().parents[2] / "glm-master-skill" / "scripts"
+if str(MASTER_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(MASTER_SCRIPTS))
+
+from glm_output import checked_output, open_text_output
+
+
+def fail(code, message):
+    print(json.dumps({"success": False, "error": {"code": code, "message": message}}, ensure_ascii=False))
+    raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Batch-parse images or PDFs through the shared GLM-OCR script"
@@ -28,7 +40,11 @@ def main():
     paths = [str(Path(raw).resolve()) for raw in args.files]
     missing = [path for path in paths if not Path(path).is_file()]
     if missing:
-        parser.error(f"Input file not found: {missing[0]}")
+        fail("INPUT_ERROR", f"Input file not found: {missing[0]}")
+    try:
+        output_path = checked_output(args.output, [*paths, args.config])
+    except (OSError, ValueError) as exc:
+        fail("INPUT_ERROR", str(exc))
 
     cli = (
         Path(__file__).resolve().parents[2]
@@ -71,7 +87,10 @@ def main():
                 sys.argv = argv_backup
             output = buffer.getvalue()
             if exit_code != 0:
-                raise SystemExit(output or f"glmocr CLI 失败: {path}")
+                if not output:
+                    fail("OCR_ERROR", f"glmocr CLI 失败: {path}")
+                print(output.rstrip())
+                raise SystemExit(1)
             try:
                 results.append(json.loads(output))
             except json.JSONDecodeError as exc:
@@ -91,7 +110,10 @@ def main():
             capture_output=True,
         )
         if completed.returncode != 0:
-            raise SystemExit(completed.stdout or completed.stderr)
+            if not completed.stdout:
+                fail("OCR_ERROR", completed.stderr)
+            print(completed.stdout.rstrip())
+            raise SystemExit(1)
         results.append(json.loads(completed.stdout))
 
     payload = {
@@ -100,13 +122,14 @@ def main():
         "results": results,
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2 if args.pretty else None)
+    if output_path:
+        try:
+            with open_text_output(output_path) as handle:
+                handle.write(text + "\n")
+        except (OSError, UnicodeError) as exc:
+            fail("OUTPUT_ERROR", str(exc))
+        print(f"Result saved to: {output_path}", file=sys.stderr)
     print(text)
-
-    if args.output:
-        output = Path(args.output).resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(text + "\n", encoding="utf-8")
-        print(f"Result saved to: {output}", file=sys.stderr)
 
 
 if __name__ == "__main__":

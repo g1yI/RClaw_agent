@@ -3,7 +3,7 @@
 > ### 🟡 Playwright/Chromium preflight — ASK BEFORE INSTALLING **OR FALLING BACK** (MANDATORY)
 > The Creative pipeline renders via **Playwright + Chromium**, which are **optional** dependencies and may not be installed. Before generating any HTML→PDF output (`convert.blueprint`, `html2pdf-next.js`, `html2poster.js`):
 > 1. Probe them: `python3 "$PDF_SKILL_DIR/scripts/pdf.py" env.check` (look at the `playwright` / `chromium` lines).
-> 2. **If Playwright or Chromium is missing, do NOT auto-install — and do NOT work around it on your own.** Use the **AskUserQuestion** tool to ask whether to install, and warn clearly: *installing Playwright and downloading the Chromium browser can take several minutes and ~150–300 MB; on a slow network it may take much longer.* Finding a no-install workaround does not excuse skipping this question — using a system Chrome/Chromium (`--headless --print-to-pdf` or an `executablePath` override), hand-writing a renderer, or quietly switching to ReportLab are all forbidden before the user has decided.
+> 2. **If Playwright or Chromium is missing, do NOT auto-install — and do NOT work around it on your own.** If not already authorized, ask whether to install, and warn clearly: *installing Playwright and downloading the Chromium browser can take several minutes and ~150–300 MB; on a slow network it may take much longer.* Finding a no-install workaround does not excuse skipping this question — using a system Chrome/Chromium (`--headless --print-to-pdf` or an `executablePath` override), hand-writing a renderer, or quietly switching to ReportLab are all forbidden before the user has decided.
 > 3. Only after the user confirms, install (see `env_setup/setup.md` → optional Playwright/Chromium), then render.
 > 4. **Only after the user declines**: for a text/report-style document, offer the **Report route (ReportLab, no browser)** instead; for a genuinely visual design (poster/infographic with emoji), explain it cannot proceed without Chromium and stop.
 
@@ -630,7 +630,7 @@ Study these examples to understand how to translate raw requests into perfect bl
 ## Pre-Flight Checklist (Self-Correction before generating output)
 
 Before you output the JSON block, verify:
-0a. **🚨 PLAYWRIGHT/CHROMIUM PREFLIGHT:** Did I run `env.check`? If `node`/`playwright`/`chromium` were not all ✓, did I ask the user via AskUserQuestion instead of picking a fallback myself? See the preflight at the top of this file.
+0a. **🚨 PLAYWRIGHT/CHROMIUM PREFLIGHT:** Did I run `env.check`? If `node`/`playwright`/`chromium` were not all ✓, was installation authorized or a fallback agreed? See the preflight at the top of this file.
 0b. **🚨 VECTOR OUTPUT IRON RULE:** The final PDF MUST be generated via `page.pdf()` / `convert.blueprint` - NEVER `page.screenshot()` → image → wrap as PDF. Screenshot PDFs are blurry raster images. `page.pdf()` produces vector text that stays sharp at any zoom level.
 1. **Did I write ANY HTML or CSS?** If yes, delete it. Only output JSON.
 2. **Is any `Glass_Canvas` markdown content too long?** Count the words. Over 150? Summarize it or push to the next page.
@@ -678,7 +678,7 @@ Execute the design.
 
 When writing raw HTML/CSS for Playwright (bypassing the JSON Blueprint pipeline - e.g., resumes, menus, invitations, business cards, certificates, Japanese/Chinese vertical layouts):
 
-**⚠️ Iron rule: All bypass-scenario HTML→PDF conversions MUST use `html2pdf-next.js` — do NOT write custom Python Playwright scripts.** `html2pdf-next.js` automatically handles @page injection, overflow detection, font waiting, Mermaid/KaTeX rendering, PDF metadata, etc. See the "HTML→PDF Engine Selection Rules" section in SKILL.md.
+**⚠️ Iron rule: All bypass-scenario HTML→PDF conversions MUST use `html2pdf-next.js` — do NOT write custom Python Playwright scripts.** `html2pdf-next.js` automatically handles @page injection, overflow detection, font waiting, Mermaid/KaTeX rendering, PDF metadata, etc. See the "HTML→PDF Engine Selection Rules" section in `references/html.md`.
 
 ```bash
 node "$PDF_SKILL_DIR/scripts/html2pdf-next.js" input.html --output output.pdf --width 210mm --height 297mm

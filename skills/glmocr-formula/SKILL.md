@@ -1,11 +1,8 @@
 ---
 name: glmocr-formula
-description:
-  Official skill for recognizing and extracting mathematical formulas from images and PDFs into LaTeX format
-  using ZhiPu GLM-OCR API. Supports complex equations, inline formulas, and formula blocks.
-  Use this skill when the user wants to extract formulas, convert formula images to LaTeX,
-  or OCR mathematical expressions. Do not invoke it for an attachment alone; ask first
-  when the current message and recent context do not specify a processing goal.
+description: >
+  公式 OCR，从图片或 PDF 提取数学公式并转为 LaTeX。整篇文字识别用 glmocr。
+  Extract mathematical formulas from scans. Ask first if an attachment has no stated goal.
 ---
 
 # GLM-OCR Formula Recognition Skill / GLM-OCR 公式识别技能

@@ -67,7 +67,9 @@ ai-berkshire/
 
 动态工具的路径字段以 RClaw 工作目录为基准；包内的 `reports/`、`assets/`、`data/` 和 `tmp/` 都要写成 `skills/ai-berkshire/...`。`read`、`write`、`edit` 等文件工具使用 `{skills_dir}/ai-berkshire/...` 绝对路径。只有用户明确指定其他位置时，才写到包目录之外。
 
-绝对包路径包含 `/data/data/com.termux` 时按 Termux 分支处理依赖，并以 `PREFIX` / `TERMUX_VERSION` 作为兜底判断。不要在 Termux 上自动下载 Playwright 浏览器；确需且获准安装时，使用 `pkg install x11-repo && pkg install chromium` 和当前 Python 的 `-m pip install playwright`，不要运行 `playwright install chromium`。`skill__ai_berkshire__xueqiu_scrape` 会优先复用 PATH 中的 `chromium-browser` / `chromium`，纯 headless 时也可回退到 `headless_shell`；`chromedriver` 不是 Playwright 依赖。不可用或启动失败时再改用已配置的数据接口或联网搜索兜底。
+雪球在线抓取仅在有 Playwright 和 Chromium 的非 APK 环境可用。Android APK 或浏览器不可用时，已有缓存可调用 `skill__ai_berkshire__xueqiu_filter_cache` 离线筛选并注明缓存日期。其余情况使用已配置的数据接口或联网搜索。
+
+绝对包路径包含 `/data/data/com.termux` 时按 Termux 分支处理依赖，并以 `PREFIX` / `TERMUX_VERSION` 作为兜底判断。不要在 Termux 上自动下载 Playwright 浏览器；确需且获准安装时，使用 `pkg install x11-repo && pkg install chromium` 和当前 Python 的 `-m pip install playwright`，不要运行 `playwright install chromium`。`skill__ai_berkshire__xueqiu_scrape` 会优先复用 PATH 中的 `chromium-browser` / `chromium`，纯 headless 时也可回退到 `headless_shell`；`chromedriver` 不是 Playwright 依赖。
 
 ## 报告目录结构
 

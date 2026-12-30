@@ -1,6 +1,6 @@
 ---
 name: intraday-watch
-description: Intraday snapshot of a watchlist while the session is open — live quotes, move-vs-benchmark, and which names are moving beyond their own normal range. Triggers on "盘中", "现在怎么样", "实时", "盘中异动", "现在涨跌", "intraday", "live quotes", "盘中监控".
+description: 盘中查看自选股的涨跌异动，按行情时点对齐基准。收盘归因用 close-recap。 Triggers on "盘中", "现在怎么样", "实时", "盘中异动", "现在涨跌", "intraday", "live quotes", "盘中监控".
 ---
 
 # Intraday Watch
@@ -18,7 +18,7 @@ description: Intraday snapshot of a watchlist while the session is open — live
 
 - **涨跌幅口径不同**:iFinD 返回小数(`0.0512` = +0.05%,已验证过与日频工具同值同价);
   东财兜底轨返回百分数(`1.23` = +1.23%)。以所用来源的口径为准,不得乘错 100。
-- MCP 盘中工具无历史(仅交易日日内);兜底轨 `quotes` 是东财延迟快照,**必须标注延迟与非实时**。
+- MCP 盘中工具无历史(仅交易日日内);兜底轨 `quotes` 是东财或腾讯延迟快照,**必须标注延迟与非实时**。
 - 缺哪一个指标都如实说明:MCP 工具会静默丢弃服务不了的指标;兜底轨表格缺列同理。
 
 ## Workflow
@@ -28,7 +28,7 @@ description: Intraday snapshot of a watchlist while the session is open — live
 **MCP `data_mode: "real_time"` 在非交易时段不报错**——它返回最后一个快照,附带快照时间。
 所以报告任何数字之前:
 
-1. 读返回行的 `time` 列(北京时间)。兜底轨读 `as_of` 并自行标注延迟。
+1. 读返回行的 `time` 列(北京时间)。兜底轨逐行读 `source` 与 `quote_time`，标注延迟。`retrieved_at` 只表示检索时间。若 `quote_time` 为 null，注明时点未知，不判断实时性或计算与基准的差值。
 2. 从会话上下文/环境取当前日期时间——环境时钟可能不是北京时间(UTC 容器差 8 小时,
    会让 16:01 的旧戳看起来像未来)。
 3. 对比。时间戳不在当前交易时段内,**第一行就说明**,并给每个数字标注时点:
@@ -43,7 +43,7 @@ description: Intraday snapshot of a watchlist while the session is open — live
 
 ### Step 2: 拉快照
 
-整个清单**一次调用**——MCP `symbols` 接受完整逗号串,不要逐只展开。兜底轨 `--codes` 同样
+整个清单**一次调用**——MCP `symbols` 接受完整逗号串,不要逐只展开。兜底轨 `codes` 同样
 一次传全。值得要的指标:`最新价,涨跌幅,成交量,换手率`;按问题需要增减。
 
 - 清单里没出现在返回表中的标的是**缺失**,不是平盘——本快照记 `源不可用` 并点名。停牌同。

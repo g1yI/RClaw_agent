@@ -27,7 +27,7 @@
 **优先级:已配置的 MCP 工具优先,akshare 兜底脚本次之,通用网络搜索最后。**
 本 turn 的工具清单里有没有 `hexin-stock__*` / `hexin-index__*` / `wind-stock__*` /
 `wind-docs__*` / `finance-search__finance_search`,直接决定走哪一轨——不配置时它们
-不存在,这时兜底轨是**唯一可用轨**,「源不可用」不得拿来跳过兜底轨。
+不存在,这时兜底轨是**优先数据轨**,「源不可用」不得拿来跳过兜底轨。
 
 ### 轨道一:ZCode 金融 MCP(配置了 `rclaw.toml` `[mcp]` 段时可用)
 
@@ -48,23 +48,24 @@
 2. 读字段内的口径:窗口、单位、复权、TTM 基准日、是否年化。字段存在仍可能不可用。
 3. 逐项勾对请求了什么、回来了什么。多指标请求里缺的那个是 `检索范围内未发现`,不是可以略过不提。
 
-### 轨道二:akshare 兜底脚本(无 MCP 配置时唯一数据轨)
+### 轨道二：公开数据动态工具
 
-调用方式(脚本位于本包 `scripts/ak_fallback.py`,各子命令输出 JSON 到 stdout):
+读取包内技能后调用以下已激活的工具，参数示例中的代码和日期按任务替换。不要改用 shell 拼接命令。
+桌面和 Termux 使用本机依赖。Android APK 使用内置 Python，工具未注册或缺少依赖时，不在 APK 内安装包或执行脚本。可从权威网页核实可查字段，未取得的数据标记 `源不可用`。
 
-```bash
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" quotes --codes 600519.SH,00700.HK
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" hist --code 600519.SH --start 2026-08-01 --end 2026-09-03
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" index --codes 000300,000001
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" events --code 600519.SH
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" announcements --code 600519.SH --days 10
-python "{skills_dir}/watch-positions/scripts/ak_fallback.py" news --code 600519.SH
-```
+- `skill__watch_positions__quotes`  `{"codes":"600519.SH,00700.HK"}`
+- `skill__watch_positions__hist`  `{"code":"600519.SH","start":"2026-08-01","end":"2026-09-03"}`
+- `skill__watch_positions__index`  `{"codes":"000300,000001"}`
+- `skill__watch_positions__index_hist`  `{"code":"000300","start":"2026-08-01","end":"2026-09-03"}`
+- `skill__watch_positions__events`  `{"code":"600519.SH"}`
+- `skill__watch_positions__announcements`  `{"code":"600519.SH","days":10}`
+- `skill__watch_positions__news`  `{"code":"600519.SH"}`
 
-- 代码规范:`.SH`/`.SZ`/`.HK`/`.O`/`.N` 后缀与裸代码均可,脚本内部转换为东财形态。
-- 脚本缺依赖时报错信息带安装指引;**Termux 上原生依赖用 `pkg`/TUR 装,普通平台用 pip**,
+- `hist` 和 `index_hist` 按最多 1 个自然年分段，每段含首尾不超过 366 天。逐段检查退出码和输出截断标志，若超限、`stdout=true` 或 JSON 不完整，改按季度重取。按交易日合并去重并核对覆盖区间后再计算收益。快照可拆分 `codes`，公告和新闻可减少 `limit`。
+- 代码可带 `.SH`/`.SZ`/`.HK`/`.O`/`.N` 后缀。兜底工具不支持北交所，遇到以 4、8、920 开头的六位裸代码时请核实市场，不得推断为沪深股票。
+- 仅桌面或 Termux 适用安装指引;**Termux 上原生依赖用 `pkg`/TUR 装,普通平台用 pip**,
   不要在 Termux 上裸 `pip install numpy pandas`(会触发源码编译)。
-- 兜底轨口径与 MCP 轨不同:行情来自东财公开接口,质押/解禁为东财聚合口径,公告与新闻
+- 兜底轨口径与 MCP 轨不同:行情按每行 `source` 标注东财或腾讯，行情时间用 `quote_time`，`retrieved_at` 仅为检索时间,质押/解禁为东财聚合口径,公告与新闻
   覆盖面弱于 Wind。**来源标注写实际调用的数据商**(东财/akshare 接口),不得标成
   同花顺/Wind。盘中快照在兜底轨下是延迟报价,时间戳纪律不变。
 - 兜底轨没有的风险面(如涉诉/失信):如实写 `源不可用`,不折算成「未发现」。

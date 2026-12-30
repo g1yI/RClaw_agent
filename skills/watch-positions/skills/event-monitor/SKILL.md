@@ -1,6 +1,6 @@
 ---
 name: event-monitor
-description: Scan watchlist/portfolio names for position-relevant events over a window — announcements, earnings pre-announcements, share pledges, lockup expiries, holder changes, litigation, regulatory actions — and rank them by severity. Triggers on "事件监控", "有什么公告", "解禁", "质押", "风险事件", "watch for events", "监控持仓风险".
+description: 监控持仓股票的公告、业绩预告、解禁、质押及监管事件，按严重性排序。 Triggers on "事件监控", "有什么公告", "解禁", "质押", "风险事件", "watch for events", "监控持仓风险".
 ---
 
 # Position Event Monitor

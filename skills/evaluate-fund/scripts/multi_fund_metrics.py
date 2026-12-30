@@ -191,6 +191,7 @@ def analyze_multi(
 
     correlations: dict[str, list[dict[str, object]]] = {}
     for period_name in ordered_periods:
+        has_gap = next(iter(analyses.values()))["periods"][period_name]["has_large_gap"]
         years = next((years for name, years in fund_metrics.WINDOWS if name == period_name), None)
         selected = {
             name: (
@@ -209,7 +210,7 @@ def analyze_multi(
                     "fund_a": left,
                     "fund_b": right,
                     "return_observations": len(left_returns),
-                    "correlation": fund_metrics.correlation(left_returns, right_returns),
+                    "correlation": None if has_gap else fund_metrics.correlation(left_returns, right_returns),
                 }
             )
         correlations[period_name] = rows
@@ -321,7 +322,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 0
     if args.csv_path is None or not args.fund_cols:
         raise ValueError("csv_path and --fund-cols are required unless --self-test is used")
-    if args.output and args.output.expanduser().resolve() == args.csv_path.expanduser().resolve():
+    if args.output and args.output.exists() and args.output.samefile(args.csv_path):
         raise ValueError("--output must be different from the input CSV")
     if args.output:
         try:

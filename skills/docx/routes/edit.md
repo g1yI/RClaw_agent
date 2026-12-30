@@ -27,18 +27,13 @@
 libreoffice --headless --convert-to docx input.doc
 ```
 
-> 🔴 **If `libreoffice` is not installed, you MUST install it — do not substitute.** Using Word, WPS,
-> or Pages *instead of* installing is forbidden, and a large download is **not** a reason to skip it.
-> Required: explain the necessity to the user (only engine that converts legacy `.doc` while
-> preserving styles and layout), tell them the package is large, then install it **from the Tsinghua TUNA mirror** (`https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/`, or the newest version under `.../libreoffice/stable/`; package-manager commands are the fallback). Only after an
-> install attempt has actually **failed** may you use another program. **No install attempt = no
-> substitute program.** See the HARD REQUIREMENT block in `SKILL.md`.
+> Use LibreOffice for this operation. If unavailable, install only with authorization or report the skipped checks and any differences in an authorized alternative.
 
 ## Step 1: Unpack
 
 ```bash
 IN="input.docx"; STEM="${IN%.docx}"     # deliverable will be "${STEM}_updated.docx"
-mkdir -p work_dir && cd work_dir && unzip "../$IN"
+mkdir work_dir && unzip "$IN" -d work_dir
 ```
 
 Key files: `word/document.xml` (content), `word/styles.xml` (styles), `word/numbering.xml` (lists), `word/media/` (images), `[Content_Types].xml`, `word/_rels/document.xml.rels`
@@ -58,6 +53,8 @@ Group changes into batches, process in order:
 Load `references/ooxml.md` for the full Document library API. Key patterns:
 
 ```python
+import sys
+sys.path.insert(0, "<skill_directory>")  # Absolute path to skills/docx
 from scripts.document import Document
 
 doc = Document('work_dir')
@@ -75,7 +72,7 @@ doc.save()
 
 ```bash
 # Pack to a NEW sibling file — never to the user's original path
-cd work_dir && zip -r "../${STEM}_updated.docx" . -x ".*"
+(cd work_dir && zip -r "../${STEM}_updated.docx" . -x ".*")
 ```
 
 ## Step 5: Verify
@@ -86,9 +83,7 @@ pandoc "${STEM}_updated.docx" -t plain -o /dev/stdout | head -50
 libreoffice --headless --convert-to pdf "${STEM}_updated.docx"
 ```
 
-> 🔴 **LibreOffice missing? You MUST install it — do not substitute.** Explain its necessity, say the
-> package is large (not a reason to skip), then install it **from the Tsinghua TUNA mirror** (`https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/`, or the newest version under `.../libreoffice/stable/`; package-manager commands are the fallback). Word/WPS is permitted **only** after an
-> install attempt has failed. **No install attempt = no substitute program.** See `SKILL.md`.
+> Use LibreOffice for this operation. If unavailable, install only with authorization or report the skipped checks and any differences in an authorized alternative.
 
 ---
 

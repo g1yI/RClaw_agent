@@ -89,7 +89,7 @@ flag = "--task-type"
 [[entrypoints.arguments]]
 name = "mute"
 type = "boolean"
-description = "传入 true 生成无声视频；默认生成与画面同步的声音（台词建议放双引号内）。"
+description = "传入 true 强制静音，省略或为 false 时沿用配置 generate_audio。台词建议放双引号内。"
 flag = "--mute"
 
 [[entrypoints.arguments]]

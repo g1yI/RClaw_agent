@@ -936,9 +936,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         raise ValueError("output_json must be outside the skill directory")
     task_dir = output_path.parent
     image_pairs = resolve_images(args.images, task_dir)
+    if output_path.exists() and any(output_path.samefile(path) for _, path in image_pairs):
+        raise ValueError("output_json must differ from every input image")
     context = args.context
     if args.context_file:
         context_path = args.context_file.expanduser().resolve()
+        if output_path.exists() and output_path.samefile(context_path):
+            raise ValueError("output_json must differ from the context file")
         if context_path.stat().st_size > MAX_CONTEXT_CHARS * 4:
             raise ValueError("vision context file is too large")
         context = (context + "\n" + context_path.read_text(encoding="utf-8-sig")).strip()

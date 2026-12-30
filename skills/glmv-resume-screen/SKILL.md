@@ -1,11 +1,8 @@
 ---
 name: glmv-resume-screen
-description:
-  Screen and evaluate resumes against criteria using ZhiPu GLM-V multimodal model.
-  Reads multiple resume files (PDF/DOCX/TXT), compares against user-defined screening
-  criteria, and outputs a Markdown table with pass/fail analysis. Use when the user
-  wants to filter resumes, compare candidates, or batch-evaluate job applications.
-  Resume attachments alone are not authorization to screen; ask first if no goal or criteria exist in recent context.
+description: >
+  按明确的岗位标准批量筛选简历、比较候选人并输出对照表。仅收到简历或缺少筛选条件时先询问。
+  Screen and compare PDF, DOCX or TXT resumes against the user's criteria.
 ---
 
 # GLM-V Resume Screening Skill

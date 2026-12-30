@@ -16,7 +16,7 @@
 | `skills/manager-profile` | 基金经理跨产品画像(按任期拼合,增聘≠离任) |
 | `skills/holdings-style` | 持仓法 + 净值回归(RBSA)双轨风格分析、跨基金重合度 |
 | `skills/fund-watch` | 持有基金窗口监控(经理变更/规模异动/漂移/业绩偏离) |
-| `scripts/fund_fallback.py` | akshare 兜底:rank(全市场筛选)/profile/nav/holdings |
+| `skill.toml` | 公开数据入口 rank（简称和区间收益初筛）、profile、nav、holdings |
 
 产出类技能(report-render / xlsx-author)由 `watch-positions` 包统一承载,跨包复用。
 
@@ -27,11 +27,13 @@
   `finance-search`(垂搜)。配置见 `rclaw.toml.example` `[mcp]` 段(双头鉴权)。;
   令牌随 ZCode 登录态轮换,`python scripts/zcode_tokens.py --write <rclaw.toml路径> --probe`
   一键解密提取并回写配置。
-- **兜底轨**:未配置 MCP 时自动走 `scripts/fund_fallback.py`(天天基金/东财公开口径)。
+- **兜底轨**:未配置 MCP 时调用 `skill__pick_funds__*` 动态工具(天天基金/东财公开口径)。
   历任经理名册、变更公告、托管费/销售服务费、持有人结构在兜底轨 `源不可用`,各技能
   内置对应降级路径(如 manager-profile 降级为现任经理 + 网络检索佐证)。
 
 ## 平台支持
+
+Android APK 使用内置 Python 执行数据入口，缺依赖时改查可信网页并披露缺口。
 
 Windows 桌面版与 Termux(rclaw-cli)均可用;`pip install akshare` 即接通兜底轨。
 

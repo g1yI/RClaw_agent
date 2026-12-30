@@ -1,11 +1,8 @@
 ---
 name: glmv-prompt-gen
-description:
-  Analyze images/videos and generate professional prompts for text-to-image and
-  text-to-video AI tools (Midjourney, Stable Diffusion, DALL-E, Sora, Runway, Kling, Pika).
-  Use when the user wants to generate prompts from reference images/videos, create
-  AI art prompts, or get prompt engineering suggestions from visual content. Do not
-  process an attachment alone; ask first when the current message and recent context lack a goal.
+description: >
+  从参考图或视频反推提示词。纯文字改写按目标选 Seedream 或 Seedance 提示词技能。
+  Generate prompts from visual references. Ask first if an attachment has no stated goal.
 ---
 
 # GLM-V Prompt Generation Skill

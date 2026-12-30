@@ -13,7 +13,7 @@ timeout_ms = 1800000
 [[entrypoints.arguments]]
 name = "prompt"
 type = "string"
-description = "视频内容描述，必填；用 [Image 1]、[Image 2] 等按 --image 传入顺序指代各参考图并写明运镜，如“[Image 1]中的女性展开[Image 2]中的折扇，镜头推近”。中文上限 2500 字符。"
+description = "视频内容描述，必填。用 [Image 1]、[Image 2] 等按 images 数组顺序指代各参考图并写明运镜，如“[Image 1]中的女性展开[Image 2]中的折扇，镜头推近”。中文上限 2500 字符。"
 required = true
 flag = "--prompt"
 

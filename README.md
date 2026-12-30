@@ -346,3 +346,5 @@ RClaw 的核心用 Rust 编写，Windows 和 Android 通过 Tauri 共享 React �
 ## License
 
 [MIT](LICENSE)
+
+随仓库分发的第三方技能另有许可条款。[docx](skills/docx/LICENSE.txt)、[pdf](skills/pdf/LICENSE.txt)、[pptx](skills/pptx/LICENSE.txt) 与 [xlsx](skills/xlsx/LICENSE.txt) 的随包许可限制商业使用。使用或分发这些组件前请核对相应许可和授权。

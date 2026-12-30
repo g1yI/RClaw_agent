@@ -1,11 +1,8 @@
 ---
 name: glm-image-gen
-description:
-  Official skill for generating high-quality images from text prompts using ZhiPu GLM-Image API.
-  Excellent at scientific illustrations, high-quality portraits, social media graphics, and commercial posters.
-  Supports multiple aspect ratios, HD quality, and watermark control.
-  Use this skill when the user wants to generate images, create AI art, text-to-image,
-  or convert text descriptions into visual content.
+description: >
+  用 GLM-Image 按文字生成静态图片、插画或海报。编辑已有图片或融合多图用 Seedream。
+  Text-to-image generation with aspect ratio, quality and watermark controls.
 ---
 
 # GLM-Image Generation Skill / GLM-Image 图片生成技能

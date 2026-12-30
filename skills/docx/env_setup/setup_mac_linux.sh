@@ -5,6 +5,11 @@
 # ---
 set -euo pipefail
 
+if [ "${1:-}" != "--install" ]; then
+    echo "This script installs dependencies and fonts. Use env_check.sh to inspect, or --install after authorization." >&2
+    exit 2
+fi
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 ok()   { echo -e "  ${GREEN}✓${NC} $1"; }
 fail() { echo -e "  ${RED}✗${NC} $1"; }
@@ -175,7 +180,6 @@ if [ ${#MISSING_PY[@]} -gt 0 ]; then
     # shellcheck disable=SC2086
     python3 -m pip install -q $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
         || python3 -m pip install -q --user $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
-        || python3 -m pip install -q --break-system-packages $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
         || { fail "pip install failed. Try: pip install $PIP_MIRROR_ARGS ${MISSING_PY[*]}"; ERRORS=$((ERRORS + 1)); }
     ok "Installed: ${MISSING_PY[*]}"
 fi

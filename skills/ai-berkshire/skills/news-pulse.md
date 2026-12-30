@@ -94,7 +94,7 @@ description: 公司新闻脉搏：股价异动时快速归因。用 4 个并行 
   1. **卖方评级变动**：高盛、摩根、中金等最近的评级/目标价调整
   2. **机构持仓变化**：13F 披露（美股）、港股通持仓、北上资金流向
   3. **做空数据**：做空比例、新发布的做空报告（如有）
-  4. **大 V 观点**：可调用 `skill__ai_berkshire__xueqiu_scrape` 抓取段永平等大 V 最近相关发言
+  4. **大 V 观点**：非 APK 环境配置 Playwright 和 Chromium 后，可调用 `skill__ai_berkshire__xueqiu_scrape` 抓取相关发言。APK 使用 `skill__ai_berkshire__xueqiu_filter_cache` 筛已有缓存或联网检索，标明数据日期。
      - 段永平 user_id: `1247347556`
      - 结构化参数示例：`{"user_id":1247347556,"keywords":"{公司名},{股票代码}","output":"skills/ai-berkshire/tmp/dyp-{公司名}.md","state_path":"skills/ai-berkshire/tmp/xueqiu_state.json"}`
      - 仅在该公司是段永平/李录关注标的时调用，否则跳过节省时间

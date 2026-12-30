@@ -161,19 +161,19 @@ python3 "$XLSX_SKILL_DIR/xlsx.py" pivot data.xlsx output.xlsx \
 python3 "$XLSX_SKILL_DIR/xlsx.py" validate output.xlsx
 ```
 
-### PivotTable Best Practices
+### Static Summary Best Practices
 - Source data: first row must have unique, non-blank headers
 - No merged cells or blank rows in source range
 - Place pivot on a dedicated sheet, position at A3 or B2
 - Row axis: primary grouping; Column axis: ≤10 distinct values
 - Values: numeric measures only
 
-### PivotTable Troubleshooting
+### Static Summary Troubleshooting
 | Symptom | Remedy |
 |---------|--------|
 | "Field not found" | Check header spelling via `inspect` |
-| PivotTable empty | Ensure `--source` covers all data rows |
-| `validate` reports pivot errors | Critical — must fix |
+| Summary empty | Ensure `--source` covers all data rows |
+| `pivot` reports a missing cache | Recalculate the input copy before retrying |
 | `validate` reports `pass_with_warnings` | Safe to deliver |
 
 ---

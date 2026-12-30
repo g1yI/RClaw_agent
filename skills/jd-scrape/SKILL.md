@@ -1,6 +1,6 @@
 ---
 name: jd-scrape
-description: 采集京东商品搜索结果并整理成 CSV 表格——搜京东商品、京东比价、看评价排行、商品调研、监控价格时用（移动形态搜索一般免登录；桌面 PC 形态新 profile 可能要求登录，有移动形态兜底）。驱动应用内 CDP 浏览器（browser_navigate/snapshot/extract/click/type/scroll/screenshot）。不做交易操作、不做批量高频抓取；淘宝/天猫商品请用 taobao-scrape 技能。
+description: 京东商品搜索、比价、评价排名和 CSV 导出。需应用内浏览器，不下单。
 ---
 
 # 京东商品搜索采集

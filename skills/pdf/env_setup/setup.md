@@ -32,12 +32,12 @@ $env:PDF_SKILL_DIR = "<skill_directory>"
 
 ## Step 2: Dependency Check & Install
 
-Run the platform-appropriate setup script:
+Check available tools first using `env_setup/env_check.sh` (Bash) or inspect the required commands and Python modules individually on Windows. These installers can download packages and fonts and change local settings. Run them only if the user has authorized those changes. For a single dependency, prefer a targeted install in the project environment. Verify just the required tools after installation.
 
 | Platform | Command |
 |----------|---------|
-| macOS / Linux | `bash "$PDF_SKILL_DIR/env_setup/setup_mac_linux.sh"` |
-| Windows | `powershell -ExecutionPolicy Bypass -File "$env:PDF_SKILL_DIR\env_setup\setup_windows.ps1"` |
+| macOS / Linux | `bash "$PDF_SKILL_DIR/env_setup/setup_mac_linux.sh" --install` |
+| Windows | `powershell -ExecutionPolicy Bypass -File "$env:PDF_SKILL_DIR\env_setup\setup_windows.ps1" -Install` |
 
 ### Required Dependencies
 
@@ -54,7 +54,7 @@ Run the platform-appropriate setup script:
 | Optional | playwright (npm) | HTML-to-PDF for Creative pipeline |
 | Optional | Chromium (via Playwright) | Headless rendering (large download) |
 | Optional | tectonic | LaTeX/Academic PDF compilation |
-| On demand (not substitutable) | LibreOffice | Office-to-PDF conversion — install it; do not swap in local Office/WPS |
+| On demand | LibreOffice | Office-to-PDF conversion |
 
 > **Covers no longer need Playwright.** All Report/Academic covers render with ReportLab
 > (`scripts/cover_render.py`). Playwright/Chromium is required **only** for the Creative/poster
@@ -62,15 +62,7 @@ Run the platform-appropriate setup script:
 > Install these optional engines **on demand, after asking the user** (they involve large
 > downloads / long first-run waits) — do not install them up front.
 >
-> **Once an Office→PDF task is requested, LibreOffice MUST be installed — not substituted.** Using
-> the user's already-installed Word/WPS/Keynote/Pages *instead of* installing it is **forbidden**, and
-> the package being large (several hundred MB) is **not** a reason to skip the install. Required:
-> explain the necessity to the user (only engine that preserves themes, layouts, master slides and
-> pagination faithfully), tell them the download is large, then install it — **preferring the
-> Tsinghua TUNA mirror** documented in *"LibreOffice — Recommended Download Source"* at the end of
-> this file (`https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/`), falling
-> back to the platform package manager command below. Another program is permitted **only after** an install attempt has actually failed, and that
-> failure must be reported to the user. **No install attempt = no substitute program.**
+> Use LibreOffice for this operation. If unavailable, install only with authorization or report the skipped checks and any differences in an authorized alternative.
 
 ### Manual Install by Platform
 
@@ -88,7 +80,7 @@ npm install -g playwright@1.50.0 && npx playwright install chromium
 
 # ── Optional: Academic/LaTeX (install on demand — downloads packages on first run) ──
 brew install tectonic
-# ── On demand, not substitutable: Office-to-PDF ──
+# ── On demand: Office-to-PDF ──
 # Preferred: Tsinghua mirror — see "LibreOffice — Recommended Download Source" below
 brew install --cask libreoffice   # fallback if the mirror is unreachable
 ```
@@ -106,7 +98,7 @@ npm install -g playwright@1.50.0 && npx playwright install chromium && npx playw
 
 # ── Optional: Academic/LaTeX (install on demand) ──
 conda install -c conda-forge tectonic   # use Tsinghua mirror: conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge/
-# ── On demand, not substitutable: Office-to-PDF ──
+# ── On demand: Office-to-PDF ──
 # Preferred: Tsinghua mirror — see "LibreOffice — Recommended Download Source" below
 sudo apt install libreoffice-core   # fallback if the mirror is unreachable
 ```
@@ -122,7 +114,7 @@ npm install -g playwright@1.50.0
 npx playwright install chromium
 # optional:
 scoop install tectonic                           # LaTeX
-# on demand, not substitutable: prefer the Tsinghua mirror (see section below)
+# on demand: prefer the Tsinghua mirror (see section below)
 winget install TheDocumentFoundation.LibreOffice  # Office-to-PDF fallback
 ```
 
@@ -328,16 +320,10 @@ Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn" -Wait   # silent insta
 
 `winget install TheDocumentFoundation.LibreOffice` is the fallback if the mirror is unreachable.
 
-### Register the binary on PATH (do this immediately after install)
+### Register the binary on PATH (optional)
 
-**Do this as part of the install, not as an afterthought.** A LibreOffice that is installed but whose
-`soffice` binary is not on the executable search path is indistinguishable from "not installed" to
-the next `command -v soffice` probe — which re-triggers the HARD REQUIREMENT and makes you download
-several hundred MB you already have. **The mechanism differs per OS; use the one for the platform you
-are on.**
-
-Before installing anything, probe first — if the binary already exists somewhere on disk, you need
-only the registration step below, **not** a reinstall:
+Check whether an existing binary can be used by its full path before installing.
+Modify PATH or system links only with specific authorization. Prefer setting PATH for the current session.
 
 ```bash
 command -v soffice || ls -d /opt/libreoffice*/program/soffice /Applications/LibreOffice.app/Contents/MacOS/soffice 2>/dev/null

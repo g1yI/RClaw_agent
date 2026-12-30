@@ -474,7 +474,7 @@ This has been studied\cite{smith2023}.     % → studied^[1]
 > ### 🟡 Tectonic preflight — ASK BEFORE INSTALLING (MANDATORY)
 > The LaTeX engine (Tectonic) is an **optional** dependency and may not be installed. Before compiling:
 > 1. Probe it: `python3 "$PDF_SKILL_DIR/scripts/pdf.py" env.check` (look at the `tectonic` line), or check for a `tectonic` binary on PATH / in `scripts/`.
-> 2. **If Tectonic is missing, do NOT auto-install.** Use the **AskUserQuestion** tool to ask whether to install it, and warn clearly: *installing Tectonic and downloading the LaTeX package/font set on first run can take several minutes to tens of minutes depending on network.*
+> 2. **If Tectonic is missing, do NOT auto-install.** If not already authorized, ask whether to install it, and warn clearly: *installing Tectonic and downloading the LaTeX package/font set on first run can take several minutes to tens of minutes depending on network.*
 > 3. Only after the user confirms, install it (see `env_setup/setup.md` → optional Tectonic), then compile.
 > 4. If the user declines, offer the **Report route (ReportLab)** as a no-LaTeX alternative for non-math documents, or stop.
 
@@ -636,7 +636,7 @@ python3 "$PDF_SKILL_DIR/scripts/pdf.py" convert.latex diagram.tex    # → diagr
 # \end{figure}
 ```
 
-**🚫 FORBIDDEN: Using TikZ standalone for Report or Creative briefs.** Those routes have no LaTeX compiler. See SKILL.md § "Diagram Generation Strategy".
+**🚫 FORBIDDEN: Using TikZ standalone for Report or Creative briefs.** Those routes have no LaTeX compiler. See `references/figures.md` § "Diagram Generation Strategy".
 
 ### Path B: Complex Diagrams → Playwright+CSS → PNG
 

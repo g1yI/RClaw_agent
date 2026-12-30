@@ -64,6 +64,9 @@ OCR_MODULES = [
         "contract_ocr_handwriting", "skills/glmocr-handwriting/scripts/glm_ocr_cli.py"
     ),
 ]
+ocr_sdk = load_module("contract_ocr_sdk", "skills/glmocr-sdk/scripts/glmocr_sdk_cli.py")
+
+import glm_ocr
 
 
 def png_bytes(width: int = 32, height: int = 24) -> bytes:
@@ -132,6 +135,40 @@ class FundAdviceContractTests(unittest.TestCase):
 
 
 class MediaPreflightTests(unittest.TestCase):
+    def test_glm5v_rejects_media_and_prompt_output_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "photo.png"
+            image.write_bytes(png_bytes())
+            prompt = Path(tmp) / "prompt.txt"
+            prompt.write_text("caption", encoding="utf-8")
+            for target in (image, prompt):
+                argv = ["cli", "--image", str(image), "--prompt-file", str(prompt),
+                        "--output", str(target), "--dry-run"]
+                with self.subTest(target=target), mock.patch.object(sys, "argv", argv):
+                    with self.assertRaisesRegex(ValueError, "--output"):
+                        glm5v.main()
+
+    def test_wrappers_never_write_over_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            for module, function, flag, suffix, extra in (
+                (caption, "caption", "--images", ".png", []),
+                (prompt_gen, "generate", "--images", ".png", []),
+                (doc_writing, "write_from_documents", "--files", ".pdf", ["--requirements", "测试"]),
+                (resume_screen, "screen", "--files", ".pdf", ["--criteria", "测试"]),
+            ):
+                source = Path(tmp) / ("input" + suffix)
+                source.write_bytes(b"previous")
+                argv = [module.__file__, flag, str(source), *extra, "--output", str(source)]
+                with (
+                    self.subTest(module=module.__name__),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(module, function) as request,
+                    self.assertRaises(SystemExit),
+                ):
+                    module.main()
+                request.assert_not_called()
+                self.assertEqual(source.read_bytes(), b"previous")
+
     def test_shared_config_ignores_api_key_environment_variables(self) -> None:
         config_text = """[zhipu]
 api_key = "config-only-key"
@@ -273,22 +310,92 @@ auth = "bearer"
 
 
 class OcrContractTests(unittest.TestCase):
-    def test_every_ocr_wrapper_rejects_ambiguous_urls_and_fake_files(self) -> None:
-        for module in OCR_MODULES:
-            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as temp_dir:
-                self.assertFalse(module._is_url("https://user:pass@example.com/a.png"))
-                fake = Path(temp_dir) / "fake.png"
-                fake.write_bytes(b"not-a-png")
-                payload, error = module._encode_file(str(fake))
-                self.assertEqual(payload, "")
-                self.assertIn("content", error.lower())
+    def cli_error(self, module, args):
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", [module.__file__, *args]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            module.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        return json.loads(stdout.getvalue())["error"]["code"]
+
+    def test_ocr_rejects_input_output_collisions_before_request(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            glm_ocr, "extract_text"
+        ) as extract, mock.patch.object(ocr_sdk.subprocess, "run") as run:
+            source = Path(tmp) / "source.pdf"
+            source.write_bytes(b"%PDF-1.7")
+            alias = Path(tmp) / "alias.json"
+            alias.hardlink_to(source)
+            other = Path(tmp) / "other.pdf"
+            other.write_bytes(b"%PDF-1.7")
+            for module in [*OCR_MODULES, ocr_sdk]:
+                inputs = [str(other), str(source)] if module is ocr_sdk else ["--file", str(source)]
+                for dest in (source, alias):
+                    with self.subTest(module=module.__name__, dest=dest):
+                        code = self.cli_error(module, [*inputs, "--output", str(dest)])
+                        self.assertEqual(code, "INPUT_ERROR")
+                        self.assertEqual(dest.read_bytes(), b"%PDF-1.7")
+            extract.assert_not_called()
+            run.assert_not_called()
+
+    def test_ocr_url_cannot_fall_back_to_local_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            glm_ocr, "extract_text"
+        ) as extract:
+            source = Path(tmp) / "source.pdf"
+            source.write_bytes(b"%PDF-1.7")
+            for module in OCR_MODULES:
+                for value in (
+                    str(source), source.as_uri(), "", "https://user:pass@example.com/a.pdf",
+                    "http://127.0.0.1/a.pdf", "http://localhost/a.pdf", "http://[::1]/a.pdf",
+                ):
+                    with self.subTest(module=module.__name__, value=value):
+                        self.assertEqual(self.cli_error(module, ["--file-url", value]), "INPUT_ERROR")
+            extract.assert_not_called()
+
+    def test_ocr_failure_preserves_existing_output_and_prints_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.pdf"
+            source.write_bytes(b"%PDF-1.7")
+            output = Path(tmp) / "previous.json"
+            output.write_bytes(b"previous")
+            for module in [*OCR_MODULES, ocr_sdk]:
+                inputs = [str(source)] if module is ocr_sdk else ["--file", str(source)]
+                args = [*inputs, "--config", str(Path(tmp) / "missing.toml"), "--output", str(output)]
+                with self.subTest(module=module.__name__):
+                    self.assertEqual(self.cli_error(module, args), "CONFIG_ERROR")
+                    self.assertEqual(output.read_bytes(), b"previous")
+
+    def test_ocr_write_error_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            glm_ocr, "extract_text", return_value={"ok": True, "text": "正文"}
+        ), mock.patch.object(Path, "replace", side_effect=PermissionError("read only")):
+            output = Path(tmp) / "previous.json"
+            output.write_bytes(b"previous")
+            args = ["--file-url", "http://example.invalid/img.png", "--output", str(output)]
+            self.assertEqual(self.cli_error(OCR_MODULES[0], args), "OUTPUT_ERROR")
+            self.assertEqual(output.read_bytes(), b"previous")
+            self.assertEqual(list(Path(tmp).iterdir()), [output])
+
+    def test_ocr_rejects_ambiguous_urls_and_fake_files(self) -> None:
+        self.assertFalse(glm_ocr._is_url("https://user:pass@example.com/a.png"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fake = Path(temp_dir) / "fake.png"
+            fake.write_bytes(b"not-a-png")
+            payload, error = glm_ocr._encode_file(str(fake))
+            self.assertEqual(payload, "")
+            self.assertIn("content", error.lower())
 
     def test_every_ocr_wrapper_omits_raw_response_by_default(self) -> None:
         upstream = {"md_results": "正文", "layout_details": []}
         for module in OCR_MODULES:
             with self.subTest(module=module.__name__), mock.patch.object(
-                module, "get_config", return_value={"model": "glm-ocr"}
-            ), mock.patch.object(module, "_make_api_request", return_value=upstream):
+                glm_ocr, "get_config", return_value={"model": "glm-ocr"}
+            ), mock.patch.object(glm_ocr, "_make_api_request", return_value=upstream):
                 compact = module.extract_text("https://example.com/a.png")
                 verbose = module.extract_text(
                     "https://example.com/a.png", include_raw_result=True
@@ -298,6 +405,30 @@ class OcrContractTests(unittest.TestCase):
                 self.assertIs(verbose["result"], upstream)
                 self.assertTrue(verbose["raw_result_included"])
 
+    def test_every_ocr_cli_forwards_page_range_and_saves_json(self) -> None:
+        url = "https://example.invalid/paper.pdf"
+        for module in OCR_MODULES:
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as temp_dir:
+                output = Path(temp_dir) / "ocr" / "text.json"
+                argv = [
+                    module.__file__, "--file-url", url, "--start-page", "2", "--end-page", "4",
+                    "--output", str(output), "--pretty", "--include-raw",
+                ]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(glm_ocr, "get_config", return_value={"model": "glm-ocr"}),
+                    mock.patch.object(glm_ocr, "_make_api_request", return_value={"md_results": "正文"}) as request,
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    module.main()
+                self.assertEqual(raised.exception.code, 0)
+                payload = request.call_args.args[1]
+                self.assertEqual(payload["file"], url)
+                self.assertEqual((payload["start_page_id"], payload["end_page_id"]), (2, 4))
+                result = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(result["result"]["md_results"], "正文")
+
 
 class GroundingContractTests(unittest.TestCase):
     def test_grounding_adds_protocol_and_exposes_finish_reason(self) -> None:
@@ -305,6 +436,20 @@ class GroundingContractTests(unittest.TestCase):
 
 
 class ImageAndPrdContractTests(unittest.TestCase):
+    def test_glm_image_partial_download_preserves_previous_image(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen") as open_url:
+            target = Path(tmp) / "previous.png"
+            target.write_bytes(b"previous")
+            response = open_url.return_value.__enter__.return_value
+            response.read.return_value = png_bytes()
+            response.length = len(png_bytes()) + 1
+            args = ("https://example.invalid/img", str(target), 1, 1024)
+            self.assertIsNone(image_gen.download_image(*args))
+            self.assertEqual(target.read_bytes(), b"previous")
+            response.length -= 1
+            self.assertEqual(image_gen.download_image(*args), str(target))
+            self.assertEqual(target.read_bytes(), png_bytes())
+
     def test_image_generation_current_limits(self) -> None:
         self.assertTrue(image_gen.validate_size("512x512", "glm-image"))
         self.assertFalse(image_gen.validate_size("500x500", "glm-image"))

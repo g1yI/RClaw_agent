@@ -1,6 +1,6 @@
 # Poster Scene Rules — Creative Pipeline (Poster-Specific Constraints)
 
-> 🟡 **Playwright/Chromium preflight applies here too.** Posters render via Playwright/Chromium (optional deps). Before rendering, probe availability and — if missing — use **AskUserQuestion** to warn about the long install/download and get confirmation before installing. See `briefs/creative.md` top for the full preflight.
+> 🟡 **Playwright/Chromium preflight applies here too.** Posters render via Playwright/Chromium (optional deps). Before rendering, probe availability and — if missing — warn about the long install/download and get confirmation before installing. See `briefs/creative.md` top for the full preflight.
 
 
 > When poster / 海报 / 传单 / flyer / 宣传页 keywords are detected, load these rules on top of `creative.md`.
@@ -632,7 +632,7 @@ html, body {
 - `design_engine.py` already auto-injects `background: var(--c-bg)`, but if bypassing the engine and writing HTML directly, **you must ensure manually**
 
 **Multi-page posters / brochures with mixed page backgrounds:**
-- When pages alternate between dark and light backgrounds, set `body { background }` to the **darkest page color** (see SKILL.md "Background Color Consistency" for full rationale)
+- When pages alternate between dark and light backgrounds, set `body { background }` to the **darkest page color** (see `references/html.md` "Background Color Consistency" for full rationale)
 - This eliminates sub-pixel white edges on dark pages without affecting light pages
 
 ### 14.2 Content Centering (Anti-Drift)

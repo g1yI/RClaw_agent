@@ -1,11 +1,8 @@
 ---
 name: happyhorse-t2v
-description:
-  Generate videos from text prompts using Alibaba Cloud Bailian HappyHorse-1.1-T2V (text-to-video).
-  Produces physically realistic, motion-smooth MP4 clips (3-15 seconds) with selectable resolution
-  (480P/720P/1080P), aspect ratio, duration, watermark and seed. Use this skill when the user wants
-  to generate a video, create a video from text, 文生视频, AI 生成视频, or turn a text description
-  into video content.
+description: >
+  HappyHorse 纯文生视频，按文字生成 3 至 15 秒 MP4。有首帧用 i2v，有参考图用 r2v。
+  Generate video from text only. Confirm resolution and duration before paid generation.
 ---
 
 # HappyHorse-1.1-T2V 视频生成技能
@@ -32,7 +29,7 @@ description:
 - User mentions "生成视频", "文生视频", "AI 视频", "generate video", "text-to-video"
 - 用户提供场景描述并想看到动态视频效果
 
-**不要用于**：图生视频（本模型只接受文本输入；图生视频请用 happyhorse-1.1-i2v 等，本 skill 未接入）、静态图片（用 glm-image-gen）。
+单图作为首帧时用 `happyhorse-i2v`，以图片为主体或风格参考时用 `happyhorse-r2v`，生成静态图片可用 `glm-image-gen`。
 
 ## 模型与计费
 

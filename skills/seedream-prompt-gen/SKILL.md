@@ -1,13 +1,8 @@
 ---
 name: seedream-prompt-gen
-description:
-  为 Seedream 写图片提示词（文生图、图生图、参考图、组图模板与规则）,
-  Seedream prompt writing following the official Volcano Ark prompt guide.
-  Covers text-to-image, image editing (add/remove/replace/modify), visual
-  signal control (doodle/box), reference-based generation, multi-image
-  composite edits, and sequential image groups. Use when the user wants help
-  writing or improving an image prompt, 生成提示词, 写 prompt, 提示词优化,
-  改写提示词, generate prompt, prompt engineering for image generation.
+description: >
+  编写、优化 Seedream 文生图、改图、参考图和组图提示词。实际生成或编辑图片用 seedream-image。
+  Write or improve image generation prompts. No image submission.
 ---
 
 # Seedream 5.0 提示词生成技能

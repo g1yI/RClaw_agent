@@ -1,11 +1,8 @@
 ---
 name: glmocr-handwriting
-description:
-  Official skill for recognizing handwritten text from images using ZhiPu GLM-OCR API. Supports various
-  handwriting styles, languages, and mixed handwritten/printed content. Use this skill
-  when the user wants to read handwritten notes, convert handwriting to text, or OCR
-  handwritten documents. Do not invoke it for an attachment alone; ask first when the
-  current message and recent context do not specify a processing goal.
+description: >
+  手写 OCR，将手写笔记、手稿或手写与印刷混排的图片、PDF 转成文字。纯印刷正文用 glmocr。
+  Transcribe handwritten notes. Ask first if an attachment has no stated goal.
 ---
 
 # GLM-OCR Handwriting Recognition Skill / GLM-OCR 手写体识别技能

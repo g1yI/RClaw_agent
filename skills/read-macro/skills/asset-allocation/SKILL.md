@@ -1,12 +1,12 @@
 ---
 name: asset-allocation
-description: Cross-asset view assembled from what the data actually supports — equity via index valuation percentiles, rates, credit, commodities and FX via 同花顺 EDB series, macro state via the macro dashboard — derived from one macro thesis through named transmission chains, with an explicit falsifying signpost per asset class and one for the thesis itself. Triggers on "大类资产配置", "股债性价比", "现在看多还是看空", "资产配置观点", "cross-asset view", "asset allocation".
+description: 根据宏观证据比较股债、商品与汇率情景，用于策略研究，不设个人组合权重。 Triggers on "大类资产配置", "股债性价比", "现在看多还是看空", "资产配置观点", "cross-asset view", "asset allocation".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`wind-economic` EDB 两步取数 + `wind-index` 分位 + `hexin-index` 估值);
-无 MCP 配置时用兜底脚本(包根规范):宏观序列 `macro --series ...`、利率 `rate`、
+无 MCP 配置时用包内动态工具(包根规范):宏观序列 `skill__read_macro__macro` 的 `series` 字段、利率 `rate`、
 估值分位 `index-value`、价格序列 `index-hist`。兜底轨没有的(DR007、信用利差、商品与
 汇率 EDB 序列)如实 `源不可用`:商品链按第五链条的局限条款降置信度,利率债的期限利差
 无序列时不作判断——绝不从市场印象补观点。

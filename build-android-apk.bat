@@ -166,7 +166,12 @@ for %%f in ("%APK_FILE%") do echo APK: %%f (%%~zf bytes)
 
 if /i "%~2"=="matrix" (
     echo [matrix] running skill script matrix tests...
-    python scripts\skill_matrix_test.py
+    if defined RCLAW_BUILD_PYTHON (
+        "%RCLAW_BUILD_PYTHON%" scripts\skill_matrix_test.py --apk "%APK_FILE%"
+    ) else (
+        py -3.12 scripts\skill_matrix_test.py --apk "%APK_FILE%"
+    )
+    if errorlevel 1 goto fail
 )
 echo.
 echo Done. Install: adb install -r "%APK_FILE%"

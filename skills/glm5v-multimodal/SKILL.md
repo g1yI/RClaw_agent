@@ -1,13 +1,9 @@
 ---
 name: glm5v-multimodal
 description: >
-  使用 Manifest 动态工具调用 GLM-5V-Turbo，对图片、本地/远程视频、Office/PDF/文本文件执行不属于
-  专用工作流的通用多模态分析，例如视觉问答、多图对比、图表解读、文档问答或自定义结构化提取。
-  仅当任务不匹配任何更具体的 GLM skill，或用户明确点名 `glm5v-multimodal` 通用入口时
-  使用；仅提到 GLM-5V-Turbo 模型名称不会覆盖专用路由。描述或摘要、专门 OCR、目标定位、
-  提示词生成、基于文档写作、简历筛选、PDF
-  转换、应用或网站生成、股票分析和图像生成应优先使用对应专用 skill。仅收到附件、媒体 URL
-  或文件路径且处理目标不明时先询问，不调用动态工具或 API。GLM-5V-Turbo 不支持独立音频输入。
+  通用图片、视频和文档问答，多图对比、图表解读。摘要、精确 OCR 和其他专用任务优先走对应技能。
+  支持本地或远程图片、视频、Office、PDF 和文本文件，支持自定义结构化提取。用户明确点名本入口时可直接选用。
+  仅收到附件且处理目标不明时先询问。GLM-5V-Turbo 不支持独立音频输入。
 ---
 
 # GLM-5V-Turbo 多模态分析
@@ -18,7 +14,7 @@ description: >
 
 - 把本 skill 作为通用分析入口和专用工作流的共享底层客户端，不把它当作所有媒体任务的默认入口。
 - 用户要求描述或摘要时使用 `glmv-caption`；要求精确提取文字、表格、公式、手写内容或版面时使用相应的 `glmocr*` skill。
-- 用户要求定位/框选、反推生成提示词、基于文档创作、筛选简历、转换 PDF、生成应用/网站、分析股票或生成图片时，使用对应专用 skill。
+- 用户要求反推生成提示词、基于文档创作、筛选简历、转换 PDF、分析股票或生成图片时，使用对应专用 skill。
 - 只有专用 skill 不覆盖任务，或用户明确点名 `glm5v-multimodal` 通用入口时，才直接执行本 skill；仅指定 GLM-5V-Turbo 模型仍按任务类型选择专用 skill。
 - 专用 Skill 通过其动态入口复用通用实现，不会把任务重新路由到本 Skill。
 
@@ -46,7 +42,8 @@ description: >
 维护模型、端点、超时、重试、thinking/stream 和输入限制。动态工具不读取模型配置环境变量；
 不要把密钥写进命令参数、提示词、输出文件、日志或聊天回复。
 
-核心脚本依赖 `requests`；本地视频抽帧还需要 Termux `ffmpeg`：
+Android APK 使用内置 Python 依赖和系统视频抽帧接口，无需安装命令行工具。
+桌面和 Termux 需要 `requests`，处理本地视频还需要 `ffmpeg` 与 `ffprobe`。以下安装命令仅适用于 Termux。
 
 ```bash
 pkg install python ffmpeg
@@ -59,7 +56,7 @@ python -m pip install -r skills/glm5v-multimodal/scripts/requirements.txt
 
 - 图片：调用 `skill__glm5v_multimodal__analyze_images`，本地路径放入 `images`，HTTPS URL 放入 `image_urls`。本地图片按 data URL 发送，仅支持 JPG/JPEG/PNG，单图不超过 5 MB，宽高均不超过 6000 像素，并在上传前核对文件头与尺寸。
 - 远程视频：调用 `skill__glm5v_multimodal__analyze_videos`，把 URL 放入 `video_urls`，使用原生 `video_url`。
-- 外部 channel 下载到本地的视频：调用同一工具并把路径放入 `videos`。底层实现通过 Termux `ffmpeg` 按 `[glm5v].image_limit` 均匀抽帧，再作为同一组图片交给 GLM-5V-Turbo；结果只覆盖视觉画面，不包含音频。不要把本地视频伪装成远程 URL。
+- 外部 channel 下载到本地的视频：调用同一工具并把路径放入 `videos`。底层实现按 `[glm5v].image_limit` 均匀抽帧，再作为同一组图片交给 GLM-5V-Turbo。结果只覆盖视觉画面，不包含音频。不要把本地视频伪装成远程 URL。
 - 文件：调用 `skill__glm5v_multimodal__analyze_files`，本地路径放入 `files`，HTTPS URL 放入 `file_urls`。本地文件先由智谱同步文件解析接口提取内容，再交给 GLM-5V-Turbo；远程文件 URL 直接用 `file_url` 发送给模型。
 - 独立音频：不支持。不要发送未公开的 `audio_url`；如用户需要音频转写，应改用专门的 ASR 能力，并明确那不是 GLM-5V-Turbo 原生输入。
 

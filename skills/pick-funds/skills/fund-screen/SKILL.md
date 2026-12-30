@@ -1,18 +1,16 @@
 ---
 name: fund-screen
-description: Multi-criteria fund screening across mutual funds, ETFs, and LOFs — by type, performance, risk, size, fees, holdings, manager. Triggers on "筛选基金", "找基金", "fund screen", "哪些基金满足", "近一年收益前10%的股票基金", "重仓XX的基金".
+description: 按给定条件查找基金候选，供人工复核。全市场可审计排名用 screen-funds。 Triggers on "筛选基金", "找基金", "fund screen", "哪些基金满足", "近一年收益前10%的股票基金", "重仓XX的基金".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨:`wind-fund__search_funds` 是唯一筛选引擎(条件/阈值/显示字段写进同一检索请求);
 `hexin-fund__get_fund_profile` 等按代码取数的工具给不了「符合条件的集合」。无 MCP 配置时
-用兜底脚本(包根规范):
+用包内动态工具(包根规范):
 
-```bash
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" rank --type 混合 --min-return 25 --sort 近3年 --top 15
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" profile --code <代码>   # 对入选者逐一取规模/经理/成立日
-```
+- `skill__pick_funds__rank`  `{"type":"混合","min_return":25,"sort":"近3年","top":15}`
+- `skill__pick_funds__profile`  `{"code":"000001"}`
 
 兜底轨 `rank` 为东财全市场排名表按名称包含匹配(无类型列,实际执行口径已随输出返回,
 覆盖度区块照抄);区间收益为**累计口径**,年化与门槛比对按 traps 文档复算 `[测算]`。

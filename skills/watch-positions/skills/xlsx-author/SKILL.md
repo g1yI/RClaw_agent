@@ -1,12 +1,12 @@
 ---
 name: xlsx-author
-description: Produce a professional .xlsx workbook on disk with openpyxl — formula construction rules, colour conventions, and the mandatory recalc/error-check step before delivery. Triggers on "导出成Excel", "给我个表", "做个工作簿", "export to xlsx", "build a workbook", "做个Excel".
+description: 金融筛选表和估值模型导出 XLSX，核对引用、公式与来源。 Triggers on "导出成Excel", "给我个表", "做个工作簿", "export to xlsx", "build a workbook", "做个Excel".
 ---
 
 # xlsx-author
 
-交付物是 Excel 工作簿时用本技能。工作簿用 Python/openpyxl 构建,用本技能自带的
-recalc 脚本校验;本环境没有活的 Office 应用。
+金融研究需要 Excel 工作簿时用本技能。桌面和 Termux 可用 Python/openpyxl 构建，使用包内重算工具校验。
+Android APK 不注册重算工具。没有工作簿生成能力时，交付带来源和口径的 Markdown 表格，明确说明未生成或校验 XLSX。
 
 这里的规范是各产出技能的排版仲裁标准:其他技能的排版指令与本文件冲突时,以本文件为准。
 
@@ -126,17 +126,17 @@ Class A 把**每个**硬编码输入标蓝——有批注无蓝色的模型藏�
 
 ## 交付前重算(强制)
 
-openpyxl 写入的是公式字符串,不求值。交付任何工作簿前,运行本技能自带的 recalc 脚本
-(位于本技能目录下 `scripts/recalc.py`):
+openpyxl 写入的是公式字符串,不求值。交付任何工作簿前，调用 `skill__watch_positions__recalc`。
+工具缺失时按下文“recalc 不可用时”执行替代检查。
 
-```bash
-python <本技能目录>/scripts/recalc.py "$DELIVER/model.xlsx" 30
+```json
+{"workbook":"deliver/model.xlsx","timeout_seconds":30}
 ```
 
 脚本把工作簿复制到临时目录,经无头 LibreOffice 重算每个公式,扫描 Excel 错误
 (`#REF!`、`#DIV/0!`、`#VALUE!`、`#NAME?`、`#NULL!`、`#NUM!`、`#N/A`)。**你的文件
 不被修改**——LibreOffice 的 OOXML 往返有损,会丢承载来源引用的单元格批注。确要重算后
-的文件,传 `--write-back`,会先写 `.bak`。
+的文件，经用户明确要求后传 `write_back=true`。只有检查通过才会先写 `.bak` 再替换原件，已有备份时自动加序号。
 
 ```json
 {"status": "success", "total_errors": 0, "total_formulas": 42}
@@ -144,7 +144,7 @@ python <本技能目录>/scripts/recalc.py "$DELIVER/model.xlsx" 30
 
 退出码有语义,`&&` 链安全:`0` 成功,`2` errors_found,`3` recalc_unavailable,`1` 硬失败。
 
-- `"status": "errors_found"` → 修掉 `error_summary` 列出的每一处,重跑到 `"success"`。
+- `"status": "errors_found"` → 修掉 `error_summary` 列出的每一处，重跑到 `"success"`。`MISSING_FORMULA_CACHE` 表示缺少求值结果，不能当作通过。
 - `"status": "recalc_unavailable"` → LibreOffice 未安装(Windows 未装或 Termux 均如此),
   **没有任何公式被真正求值**;脚本只跑了静态 lint(断链的跨表引用)。**此状态不是通过。**
   修掉所有 `BROKEN_SHEET_REF`,再做下面的替代检查,然后才能交付。

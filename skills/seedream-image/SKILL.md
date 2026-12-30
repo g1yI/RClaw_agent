@@ -1,13 +1,8 @@
 ---
 name: seedream-image
-description:
-  Seedream 5.0 lite 图片生成/编辑（文生图、图生图、参考图生图、多图融合、
-  组图、联网搜索）, Volcano Ark image generation and editing. Generate, edit,
-  restyle, or combine images: text-to-image, image editing (add/remove/replace/
-  modify, doodle/box visual signals), multi-image fusion, reference-based
-  generation, sequential image groups (storyboards, brand sets), web search.
-  Use when the user says 生成图片, 改图, P图, 换背景, 换装, 分镜, generate image,
-  edit image, image to image.
+description: >
+  Seedream 生图、改图、换背景、多图融合与组图。只写提示词用 seedream-prompt-gen。
+  Generate, edit, restyle or combine images with optional web search.
 ---
 
 # Seedream 5.0 lite 图片生成技能

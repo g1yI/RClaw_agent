@@ -12,6 +12,35 @@ import screen_funds
 
 
 class ScreenFundsPreflightTests(unittest.TestCase):
+    def test_output_hardlink_to_manifest_is_rejected_before_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            output = root / "alias.json"
+            output.hardlink_to(manifest)
+            with self.assertRaisesRegex(ValueError, "output must differ"):
+                screen_funds.main([
+                    str(root / "universe.csv"), "--manifest", str(manifest),
+                    "--config", str(root / "config.json"), "--output", str(output),
+                ])
+
+    def test_cohort_must_be_comparable_across_strategies(self) -> None:
+        common = {
+            "snapshot_date": "2025-12-31", "inception_date": "2020-01-01",
+            "metrics_as_of": "2025-12-31", "source_ids": "S1", "ranking_share": True,
+            "cohort": "equity|CNY", "share_class": "A", "status": "active",
+        }
+        rows = [
+            dict(common, fund_code="000001", strategy_id="a", fund_name="A", category="equity", currency="CNY"),
+            dict(common, fund_code="000002", strategy_id="b", fund_name="B", category="bond", currency="USD"),
+        ]
+        errors = screen_funds.collect_row_errors(rows, None)
+        self.assertIn("cohort equity|CNY has inconsistent currency values", errors)
+        self.assertIn("cohort equity|CNY has inconsistent category values", errors)
+        rows[1].update(currency="cny", category="equity")
+        self.assertEqual(screen_funds.collect_row_errors(rows, None), [])
+
     def test_invalid_manifest_does_not_hide_independent_row_errors(self) -> None:
         manifest = {
             "schema_version": 1,

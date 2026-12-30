@@ -1,18 +1,16 @@
 ---
 name: fund-profile
-description: Deep-dive profile of a single fund — performance vs benchmark and peers, risk, drawdowns, size and flows, fees, holdings snapshot, manager tenure. Triggers on "基金画像", "分析这只基金", "XX基金怎么样", "fund profile", "<基金代码> 深度分析".
+description: 基金画像与同类对标，供人工复核。个人持仓行动和再平衡用 evaluate-fund。 Triggers on "基金画像", "分析这只基金", "XX基金怎么样", "fund profile", "<基金代码> 深度分析".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`hexin-fund__get_fund_profile` + `wind-fund__get_fund_info`/`get_fund_performance`/
-`get_fund_holdings`/`get_fund_kline`);无 MCP 配置时用兜底脚本(包根规范):
+`get_fund_holdings`/`get_fund_kline`);无 MCP 配置时用包内动态工具(包根规范):
 
-```bash
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" profile --code <代码>
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" nav --code <代码> --rows 750
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" holdings --code <代码> --year <年>
-```
+- `skill__pick_funds__profile`  `{"code":"000001"}`
+- `skill__pick_funds__nav`  `{"code":"000001","rows":750}`
+- `skill__pick_funds__holdings`  `{"code":"000001","year":2025}`
 
 兜底轨有:基础档案(名称/类型/规模/现任经理/成立日)、单位与累计净值序列、按季度前十大。
 兜底轨没有的按 `源不可用` 处理:历任经理名册与变更公告(现任经理用 name-keyword 检索降级)、

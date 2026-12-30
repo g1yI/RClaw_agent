@@ -8,8 +8,14 @@
 #>
 
 param(
-    [switch]$UseChinaMirror
+    [switch]$UseChinaMirror,
+    [switch]$Install
 )
+
+if (-not $Install) {
+    Write-Error "This script installs dependencies and fonts. Run with -Install only after authorization."
+    exit 2
+}
 
 $ErrorActionPreference = "Continue"
 

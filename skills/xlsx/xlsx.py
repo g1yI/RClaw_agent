@@ -7,7 +7,7 @@ Commands:
   audit      <xlsx>                 Formula error + zero-value + implicit array detection
   scan     <xlsx>                 Reference anomaly detection
   inspect      <xlsx> [--pretty]      Structure analysis → JSON
-  pivot        <in> <out> [options]   PivotTable with optional chart
+  pivot        <in> <out> [options]   Static summary with optional chart
   chart-verify <xlsx>                 Verify chart data content
   validate     <xlsx>                 Structural validation (forbidden funcs, schema)
 
@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -56,8 +57,6 @@ def cmd(name: str):
 
 
 # --------------- constants ---------------
-
-EXCEL_ERRORS = {"#VALUE!", "#DIV/0!", "#REF!", "#NAME?", "#NULL!", "#NUM!", "#N/A"}
 
 # Implicit array formula patterns that work in LibreOffice but fail in MS Excel
 IMPLICIT_ARRAY_PATTERNS = [
@@ -169,33 +168,10 @@ def _find_soffice() -> Optional[str]:
     return None
 
 
-def _setup_libreoffice_macro() -> bool:
-    """Setup LibreOffice macro for recalculation if not already configured."""
-    if platform.system() == "Darwin":
-        macro_dir = os.path.expanduser(
-            "~/Library/Application Support/LibreOffice/4/user/basic/Standard"
-        )
-    else:
-        macro_dir = os.path.expanduser(
-            "~/.config/libreoffice/4/user/basic/Standard"
-        )
-
-    macro_file = os.path.join(macro_dir, "Module1.xba")
-
-    if os.path.exists(macro_file):
-        with open(macro_file, "r") as f:
-            if "RecalculateAndSave" in f.read():
-                return True
-
-    if not os.path.exists(macro_dir):
-        soffice_bin = _find_soffice()
-        if soffice_bin:
-            subprocess.run(
-                [soffice_bin, "--headless", "--terminate_after_init"],
-                capture_output=True, timeout=10,
-            )
-        os.makedirs(macro_dir, exist_ok=True)
-
+def _setup_libreoffice_macro(profile: Path) -> None:
+    """Install the recalculation macro only in this run's disposable profile."""
+    macro_dir = profile / "user/basic/Standard"
+    macro_dir.mkdir(parents=True, exist_ok=True)
     macro_content = '''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
 <script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">
@@ -206,132 +182,84 @@ def _setup_libreoffice_macro() -> bool:
     End Sub
 </script:module>'''
 
-    try:
-        with open(macro_file, "w") as f:
-            f.write(macro_content)
-        return True
-    except Exception:
-        return False
+    (macro_dir / "Module1.xba").write_text(macro_content, encoding="utf-8")
+
+
+def _missing_formula_cache(cell) -> bool:
+    # openpyxl returns None for both an empty string result (t="str") and an absent cache.
+    return cell.value is None and cell.data_type != "str"
 
 
 def _libreoffice_recalc(filename: str, timeout: int = 30) -> Dict[str, Any]:
-    """
-    Recalculate formulas in an Excel file via LibreOffice,
-    then scan ALL cells for errors.
-
-    Returns a dict with status, error counts, and locations.
-    """
-    if not Path(filename).exists():
-        return {"error": f"File {filename} does not exist"}
-
-    abs_path = str(Path(filename).absolute())
-
-    if not _setup_libreoffice_macro():
-        return {"error": "Failed to setup LibreOffice macro"}
-
-    # Locate soffice binary (cross-platform)
+    """Recalculate a working copy and publish it only after checking the result."""
+    path = Path(filename).absolute()
+    if not path.is_file():
+        return {"status": "unverified", "error": f"File {filename} does not exist"}
+    if path.suffix.lower() != ".xlsx":
+        return {"status": "unverified", "error": "Recalculation supports .xlsx only. Macro-enabled files are not rewritten."}
     soffice_bin = _find_soffice()
     if not soffice_bin:
-        return {"error": (
-            "LibreOffice not found — you MUST install it, not substitute it. "
-            "FORBIDDEN: using Excel / WPS / Numbers / any program already on this machine INSTEAD "
-            "of installing LibreOffice. FORBIDDEN: deciding the download is too large to bother "
-            "with — being large is NOT a reason to skip it. FORBIDDEN: skipping recalculation. "
-            "REQUIRED, in order: (1) explain to the user that LibreOffice is what actually "
-            "recalculates the formulas so errors surface; (2) tell them the package is large "
-            "(several hundred MB) and may take a while — information for them, not a decision "
-            "point for you; "
-            "(3) install it NOW — PREFERRED source is the Tsinghua TUNA mirror 'https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/': pick the subdirectory for this platform/arch (deb/x86_64, deb/aarch64, rpm/x86_64, mac/aarch64, mac/x86_64, win/x86_64, win/aarch64) and install the main package from it; if 26.8.0 is gone, use the newest version under '.../libreoffice/stable/'. Package-manager FALLBACK only if the mirror is unreachable: macOS 'brew install --cask libreoffice'; Debian/Ubuntu 'sudo apt install libreoffice-core'; Windows 'winget install TheDocumentFoundation.LibreOffice'. "
-            "ONLY after that install has been attempted AND failed may you use another program — "
-            "report the failure and which checks were skipped. "
-            "No install attempt = no substitute program."
-        )}
+        return {"status": "unverified", "error": "LibreOffice unavailable. Recalculation skipped."}
 
-    lo_cmd: List[str] = [
-        soffice_bin, "--headless", "--norestore",
-        "vnd.sun.star.script:Standard.Module1.RecalculateAndSave"
-        "?language=Basic&location=application",
-        abs_path,
-    ]
-
-    # Wrap with a timeout binary when available
-    if platform.system() != "Windows":
-        timeout_bin: Optional[str] = None
-        if platform.system() == "Linux":
-            timeout_bin = "timeout"
-        elif platform.system() == "Darwin":
-            try:
-                subprocess.run(
-                    ["gtimeout", "--version"],
-                    capture_output=True, timeout=1, check=False,
-                )
-                timeout_bin = "gtimeout"
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                pass
-        if timeout_bin:
-            lo_cmd = [timeout_bin, str(timeout)] + lo_cmd
-
-    result = subprocess.run(lo_cmd, capture_output=True, text=True)
-
-    if result.returncode != 0 and result.returncode != 124:
-        error_msg = result.stderr or "Unknown error during recalculation"
-        if "Module1" in error_msg or "RecalculateAndSave" not in error_msg:
-            return {"error": "LibreOffice macro not configured properly"}
-        else:
-            return {"error": error_msg}
-
-    # Scan recalculated file for Excel errors
     try:
-        wb = load_workbook(filename, data_only=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            profile = Path(temp) / "profile"
+            base = [soffice_bin, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--norestore"]
+            init = subprocess.run(base + ["--terminate_after_init"], capture_output=True,
+                                  text=True, timeout=min(timeout, 10))
+            if init.returncode:
+                return {"status": "unverified", "error": f"LibreOffice init failed ({init.returncode})"}
+            _setup_libreoffice_macro(profile)
+            work = Path(temp) / ("input" + path.suffix)
+            shutil.copyfile(path, work)
+            # Some launchers return zero even when the macro did not run.
+            os.utime(work, (0, 0))
+            result = subprocess.run(
+                base + [str(work), "vnd.sun.star.script:Standard.Module1.RecalculateAndSave"
+                        "?language=Basic&location=application"],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if result.returncode == 124:
+                return {"status": "unverified", "error": "LibreOffice recalculation timed out"}
+            if result.returncode:
+                return {"status": "unverified", "error": result.stderr or f"LibreOffice exited {result.returncode}"}
+            if not work.stat().st_mtime:
+                return {"status": "unverified", "error": "LibreOffice did not save a recalculated workbook"}
 
-        excel_errors_list = [
-            "#VALUE!", "#DIV/0!", "#REF!", "#NAME?", "#NULL!", "#NUM!", "#N/A"
-        ]
-        error_details: Dict[str, List[str]] = {err: [] for err in excel_errors_list}
-        total_errors = 0
-
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.value is not None and isinstance(cell.value, str):
-                        for err in excel_errors_list:
-                            if err in cell.value:
-                                location = f"{sheet_name}!{cell.coordinate}"
-                                error_details[err].append(location)
-                                total_errors += 1
-                                break
-        wb.close()
-
-        out: Dict[str, Any] = {
-            "status": "success" if total_errors == 0 else "errors_found",
-            "total_errors": total_errors,
-            "error_summary": {},
-        }
-
-        for err_type, locations in error_details.items():
-            if locations:
-                out["error_summary"][err_type] = {
-                    "count": len(locations),
-                    "locations": locations[:20],
-                }
-
-        # Count formulas for context
-        wb_formulas = load_workbook(filename, data_only=False)
-        formula_count = 0
-        for sheet_name in wb_formulas.sheetnames:
-            ws = wb_formulas[sheet_name]
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.value and isinstance(cell.value, str) and cell.value.startswith("="):
-                        formula_count += 1
-        wb_formulas.close()
-
-        out["total_formulas"] = formula_count
-        return out
-
-    except Exception as e:
-        return {"error": str(e)}
+            wb = load_workbook(work)
+            cached = load_workbook(work, data_only=True)
+            errors = defaultdict(list)
+            missing = []
+            formula_count = 0
+            for ws in wb:
+                values = cached[ws.title]
+                for row in ws.iter_rows():
+                    for cell in row:
+                        calculated = values[cell.coordinate]
+                        if cell.data_type == "f":
+                            formula_count += 1
+                            if _missing_formula_cache(calculated):
+                                missing.append(cell_ref(ws.title, cell))
+                        if calculated.data_type == "e":
+                            errors[calculated.value].append(cell_ref(ws.title, cell))
+            wb.close()
+            cached.close()
+            if missing:
+                return {"status": "unverified", "error": "Missing formula cache",
+                        "missing": missing[:20], "total_formulas": formula_count}
+            if not errors:
+                os.replace(work, path)
+            return {
+                "status": "errors_found" if errors else "success",
+                "total_errors": sum(map(len, errors.values())),
+                "error_summary": {err: {"count": len(cells), "locations": cells[:20]}
+                                  for err, cells in errors.items()},
+                "total_formulas": formula_count,
+            }
+    except subprocess.TimeoutExpired:
+        return {"status": "unverified", "error": "LibreOffice recalculation timed out"}
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        return {"status": "unverified", "error": str(e)}
 
 
 @cmd("recalc")
@@ -355,14 +283,6 @@ def cmd_recalc(argv: Sequence[str]) -> int:
 #  Section 2: audit — Formula error + zero-value + implicit array
 # ═══════════════════════════════════════════════════════════════
 
-def _run_libreoffice_recalc_best_effort(filepath: str) -> None:
-    """Attempt LibreOffice recalc (best-effort, swallow errors)."""
-    try:
-        _libreoffice_recalc(filepath, timeout=30)
-    except Exception:
-        pass
-
-
 @cmd("audit")
 def cmd_audit(argv: Sequence[str]) -> int:
     """Detect formula errors, zero-value formulas, and implicit array formulas."""
@@ -376,8 +296,10 @@ def cmd_audit(argv: Sequence[str]) -> int:
         print(json.dumps({"error": f"File not found: {path}"}))
         return 1
 
-    # Best-effort LibreOffice recalculation first
-    _run_libreoffice_recalc_best_effort(str(path))
+    checked = _libreoffice_recalc(str(path))
+    if checked["status"] != "success":
+        print(json.dumps(checked, ensure_ascii=False))
+        return 1
 
     wb_data = load_workbook(str(path), data_only=True)
     wb_form = load_workbook(str(path), data_only=False)
@@ -394,21 +316,20 @@ def cmd_audit(argv: Sequence[str]) -> int:
             for cd, cf in zip(row_d, row_f):
                 fval = cf.value
                 if not is_formula(fval):
+                    if cd.data_type == "e":
+                        errors.append({"cell": cell_ref(sname, cd), "error": cd.value})
                     continue
                 total_formulas += 1
                 fstr = str(fval)
 
                 # Check for formula errors in calculated value
                 dval = cd.value
-                if dval is not None and isinstance(dval, str):
-                    for err in EXCEL_ERRORS:
-                        if err in dval:
-                            errors.append({
-                                "cell": cell_ref(sname, cd),
-                                "error": err,
-                                "formula": fstr[:120],
-                            })
-                            break
+                if cd.data_type == "e":
+                    errors.append({
+                        "cell": cell_ref(sname, cd),
+                        "error": dval,
+                        "formula": fstr[:120],
+                    })
 
                 # Check for zero values (potential reference errors)
                 if isinstance(dval, (int, float)) and dval == 0:
@@ -678,7 +599,7 @@ def cmd_inspect(argv: Sequence[str]) -> int:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Section 5: pivot — PivotTable with optional chart
+#  Section 5: pivot — Static summary with optional chart
 # ═══════════════════════════════════════════════════════════════
 
 def _aggregate(values: List[float], method: str) -> float:
@@ -700,18 +621,17 @@ def _aggregate(values: List[float], method: str) -> float:
 
 @cmd("pivot")
 def cmd_pivot(argv: Sequence[str]) -> int:
-    """Create a PivotTable-like summary with optional chart using openpyxl."""
+    """Create a static summary with optional chart using openpyxl."""
     parser = argparse.ArgumentParser(prog="xlsx.py pivot",
-                                     description="Create PivotTable summary with optional chart")
+                                     description="Create static summary with optional chart")
     parser.add_argument("input", help="Input Excel file")
     parser.add_argument("output", help="Output Excel file")
     parser.add_argument("--source", required=True, help="Source range: 'Sheet!A1:Z100'")
     parser.add_argument("--values", required=True, help="Value fields: 'Revenue:sum,Units:count'")
     parser.add_argument("--rows", default=None, help="Row fields: 'Product,Region'")
     parser.add_argument("--cols", default=None, help="Column fields: 'Quarter'")
-    parser.add_argument("--filters", default=None, help="Filter fields: 'Year'")
     parser.add_argument("--location", default="PivotTable!A3", help="Output location: 'Sheet!A3'")
-    parser.add_argument("--name", default="PivotTable1", help="PivotTable name")
+    parser.add_argument("--name", default="PivotTable1", help="Chart title")
     parser.add_argument("--style", default="monochrome", choices=["monochrome", "finance"],
                         help="Visual style theme")
     parser.add_argument("--chart", default=None, choices=["bar", "line", "pie"],
@@ -746,15 +666,24 @@ def cmd_pivot(argv: Sequence[str]) -> int:
         else:
             fname = vspec
             agg = "sum"
+        if agg not in ("sum", "count", "average", "max", "min"):
+            parser.error(f"Unsupported aggregation: {agg}")
         value_fields.append((fname.strip(), agg))
 
     row_fields = [f.strip() for f in args.rows.split(",") if f.strip()] if args.rows else []
     col_fields = [f.strip() for f in args.cols.split(",") if f.strip()] if args.cols else []
-    filter_fields = [f.strip() for f in args.filters.split(",") if f.strip()] if args.filters else []
+    if len(col_fields) > 1:
+        parser.error("--cols supports one column field")
+    if output_path.resolve() == input_path.resolve():
+        parser.error("Use a separate output file for the summary")
+    if input_path.suffix.lower() != ".xlsx" or output_path.suffix.lower() != ".xlsx":
+        print(json.dumps({"error": "Summary supports .xlsx only. Macro-enabled files are not rewritten."}))
+        return 1
 
     # Load workbook
     wb = load_workbook(str(input_path))
     if src_sheet not in wb.sheetnames:
+        wb.close()
         print(json.dumps({"error": f"Source sheet '{src_sheet}' not found"}))
         return 1
 
@@ -768,37 +697,56 @@ def cmd_pivot(argv: Sequence[str]) -> int:
 
     # Build column index map
     col_map = {h: i for i, h in enumerate(headers)}
+    if len(col_map) != len(headers):
+        wb.close()
+        parser.error("Source field names must be unique")
 
     # Validate field names
-    all_fields = row_fields + col_fields + [vf[0] for vf in value_fields] + filter_fields
+    measures = list(dict.fromkeys(name for name, _ in value_fields))
+    all_fields = row_fields + col_fields + measures
     for f in all_fields:
         if f not in col_map:
+            wb.close()
             print(json.dumps({"error": f"Field '{f}' not found. Available: {headers}"}))
             return 1
 
-    # Read data rows
+    # Keep formulas in the output but group and aggregate their cached results.
+    cached = load_workbook(str(input_path), data_only=True)
+    values = cached[src_sheet]
     data_rows: List[Dict[str, Any]] = []
     for row_idx in range(src_min_row + 1, src_max_row + 1):
         row_data: Dict[str, Any] = {}
-        for col_idx in range(src_min_col, src_max_col + 1):
-            h = headers[col_idx - src_min_col]
-            row_data[h] = ws_src.cell(row=row_idx, column=col_idx).value
+        for h in all_fields:
+            col_idx = src_min_col + col_map[h]
+            cell = ws_src.cell(row=row_idx, column=col_idx)
+            value = values.cell(row=row_idx, column=col_idx)
+            if value.data_type == "e" or (cell.data_type == "f" and _missing_formula_cache(value)):
+                wb.close()
+                cached.close()
+                print(json.dumps({"status": "unverified", "error":
+                                  f"{cell_ref(src_sheet, cell)}: missing or invalid cached value. Recalculate first."}))
+                return 1
+            row_data[h] = value.value
         if any(v is not None for v in row_data.values()):
             data_rows.append(row_data)
 
-    # Aggregate data
-    def make_key(row: Dict[str, Any], fields: List[str]) -> Tuple[str, ...]:
-        return tuple(str(row.get(f, "")) for f in fields)
+    cached.close()
 
+    # Include the type so blank, numeric and text labels stay distinct.
     group_fields = row_fields + col_fields
-    groups: Dict[Tuple[str, ...], Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
-
+    groups = defaultdict(lambda: defaultdict(list))
     for row in data_rows:
-        key = make_key(row, group_fields)
-        for vname, _ in value_fields:
+        key = tuple((type(row[f]).__name__, row[f]) for f in group_fields)
+        group = groups[key]
+        for vname in measures:
             val = row.get(vname)
             if isinstance(val, (int, float)):
-                groups[key][vname].append(float(val))
+                group[vname].append(float(val))
+
+    if args.chart and not any(groups.values()):
+        wb.close()
+        print(json.dumps({"status": "unverified", "error": "No numeric source data for chart"}))
+        return 1
 
     # Create or get output sheet
     if loc_sheet and loc_sheet in wb.sheetnames:
@@ -840,122 +788,50 @@ def cmd_pivot(argv: Sequence[str]) -> int:
                            end_color=alt_row_color, fill_type="solid")
     border = Border(bottom=Side(style="thin", color="D0D0D0"))
 
-    # Determine if cross-matrix mode (--cols provided)
-    use_cross_matrix = len(col_fields) > 0
-
-    if use_cross_matrix:
-        # ── Cross-matrix mode: row_fields as rows, col_fields expanded as columns ──
-        # Collect unique column dimension values
-        col_dim_values: List[str] = []
-        seen_col_vals: set = set()
-        for row in data_rows:
-            cv = str(row.get(col_fields[0], ""))
-            if cv not in seen_col_vals:
-                seen_col_vals.add(cv)
-                col_dim_values.append(cv)
-        col_dim_values.sort()
-
-        # Build cross-matrix groups: key = row_fields only, sub-key = col_dim value
-        cross_groups: Dict[Tuple[str, ...], Dict[str, Dict[str, List[float]]]] = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(list))
-        )
-        for row in data_rows:
-            rkey = make_key(row, row_fields)
-            cval = str(row.get(col_fields[0], ""))
-            for vname, _ in value_fields:
-                val = row.get(vname)
-                if isinstance(val, (int, float)):
-                    cross_groups[rkey][cval][vname].append(float(val))
-
-        # Build output headers: row_fields + (col_val - agg_name) for each combination
-        out_headers: List[str] = list(row_fields)
-        for cv in col_dim_values:
-            for vname, agg in value_fields:
-                if len(value_fields) == 1:
-                    out_headers.append(f"{cv}")
-                else:
-                    out_headers.append(f"{cv} ({vname} {agg})")
-
-        # Write headers
-        r = loc_start_row
-        for i, h in enumerate(out_headers):
-            cell = ws_out.cell(row=r, column=loc_start_col + i, value=h)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-        # Sort row keys
-        sorted_row_keys = sorted(cross_groups.keys())
-
-        # Write data rows
-        for idx, rkey in enumerate(sorted_row_keys):
-            r += 1
-            for i, val in enumerate(rkey):
-                cell = ws_out.cell(row=r, column=loc_start_col + i, value=val)
-                cell.font = data_font
-                cell.border = border
-                if idx % 2 == 1:
-                    cell.fill = alt_fill
-
-            col_offset = len(row_fields)
-            for cv in col_dim_values:
-                for vname, agg in value_fields:
-                    vals = cross_groups[rkey].get(cv, {}).get(vname, [])
-                    agg_result = _aggregate(vals, agg) if vals else 0
-                    cell = ws_out.cell(row=r, column=loc_start_col + col_offset,
-                                       value=round(agg_result, 2))
-                    cell.font = data_font
-                    cell.border = border
-                    cell.number_format = "#,##0.00"
-                    if idx % 2 == 1:
-                        cell.fill = alt_fill
-                    col_offset += 1
-
-        sorted_keys = sorted_row_keys
-        total_data_rows_for_chart = len(sorted_row_keys)
-
-    else:
-        # ── Flat mode: no --cols, original behavior ──
-        out_headers: List[str] = list(row_fields)
+    # Flat summaries use a single empty column key.
+    row_keys = sorted({key[:len(row_fields)] for key in groups})
+    col_keys = sorted({key[len(row_fields):] for key in groups}) if col_fields else [()]
+    nontext_labels = {str(value) for key in col_keys for _, value in key if not isinstance(value, str)}
+    out_headers = list(row_fields)
+    for col_key in col_keys:
         for vname, agg in value_fields:
-            out_headers.append(f"{vname} ({agg})")
+            if not col_key:
+                header = f"{vname} ({agg})"
+            elif len(value_fields) == 1:
+                header = col_key[0][1]
+            else:
+                label = col_key[0][1]
+                if label in nontext_labels:
+                    label = repr(label)  # Distinguish text '1' from 1 in a combined header.
+                header = f"{label if label is not None else ''} ({vname} {agg})"
+            out_headers.append(header)
 
-        # Write headers
-        r = loc_start_row
-        for i, h in enumerate(out_headers):
-            cell = ws_out.cell(row=r, column=loc_start_col + i, value=h)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    def write_cell(row, offset, value):
+        cell = ws_out.cell(row=row, column=loc_start_col + offset)
+        cell.value = value
+        if isinstance(value, str):
+            cell.data_type = "s"  # Keep literal labels like '=1+1' as text.
+        return cell
 
-        # Sort keys for consistent output
-        sorted_keys = sorted(groups.keys())
+    for i, header in enumerate(out_headers):
+        cell = write_cell(loc_start_row, i, header)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-        # Write data rows
-        for idx, key in enumerate(sorted_keys):
-            r += 1
-            # Row fields
-            for i, val in enumerate(key[:len(row_fields)]):
-                cell = ws_out.cell(row=r, column=loc_start_col + i, value=val)
-                cell.font = data_font
-                cell.border = border
-                if idx % 2 == 1:
-                    cell.fill = alt_fill
-
-            # Value fields
-            for i, (vname, agg) in enumerate(value_fields):
-                vals = groups[key].get(vname, [])
-                agg_result = _aggregate(vals, agg)
-                col_offset = len(row_fields) + i
-                cell = ws_out.cell(row=r, column=loc_start_col + col_offset,
-                                   value=round(agg_result, 2))
-                cell.font = data_font
-                cell.border = border
+    for idx, row_key in enumerate(row_keys):
+        row_values = [value for _, value in row_key]
+        for col_key in col_keys:
+            group = groups.get(row_key + col_key, {})
+            row_values.extend(_aggregate(group.get(name, []), agg) for name, agg in value_fields)
+        for i, value in enumerate(row_values):
+            cell = write_cell(loc_start_row + 1 + idx, i, value)
+            cell.font = data_font
+            cell.border = border
+            if i >= len(row_fields):
                 cell.number_format = "#,##0.00"
-                if idx % 2 == 1:
-                    cell.fill = alt_fill
-
-        total_data_rows_for_chart = len(sorted_keys)
+            if idx % 2 == 1:
+                cell.fill = alt_fill
 
     # Auto-adjust column widths (data-driven, headers wrap if too wide)
     try:
@@ -973,9 +849,8 @@ def cmd_pivot(argv: Sequence[str]) -> int:
     ws_out.sheet_view.showGridLines = False
 
     # Add chart if requested
-    has_chart = False
-    total_data_rows = total_data_rows_for_chart
-    if args.chart and total_data_rows > 0:
+    total_data_rows = len(row_keys)
+    if args.chart:
         from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 
         chart_type_map = {
@@ -1027,17 +902,25 @@ def cmd_pivot(argv: Sequence[str]) -> int:
             column=loc_start_col,
         ).coordinate
         ws_out.add_chart(chart, chart_anchor)
-        has_chart = True
+        expected_charts = sum(isinstance(c, ChartClass) for c in ws_out._charts)
 
-    wb.save(str(output_path))
-    wb.close()
-
-    # [Fix ③] Auto-recalc after pivot if chart was created, so chart data cache is populated
-    if has_chart:
-        try:
-            _run_libreoffice_recalc_best_effort(str(output_path))
-        except Exception:
-            pass
+    # Publish only a complete workbook, including a verified chart recalculation.
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as temp:
+        staged = Path(temp) / "summary.xlsx"
+        wb.save(staged)
+        wb.close()
+        if args.chart:
+            checked = _libreoffice_recalc(str(staged))
+            if checked["status"] != "success":
+                print(json.dumps(checked, ensure_ascii=False))
+                return 1
+            verified = load_workbook(staged)
+            charts = verified[ws_out.title]._charts if ws_out.title in verified.sheetnames else []
+            verified.close()
+            if sum(isinstance(c, ChartClass) for c in charts) < expected_charts:
+                print(json.dumps({"status": "unverified", "error": "Summary chart lost during recalculation"}))
+                return 1
+        os.replace(staged, output_path)
 
     print(json.dumps({
         "status": "success",
@@ -1047,7 +930,6 @@ def cmd_pivot(argv: Sequence[str]) -> int:
             "rows": row_fields,
             "columns": col_fields,
             "values": [f"{v}:{a}" for v, a in value_fields],
-            "filters": filter_fields,
         },
         "chart": args.chart or "none",
     }, indent=2, ensure_ascii=False))
@@ -1082,17 +964,14 @@ def _check_charts(filepath: str) -> Tuple[List[Dict], List[Dict]]:
                     chart_title = "untitled"
             has_data = False
 
-            for series in (chart.series if hasattr(chart, "series") else []):
-                if hasattr(series, "val") and series.val:
-                    ref = series.val
-                    if hasattr(ref, "numRef") and ref.numRef:
-                        cache = ref.numRef.numCache if hasattr(ref.numRef, "numCache") else None
-                        if cache and hasattr(cache, "ptCount") and cache.ptCount and cache.ptCount > 0:
-                            has_data = True
-                            break
-                    if hasattr(ref, "numLit") and ref.numLit:
-                        has_data = True
-                        break
+            for series in getattr(chart, "series", []):
+                ref = getattr(series, "val", None) or getattr(series, "yVal", None)
+                if ref is None:
+                    continue
+                cache = ref.numRef.numCache if ref.numRef else ref.numLit
+                if cache and any(point.v is not None for point in cache.pt):
+                    has_data = True
+                    break
 
             entry = {"sheet": sname, "title": chart_title}
             if has_data:
@@ -1125,12 +1004,20 @@ def cmd_chart_verify(argv: Sequence[str]) -> int:
 
     # [Fix ④] If there are empty charts and auto-recalc is enabled, try recalc first
     if empty_charts and not args.no_auto_recalc:
-        try:
-            _run_libreoffice_recalc_best_effort(str(path))
-            # Re-check after recalc
-            ok_charts, empty_charts = _check_charts(str(path))
-        except Exception:
-            pass
+        expected = sorted(c["sheet"] for c in ok_charts + empty_charts)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            staged = Path(temp) / path.name
+            shutil.copyfile(path, staged)
+            checked = _libreoffice_recalc(str(staged))
+            if checked["status"] != "success":
+                print(json.dumps(checked, ensure_ascii=False))
+                return 1
+            ok_charts, empty_charts = _check_charts(str(staged))
+            if sorted(c["sheet"] for c in ok_charts + empty_charts) != expected:
+                print(json.dumps({"status": "unverified", "error": "Chart count changed during recalculation"}))
+                return 1
+            if not empty_charts:
+                os.replace(staged, path)
 
     total_charts = len(ok_charts) + len(empty_charts)
 
@@ -1284,7 +1171,7 @@ Commands:
   audit      <xlsx>                            Formula error + zero-value + implicit array detection
   scan     <xlsx>                            Reference anomaly detection
   inspect      <xlsx> [--pretty]                 Structure analysis → JSON
-  pivot        <in> <out> --source ... [options] PivotTable with optional chart
+  pivot        <in> <out> --source ... [options] Static summary with optional chart
   chart-verify <xlsx> [--no-auto-recalc]         Verify chart data content
   validate     <xlsx>                            Structural validation
 

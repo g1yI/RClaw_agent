@@ -1,16 +1,8 @@
 ---
 name: happyhorse-i2v
-description:
-  Generate videos from a single first-frame image using Alibaba Cloud Bailian HappyHorse-1.1-I2V
-  (image-to-video). Accepts a public image URL or a local image file (auto base64 upload) and
-  produces physically realistic, motion-smooth MP4 clips (3-15 seconds) with selectable resolution
-  and duration; output aspect ratio follows the input image.
-  Use when the user wants image-to-video, 让图片动起来, 图生视频, 照片变视频, animate an image,
-  or turn a picture into video content.
-  Do NOT use for pure text-to-video (use the happyhorse-t2v skill) or static image generation
-  (use the glm-image-gen skill).
-  Requires network, an Alibaba Cloud API key, paid per-second billing, and a long runtime
-  (usually 1-5 minutes per clip); confirm resolution and duration with the user first.
+description: >
+  HappyHorse 图生视频，指定单图作为首帧并让照片动起来。只参考主体或风格用 happyhorse-r2v。
+  Animate a single first-frame image. Confirm resolution and duration before paid generation.
 ---
 
 # HappyHorse-1.1-I2V 图生视频技能

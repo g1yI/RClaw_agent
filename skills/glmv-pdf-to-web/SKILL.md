@@ -1,11 +1,8 @@
 ---
 name: glmv-pdf-to-web
-description:
-  Convert a PDF (research paper, technical report, or project document) into a beautiful
-  single-page academic/project website with a structured outline JSON. Trigger this
-  skill when the user wants to make a paper page, project homepage, or academic website
-  from a PDF — in Chinese or English. A PDF attachment by itself is not a website request;
-  ask first if the current message and recent context have no processing goal.
+description: >
+  将 PDF 论文或报告转为单文件 HTML 学术网页或项目主页。制作幻灯片用 glmv-pdf-to-ppt。
+  Create a paper website from a PDF. Ask first if an attachment has no stated goal.
 ---
 
 # PDF → Academic Project Website Skill
@@ -31,9 +28,11 @@ DPI 120 渲染，保存结构化 `outline.json` 并在本地裁剪图片，最�
 
 ## Dependencies
 
-Python packages (install once):
+Android APK 使用系统 PDF 渲染接口和内置 Python 依赖，无需安装命令行工具。APK 上使用已保存的本地 PDF，跳过下方 shell 命令。
+
+Desktop Python packages (install once):
 ```bash
-pip install pymupdf pillow
+python -m pip install pymupdf pillow requests
 ```
 
 Termux-compatible setup:
@@ -74,7 +73,7 @@ web/
 `<pdf_input>` means the PDF path or HTTP/HTTPS URL from the current user request. RClaw
 does not define a `$ARGUMENTS` shell variable; substitute the actual value in every command.
 
-- If user provides a **URL**: download with curl first, then convert
+- If user provides a **URL**: on desktop or Termux download with curl first. On Android APK use a local PDF attachment.
 - If user provides a **local PDF path**: convert directly
 
 ---
@@ -100,7 +99,7 @@ mkdir -p "<out_dir>/crops"
 
 本地转换器会核对 `%PDF-` 文件头，拒绝超过 100 MB 或 200 页的输入；动态工具字段 `dpi` 仅允许 36–600，避免异常参数耗尽内存。
 
-If the input is a URL, download it first:
+On desktop or Termux, download URL inputs first:
 ```bash
 curl --fail --location --proto '=https,http' --max-filesize 52428800 \
   --output "<out_dir>/source.pdf" -- "<pdf_url>"
@@ -190,26 +189,17 @@ Field notes:
 - `lang`: `"Chinese"` or `"English"` — match the PDF language
 - `required_images`: empty array `[]` if section needs no images
 - `url`: the **local file path** of the source page (from Phase 1 `path` field)
-- For images that need cropping, note the approximate region — exact crop boxes are determined in Phase 4
+- Record the source page for each required image. Use the whole page unless the user supplied exact coordinates.
 
 Save the resulting UTF-8 JSON as `<out_dir>/outline.json`.
 
 ---
 
-### Phase 4 — Crop Required Images with GLM Grounding
+### Phase 4 — Prepare Page Images
 
-以文本方式读取 `outline.json`，按源页面对裁剪目标分组。宿主 Agent 不得自行查看页面像素，
-也不得把视觉解释委派给另一个 Agent。目标定位技能（`glmv-grounding`）已随跨端清理删除；
-裁剪阶段降级为按 `outline.json` 的页码直接使用整页渲染图，不再做 bbox 目标裁剪（用户需要
-局部图时可提示在查看器中手动裁剪）：
-
-```json
-{"image":"<page_image_path>","prompt":"Locate these named elements: <name and description list>. Return an objects-detection list with label and bbox_2d. Coordinates must be normalized 0-1000 and tightly include each complete element."}
-```
-
-只使用工具返回的 JSON。确认 `ok` 为 true，并把每个请求名称匹配到一个
-四元素 `bbox_2d`；目标缺失时不得编造坐标。需要时用文件工具保存返回的 JSON。通过
-`skill__glmv_pdf_to_web__crop_image` 裁剪每个已接受的框：
+读取 `outline.json` 中的页码，复用第一步返回的页面路径。调用
+`skill__glmv_pdf_to_web__crop_image`，用 `[0,0,1000,1000]` 保留整页。
+仅在用户明确提供归一化坐标时局部裁剪。不要自行查看页面、猜测坐标或委派视觉分析。
 
 ```json
 {"path":"<page_image_path>","box":[0,0,1000,1000],"name":"<descriptive_name>","out_dir":"<out_dir>/crops"}
@@ -221,10 +211,10 @@ Save the resulting UTF-8 JSON as `<out_dir>/outline.json`.
 应通过 `skill__glm5v_multimodal__analyze_images` 验证：
 
 ```json
-{"images":["<out_dir>/crops/<name>_crop.png"],"prompt":"Does this crop contain the complete target '<target description>' with little unrelated content? Answer PASS or FAIL and explain any missing edge or excess region.","output":"<out_dir>/crops/<name>_review.md"}
+{"images":["<out_dir>/crops/<name>_crop.png"],"prompt":"Is '<target description>' fully visible on this page? Answer PASS or FAIL and describe any missing content.","output":"<out_dir>/crops/<name>_review.md"}
 ```
 
-On `FAIL`, rerun grounding with the review text in the prompt, crop again, and recheck.
+On `FAIL`, check the source page against the page analysis. Omit the image and report the limitation if no page contains the full target.
 Build `section_id → [crop filename, ...]` only from verified crops.
 
 ---

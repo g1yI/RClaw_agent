@@ -110,7 +110,9 @@
 - `risk_score` 仅接受 1–5；不同销售平台风险等级口径不一致时不要混合计算。
 - 同一底层证券优先以统一大写 ticker 合并；缺少 ticker 时以名称合并，并在报告中提示名称匹配风险。
 
-动态工具输出的 `target_gaps` 只计算距最近目标边界的差额，不等于交易指令；正数表示需增加到下沿，负数表示需降低到上沿。`limit_breaches` 是硬约束超限清单。建议区间必须结合用户期限、回撤承受力、税费、可交易性与应急现金另行判断。
+在 `targets.fund` 和 `limits` 的 `fund` 维度中，使用唯一基金代码或完整 `label`。同一代码对应多笔持仓时使用完整标签。
+
+`target_gaps` 记录距最近目标边界的差额，正数表示增加到下沿，负数表示降低到上沿。披露不足时，`insufficient_data` 只给出已知权重和可能上界，不得把未知当成零或给出精确调整金额。`limit_breaches` 列出已确认超限项，`uncertain_limits` 列出受未披露部分影响、尚不能确认的约束。部分披露且已确认超限时，用 `minimum_excess` 到 `maximum_excess` 表示超限区间。建议区间需另行考虑用户期限、回撤承受力、税费、可交易性与应急现金。
 
 `portfolio_summary.underlying_security_coverage` 是已列入 `holdings` 的底层证券占整个用户组合的比例；`underlying_security_uncovered_weight` 是基金权重中未出现在 `holdings` 列表的部分，可能包含基金内现金、债券、其他资产和未披露证券，不能全部称为“未知持仓”。用户组合顶层现金和“未配置”不计入后者。缺少 ticker 的证券按名称合并，输出会附带名称匹配警告；缺少名称和 ticker 的持仓会被拒绝，避免把多个未知证券误判为同一持仓。
 

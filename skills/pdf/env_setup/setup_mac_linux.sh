@@ -5,6 +5,11 @@
 # ---
 set -euo pipefail
 
+if [ "${1:-}" != "--install" ]; then
+    echo "This script installs dependencies and fonts. Use env_check.sh to inspect, or --install after authorization." >&2
+    exit 2
+fi
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 ok()   { echo -e "  ${GREEN}✓${NC} $1"; }
 fail() { echo -e "  ${RED}✗${NC} $1"; }
@@ -144,7 +149,6 @@ if [ ${#MISSING_PY[@]} -gt 0 ]; then
     # shellcheck disable=SC2086
     python3 -m pip install -q $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
         || python3 -m pip install -q --user $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
-        || python3 -m pip install -q --break-system-packages $PIP_MIRROR_ARGS "${MISSING_PY[@]}" 2>/dev/null \
         || { fail "pip install failed. Try: pip install $PIP_MIRROR_ARGS ${MISSING_PY[*]}"; ERRORS=$((ERRORS + 1)); }
     ok "Installed: ${MISSING_PY[*]}"
 fi
@@ -232,40 +236,14 @@ else
 fi
 echo ""
 
-# ── Step 2h: LibreOffice (install-on-demand, NOT substitutable) ──
+# ── Step 2h: LibreOffice (on demand) ──
 echo "--- [8/10] LibreOffice (Office→PDF) ---"
 if command -v soffice &>/dev/null; then
     LO_VER=$(soffice --version 2>/dev/null | head -1)
     ok "libreoffice ($LO_VER)"
 else
     warn "libreoffice not installed — REQUIRED for any .docx/.xlsx/.pptx→PDF task"
-    info "You MUST install it. FORBIDDEN: using Word/WPS/Keynote/Pages instead of"
-    info "installing. A large download is NOT a reason to skip -- it is expected to be"
-    info "large. REQUIRED: explain the necessity to the user, say the package is large,"
-    info "THEN install it."
-    info "PREFERRED source (fast in China, current build): Tsinghua TUNA mirror"
-    info "  https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/"
-    info "  Pick the subdir for this platform/arch ($(uname -m)):"
-    info "    Linux deb  -> deb/x86_64/ or deb/aarch64/   (tar -xzf, then dpkg -i */DEBS/*.deb)"
-    info "    Linux rpm  -> rpm/x86_64/"
-    info "    macOS      -> mac/aarch64/ (Apple Silicon) or mac/x86_64/ (Intel)  (.dmg)"
-    info "  If 26.8.0 is gone, pick the newest version under .../libreoffice/stable/"
-    info "Package-manager FALLBACK (only if the mirror is unreachable):"
-    case "$PLATFORM" in
-        mac)   info "  brew install --cask libreoffice" ;;
-        linux) info "  sudo apt install libreoffice-core" ;;
-    esac
-    info "AFTER installing, REGISTER the binary on PATH -- the method differs per OS:"
-    case "$PLATFORM" in
-        mac)   info "  sudo ln -sf /Applications/LibreOffice.app/Contents/MacOS/soffice /usr/local/bin/soffice"
-               info "  (Apple Silicon: use /opt/homebrew/bin/soffice if /usr/local/bin is not on PATH)" ;;
-        linux) info "  sudo ln -sf /opt/libreoffice*/program/soffice /usr/local/bin/soffice" ;;
-    esac
-    info "  then re-verify: soffice --version"
-    info "An install left off PATH looks 'not installed' next run and gets reinstalled"
-    info "needlessly. If soffice already exists on disk but is off PATH, just link it."
-    info "Another program is allowed ONLY after an install attempt has FAILED. Report it."
-    info "No install attempt = no substitute program."
+    info "Check existing installations first; install only with authorization. See env_setup/setup.md."
 fi
 echo ""
 

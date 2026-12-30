@@ -1,12 +1,8 @@
 ---
 name: glmocr
-description:
-  Extract text from images using GLM-OCR API. Supports images and PDFs with
-  high accuracy OCR, table recognition, formula extraction, and handwriting recognition.
-  Use this skill whenever the user wants to extract text from images, perform OCR on
-  pictures, scan documents, convert images to text, or process any image files to get
-  their textual content. Do not run OCR merely because a file was attached; when the
-  current message and recent context do not specify a task, ask what the user wants first.
+description: >
+  通用 OCR，提取单张图片或一份 PDF 的正文与版面。只要表格、公式或手写文字时选对应专用技能。
+  Extract text from images or scanned PDFs. Ask first if an attachment has no stated goal.
 ---
 
 # GLM-OCR Text Extraction Skill

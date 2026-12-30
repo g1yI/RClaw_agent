@@ -14,25 +14,11 @@ All commands: `python3 "$XLSX_SKILL_DIR/xlsx.py" <command> [arguments]`
 | `audit <file>` | Deep formula error scan + zero-value + implicit array detection | Builder (self-check) |
 | `scan <file>` | Detect out-of-range, header-included, small-aggregate, inconsistent patterns | Builder (self-check) |
 | `inspect <file> --pretty` | Get sheet structure, data ranges, headers (JSON) | Blueprint Architect |
-| `pivot <in> <out> --source --values [--rows --cols --filters --style --chart]` | Create PivotTable | Builder (final step only) |
+| `pivot <in> <out> --source --values [--rows --cols --style --chart]` | Create static summary | Builder (final step only) |
 | `chart-verify <file>` | Verify embedded charts have data | Builder (self-check) |
 | `validate <file>` | Structural validation (release gate) | Inspector |
 
-> 🔴 **`recalc` needs LibreOffice — if it is missing you MUST install it, not substitute it.**
-> Forbidden: skipping recalculation, or handing the workbook to the user's Excel/WPS/Numbers *instead
-> of* installing. A large download is **not** a reason to skip. Required: explain the necessity (it is
-> what actually recalculates the formulas so errors surface), say the package is large, then install
-> it — **preferred source is the Tsinghua TUNA mirror**
-> `https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/` (pick the
-> platform/arch subdirectory; if that version is gone, take the newest under
-> `.../libreoffice/stable/`), with `brew install --cask libreoffice` /
-> `sudo apt install libreoffice-core` / `winget install TheDocumentFoundation.LibreOffice` as
-> fallbacks. Only after an install attempt has **failed**
-> may you use another program, and you must report which verification steps were skipped.
-> **No install attempt = no substitute program.** After installing, **register `soffice` on `PATH`
-> and re-verify `soffice --version`** (per-OS commands: `env_setup/setup.md` → *"Register the binary
-> on PATH"*) — an install left off the search path reads as "not installed" next time and gets
-> reinstalled needlessly. See `env_setup/setup.md`.
+> Use LibreOffice for formula recalculation, audit and auto-recalculation when checking charts. Work on a copy. If unavailable, install only with authorization or report the skipped checks and any differences in an authorized alternative.
 
 ---
 
@@ -80,9 +66,9 @@ The Builder writes code and produces the workbook. The Builder operates under a 
 - **No error forwarding**: a sheet with unresolved errors blocks all subsequent work.
 - **No silent delivery**: a file that hasn't passed self-check is not a deliverable — it's a draft.
 
-### Pivot Tables — Special Sequencing
+### Static summaries
 
-PivotTables depend on finalized source data. They are always the **last data operation**:
+Use `pivot` after finalizing the source data. It produces a static summary. For a filtered report, prepare the requested subset before running this command. Interactive PivotTables require another tool.
 
 ```bash
 python3 "$XLSX_SKILL_DIR/xlsx.py" inspect input.xlsx --pretty   # understand structure
@@ -91,17 +77,16 @@ python3 "$XLSX_SKILL_DIR/xlsx.py" pivot input.xlsx output.xlsx \
     --values "Revenue:sum,Units:count" \
     --rows "Product,Region" \
     --cols "Quarter" \
-    --filters "Year" \
     --location "Summary!A3" \
     --style "finance" \
     --chart "bar"
 ```
 
 Aggregations: `sum`, `count`, `average`/`avg`, `max`, `min`
-Chart types: `bar` (default), `line`, `pie`
+Chart types: `bar`, `line`, `pie` (omit the flag to skip the chart)
 Styles: `monochrome` (default), `finance`
 
-**Never modify pivot output with openpyxl afterward** — it corrupts the pivotCache.
+Use `.xlsx` input and output, with one `--cols` field at most. Measures must be numeric. Empty groups with a row label have zero numeric entries. The displayed two decimals do not limit the stored precision. Recalculate a working copy first when the selected fields contain formulas. If a cache entry is missing, the summary is unverified. After saving with openpyxl, recalculate formulas in the output and rerun the integrity checks.
 
 ---
 

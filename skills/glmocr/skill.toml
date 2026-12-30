@@ -23,7 +23,7 @@ must_exist = true
 [[entrypoints.arguments]]
 name = "file_url"
 type = "string"
-description = "远程图片或 PDF 的 HTTPS 地址。"
+description = "远程图片或 PDF 的公开 HTTP(S) 地址，建议使用 HTTPS。本地文件请使用 file。"
 flag = "--file-url"
 
 [[entrypoints.arguments]]

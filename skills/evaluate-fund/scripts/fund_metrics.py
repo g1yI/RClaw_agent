@@ -271,6 +271,8 @@ def series_stats(
     levels: Sequence[float],
     periods_per_year: int,
     risk_free_rate: float | None,
+    *,
+    has_gap: bool = False,
 ) -> dict[str, object]:
     period_returns = returns(levels)
     years = (days[-1] - days[0]).days / 365.2425
@@ -281,7 +283,7 @@ def series_stats(
     volatility = None
     sharpe = None
     sortino = None
-    if len(period_returns) >= MIN_RETURN_OBSERVATIONS:
+    if not has_gap and len(period_returns) >= MIN_RETURN_OBSERVATIONS:
         volatility = statistics.stdev(period_returns) * math.sqrt(periods_per_year)
         if risk_free_rate is not None:
             risk_free_period = (1.0 + risk_free_rate) ** (1.0 / periods_per_year) - 1.0
@@ -295,7 +297,7 @@ def series_stats(
                 sortino = statistics.fmean(excess) / downside_deviation * math.sqrt(periods_per_year)
 
     calmar = None
-    if cagr is not None and float(drawdown["value"]) < 0:
+    if not has_gap and cagr is not None and float(drawdown["value"]) < 0:
         calmar = cagr / abs(float(drawdown["value"]))
 
     return {
@@ -317,6 +319,8 @@ def series_stats(
 def relative_stats(
     observations: Sequence[Observation],
     risk_free_rate: float | None,
+    *,
+    has_gap: bool = False,
 ) -> dict[str, object] | None:
     aligned = [item for item in observations if item.benchmark is not None]
     if len(aligned) < 2:
@@ -349,7 +353,7 @@ def relative_stats(
     upside_capture = None
     downside_capture = None
 
-    if len(active_returns) >= MIN_RETURN_OBSERVATIONS:
+    if not has_gap and len(active_returns) >= MIN_RETURN_OBSERVATIONS:
         tracking_error = statistics.stdev(active_returns) * math.sqrt(periods_per_year)
         if tracking_error > 0:
             information_ratio = statistics.fmean(active_returns) * periods_per_year / tracking_error
@@ -398,8 +402,18 @@ def relative_stats(
 
 
 def select_window(observations: Sequence[Observation], years: int) -> list[Observation]:
-    cutoff = observations[-1].day - timedelta(days=round(365.2425 * years))
-    return [item for item in observations if item.day >= cutoff]
+    end = observations[-1].day
+    if end.year <= years:
+        return []
+    try:
+        cutoff = end.replace(year=end.year - years)
+    except ValueError:  # Feb 29 in a non-leap target year.
+        cutoff = date(end.year - years, 2, 28)
+    start = min(range(len(observations)), key=lambda i: abs(observations[i].day - cutoff))
+    # Allow a nearby trading day, but not a large gap around the anniversary.
+    if abs((observations[start].day - cutoff).days) > 31:
+        return []
+    return list(observations[start:])
 
 
 def analyze(observations: Sequence[Observation], risk_free_rate: float | None) -> dict[str, object]:
@@ -422,33 +436,41 @@ def analyze(observations: Sequence[Observation], risk_free_rate: float | None) -
 
     def calculate_period(name: str, selected: Sequence[Observation]) -> None:
         days = [item.day for item in selected]
+        annual_periods, cadence, interval = infer_frequency(days)
+        gap, start, end = max(((b - a).days, a, b) for a, b in zip(days, days[1:]))
+        # Tolerate exchange holidays, but never annualize a long gap as one normal return.
+        has_gap = gap > max(14, 3 * interval)
+        if has_gap:
+            warnings.append(
+                f"{name}: {gap}-day gap ({start} to {end}) in {cadence} observations; "
+                "periodic risk metrics omitted. Drawdown covers observed dates only."
+            )
         fund_levels = [item.fund for item in selected]
-        fund = series_stats(days, fund_levels, periods_per_year, risk_free_rate)
+        fund = series_stats(days, fund_levels, annual_periods, risk_free_rate, has_gap=has_gap)
         benchmark = None
         aligned = [item for item in selected if item.benchmark is not None]
         if len(aligned) == len(selected):
-            benchmark_periods_per_year, _, _ = infer_frequency([item.day for item in aligned])
             benchmark = series_stats(
                 [item.day for item in aligned],
                 [float(item.benchmark) for item in aligned],
-                benchmark_periods_per_year,
+                annual_periods,
                 risk_free_rate,
+                has_gap=has_gap,
             )
         periods[name] = {
             "fund": fund,
             "benchmark": benchmark,
-            "relative": relative_stats(selected, risk_free_rate),
+            "relative": relative_stats(selected, risk_free_rate, has_gap=has_gap),
+            "has_large_gap": has_gap,
         }
 
     calculate_period("all", observations)
-    available_days = (observations[-1].day - observations[0].day).days
     for name, years in WINDOWS:
-        if available_days < 365.2425 * years * 0.9:
+        selected = select_window(observations, years)
+        if len(selected) < 2:
             warnings.append(f"Insufficient history for a representative {name} window; omitted.")
             continue
-        selected = select_window(observations, years)
-        if len(selected) >= 2:
-            calculate_period(name, selected)
+        calculate_period(name, selected)
 
     if len(observations) - 1 < MIN_RETURN_OBSERVATIONS:
         warnings.append(
@@ -575,7 +597,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 0
     if args.csv_path is None:
         raise ValueError("csv_path is required unless --self-test is used")
-    if args.output and args.output.expanduser().resolve() == args.csv_path.expanduser().resolve():
+    if args.output and args.output.exists() and args.output.samefile(args.csv_path):
         raise ValueError("--output must be different from the input CSV")
     if args.output:
         try:

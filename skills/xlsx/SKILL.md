@@ -3,49 +3,25 @@ name: xlsx
 metadata:
   author: Z.AI
   version: "1.1"
-description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .csv, or .tsv file; create a new spreadsheet from scratch or from other data sources; analyze data and output results as an Excel file with charts; convert between tabular file formats (CSV/TSV/JSON/PDF-table → XLSX, or XLSX → CSV/JSON); clean, merge, pivot, or transform tabular data. Trigger especially when the user references a spreadsheet file by name or path, says 'make a table/report/model', mentions Excel/CSV/数据分析/报表/汇总, asks to convert or export a spreadsheet (e.g. 'csv转excel', 'json转表格', 'export as CSV'), or wants data visualization inside a spreadsheet."
+description: Excel、CSV 表格创建、编辑、数据分析、静态汇总和公式检查。桌面需对应工具，APK 无 shell。
 license: Proprietary. LICENSE.txt has complete terms
 ---
 
-> **RClaw 移植说明（源自 ZCode 官方生产力技能包 v1.1，原 LICENSE 随包保留）：**
-> - 本技能是纯 Markdown 指令包：按 SKILL.md 指引用 shell / 文件工具直接执行，无插件沙箱。
-> - `{SKILL_DIR}` = `skills/xlsx`（shell 默认 cwd 即 agent 工作区根，路径不要加 `agent/` 前缀）；
->   文中 `$SKILL_DIR` / `<skill_directory>` / 脚本示例路径一律替换为该实际相对路径。
-> - 开工先跑 `bash skills/xlsx/setup.sh` 自检环境（LibreOffice / Node / Python 及字体）；
->   缺依赖按 `env_setup/setup.md` 补装，不得静默换用本机 Word/WPS 降级（原技能的替换禁令照常生效）。
-> - 交付物写到工作区输出目录（`xlsx_output/…`），不要写回技能目录。
-> - 原文的「visual-judge 子代理」在 RClaw 不存在：把渲染出的页面/幻灯片图片直接读进上下文自行目检。
+# XLSX · RClaw
 
-# XLSX — Scene-Driven Spreadsheet Workbench
+原技能来自 Z.AI 生产力技能包 v1.1，随附 `LICENSE.txt` 含商用限制。
 
-## Environment Setup
+- 桌面用 shell 和文件工具。`<skill_directory>` 指本文件所在的绝对目录，默认位于 agent 存储根下的 `skills/xlsx`。项目模式下 shell 相对路径指向当前项目，先核实技能根和输入文件。
+- APK 没有 shell。可以提供文本方案，或用当前已授权且可用的工具完成支持的步骤。需要本地脚本、Office 转换或渲染时说明限制，不声称已生成或检查文件。
+- 只检查本次需要的依赖。安装软件、下载字体、修改系统配置前确认已有对应授权，未授权先说明用途和影响并征得同意。缺少工具时可以使用已授权的等效方案，说明差异和未验证项。
+- 新文件放在工作区 `xlsx_output/`，编辑默认另存为输入旁的 `<stem>_updated.xlsx`。选用未占用的文件名。只有明确要求原地修改时才先在输入旁备份。不要写回技能目录。
 
-**Quick check** — run this first. If it exits 0, skip to [Pre-Flight](#pre-flight-intent-gate):
+## 环境检查
 
-```bash
-source "<skill_directory>/env_setup/env_check.sh"
-```
+Bash 可运行 `source "<skill_directory>/env_setup/env_check.sh"` 只读检查并设置 `XLSX_SKILL_DIR`。Windows 按需检查 `python -c "import openpyxl"` 和 `soffice --version`。需安装时先取得授权，再按 `env_setup/setup.md` 操作。
 
-This auto-detects and exports `XLSX_SKILL_DIR` and `FONT_DIR`. No manual variable setup needed.
+`pivot`、`recalc`、`audit` 和图表自动重算只支持 `.xlsx`。对 `.xlsm` 等含宏格式保留原件，使用支持保留宏的工具。重算和审计成功时会更新传入的工作簿，只对输出副本运行。未找到 LibreOffice、超时或公式无有效缓存时，重算和审计返回非零并标明 `unverified`，不能宣称验证通过。
 
-**Only if the check fails**, read [`env_setup/setup.md`](env_setup/setup.md) for full platform-specific installation instructions (dependencies, fonts, China mirrors).
-
-> 🔴 **LibreOffice is install-on-demand and NOT substitutable.** `env_check.sh` reports it as
-> `on-demand MISSING` without failing, so a passing check does **not** mean it is present. The moment
-> a task needs `recalc`, `.xlsx`→PDF, or `.csv`→`.xlsx`, you **MUST install it** — using the user's
-> Excel/WPS/Numbers instead is forbidden, and a large download is not a reason to skip.
-> See [HARD REQUIREMENT](#-hard-requirement--libreoffice-is-missing) under Quality Gate.
-
-| Variable | Auto-set by env_check.sh | Description |
-|----------|--------------------------|-------------|
-| `XLSX_SKILL_DIR` | skill root directory | Parent of this file |
-| `FONT_DIR` | macOS: `~/Library/Fonts`, Linux: `/usr/share/fonts` | Font base directory |
-
-> **Local-font-first.** Inspect fonts available in the user's local environment and prefer a suitable
-> installed font. Use bundled or downloaded fonts only as fallbacks; do not install fonts without the
-> user's confirmation.
-
----
 ## Pre-Flight: Intent Gate
 
 Before touching any code, confirm the user actually needs a spreadsheet:
@@ -53,7 +29,7 @@ Before touching any code, confirm the user actually needs a spreadsheet:
 - Report / analysis summary (述职, 调研报告) → **docx skill**
 - Presentation (汇报, 演示, pitch deck) → **pptx skill**
 - Formal print document (合同, 证书, "PDF") → **pdf skill**
-- Charts only, no data table needed → **charts skill**
+- Charts only, no data table needed → use an available charting tool
 - User explicitly says a format → respect it
 
 If confirmed xlsx → proceed to Scene Router below.
@@ -195,7 +171,7 @@ XLSX_SKILL_DIR="<skill_directory>"   # ← parent directory of this SKILL.md
 
 # Then all commands use absolute paths:
 python3 "$XLSX_SKILL_DIR/xlsx.py" inspect data.xlsx --pretty
-python3 "$XLSX_SKILL_DIR/xlsx.py" pivot data.xlsx output.xlsx --rows Region --values Revenue
+python3 "$XLSX_SKILL_DIR/xlsx.py" pivot data.xlsx output.xlsx --source "Data!A1:B100" --rows Region --values Revenue:sum
 python3 "$XLSX_SKILL_DIR/xlsx.py" validate output.xlsx
 ```
 
@@ -210,6 +186,8 @@ for sub in [XLSX_SKILL_DIR, os.path.join(XLSX_SKILL_DIR, "templates")]:
 ```
 
 **⚠️ NEVER use bare `python3 xlsx.py ...`** — it only works if cwd happens to be the skill directory. Always use the absolute path.
+
+`pivot` 生成静态分组汇总，不提供原生交互透视或筛选。先按实际工作表名与数据范围修改 `--source`；公式源列应有最新计算缓存。汇总文件保存后如含公式，应再重算并验证输出副本。
 
 ### Tool Reference
 
@@ -239,56 +217,6 @@ Quick reference:
 Blueprint → Build & Self-check (per-sheet) → Inspect → Pivot (if needed) → Release
 ```
 
-### 🔴 HARD REQUIREMENT — LibreOffice is missing
-
-`recalc` (formula recalculation), `.xlsx` → PDF, and `.csv` → `.xlsx` all run through
-LibreOffice/`soffice`. It is *install-on-demand* only in the sense that it is installed the moment a
-task needs it.
-
-**If LibreOffice is not installed, you MUST install it. This is not a choice.**
-
-**FORBIDDEN — do not do any of these:**
-- ❌ Using Microsoft Excel, WPS Office, Numbers, or any other program already on the user's machine
-  *instead of* installing LibreOffice.
-- ❌ Deciding on the user's behalf that the download is "too large", "too slow", or "not worth it".
-  **The package being large is NOT a reason to skip the install.** It is expected to be large.
-- ❌ Asking the user "should I just use Excel instead to save time?" — that is the same violation
-  dressed up as a question. Do not offer the substitution.
-- ❌ Skipping recalculation or the release gate altogether to avoid installing.
-
-**REQUIRED sequence — no steps skipped, in this order:**
-
-1. **Explain the necessity to the user.** LibreOffice is what actually recalculates the formulas so
-   errors (`#REF!`, `#DIV/0!`, `#VALUE!`) surface before delivery — without it, formula results are
-   unverified and the Live Formula Guarantee cannot be honored.
-2. **Tell them the download is large** (roughly several hundred MB) and may take a while. This is
-   information for the user, **not** a decision point for you — state it and proceed to install.
-3. **Install it now.** **Preferred source — Tsinghua TUNA mirror:**
-   `https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/` — pick the
-   subdirectory for the platform/arch (`deb/x86_64`, `deb/aarch64`, `rpm/x86_64`, `mac/aarch64`,
-   `mac/x86_64`, `win/x86_64`, `win/aarch64`) and install the main package from it. If 26.8.0 is
-   gone, use the newest version under `.../libreoffice/stable/`. Full per-platform commands:
-   [`env_setup/setup.md`](env_setup/setup.md) → *"LibreOffice — Recommended Download Source"*.
-   Package-manager fallback, only if the mirror is unreachable: macOS
-   `brew install --cask libreoffice`; Linux (Debian/Ubuntu) `sudo apt install libreoffice-core`;
-   Windows `winget install TheDocumentFoundation.LibreOffice`.
-4. **Register the binary on `PATH`, then re-verify.** An install that leaves `soffice` off the
-   executable search path looks identical to "not installed" on the next probe — that is what causes
-   the same several-hundred-MB package to be downloaded twice. **The mechanism differs per OS**
-   (Linux/macOS: symlink into `/usr/local/bin`; Windows: append the program dir to the user `PATH`
-   with `setx`). Full per-OS commands: [`env_setup/setup.md`](env_setup/setup.md) → *"Register the
-   binary on PATH"*. Re-run `soffice --version` and only continue once it prints a version.
-   Corollary: **probe before installing** — if the binary already exists on disk but off-`PATH`,
-   register it instead of reinstalling.
-5. **Only after that install has actually been attempted AND failed** may you use software already
-   on the user's machine (Excel, WPS, Numbers). Report the install failure and which verification
-   steps were skipped.
-
-> **The gate is simple: no install attempt = no substitute program.** If you have not run the
-> install command and seen it fail, using Excel/WPS/Numbers is a violation of this skill.
-
----
-
 ## Capability Matrix
 
 | Capability | Supported | Scene/Engine |
@@ -304,7 +232,7 @@ task needs it.
 | Embedded charts | ✅ | engines/chart |
 | Smart chart recommendation | ✅ | engines/chart |
 | Design system & styling | ✅ | engines/design |
-| PivotTable creation | ✅ | quality/pipeline (pivot cmd) |
+| Static grouped summary | ✅ | quality/pipeline (pivot cmd) |
 | Formula validation | ✅ | quality/pipeline |
 | Structural validation | ✅ | quality/pipeline |
 | Data provenance tracking | ✅ | scenes/analyze |
@@ -315,7 +243,7 @@ task needs it.
 
 RClaw 不渲染 `::zcode-file-citation` 指令，按以下约定报告结果：
 
-- 交付 / 引用文件一律给出【工作区相对路径】的普通 Markdown 链接（如 [报告.docx](docx_output/report.docx)），内联在正文里，不要堆成结尾清单；每个最终文件只报一次。
+- 交付 / 引用文件一律给出【工作区相对路径】的普通 Markdown 链接（如 `xlsx_output/report.xlsx`），内联在正文里，不要堆成结尾清单；每个最终文件只报一次。
 - 汇报代表性改动与结论本身；不要逐页 / 逐张罗列，也不要把中间产物（渲染 PNG、临时脚本、QA 报告）当交付物报出，除非用户点名要。
 - 问答类任务（不改文件）不要顺手重导出或改写源文件。
 - 源文件保持只读：非就地编辑时另存副本交付（`<stem>_updated.<ext>` 放在源文件旁），不经确认不覆盖用户原文件。

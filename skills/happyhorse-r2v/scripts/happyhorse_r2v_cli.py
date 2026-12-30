@@ -18,9 +18,11 @@ import base64
 import json
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 
 import tomllib
@@ -395,12 +397,14 @@ def poll_task(config: dict, task_id: str) -> dict:
 def download_video(url: str, save_path: Path, timeout_sec: int, max_bytes: int) -> Path:
     """流式下载 MP4 并按文件魔数确认内容；扩展名统一规范化为 .mp4。"""
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as response:
-            target = save_path if save_path.suffix.lower() == ".mp4" else save_path.with_suffix(".mp4")
-            target.parent.mkdir(parents=True, exist_ok=True)
+        target = save_path if save_path.suffix.lower() == ".mp4" else save_path.with_suffix(".mp4")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp, urllib.request.urlopen(url, timeout=timeout_sec) as response:
+            staged = Path(tmp) / "download"
+            expected_size = getattr(response, "length", None)
             received = 0
             first_chunk = True
-            with target.open("wb") as output:
+            with staged.open("wb") as output:
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
@@ -408,24 +412,22 @@ def download_video(url: str, save_path: Path, timeout_sec: int, max_bytes: int) 
                     if first_chunk:
                         # MP4 头部：偏移 4-8 字节为 "ftyp" 盒标识，防止把错误页写成视频。
                         if len(chunk) < 12 or chunk[4:8] != b"ftyp":
-                            output.close()
-                            target.unlink(missing_ok=True)
                             fail("DOWNLOAD_FAILED", "响应不是有效的 MP4 视频文件")
                         first_chunk = False
                     received += len(chunk)
                     if received > max_bytes:
-                        output.close()
-                        target.unlink(missing_ok=True)
                         fail(
                             "DOWNLOAD_FAILED",
                             f"视频超过下载上限（>{max_bytes} 字节），已中止",
                         )
                     output.write(chunk)
             if received == 0:
-                target.unlink(missing_ok=True)
                 fail("DOWNLOAD_FAILED", "下载内容为空")
+            if expected_size is not None and received != expected_size:
+                fail("DOWNLOAD_FAILED", "下载内容不完整")
+            staged.replace(target)
             return target
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, HTTPException) as exc:
         fail("DOWNLOAD_FAILED", f"下载视频失败: {exc}")
     except OSError as exc:
         # URLError 是 OSError 子类，须在其后捕获；这里覆盖磁盘满、权限不足等写盘失败。

@@ -102,16 +102,22 @@ def _curl_json(url, params=None):
 # 腾讯行情 API（稳定可靠，无需鉴权）
 # ---------------------------------------------------------------------------
 
+def _stock_market(code: str) -> tuple:
+    """先保留显式市场后缀，裸代码才按前缀推断。"""
+    symbol, _, market = code.strip().upper().partition(".")
+    if market in {"SH", "SZ", "BJ"}:
+        return symbol, market
+    if market:
+        raise ValueError(f"不支持的市场后缀: {market}")
+    if symbol.startswith(("4", "8", "920")):
+        return symbol, "BJ"
+    return symbol, "SZ" if symbol.startswith(("0", "3", "2", "1")) else "SH"
+
+
 def _qq_code(code: str) -> str:
     """将股票代码转为腾讯行情格式。"""
-    code = code.strip().replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
-    if code.startswith(("6", "9", "5")):
-        return f"sh{code}"
-    elif code.startswith(("0", "3", "2", "1")):
-        return f"sz{code}"
-    elif code.startswith(("4", "8")):
-        return f"bj{code}"
-    return f"sh{code}"
+    symbol, market = _stock_market(code)
+    return market.lower() + symbol
 
 
 def _parse_qq_quote(raw: str) -> dict:
@@ -154,16 +160,13 @@ def _parse_qq_quote(raw: str) -> dict:
         # 腾讯 ~ 分隔协议第 47/48 位是当日涨停价/跌停价，不是 52 周极值。
         "limit_up": fields[47] if len(fields) > 47 else "-",
         "limit_down": fields[48] if len(fields) > 48 else "-",
-        "total_shares": fields[38] if len(fields) > 38 else "-",  # will recalculate
     }
 
 
 def _em_secid(code: str) -> str:
     """将股票代码转为东方财富 secid 格式。"""
-    code = code.strip().replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
-    if code.startswith(("6", "9", "5")):
-        return f"1.{code}"
-    return f"0.{code}"
+    symbol, market = _stock_market(code)
+    return f"{1 if market == 'SH' else 0}.{symbol}"
 
 
 def _fetch_52w(code: str) -> tuple:
@@ -265,16 +268,13 @@ def cmd_valuation(code: str):
     print(f"  52周最高:   {high_52w}")
     print(f"  52周最低:   {low_52w}")
 
-    # 市值验算
+    # 同源推算不能作为市值验算。
     try:
         p = Decimal(price)
         cap = Decimal(market_cap_yi) * Decimal("1e8")
         shares = cap / p
         print(f"\n  推算总股本: {_fmt_yi(float(shares))}股")
-        calc_cap = p * shares
-        reported_cap = Decimal(market_cap_yi) * Decimal("1e8")
-        diff = abs(calc_cap - reported_cap) / reported_cap * 100
-        print(f"  市值验算:   ✅ 一致（推算法，偏差 {float(diff):.1f}%）")
+        print("  市值未独立核验，需另取披露的总股本。")
     except Exception:
         pass
 
@@ -286,8 +286,7 @@ def cmd_financials(code: str):
     d = _parse_qq_quote(raw)
     name = d.get("name", code) if d else code
 
-    code_clean = code.strip().replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
-    market = "SH" if code_clean.startswith(("6", "9", "5")) else "SZ"
+    code_clean, market = _stock_market(code)
 
     # 东方财富 datacenter API（年报数据）
     fin_url = "https://datacenter.eastmoney.com/securities/api/data/get"

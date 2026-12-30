@@ -28,6 +28,7 @@ if str(MASTER_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(MASTER_SCRIPTS))
 
 from glm5v_stream import GLM5VStreamError, post_stream_json
+from glm_output import checked_output, open_text_output
 from glm_config import (
     DEFAULT_CONFIG_PATH,
     api_url,
@@ -437,6 +438,8 @@ def main():
     args = parser.parse_args()
 
     try:
+        inputs = [value.strip() for value in args.files or []]
+        output_path = checked_output(args.output, [*inputs, args.config])
         result = screen(
             files=args.files,
             criteria=args.criteria,
@@ -451,13 +454,9 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=indent))
         sys.exit(1)
 
-    # 中文注释：输出扩展名按大小写无关处理，并提前创建父目录。
-    output_path = Path(args.output).resolve() if args.output else None
-    if output_path:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path and output_path.suffix.lower() == ".md":
         # Save as markdown (extract just the table/content)
-        with output_path.open("w", encoding="utf-8") as f:
+        with open_text_output(output_path) as f:
             f.write("# 简历筛选结果\n\n")
             f.write(f"**筛选标准：** {args.criteria}\n\n")
             f.write(f"**简历数量：** {result.get('file_count', 0)} 份\n\n")
@@ -467,7 +466,7 @@ def main():
     elif output_path:
         # Save as JSON
         indent = 2 if args.pretty else None
-        with output_path.open("w", encoding="utf-8") as f:
+        with open_text_output(output_path) as f:
             json.dump(result, f, ensure_ascii=False, indent=indent)
         print(f"Result saved to: {output_path}", file=sys.stderr)
     else:

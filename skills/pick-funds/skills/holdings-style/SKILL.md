@@ -1,21 +1,19 @@
 ---
 name: holdings-style
-description: Analyze what funds actually hold — holdings vs label, style drift over report dates, concentration, and cross-fund overlap for shortlists. Triggers on "持仓分析", "风格漂移", "重仓股", "两只基金重合度", "holdings overlap", "名不副实".
+description: 分析基金重仓、重叠度与风格漂移，供人工复核。按个人权重穿透用 evaluate-fund。 Triggers on "持仓分析", "风格漂移", "重仓股", "两只基金重合度", "holdings overlap", "名不副实".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`hexin-fund__get_fund_portfolio` + `wind-fund__get_fund_holdings`/`get_fund_kline`
-+ `hexin-index__index_data` 风格指数);无 MCP 配置时用兜底脚本(包根规范):
++ `hexin-index__index_data` 风格指数);无 MCP 配置时用包内动态工具(包根规范):
 
-```bash
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" holdings --code <代码> --year <年>
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" nav --code <代码> --rows 800
-```
+- `skill__pick_funds__holdings`  `{"code":"000001","year":2025}`
+- `skill__pick_funds__nav`  `{"code":"000001","rows":800}`
 
 兜底轨 `holdings` 给按季度前十大(带报告期;全持仓半年度不可得,2a 的覆盖警告相应加强);
-`nav` 累计净值序列支撑 2b 的 RBSA(风格指数序列可用 `read-macro` 包的
-`macro_fallback.py index-hist` 取,或 `源不可用` 降级)。重叠度计算只依赖各基金前十大,
+`nav` 累计净值序列支撑 2b 的 RBSA。风格指数序列先读取 `{skills_dir}/read-macro/skills/index-valuation/SKILL.md`，
+再用 `skill__read_macro__index_hist` 取得，取不到时标注 `源不可用`。重叠度计算只依赖各基金前十大,
 兜底轨可完整执行;不同基金报告期不同时照旧声明。
 
 # Holdings & Style Analysis

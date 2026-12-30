@@ -276,6 +276,8 @@ struct ManifestEntrypoint {
     description: String,
     runtime: RuntimeKind,
     script: String,
+    #[serde(default)]
+    exclude_from_apk: bool,
     windows_script: Option<String>,
     #[serde(default = "default_timeout_ms")]
     timeout_ms: u64,
@@ -357,6 +359,14 @@ pub fn load_skill_entrypoints(
     base: &Path,
     skill_md_path: &Path,
 ) -> Result<Option<Vec<Arc<SkillEntrypointTool>>>, String> {
+    load_skill_entrypoints_for_host(base, skill_md_path, apk_host_marker())
+}
+
+fn load_skill_entrypoints_for_host(
+    base: &Path,
+    skill_md_path: &Path,
+    python_only: bool,
+) -> Result<Option<Vec<Arc<SkillEntrypointTool>>>, String> {
     let safe_skill_path =
         resolve_safe_path(base, skill_md_path).map_err(|e| format!("Skill 路径不安全: {e}"))?;
     let canonical_base = base
@@ -405,35 +415,7 @@ pub fn load_skill_entrypoints(
     let safe_manifest =
         resolve_safe_path(base, &manifest_path).map_err(|e| format!("Manifest 路径不安全: {e}"))?;
     let source = read_skill_manifest_source(&safe_manifest)?;
-    let tools = parse_manifest_tools(base, skill_dir, &source, &safe_manifest)?;
-    Ok(Some(filter_tools_for_host(tools)))
-}
-
-/// APK 宿主（运行期宿主标记，§4.1 三态）只暴露 Python 入口：Node / platform_shell
-/// 依赖外部命令行，APK 内不存在，注册了也只会在调用时报「未找到 Node.js/PowerShell」。
-/// 桌面 / Termux 不设标记，完整返回（D7 零回归）。
-fn filter_tools_for_host(tools: Vec<Arc<SkillEntrypointTool>>) -> Vec<Arc<SkillEntrypointTool>> {
-    filter_tools_for_host_flag(tools, apk_host_marker())
-}
-
-fn filter_tools_for_host_flag(
-    mut tools: Vec<Arc<SkillEntrypointTool>>,
-    apk_host: bool,
-) -> Vec<Arc<SkillEntrypointTool>> {
-    if !apk_host {
-        return tools;
-    }
-    tools.retain(|tool| {
-        let keep = matches!(tool.runtime, RuntimeKind::Python);
-        if !keep {
-            tracing::warn!(
-                tool = %tool.name,
-                "APK 宿主跳过非 Python runtime 的 skill 入口（无外部命令行可承载）"
-            );
-        }
-        keep
-    });
-    tools
+    parse_manifest_tools(base, skill_dir, &source, &safe_manifest, python_only).map(Some)
 }
 
 /// APK 宿主标记：与 `rclaw_runtime::HostKind::APK_MARKER_ENV` 同值同语义；
@@ -480,7 +462,7 @@ pub(crate) fn validate_skill_manifest_source(
     source: &str,
 ) -> Result<(), String> {
     let display_path = skill_dir.join(MANIFEST_FILE);
-    parse_manifest_tools(base, skill_dir, source, &display_path).map(|_| ())
+    parse_manifest_tools(base, skill_dir, source, &display_path, false).map(|_| ())
 }
 
 /// 校验 Manifest 后判断目标文件是否是任一入口在任一平台声明的脚本。
@@ -491,7 +473,7 @@ pub(crate) fn skill_manifest_references_script(
     target: &Path,
 ) -> Result<bool, String> {
     let display_path = skill_dir.join(MANIFEST_FILE);
-    let tools = parse_manifest_tools(base, skill_dir, source, &display_path)?;
+    let tools = parse_manifest_tools(base, skill_dir, source, &display_path, false)?;
     let safe_target = resolve_safe_path(base, target)
         .map_err(|error| format!("待删除脚本路径不安全: {error}"))?;
     Ok(tools
@@ -504,6 +486,7 @@ fn parse_manifest_tools(
     skill_dir: &Path,
     source: &str,
     display_path: &Path,
+    python_only: bool,
 ) -> Result<Vec<Arc<SkillEntrypointTool>>, String> {
     let manifest_sha256: [u8; 32] = Sha256::digest(source.as_bytes()).into();
     let manifest: SkillManifest = toml::from_str(source)
@@ -513,6 +496,12 @@ fn parse_manifest_tools(
     let mut tool_names = HashSet::new();
     let mut script_digests = HashMap::new();
     for entrypoint in manifest.entrypoints {
+        // APK 不打包 Node / shell 脚本。激活与执行前复核都应先过滤再检查文件；
+        // 清单整体摘要仍涵盖所有声明，管理工具写入时仍校验所有平台。
+        if python_only && (entrypoint.runtime != RuntimeKind::Python || entrypoint.exclude_from_apk)
+        {
+            continue;
+        }
         let tool = SkillEntrypointTool::from_manifest(
             base,
             skill_dir,
@@ -792,6 +781,10 @@ impl SkillEntrypointTool {
 
     /// 执行前重新解析当前 Manifest 并校验脚本内容，拒绝加载后发生的外部改写。
     pub fn revalidate_definition(&self) -> Result<(), String> {
+        self.revalidate_definition_for_host(apk_host_marker())
+    }
+
+    fn revalidate_definition_for_host(&self, python_only: bool) -> Result<(), String> {
         let current_manifest = resolve_safe_path(&self.base, &self.manifest_path)
             .map_err(|error| format!("Manifest 已失效: {error}"))?;
         if current_manifest != self.manifest_path {
@@ -808,7 +801,13 @@ impl SkillEntrypointTool {
                 self.name
             ));
         }
-        let tools = parse_manifest_tools(&self.base, &self.skill_dir, &source, &current_manifest)?;
+        let tools = parse_manifest_tools(
+            &self.base,
+            &self.skill_dir,
+            &source,
+            &current_manifest,
+            python_only,
+        )?;
         let current = tools
             .iter()
             .find(|tool| tool.name == self.name)
@@ -1031,6 +1030,21 @@ impl SkillEntrypointTool {
                 let lower = raw.to_ascii_lowercase();
                 if lower.starts_with("https://") || lower.starts_with("http://") {
                     return Ok(OsString::from(raw));
+                }
+                if let Some(id) = raw.strip_prefix("asset://") {
+                    if self.name == "skill__seedance_video__generate_video"
+                        && matches!(
+                            arg.name.as_str(),
+                            "image" | "video" | "audio" | "first_frame" | "last_frame"
+                        )
+                        && !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Ok(OsString::from(raw));
+                    }
+                    return Err(format!("参数 `{}` 不支持该 asset:// 素材 ID", arg.name));
                 }
                 let safe = self.resolve_input_path(raw)?;
                 if safe.exists() && !safe.is_file() {
@@ -2202,8 +2216,8 @@ script = "../outside.py"
         assert!(error.contains("相对路径"));
     }
 
-    #[test]
-    fn validates_constraints_and_normalizes_paths() {
+    #[tokio::test]
+    async fn validates_constraints_and_normalizes_paths() {
         let temp = tempfile::tempdir().unwrap();
         let input_file = temp.path().join("holding.png");
         std::fs::write(&input_file, b"image").unwrap();
@@ -2273,6 +2287,24 @@ flag = "--deep"
         assert_eq!(PathBuf::from(&argv[1]), input_file.canonicalize().unwrap());
         assert_eq!(argv[2], "--image");
         assert_eq!(argv[3], "HTTPS://example.com/image.png");
+
+        let project = tempfile::tempdir().unwrap();
+        let other_file = project.path().join("holding.png");
+        std::fs::write(&other_file, b"project image").unwrap();
+        crate::access::scope_turn(
+            rclaw_core::ToolAccess::Sandboxed,
+            crate::access::TurnWorkspace::Project(project.path().to_owned()),
+            async {
+                let argv = tool
+                    .validate_and_build_argv(&json!({"images": ["holding.png"]}))
+                    .unwrap();
+                assert_eq!(PathBuf::from(&argv[1]), input_file.canonicalize().unwrap());
+                assert!(tool
+                    .validate_and_build_argv(&json!({"images": [other_file]}))
+                    .is_err());
+            },
+        )
+        .await;
     }
 
     #[test]
@@ -2605,7 +2637,14 @@ max_items = 2
                 std::fs::read_dir(skill_dir.join("skills"))
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
-                    .find(|path| path.extension().and_then(|value| value.to_str()) == Some("md"))
+                    .map(|path| {
+                        if path.is_dir() {
+                            path.join("SKILL.md")
+                        } else {
+                            path
+                        }
+                    })
+                    .find(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "md"))
                     .expect("带 Manifest 的包必须至少包含一个 Skill 入口")
             };
             let tools = load_skill_entrypoints(&repository, &skill_md)
@@ -2614,7 +2653,7 @@ max_items = 2
             assert!(!tools.is_empty(), "{skill_name}");
             loaded += 1;
         }
-        assert!(loaded >= 20, "仅加载了 {loaded} 个 Skill Manifest");
+        assert!(loaded >= 27, "仅加载了 {loaded} 个 Skill Manifest");
     }
 
     #[test]
@@ -2634,21 +2673,11 @@ max_items = 2
             .join("../..")
             .canonicalize()
             .unwrap();
-        // 已知债务：手机端原生兜底包（pick-funds / read-macro / watch-positions）按
-        // 「文档教模型经 shell 直跑 scripts/*.py」设计，是 termux 侧实测可用的机制，
-        // 尚未迁移为 Manifest 工具（迁移需逐子命令建入口并在手机端回归）。迁移前
-        // 它们的文档豁免本守卫；其余包出现脚本路径引用仍然直接失败。
         const PENDING_MANIFEST_MIGRATION: &[&str] = &[
-            "pick-funds",
-            "read-macro",
-            "watch-positions",
             // zcode 生产力包（docx/xlsx/pptx/pdf，2026-10 移植）：按「文档教模型经
             // shell 直跑 scripts/*」设计（QA/校验脚本十几个、含 Node 运行时），
             // Manifest 迁移待办；迁移前豁免本守卫。
-            "docx",
-            "pdf",
-            "pptx",
-            "xlsx",
+            "docx", "pdf", "pptx", "xlsx",
         ];
         let executable_path =
             regex::Regex::new(r#"(?i)(?:scripts|tools)[/\\][^`"']+\.(?:py|js|mjs|sh|ps1)"#)
@@ -2656,6 +2685,13 @@ max_items = 2
         let mut files = Vec::new();
         collect_markdown(&repository.join("skills"), &mut files);
         for path in files {
+            // 三个包根的 README 是给维护者的安装/开发说明，不会作为技能指令注入。
+            if ["pick-funds", "read-macro", "watch-positions"]
+                .iter()
+                .any(|pkg| path == repository.join("skills").join(pkg).join("README.md"))
+            {
+                continue;
+            }
             if PENDING_MANIFEST_MIGRATION.iter().any(|pkg| {
                 path.components()
                     .any(|c| c.as_os_str().to_string_lossy() == *pkg)
@@ -2975,6 +3011,13 @@ runtime = "node"
 script = "scripts/run.mjs"
 
 [[entrypoints]]
+name = "desktop-python"
+description = "需要本机安装外部软件"
+runtime = "python"
+script = "scripts/run.py"
+exclude_from_apk = true
+
+[[entrypoints]]
 name = "setup"
 description = "shell 入口"
 runtime = "platform_shell"
@@ -2982,12 +3025,82 @@ script = "scripts/setup.sh"
 windows_script = "scripts/setup.ps1"
 "#,
         );
-        let tools = load_skill_entrypoints(temp.path(), &skill)
+        let tools = load_skill_entrypoints_for_host(temp.path(), &skill, false)
             .unwrap()
             .unwrap();
-        assert_eq!(tools.len(), 3, "桌面不设标记时必须完整返回");
-        let filtered = filter_tools_for_host_flag(tools, true);
+        assert_eq!(tools.len(), 4, "桌面不设标记时必须完整返回");
+        for file in ["run.mjs", "setup.sh", "setup.ps1"] {
+            std::fs::remove_file(skill.parent().unwrap().join("scripts").join(file)).unwrap();
+        }
+        assert!(load_skill_entrypoints_for_host(temp.path(), &skill, false).is_err());
+        let filtered = load_skill_entrypoints_for_host(temp.path(), &skill, true)
+            .unwrap()
+            .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name(), "skill__demo_skill__analyze");
+        filtered[0].revalidate_definition_for_host(true).unwrap();
+        std::fs::remove_file(skill.parent().unwrap().join("scripts/run.py")).unwrap();
+        assert!(filtered[0].revalidate_definition_for_host(true).is_err());
+    }
+
+    #[test]
+    fn apk_bundled_python_scripts_activate_and_revalidate() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let temp = tempfile::tempdir().unwrap();
+        for (name, count) in [("glmv-stock-analyst", 5), ("glmv-pdf-to-ppt", 2)] {
+            let source = repository.join(name);
+            let dest = temp.path().join("skills").join(name);
+            std::fs::create_dir_all(dest.join("scripts")).unwrap();
+            for filename in ["SKILL.md", MANIFEST_FILE] {
+                std::fs::copy(source.join(filename), dest.join(filename)).unwrap();
+            }
+            for entry in std::fs::read_dir(source.join("scripts")).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().extension().is_some_and(|ext| ext == "py") {
+                    std::fs::copy(entry.path(), dest.join("scripts").join(entry.file_name()))
+                        .unwrap();
+                }
+            }
+            let tools = load_skill_entrypoints_for_host(temp.path(), &dest.join("SKILL.md"), true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(tools.len(), count, "{name}");
+            for tool in tools {
+                assert_eq!(tool.runtime, RuntimeKind::Python);
+                tool.revalidate_definition_for_host(true).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn seedance_assets_are_not_converted_to_local_paths() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let tools = load_skill_entrypoints(&root, &root.join("skills/seedance-video/SKILL.md"))
+            .unwrap()
+            .unwrap();
+        let generate = tools
+            .iter()
+            .find(|tool| tool.name.ends_with("__generate_video"))
+            .unwrap();
+        for (key, value) in [
+            ("image", json!(["asset://image-1"])),
+            ("video", json!(["asset://video-1"])),
+            ("audio", json!(["asset://audio-1"])),
+            ("first_frame", json!("asset://first_frame-1")),
+            ("last_frame", json!("asset://last_frame-1")),
+        ] {
+            let argv = generate
+                .validate_and_build_argv(&json!({"save":"out.mp4", (key):value}))
+                .unwrap();
+            assert!(argv.contains(&OsString::from(format!("asset://{key}-1"))));
+        }
+        for bad in ["asset://", "asset://../x", "asset://a/b", "asset://x y"] {
+            assert!(generate
+                .validate_and_build_argv(&json!({"save":"out.mp4","video":[bad]}))
+                .is_err());
+        }
     }
 }

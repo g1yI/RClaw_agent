@@ -1,8 +1,8 @@
 ---
 name: glmv-doc-based-writing
-description:
-  Write a textual content based on given document(s) and requirements, using ZhiPu GLM-V multimodal model.
-  Read and comprehend one or multiple documents (PDF/DOCX), write a content in Markdown format according to the specified requirements. Use when the user wants to draft a paper/article/essay/report/review/post/brief/proposal/plan, etc. Do not process an attachment alone; ask first when the current message and recent context do not specify the desired writing task.
+description: >
+  根据已有文档和明确要求撰写新文章、报告、提案或计划，输出 Markdown。仅需摘要用 glmv-caption。
+  Draft from one or more documents. Ask first if an attachment has no stated writing goal.
 ---
 
 # GLM-V Document-Based Writing Skill

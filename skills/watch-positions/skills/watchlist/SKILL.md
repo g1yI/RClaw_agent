@@ -1,6 +1,6 @@
 ---
 name: watchlist
-description: Create, update, inspect, and validate persistent watchlists stored as JSON files. Triggers on "自选股", "watchlist", "监控清单", "add to my list", "把XX加入监控", "建一个组合清单", "加入自选".
+description: 创建、更新或查看股票自选清单，核对标的代码与交易市场。 Triggers on "自选股", "watchlist", "监控清单", "add to my list", "把XX加入监控", "建一个组合清单", "加入自选".
 ---
 
 # Watchlist Management
@@ -18,7 +18,7 @@ description: Create, update, inspect, and validate persistent watchlists stored 
 
 - 接受带后缀代码——沪深 `.SH`/`.SZ`、港股 `.HK`、美股 `.O`/`.N`——或公司简称/别名。
 - 有 MCP 时:用 `hexin-stock__search_stocks`(query = 简称)解析。
-- 无 MCP 时:用兜底脚本 `python "<skills_dir>/watch-positions/scripts/ak_fallback.py" quotes --codes <猜测代码>`,
+- 无 MCP 时:用包内动态工具 `skill__watch_positions__quotes`，用 `codes` 传入检索到的候选代码,
   从返回的 `名称` 列确认简称与代码对得上;查不到再换拼音/别名重试一次。
 - 名称歧义(多处上市、A/H 双重上市)时,先问用户要哪只再写入。
 - **绝不凭记忆猜代码**——始终用一次实时查询确认代码与简称,并把解析结果回读给用户。

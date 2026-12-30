@@ -1,6 +1,6 @@
 ---
 name: report-render
-description: Build paginated research deliverables (PDF, or DOCX where the reader edits the file) with correct CJK rendering, density-sized charts, clickable [n] citations, and a mandatory render-and-inspect gate. Use when a report, industry primer, earnings update, diligence report, working paper, memo, or any multi-page analyst deliverable must be produced as a file rather than chat text. Triggers on "出一份PDF", "导出报告", "生成研报", "报告存成文件", "导出Word", "存成docx", "给个可编辑版本", "export as PDF", "as a Word document", "build the report", "把报告存到".
+description: 金融研究报告导出 PDF 或 DOCX，检查中文排版、引用和分页。 Triggers on "出一份PDF", "导出报告", "生成研报", "报告存成文件", "导出Word", "存成docx", "给个可编辑版本", "export as PDF", "as a Word document", "build the report", "把报告存到".
 ---
 
 # Report Render
@@ -9,7 +9,7 @@ Builds the file. Everything about turning analysis into a document a
 professional would put their name on — page furniture, CJK fonts, figure
 sizing, citation links — and then proves it worked by rendering every page.
 
-Use this skill whenever the deliverable is a **file**. For short-form output
+Use this skill for financial research delivered as a PDF or DOCX. For short-form output
 that lives in the conversation, Markdown is the right answer and this skill is
 not needed.
 
@@ -17,14 +17,14 @@ not needed.
 
 **动手前先过这道门,过了才允许继续往下读执行部分:**
 
-1. **Termux/Android 判定**:执行路径含 `/data/data/com.termux`,或 Python 位于
+1. **Termux/Android 判定**:当前为 Android APK、执行路径含 `/data/data/com.termux` 或 Python 位于
    Termux 前缀下 → **本技能整体不可用**。它的依赖(reportlab、pypdfium2、
    matplotlib、无头 LibreOffice)在 Android 上装不齐或根本没有,降级方案是
    **把交付物写成 Markdown 文件**(保留完整的结构:标题层级、表格、`[n]` 引注、
    `## 来源`、`## 覆盖范围与局限`),并在交付消息第一句说明「当前平台不支持
    PDF/DOCX 渲染管线,已交付 Markdown 版本」。**禁止在 Termux 上尝试
    `pip install reportlab pypdfium2 matplotlib`**——浪费时长且注定失败。
-2. **桌面/服务器缺失依赖**:先 `python -c "import reportlab, pypdfium2, matplotlib"`
+2. **桌面/服务器缺失依赖**:先 `python -c "import reportlab, pypdfium2, matplotlib, fontTools, pypdf, PIL"`
    探测。缺依赖且环境允许安装时,`pip install -r <本技能目录>/scripts/requirements.txt`;
    环境不允许安装(无网络/受管环境)→ 同样降级为 Markdown 文件交付,如实说明。
 3. **中文字体**:本技能找不到 CJK 字体是**硬错误**(设计如此,防止空白中文 PDF)。
@@ -390,8 +390,10 @@ outright.
 
 ### Step 3: Verify — not optional
 
-```bash
-python -m fin_report.verify "$DELIVER/报告.pdf" --render "$BUILD/qa"
+Call `skill__watch_positions__verify_report` with paths relative to the workspace.
+
+```json
+{"report":"deliver/报告.pdf","render":"build/qa"}
 ```
 
 Fails the build on: unembedded non-standard fonts (the blank-CJK trap), zero CJK
@@ -435,8 +437,8 @@ to whoever signs off the build. It is a byproduct, and Step 5 applies to it.
 
 **A .docx goes through the same command**, and the report comes back in two parts:
 
-```bash
-python -m fin_report.verify "$DELIVER/备忘.docx" --render "$BUILD/qa"
+```json
+{"report":"deliver/备忘.docx","render":"build/qa"}
 ```
 
 - **Structural**, always: `[n]` anchored to a real bookmark, external URLs as
@@ -451,7 +453,7 @@ python -m fin_report.verify "$DELIVER/备忘.docx" --render "$BUILD/qa"
   renders 🔴 faithfully instead of turning it into a `.notdef` box.
   `references/docx.md` carries the full PDF-vs-DOCX constraint table, including
   which three checks are deliberately absent and why.
-- **Layout**, only through LibreOffice: `soffice` converts the file into the QA
+- **Layout**, only through LibreOffice: `soffice` converts the file into a private temporary
   directory and every geometry check runs on the conversion, per-page PNGs
   included. **With no LibreOffice the command exits 3** (`pagination_unavailable`)
   and states that blank pages, foot gaps and the visual gate were never measured.
@@ -463,7 +465,8 @@ unpaginated document is claiming a gate it did not run.
 
 ### Step 4: Visual acceptance gate — canary then per-page review
 
-`--render` writes `<BUILD>/qa/p01.png …`. **This is the only gate for most of what
+`--render` writes `<BUILD>/qa/p01.png …`. Choose a fresh directory for each run.
+Existing page images are never overwritten. **This is the only gate for most of what
 a reader will actually see.** Step 3 passes on visibly-wrong documents — during
 this skill's own construction it passed while a chart title printed twice, a table
 drew vertical rules the house style forbids, and a cover subtitle straddled the
@@ -536,12 +539,8 @@ that directory cannot tell which file is the report.
 Build the scaffolding **into a subdirectory you then remove**, never beside the
 deliverable:
 
-```bash
-python build_report.py                     # → $DELIVER/报告.pdf, plus $BUILD/
-python -m fin_report.verify "$DELIVER/报告.pdf" --render "$BUILD/qa"
-# look at $BUILD/qa/p01.png … (Step 4), then:
-rm -rf "$BUILD"
-```
+Build the report, call `skill__watch_positions__verify_report` as in Step 3,
+and inspect the previews in Step 4. Clean up only the scratch files created for this task.
 
 What must not be in the delivered directory when you hand it over:
 
@@ -552,11 +551,8 @@ What must not be in the delivered directory when you hand it over:
   separately
 - `p1.pdf`, `p2.pdf`, … — single-page splits from a page-by-page inspection
 - `selftest.pdf` and any other self-test output
-- **the PDF LibreOffice converted a .docx into**, and its `profile/` directory —
-  QA intermediates, possibly with substituted fonts. This one is the easiest to
-  hand over by accident, because it sits beside the deliverable with the same stem
-  and reads as "a PDF version too". If the user wants a PDF as well, build one with
-  `Report`; do not ship the conversion.
+- LibreOffice's temporary PDF and profile are cleaned automatically.
+  If the user wants a PDF as well, build one with `Report`.
 - the build script, `requirements.txt`, vendored fonts, `__pycache__`
 
 Then confirm it: list `DELIVER`, check the report is there and the scaffolding is
@@ -588,15 +584,8 @@ how a blank Chinese PDF ships.
 
 ## Self-test
 
-After changing anything under `scripts/fin_report/`, or once in a new
-environment to confirm a font can be found:
-
-```bash
-python <this-skill-dir>/scripts/selftest.py /tmp/fin_report_selftest
-```
-
-This is a development gate, not a deliverable — write it to a scratch directory
-and never to `DELIVER`.
+For changes to the renderer or environment, see the developer self-test in
+`watch-positions/README.md`. Keep test output separate from the deliverables.
 
 Builds a small report exercising every block **and a small DOCX exercising the
 same blocks**, then asserts on the built files:

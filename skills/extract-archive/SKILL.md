@@ -1,11 +1,11 @@
 ---
 name: extract-archive
-description: 解压常见格式的压缩包：zip、tar、tar.gz/tgz、tar.bz2/tbz2、tar.xz/txz，以及单文件 .gz/.bz2/.xz。自动防护路径穿越（zip slip）、修正 Windows 中文 zip 文件名乱码，输出解压清单。当用户发来压缩包要"解压 / extract / 解开 / 压缩包里有什么"时触发。7z/rar 不支持。
+description: ZIP、tar、gz 等压缩包。查看包里有什么只用 list；明确要求解压才用 extract，保留已有文件。
 ---
 
 # 解压压缩包（extract-archive）
 
-把压缩包解到 agent 工作区目录，支持 zip 与全系列 tar、单文件 gz/bz2/xz。
+桌面和 APK 均可通过 Python 动态工具处理，无需 shell。
 
 ## 何时使用
 
@@ -14,15 +14,21 @@ description: 解压常见格式的压缩包：zip、tar、tar.gz/tgz、tar.bz2/t
 
 ## 如何使用
 
-先 read 本 SKILL.md 激活 Manifest，然后调用动态工具：
+先 read 本 SKILL.md 激活 Manifest。只问“包里有什么”、查看目录或列文件时，仅调用只读工具，不解压：
+
+```
+skill__extract_archive__list(archive="uploads/pkg.zip")
+```
+
+明确要求解压或取出文件时才调用：
 
 ```
 skill__extract_archive__extract(archive="uploads/pkg.tar.gz")
 skill__extract_archive__extract(archive="uploads/pkg.zip", dest="work/pkg")
 ```
 
-- `archive`（必填）：压缩包路径（相对工作区，如 `uploads/xxx.zip`）
-- `--dest`（可选）：目标目录；缺省解到压缩包同目录下以主干命名的子目录
+- `archive` 和 `dest` 相对 agent 存储根解析。项目模式下先核对输入位置，不能假定项目目录下的同名路径指向同一文件。
+- `dest`（仅解压可选）：新目录或空目录；缺省解到压缩包同目录下以主干命名的子目录
   （`uploads/pkg.tar.gz` → `uploads/pkg/`）
 
 ## 支持格式
@@ -35,12 +41,10 @@ skill__extract_archive__extract(archive="uploads/pkg.zip", dest="work/pkg")
 ## 安全与乱码
 
 - 解压前做路径穿越防护（zip slip / tar 成员含 `..`、绝对路径、盘符的条目会被跳过并警告）
-- tar 用 Python data 过滤器：拒绝符号链接外逃、设备文件
-- Windows 产出的中文 zip（GBK 文件名）自动修正名字，不会出现乱码文件
+- tar 只解压普通文件和目录，跳过链接和设备文件
+- Windows 产出的中文 zip 尝试按 GBK 等编码修正名字
 
 ## 注意事项
 
-- 安卓上也可以直接用 shell 的 `tar -xzf`，但部分 ROM 的 toybox tar 解"外来
-  uid"的包会报 chown 错误（文件其实已解出）——优先用本 skill，稳定无此怪癖
-- 目标目录已存在的同名文件会被覆盖
-- 输出包含目标目录路径与顶层条目清单，据此继续 read / list 处理里面的文件
+- 目标目录非空时停止，改用新目录并告知用户。不要删除旧文件来重试。
+- 解压完成后依据目标目录路径与顶层条目清单继续处理文件。

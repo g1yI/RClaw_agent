@@ -18,7 +18,7 @@
 | `skills/event-monitor` | 事件扫描:公告、业绩预告、质押、解禁,按严重度分级 |
 | `skills/report-render` | 分页 PDF / 可编辑 DOCX 交付物,CJK 渲染 + `[n]` 链接引注 + 强制渲染自检 |
 | `skills/xlsx-author` | 专业 .xlsx:公式/配色规范、Class A/B 溯源、交付前重算检查 |
-| `scripts/ak_fallback.py` | akshare(东财/巨潮)兜底数据脚本:quotes/hist/index/events/announcements/news |
+| `skill.toml` | 公开数据入口 quotes、hist、index、index-hist、events、announcements、news，以及工作簿重算和报告验证 |
 
 ## 数据源双轨
 
@@ -62,6 +62,10 @@ X-Bigmodel-Authorization = "Bearer <bigmodel OAuth access token>"
 可解密出当前值、就地更新两组 headers(注释保真)并实测网关;更新后重启 rclaw 生效。
 
 ## 平台支持
+
+Android APK 使用内置 Python 执行七个数据入口。APK 不注册 `recalc` 和 `verify-report`，无法完成文件生成时保留带来源的 Markdown 报告。
+
+开发者修改渲染器后，可从仓库根目录运行 `python skills/watch-positions/skills/report-render/scripts/selftest.py <临时输出目录>` 做离线回归，目录应与正式交付目录分开。
 
 | | Windows 桌面版 | Termux(rclaw-cli) |
 |---|---|---|

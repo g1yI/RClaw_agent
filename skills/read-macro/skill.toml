@@ -1,0 +1,86 @@
+manifest_version = 1
+
+[skill]
+name = "read-macro"
+
+[[entrypoints]]
+name = "macro"
+description = "查询宏观序列和最新观测值。"
+runtime = "python"
+script = "scripts/macro_fallback.py"
+fixed_args = ["--skill-output", "macro"]
+
+[[entrypoints.arguments]]
+name = "series"
+type = "string"
+description = "用英文逗号分隔 cpi、ppi、pmi、gdp、m2、shrzgm、lpr、reserves 中的一项或多项。"
+required = true
+flag = "--series"
+
+[[entrypoints.arguments]]
+name = "rows"
+type = "integer"
+description = "每条序列最近行数，默认 14。"
+flag = "--rows"
+minimum = 1
+
+[[entrypoints]]
+name = "rate"
+description = "查询中美国债收益率。"
+runtime = "python"
+script = "scripts/macro_fallback.py"
+fixed_args = ["--skill-output", "rate"]
+
+[[entrypoints.arguments]]
+name = "rows"
+type = "integer"
+description = "最近行数，默认 12。"
+flag = "--rows"
+minimum = 1
+
+[[entrypoints]]
+name = "index-value"
+description = "查询指数 PE 分位与最新 PB。"
+runtime = "python"
+script = "scripts/macro_fallback.py"
+fixed_args = ["--skill-output", "index-value"]
+
+[[entrypoints.arguments]]
+name = "symbol"
+type = "string"
+description = "指数名称，默认沪深300。"
+flag = "--symbol"
+
+[[entrypoints.arguments]]
+name = "pe_col"
+type = "string"
+description = "PE 列名，默认滚动市盈率。"
+flag = "--pe-col"
+
+[[entrypoints]]
+name = "index-hist"
+description = "查询六位代码指数的历史收盘价。按最多 1 个自然年分段，含首尾不超过 366 天。"
+runtime = "python"
+script = "scripts/macro_fallback.py"
+fixed_args = ["--skill-output", "index-hist"]
+
+[[entrypoints.arguments]]
+name = "symbol"
+type = "string"
+description = "指数六位代码，如 000300。"
+required = true
+flag = "--symbol"
+
+[[entrypoints.arguments]]
+name = "start"
+type = "string"
+description = "开始日期 YYYY-MM-DD。"
+required = true
+flag = "--start"
+
+[[entrypoints.arguments]]
+name = "end"
+type = "string"
+description = "结束日期 YYYY-MM-DD。"
+required = true
+flag = "--end"

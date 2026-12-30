@@ -79,14 +79,14 @@ else
     info "Install: npm install -g docx"
     echo ""
     if [ -t 0 ]; then
-        read -p "  Install now? [Y/n] " -n 1 -r REPLY
+        read -p "  Install now? [y/N] " -n 1 -r REPLY
         echo ""
-        REPLY=${REPLY:-Y}
+        REPLY=${REPLY:-N}
     else
         warn "Non-interactive mode — skipping auto-install."
         REPLY=N
     fi
-    if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
         npm install -g docx 2>/dev/null && ok "Installed: docx" || fail "npm install failed"
     fi
 fi
@@ -152,23 +152,22 @@ done
 if [ ${#MISSING_PY[@]} -gt 0 ]; then
     echo ""
     if [ -t 0 ]; then
-        read -p "  Install missing Python packages? [Y/n] " -n 1 -r REPLY
+        read -p "  Install missing Python packages? [y/N] " -n 1 -r REPLY
         echo ""
-        REPLY=${REPLY:-Y}
+        REPLY=${REPLY:-N}
     else
         warn "Non-interactive mode — skipping auto-install. Run interactively or install manually."
         REPLY=N
     fi
-    if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
         python3 -m pip install -q "${MISSING_PY[@]}" 2>/dev/null \
             || python3 -m pip install -q --user "${MISSING_PY[@]}" 2>/dev/null \
-            || python3 -m pip install -q --break-system-packages "${MISSING_PY[@]}" 2>/dev/null \
             || { fail "pip install failed. Try manually: pip install ${MISSING_PY[*]}"; }
         ok "Installed: ${MISSING_PY[*]}"
     fi
 fi
 
-# ── LibreOffice (install-on-demand, NOT substitutable) ──
+# ── LibreOffice (on demand) ──
 echo ""
 echo "--- LibreOffice (.doc→.docx, DOCX→PDF, visual verification) ---"
 if command -v soffice &>/dev/null; then
@@ -176,32 +175,7 @@ if command -v soffice &>/dev/null; then
     ok "libreoffice ($LO_VER)"
 else
     warn "libreoffice not installed — REQUIRED for .doc→.docx, DOCX→PDF, visual checks"
-    info "You MUST install it. FORBIDDEN: using Word/WPS/Pages instead of installing,"
-    info "or skipping the PDF/visual check. A large download is NOT a reason to skip."
-    info "REQUIRED: explain the necessity to the user, say the package is large, THEN install."
-    info "PREFERRED source (fast in China, current build): Tsinghua TUNA mirror"
-    info "  https://mirrors.tuna.tsinghua.edu.cn/libreoffice/libreoffice/stable/26.8.0/"
-    info "  Pick the subdir for this platform/arch ($(uname -m)):"
-    info "    Linux deb  -> deb/x86_64/ or deb/aarch64/   (tar -xzf, then dpkg -i */DEBS/*.deb)"
-    info "    Linux rpm  -> rpm/x86_64/"
-    info "    macOS      -> mac/aarch64/ (Apple Silicon) or mac/x86_64/ (Intel)  (.dmg)"
-    info "  If 26.8.0 is gone, pick the newest version under .../libreoffice/stable/"
-    info "Package-manager FALLBACK (only if the mirror is unreachable):"
-    case "$(uname -s)" in
-        Darwin) info "  brew install --cask libreoffice" ;;
-        Linux)  info "  sudo apt install libreoffice-core  (Debian/Ubuntu)" ;;
-    esac
-    info "AFTER installing, REGISTER the binary on PATH -- the method differs per OS:"
-    case "$OS" in
-        Darwin) info "  sudo ln -sf /Applications/LibreOffice.app/Contents/MacOS/soffice /usr/local/bin/soffice"
-                info "  (Apple Silicon: use /opt/homebrew/bin/soffice if /usr/local/bin is not on PATH)" ;;
-        Linux)  info "  sudo ln -sf /opt/libreoffice*/program/soffice /usr/local/bin/soffice" ;;
-    esac
-    info "  then re-verify: soffice --version"
-    info "An install left off PATH looks 'not installed' next run and gets reinstalled"
-    info "needlessly. If soffice already exists on disk but is off PATH, just link it."
-    info "Another program is allowed ONLY after an install attempt has FAILED. Report it."
-    info "No install attempt = no substitute program."
+    info "Check existing installations first; install only with authorization. See env_setup/setup.md."
 fi
 
 # ── Summary ──
@@ -210,5 +184,5 @@ echo "============================================"
 echo "  Setup complete."
 echo "  Core: Node.js + docx (npm)"
 echo "  Post-processing: Python + defusedxml"
-echo "  On-demand (not substitutable): LibreOffice"
+echo "  On-demand: LibreOffice"
 echo "============================================"

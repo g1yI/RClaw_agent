@@ -425,7 +425,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         raise ValueError("output_html and --input are required unless --self-test is used")
     input_path = args.input.expanduser().resolve()
     output_path = args.output_html.expanduser().resolve()
-    if input_path == output_path:
+    if input_path == output_path or (output_path.exists() and output_path.samefile(input_path)):
         raise ValueError("output_html must be different from the Markdown input path")
     try:
         output_path.relative_to(SKILL_DIR)

@@ -1,10 +1,8 @@
 ---
 name: glmocr-sdk
 description: >
-  使用脚本批量解析本地图片、PDF 和扫描文档，返回 GLM-OCR 的 Markdown 与结构化 JSON。
-  用户明确要求通过 GLM-OCR SDK 批量提取文字、表格、公式、版面区域或坐标时使用。
-  仅收到附件且当前消息与紧邻上下文没有处理目标时先询问，不调用动态工具或 API。在 Termux
-  上自动改用同仓库的官方 GLM-OCR API 客户端，不安装不兼容的 SDK；不用于音频转写或普通照片描述。
+  批量 OCR，多张本地图片或 PDF 转 Markdown，逐份放在 JSON 中。远程 URL 用 glmocr。
+  复用 GLM-OCR API 客户端，支持 Termux 和 Android APK。仅收到附件且目标不明时先询问。
 ---
 
 # GLM-OCR SDK for RClaw
@@ -55,7 +53,7 @@ Termux 上不可用的 SDK 原生组件。
 
 `backend=termux-direct-api` 表示使用仓库内 GLM-OCR API 脚本；所有模型交互仍由脚本完成。
 
-将 `results` 中的 Markdown/结构化区域交给宿主 Agent 继续整理。文字/JSON 结果直接回复；
+逐份读取 `results[].text` 中的 Markdown。工具的 `output` 保存 JSON，用户需要 Markdown 文件时另存提取后的文字。文字/JSON 结果直接回复；
 若用户要求保存结果，逐字复用结构化字段 `output` 对应的实际文件路径；工具已从 workspace 启动，
 不得再添加 `agent/` 前缀。RClaw 会注入真实来源 channel，不要手填或猜测。先读取
 `skills/glm-master-skill/SKILL.md`，再调用 `skill__glm_master_skill__publish_media`，传入

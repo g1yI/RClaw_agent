@@ -1,15 +1,8 @@
 ---
 name: seedance-video
-description:
-  Generate and edit videos using Volcano Ark Doubao Seedance 2.5. Supports
-  text-to-video up to 30s with synced audio, first-frame / first-and-last-frame
-  to video, omni-reference generation (subject/style/motion/audio from up to 50
-  image/video/audio assets), video editing (replace subject, add/remove objects,
-  inpainting, audio edits with timestamps), video extension (forward/backward,
-  multi-round), draft mode two-step delivery, and chained clips via last-frame
-  reuse. Use this skill when the user wants to generate, edit, extend, or remix
-  videos, 生成视频, 文生视频, 图生视频, 首帧, 首尾帧, 视频编辑, 视频延长,
-  全模态参考, generate video, video to video, edit video.
+description: >
+  Seedance 2.5 文生视频、首尾帧生成、多模态参考、视频编辑和延长。只改提示词用 sd25-pe。
+  Generate, edit or extend video with image, video or audio references. Supports draft previews and chained clips.
 ---
 
 # Seedance 2.5 视频生成技能
@@ -133,6 +126,8 @@ priority/execution_expires_after/safety_identifier；不支持 web_search/mute�
 ```
 
 返回的 `saved_last_frame`（JPEG）作为下一次的 `--first-frame` 传入即可。
+如果返回 `last_frame_error`，主视频已保存。有 `last_frame_url` 时可单独补取尾帧。
+主视频下载失败时，用返回的 `task_id` 调用 `check_task` 重新下载，避免重复生成和计费。
 
 ### 查询 / 取消任务
 
@@ -169,7 +164,7 @@ saved: false`（退出码 0）——这是正常的中间态，不是工具执�
 | `ratio` | 否 | `16:9`/`4:3`/`1:1`/`3:4`/`9:16`/`21:9`/`adaptive`（默认 adaptive） |
 | `duration` | 否 | `-1` 智能选择（默认）或 4-30 秒 |
 | `task_type` | 否 | `auto`/`reference`/`edit`/`extend`，显式指定可前置校验 |
-| `mute` | 否 | `true` 无声视频（默认有声） |
+| `mute` | 否 | `true` 强制静音，省略或为 `false` 时沿用配置 `generate_audio` |
 | `watermark` | 否 | `true` 加「AI 生成」水印（默认不加） |
 | `output_format` | 否 | `mp4`/`mov`（默认 mp4） |
 | `return_last_frame` | 否 | `true` 附带尾帧 JPEG |

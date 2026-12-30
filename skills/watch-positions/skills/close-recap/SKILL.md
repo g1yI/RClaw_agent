@@ -1,6 +1,6 @@
 ---
 name: close-recap
-description: After-close (or after any session) recap of a watchlist — per-name moves, market/sector context, move attribution against disclosed events, and a decision-first summary. Triggers on "盘后复盘", "今天怎么样", "recap", "收盘总结", "为什么涨/跌", "move attribution", "daily wrap", "复盘".
+description: 盘后复盘股票清单，解释当日涨跌、基准差异与披露事件。盘中快照用 intraday-watch。 Triggers on "盘后复盘", "今天怎么样", "recap", "收盘总结", "为什么涨/跌", "move attribution", "daily wrap", "复盘".
 ---
 
 # After-Close Recap
@@ -24,7 +24,7 @@ description: After-close (or after any session) recap of a watchlist — per-nam
 
 - MCP:`hexin-stock__get_stock_performance`(`codes` + `indicators=收盘价,涨跌幅,成交量,换手率`
   + 日期区间;按交易日历过滤),主体用简称,回读 `证券代码`。
-- 兜底轨:`ak_fallback.py hist --code ... --start ... --end ...` 逐只拉,自行计算单日涨跌幅
+- 兜底轨:`skill__watch_positions__hist` 传入 `code`、`start`、`end` 逐只拉,自行计算单日涨跌幅
   (标 `[测算]`,基于东财收盘价)。
 - 缺失或停牌的标的如实报告,永不补数。
 

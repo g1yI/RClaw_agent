@@ -1,10 +1,8 @@
 ---
 name: glm-master-skill
-description: |
-  RClaw 中的 GLM 官方技能导航与运行规范。用于在 GLM-OCR、GLM-Image、GLM-5V-Turbo
-  图片/视频/文档理解、定位、简历筛选、基于文档写作、PDF 转演示/网页、PRD 开发、股票分析
-  和网页视觉复刻等能力之间选择正确的本地 skill。该 skill 只负责路由与说明，不直接调用 API。
-  仅收到附件、媒体 URL 或文件路径且用户意图不明时也使用本路由：先询问处理目标，不调用动态工具或 API。
+description: >
+  为图片、视频、文档选择 GLM 技能并发布成品。只有附件且意图不明时先询问，禁止读取或上传。
+  不直接调用模型 API。按用户目标选择 OCR、视觉分析、写作、简历筛选、PDF 转换、股票研究或生图。
 ---
 
 # GLM Skills for RClaw
@@ -12,7 +10,7 @@ description: |
 > **RClaw 移植说明：** 本目录基于智谱官方 `zai-org/GLM-skills` 移植，并针对 RClaw 的
 > workspace 路径、Termux/POSIX Python 命令、共享 TOML 配置和按需 HTML 交付做了修改。
 
-本 skill 只做能力路由。确定目标后，继续读取并执行对应目录下的 `SKILL.md`。
+本 skill 负责能力路由和成品发布。确定目标后，继续读取并执行对应目录下的 `SKILL.md`。
 
 ## 外部 channel 附件意图门禁（强制）
 
@@ -58,8 +56,8 @@ description: |
 - `[glm_ocr]`：GLM-OCR 专用模型、端点、超时和重试。
 - `[glm_image]`：GLM-Image 专用模型、端点、尺寸、质量、水印、超时和重试。
 
-`glm5v-multimodal`、Caption、文档写作、Prompt、简历、Grounding、OCR 和 GLM-Image
-动态工具直接发起模型 API 请求；PDF→PPT/Web、PRD→App、网页复刻和 OCR 批处理等复合 Skill
+`glm5v-multimodal`、Caption、文档写作、Prompt、简历、OCR 和 GLM-Image
+动态工具直接发起模型 API 请求。PDF→PPT/Web 和 OCR 批处理等复合 Skill
 由其固定实现复用底层能力。两种方式都不会让宿主 Agent 直接调用或模拟 GLM。
 
 ## 能力路由
@@ -68,10 +66,10 @@ description: |
 |---|---|
 | 没有专用流程覆盖的视觉问答、多图对比、图表/文档问答，或用户明确点名通用入口 `glm5v-multimodal` | `glm5v-multimodal` |
 | 图片、视频或文档的描述与摘要 | `glmv-caption` |
-| 从图片反推文生图或文生视频提示词 | `glmv-prompt-gen` |
+| 从图片或视频反推文生图或文生视频提示词 | `glmv-prompt-gen` |
 | 根据文档要求撰写新内容 | `glmv-doc-based-writing` |
 | 简历批量筛选、评分、排序 | `glmv-resume-screen` |
-| PDF 转 PowerPoint（`.pptx`） | `glmv-pdf-to-ppt` |
+| PDF 转 PowerPoint（`.pptx`） | `glmv-pdf-to-ppt`，桌面或 Termux 可生成成品，Android APK 仅支持渲染和裁剪 |
 | PDF 转网页 | `glmv-pdf-to-web` |
 | 股票研究与多模态子智能体图表分析 | `glmv-stock-analyst` |
 | 通用 OCR 与版面解析 | `glmocr` |
@@ -81,7 +79,7 @@ description: |
 | Termux 兼容的 GLM-OCR 批处理入口 | `glmocr-sdk` |
 | 文生图 | `glm-image-gen` |
 
-专用 skill 与 `glm5v-multimodal` 同时可能匹配时，始终选择专用 skill；通过动态工具复用
+除非用户明确点名通用入口，专用 skill 与 `glm5v-multimodal` 同时匹配时优先选择专用 skill。通过动态工具复用
 `glm5v-multimodal` 不改变路由结果。`glm5v-multimodal` 是本次为 RClaw
 补充的通用兜底入口；`glmv-stock-analyst` 保留仓库中已有的 RClaw 增强版本，其余目录来自
 上述官方提交并加入 RClaw 适配说明。

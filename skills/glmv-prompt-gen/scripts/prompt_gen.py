@@ -31,6 +31,7 @@ if str(MASTER_SCRIPTS) not in sys.path:
 
 from glm5v_stream import GLM5VStreamError, post_stream_json
 from glm5v import image_dimensions
+from glm_output import checked_output, open_text_output
 from glm_config import (
     ConfigError,
     DEFAULT_CONFIG_PATH,
@@ -564,6 +565,8 @@ def main():
     args = parser.parse_args()
 
     try:
+        inputs = [value.strip() for value in args.images or []]
+        output_path = checked_output(args.output, [*inputs, args.config])
         result = generate(
             images=args.images,
             videos=args.videos,
@@ -578,11 +581,8 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=indent))
         sys.exit(1)
 
-    if args.output:
-        # 允许调用方直接指定尚不存在的嵌套输出目录。
-        output_path = Path(args.output).resolve()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w", encoding="utf-8") as f:
+    if output_path:
+        with open_text_output(output_path) as f:
             f.write(result.get("result", ""))
         print(f"Result saved to: {output_path}", file=sys.stderr)
     else:

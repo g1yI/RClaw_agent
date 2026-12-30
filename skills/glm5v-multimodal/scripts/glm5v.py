@@ -27,6 +27,7 @@ MASTER_SCRIPTS_DIR = SKILL_DIR.parent / "glm-master-skill" / "scripts"
 if str(MASTER_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(MASTER_SCRIPTS_DIR))
 
+from glm_output import checked_output, open_text_output  # noqa: E402
 from glm_config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     ConfigError,
@@ -762,7 +763,9 @@ def main():
         raise _validation_error(preflight_errors)
     assert user_prompt is not None and media is not None and config is not None
 
-    output_path = Path(args.output).resolve() if args.output else None
+    output_path = checked_output(args.output, [
+        args.config, args.prompt_file, *media["local_images"], *media["local_videos"], *media["local_files"],
+    ])
     if args.dry_run:
         result = {
             "endpoint": api_endpoint(config["base_url"], "/chat/completions"),
@@ -800,8 +803,8 @@ def main():
     if finish_reason == "length":
         print("WARNING: 模型输出达到长度上限，结果可能不完整。", file=sys.stderr)
     if output_path:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(text.rstrip() + "\n", encoding="utf-8")
+        with open_text_output(output_path) as handle:
+            handle.write(text.rstrip() + "\n")
 
     result = {
         "text": text,

@@ -1,6 +1,6 @@
 ---
 name: xhs-scrape
-description: 采集小红书（RedNote）搜索结果与笔记内容——搜小红书攻略/教程/测评、找图文笔记、找视频、看某话题热门笔记、把图文或视频推到聊天里直接看/播放时用。驱动应用内 CDP 浏览器（browser_navigate/snapshot/media 等），详情页支持截图与媒体清单。不做点赞收藏评论等互动，不做批量高频抓取；闲鱼用 xianyu-scrape，电商比价用 taobao-scrape/jd-scrape。
+description: 小红书笔记搜索、测评攻略、图文和视频提取。需应用内浏览器，不点赞或评论。
 ---
 
 # 小红书笔记搜索与采集

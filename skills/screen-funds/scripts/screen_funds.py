@@ -1043,6 +1043,7 @@ def collect_row_errors(
     errors: list[str] = []
     seen_codes: set[str] = set()
     strategy_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    cohort_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     has_invalid_strategy_id = False
     for index, raw in enumerate(rows):
         if not isinstance(raw, dict):
@@ -1226,6 +1227,13 @@ def collect_row_errors(
             strategy_rows[strategy_id].append(
                 {"ranking_share": ranking_share, **comparable}
             )
+            if "cohort" in comparable:
+                cohort_rows[comparable["cohort"]].append(comparable)
+
+    for cohort, members in cohort_rows.items():
+        for field in ("category", "currency"):
+            if len({item[field] for item in members if field in item}) > 1:
+                errors.append(f"cohort {cohort} has inconsistent {field} values")
 
     for strategy_id, members in strategy_rows.items():
         known_rankings = [
@@ -2018,7 +2026,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         args.config.expanduser().resolve(),
     ]
     output = args.output.expanduser().resolve()
-    if output in paths:
+    if output in paths or (output.exists() and any(p.exists() and p.samefile(output) for p in paths)):
         raise ValueError("--output must differ from every input file")
     try:
         output.relative_to(SKILL_DIR)
@@ -2080,7 +2088,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         and validated_manifest is not None
         and validated_config is not None
     )
-    if output in source_snapshot_paths:
+    if output.exists() and any(output.samefile(p) for p in source_snapshot_paths):
         raise ValueError("--output must differ from every registered source snapshot file")
     result = analyze(rows, manifest, config)
     result["metadata"]["source_snapshot_hashes_verified"] = True

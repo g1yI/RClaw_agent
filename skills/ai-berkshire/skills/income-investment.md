@@ -1,6 +1,6 @@
 # Income Investment: Durable and Opportunistic Distribution Analysis
 
-Analyze `$ARGUMENTS` to answer:
+分析 `$ARGUMENTS` 的可分配收益、股息可持续性和高息风险。
 
 > Can this company produce sufficiently durable and attractive distributable income to justify a portfolio role, either as a long-term income conviction or as an opportunistic yield position?
 

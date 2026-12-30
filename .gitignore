@@ -7,6 +7,7 @@
 
 # 本地配置与密钥（勿提交）
 rclaw.toml
+/conf/skills/
 # ZCode 金融 MCP 凭据快照（scripts/zcode_tokens.py --snapshot 生成，含明文令牌）
 docs/zhipu-mcp-credentials.toml
 # 同一脚本的原子写临时文件（正常路径会替换/清理；兜底不入库，避免中断残留被 add -A 收走）

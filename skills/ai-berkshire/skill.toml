@@ -417,7 +417,8 @@ flag = "--output-json"
 
 [[entrypoints]]
 name = "xueqiu-scrape"
-description = "抓取指定雪球用户的本人原发言并按关键词筛选。"
+exclude_from_apk = true
+description = "通过 Playwright 和 Chromium 抓取指定雪球用户的本人原发言并按关键词筛选。"
 runtime = "python"
 script = "tools/xueqiu_scraper.py"
 timeout_ms = 900000

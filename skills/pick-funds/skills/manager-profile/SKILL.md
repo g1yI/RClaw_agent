@@ -1,13 +1,13 @@
 ---
 name: manager-profile
-description: Profile a fund manager across all managed products and full career — track record by tenure, style, capacity, turnover of mandates. Triggers on "基金经理", "manager profile", "XX的管理业绩", "这个经理靠谱吗", "经理画像", "筛选基金经理".
+description: 基金经理画像，逐只复核任期、共管和业绩归属，供人工复核。 Triggers on "基金经理", "manager profile", "XX的管理业绩", "这个经理靠谱吗", "经理画像", "筛选基金经理".
 ---
 
 ## 数据轨(本技能)
 
 优先 MCP 轨(`wind-fund__get_fund_info` 历任名册 + `wind-docs__get_company_announcements`
 变更公告);无 MCP 配置时兜底轨**没有历任经理名册与变更公告接口**——按现任经理降级执行:
-`fund_fallback.py profile` 给出现任经理,任职区间用通用网络检索(基金公司公告页/媒体),
+`skill__pick_funds__profile` 给出现任经理,任职区间用通用网络检索(基金公司公告页/媒体),
 全部标注 `检索范围内未发现`/`[媒体]`/`[推断]`,并在覆盖度区块声明「兜底轨无历任名册,
 任期完整性受限」。绝不为凑表闭合任期区间。
 

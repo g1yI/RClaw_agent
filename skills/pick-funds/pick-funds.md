@@ -39,19 +39,19 @@
 | 经理变更公告(原因唯一来源) | `wind-docs__get_company_announcements` | 区分 离任/增聘/共管;公告没有→`检索范围内未发现`,媒体报道保持 `[媒体]` |
 | 定性背景 | `finance-search__finance_search` | `weight=2` 带日期窗口 |
 
-### 轨道二:akshare 兜底脚本(无 MCP 配置时唯一数据轨)
+### 轨道二：公开数据动态工具
 
-调用方式(脚本位于本包 `scripts/fund_fallback.py`,输出 JSON 到 stdout):
+读取包内技能后调用以下已激活的工具，参数示例中的代码和日期按任务替换。不要改用 shell 拼接命令。
+桌面和 Termux 使用本机依赖。Android APK 使用内置 Python，工具未注册或缺少依赖时，不在 APK 内安装包或执行脚本。可从权威网页核实可查字段，未取得的数据标记 `源不可用`。
 
-```bash
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" rank --type 偏股混合型 --min-size 30 --sort 近1年 --top 15
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" profile --code 000001
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" nav --code 000001 --rows 500
-python "{skills_dir}/pick-funds/scripts/fund_fallback.py" holdings --code 000001 --year 2025
-```
+- `skill__pick_funds__rank`  `{"type":"混合","min_return":25,"sort":"近3年","top":15}`
+- `skill__pick_funds__profile`  `{"code":"000001"}`
+- `skill__pick_funds__nav`  `{"code":"000001","rows":500}`
+- `skill__pick_funds__holdings`  `{"code":"000001","year":2025}`
 
-- `rank` 为东财全市场开放式基金排名表(2 万只)按类型/规模/区间收益本地筛选——它就是
-  兜底轨的筛选引擎;区间收益为**累计口径**,年化需自行复算并标 `[测算]`(traps 纪律同上)。
+- 检查退出码和输出截断标志。若超限、`stdout=true` 或 JSON 不完整，减少 `rows` 或 `top` 后重取，核对实际覆盖范围。长净值序列缺口须从其他来源补齐，整年持仓过大时改查分季报告，不得用残缺数据计算完整区间指标。
+- `rank` 按基金简称包含词和区间收益初筛。省略 `type` 时不限类型，省略 `exclude_words` 时不排除任何名称。规模需对候选逐一调用 `profile` 复核。
+  区间收益为**累计口径**，年化需自行复算并标 `[测算]`。
 - `profile` 返回 名称/类型/规模/现任经理/成立日 等基础档案;`nav` 累计净值序列(RBSA 用);
   `holdings` 按季度前十大持仓(带报告期)。
 - 兜底轨没有的:历任经理名册、经理变更公告、托管费/销售服务费、机构持有人结构——

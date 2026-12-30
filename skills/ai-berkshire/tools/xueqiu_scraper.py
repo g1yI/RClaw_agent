@@ -36,10 +36,9 @@ import os
 import random
 import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
-
-from playwright.async_api import async_playwright
 
 _SCRIPT_PATH = os.path.abspath(__file__).replace("\\", "/")
 _IS_TERMUX = (
@@ -348,16 +347,19 @@ async def fetch_all_timeline(page, user_id, keywords, progress_path, dump_all_pa
     return collected
 
 
-def format_md(collected, user_id, keywords):
+def format_md(collected, user_id, keywords, *, cache_name=None):
     posts = sorted(collected.values(), key=lambda x: x.get('date', ''))
+    title = "# 雪球发言整理" + (f"：用户 {user_id}" if user_id else "")
+    source = f"本地缓存 {cache_name}" if cache_name else f"雪球 https://xueqiu.com/u/{user_id}"
+    method = "离线关键词筛选" if cache_name else "Playwright 登录态 + user_timeline.json 全量遍历（仅本人原发言）"
     lines = [
-        f"# 雪球发言整理：用户 {user_id}",
+        title,
         "",
-        f"> **信息来源**：雪球 https://xueqiu.com/u/{user_id}",
+        f"> **信息来源**：{source}",
         f"> **整理时间**：{datetime.now().strftime('%Y-%m-%d')}",
         f"> **收录条数**：{len(posts)} 条",
         f"> **关键词筛选**：{', '.join(keywords)}",
-        f"> **采集方式**：Playwright 登录态 + user_timeline.json 全量遍历（仅本人原发言）",
+        f"> **采集方式**：{method}",
         "",
         "---",
         "",
@@ -374,6 +376,16 @@ def format_md(collected, user_id, keywords):
             lines.append("")
         lines += [f"来源：{p.get('url','')}", "", "---", ""]
     return '\n'.join(lines)
+
+
+def write_report(output, text):
+    target = Path(output)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / "report.md"
+        staged.write_text(text, encoding='utf-8')
+        staged.replace(target)
+    print(f"Markdown → {target}")
 
 
 def parse_args():
@@ -393,7 +405,8 @@ def parse_args():
 
 
 def filter_from_cache(cache_path, keywords, user_id):
-    posts = json.load(open(cache_path))
+    with open(cache_path, encoding='utf-8') as handle:
+        posts = json.load(handle)
     out = []
     for p in posts:
         if is_match((p.get('title','') + ' ' + p.get('text','')), keywords):
@@ -408,22 +421,23 @@ async def main():
     # 离线过滤模式
     if args.from_cache:
         if not (keywords and args.output):
-            print("--from-cache 需同时指定 --keywords 与 --output")
-            return
-        user_id = args.user_id or 0
-        collected = filter_from_cache(args.from_cache, keywords, user_id)
+            raise SystemExit("--from-cache 需同时指定 --keywords 与 --output")
+        cache = Path(args.from_cache)
+        output = Path(args.output)
+        if output.exists() and cache.samefile(output):
+            raise SystemExit("--output 不能与输入缓存指向同一文件")
+        collected = filter_from_cache(cache, keywords, args.user_id)
         print(f"从缓存 {args.from_cache} 筛出 {len(collected)} 条（关键词: {keywords}）")
-        if not collected:
-            return
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(format_md(collected, user_id, keywords))
-        print(f"Markdown → {args.output}")
+        write_report(output, format_md(collected, args.user_id, keywords, cache_name=cache.name))
         return
 
     if not args.user_id:
-        print("需要 --user-id")
-        return
+        raise SystemExit("需要 --user-id")
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        raise SystemExit("实抓需要非 APK 环境、Playwright 和 Chromium。已有缓存可用 --from-cache 离线筛选。")
 
     progress_path = args.state_path + f'.progress.{args.user_id}'
     raw_json = args.raw_json or f'tmp/xueqiu_{args.user_id}_raw.json'
@@ -451,10 +465,7 @@ async def main():
         json.dump(list(collected.values()), f, ensure_ascii=False, indent=2)
     print(f"原始JSON → {raw_json}")
     if args.output:
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(format_md(collected, args.user_id, keywords))
-        print(f"Markdown  → {args.output}")
+        write_report(args.output, format_md(collected, args.user_id, keywords))
 
 
 if __name__ == '__main__':

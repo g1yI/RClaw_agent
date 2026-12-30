@@ -20,9 +20,11 @@ import base64
 import json
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 
 import tomllib
@@ -140,13 +142,13 @@ def validate_size_value(size: str) -> str:
     if match:
         width, height = int(match.group(1)), int(match.group(2))
         pixels = width * height
-        ratio = width / height
         if not MIN_TOTAL_PIXELS <= pixels <= MAX_TOTAL_PIXELS:
             fail(
                 "INVALID_SIZE",
                 f"总像素 {pixels} 超出 [{MIN_TOTAL_PIXELS}, {MAX_TOTAL_PIXELS}] "
                 f"（Seedream 5.0 lite 像素制约束）: {size}",
             )
+        ratio = width / height
         if not MIN_ASPECT_RATIO <= ratio <= MAX_ASPECT_RATIO:
             fail(
                 "INVALID_SIZE",
@@ -295,11 +297,13 @@ class DownloadError(Exception):
 def download_image(url: str, target: Path, timeout_sec: int, max_bytes: int) -> Path:
     """流式下载图片并按文件魔数确认内容，扩展名按请求格式规范化。"""
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as response:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp, urllib.request.urlopen(url, timeout=timeout_sec) as response:
+            staged = Path(tmp) / "download"
+            expected_size = getattr(response, "length", None)
             received = 0
             first_chunk = True
-            with target.open("wb") as output:
+            with staged.open("wb") as output:
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
@@ -309,25 +313,21 @@ def download_image(url: str, target: Path, timeout_sec: int, max_bytes: int) -> 
                         is_png = chunk.startswith(b"\x89PNG\r\n\x1a\n")
                         is_jpeg = chunk.startswith(b"\xff\xd8\xff")
                         if (expected == ".png" and not is_png) or (expected in (".jpg", ".jpeg") and not is_jpeg):
-                            output.close()
-                            target.unlink(missing_ok=True)
                             raise DownloadError("响应内容与请求的图片格式不符")
                         if not is_png and not is_jpeg:
-                            output.close()
-                            target.unlink(missing_ok=True)
                             raise DownloadError("响应不是有效的 PNG/JPEG 图片")
                         first_chunk = False
                     received += len(chunk)
                     if received > max_bytes:
-                        output.close()
-                        target.unlink(missing_ok=True)
                         raise DownloadError(f"图片超过下载上限（>{max_bytes} 字节），已中止")
                     output.write(chunk)
             if received == 0:
-                target.unlink(missing_ok=True)
                 raise DownloadError("下载内容为空")
+            if expected_size is not None and received != expected_size:
+                raise DownloadError("下载内容不完整")
+            staged.replace(target)
             return target
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, HTTPException) as exc:
         raise DownloadError(f"下载图片失败: {exc}") from exc
     except OSError as exc:
         # URLError 是 OSError 子类，须在其后捕获；覆盖磁盘满、权限不足等写盘失败。
@@ -377,6 +377,23 @@ def main():
             )
         sequential = "auto"
 
+    # 组图也可能只返回一张。在付费前校验单图路径和所有可能的编号路径。
+    save_path = Path(args.save)
+    ext = ".png" if output_format == "png" else ".jpg"
+    single_target = save_path if save_path.suffix.lower() == ext else save_path.with_suffix(ext)
+    limit = args.max_images or 1
+    group_targets = [
+        save_path.parent / f"{save_path.stem}_{index:03d}{ext}"
+        for index in range(1, limit + 1) if limit > 1
+    ]
+    sources = [
+        Path(raw).expanduser() for raw in (args.image or [])
+        if not raw.startswith(("http://", "https://"))
+    ]
+    for target in [single_target, *group_targets]:
+        if target.exists() and any(target.samefile(source) for source in sources):
+            fail("INVALID_PARAMS", f"输出图片会覆盖本地参考图，请更换 --save: {target}")
+
     payload = {
         "model": config["model"],
         "prompt": prompt,
@@ -407,10 +424,8 @@ def main():
             f"响应中没有图像数据: {json.dumps(result, ensure_ascii=False)[:300]}",
         )
 
-    # 保存路径：单图用原始路径（扩展名规范化）；多图在文件名后加 _001.._NNN。
-    save_path = Path(args.save)
-    ext = ".png" if output_format == "png" else ".jpg"
-    single = len(data) == 1 and isinstance(data[0], dict) and data[0].get("url")
+    if len(data) > limit:
+        fail("PROTOCOL_ERROR", f"响应图片数超过请求上限 {limit}")
 
     images_out = []
     failed_images = []
@@ -423,11 +438,11 @@ def main():
             # 组图场景下单张生成失败不影响其他图片，记录后继续。
             failed_images.append({"index": position, "error": entry.get("error") or {}})
             continue
-        if single:
-            target = save_path if save_path.suffix.lower() == ext else save_path.with_suffix(ext)
+        if len(data) == 1:
+            target = single_target
         else:
+            target = group_targets[saved_count]
             saved_count += 1
-            target = save_path.parent / f"{save_path.stem}_{saved_count:03d}{ext}"
         try:
             saved = download_image(
                 str(url), target, config["download_timeout_sec"], config["max_download_bytes"]
