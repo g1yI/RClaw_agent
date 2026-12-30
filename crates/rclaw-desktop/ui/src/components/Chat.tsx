@@ -9,6 +9,8 @@ import React, {
   useState,
 } from "react";
 import { api, type AttachmentInput, type ChatMeta, type MultiChatBrief, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
+import { prepareAttachments, verifyAttachments, type DraftAttachment } from "../lib/composerAttachments";
+import ComposerAttachments from "./ComposerAttachments";
 import type { ToolCallView } from "../lib/toolCalls";
 import { createLongPressGuard, type LongPressGuard } from "../lib/longPress";
 import { getLastPointerDown, type PointerIdentity } from "../lib/recentPointer";
@@ -88,14 +90,7 @@ export interface Entry {
   liveInterjection?: boolean;
 }
 
-/** 待随消息发送的上传附件（已落入 agent 工作区 uploads/）。 */
-interface Attachment {
-  rel: string;
-  abs: string;
-  name: string;
-  /** 选择时 probe 得到的身份（sha256/size）；发送时后端复核。 */
-  identity: AttachmentInput;
-}
+const noAttachments: DraftAttachment[] = [];
 
 interface Props {
   entries: Entry[];
@@ -106,14 +101,8 @@ interface Props {
   onLoadOlder?: () => void;
   /** 「未保存」消息重试写入（幂等；不重放模型/工具）。 */
   onRetryPersist?: (entry: Entry) => void;
-  /** 文档浏览器/消息转发的待附加文件：并入输入区附件条后由 App 清空。 */
-  pendingAttachments?: Array<{
-    rel: string;
-    abs: string;
-    name: string;
-    identity: AttachmentInput;
-  }>;
-  onPendingAttachmentsConsumed?: () => void;
+  attachments?: DraftAttachment[];
+  onAttachmentsChange: (chatId: string, update: React.SetStateAction<DraftAttachment[]>, epoch: number) => void;
   onSend: (
     content: string,
     attachments?: AttachmentInput[],
@@ -174,13 +163,7 @@ interface Props {
    *  数据源 = 配置值）：null = 纯分组/无目录，不显示。 */
   workspaceDir?: string | null;
   /** 排队入队（agent 运行期间点发送）。 */
-  onQueueEnqueue: (
-    text: string,
-    attachments?: AttachmentInput[],
-    expected?: SendExpectation,
-    sendTicket?: string,
-    clientSendId?: string,
-  ) => void;
+  onQueueEnqueue: (item: Omit<QueueItem, "id">) => void;
   /** 从队列移除一条（删除 / 编辑回填 / 立即投递前）。 */
   onQueueRemove: (id: number) => void;
   /** 「立即发送」排队项：App 侧与自动出队共享在途占用与同一外发预检
@@ -204,6 +187,12 @@ interface Props {
  *  state 会把排着队的文本一起丢掉）。 */
 export interface QueueItem {
   id: number;
+  /** 编辑回填保留可见正文和附件卡片，签票后的 text 只用于投递。 */
+  draft: {
+    text: string;
+    files: DraftAttachment[];
+    excerpts: ChatExcerpt[];
+  };
   text: string;
   attachments?: AttachmentInput[];
   /** 入队时所见的选择身份（出队按它签票，模型已切换则拒绝）。 */
@@ -453,9 +442,9 @@ function buildQuoteText({ content, role }: Entry): string {
     const p = m[1].match(/\bpath="([^"]+)"/)?.[1];
     if (p) addPath(p);
   }
-  // 正文里内联的工作区路径（[附件] uploads/… 等）。
-  const reFull = /(?:media|uploads|output)\/[A-Za-z0-9_\-.()\u4e00-\u9fff\uff00-\uffef]+\.[A-Za-z0-9]{2,5}/g;
-  while ((m = reFull.exec(mediaText)) !== null) addPath(m[0]);
+  // 完整附件行优先，避免空格、表情或多重扩展名被普通路径匹配截断。
+  const reFull = /^\[附件\] (uploads\/[^/\r\n]+)（已放入 agent 工作区）$|(?:media|uploads|output)\/[A-Za-z0-9_\-.()\u4e00-\u9fff\uff00-\uffef]+\.[A-Za-z0-9]{2,5}/gm;
+  while ((m = reFull.exec(mediaText)) !== null) addPath(m[1] ?? m[0]);
   // 截断只作用于正文；[引用媒体] 行是模型要 read 的机器路径，半截路径比没有
   // 更糟，完整保留在截断后的正文之后。
   let q = text.length > 400 ? `${text.slice(0, 400)}…（正文过长已截断）` : text;
@@ -635,8 +624,8 @@ export default function Chat({
   olderLoading = false,
   onLoadOlder,
   onRetryPersist,
-  pendingAttachments,
-  onPendingAttachmentsConsumed,
+  attachments = noAttachments,
+  onAttachmentsChange,
   onSend,
   onCancel,
   onError,
@@ -737,20 +726,8 @@ export default function Chat({
       el.removeEventListener("touchcancel", onTouchEnd);
     };
   }, []);
-  // 上传附件（已写入工作区）与上传中标志；附件随消息发送后清空。
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  // 文档浏览器/消息转发带来的附件：并入输入区附件条（由用户确认后随消息发送）。
-  const pendingAttachmentsRef = useRef(pendingAttachments);
-  pendingAttachmentsRef.current = pendingAttachments;
-  useEffect(() => {
-    if (!pendingAttachments || pendingAttachments.length === 0) return;
-    setAttachments((prev) => {
-      const seen = new Set(prev.map((attachment) => attachment.rel));
-      const fresh = pendingAttachments.filter((attachment) => !seen.has(attachment.rel));
-      return fresh.length > 0 ? [...prev, ...fresh] : prev;
-    });
-    onPendingAttachmentsConsumed?.();
-  }, [pendingAttachments, onPendingAttachmentsConsumed]);
+  const setAttachments = (update: React.SetStateAction<DraftAttachment[]>) =>
+    onAttachmentsChange(sessionKey, update, recordEpoch);
   // 这个会话的附件清单（多端同步）：画廊与消息里的媒体卡用同一份，判断哪些路径在这台
   // 设备上真有这份内容（同名的别的文件不算）。
   const syncedAttachments = useChatAttachments(sessionKey);
@@ -1680,17 +1657,11 @@ export default function Chat({
     sessionKeyRef.current = sessionKey;
     stickToBottomRef.current = true;
     setShowJumpDown(false);
-    // 切会话清附件与 ↑↓ 浏览态（附件发错对象/历史错位）；草稿清空由 App 的
-    // openChat/newChat 入口同步完成——若在此清，分享确认「先切会话再并入」
-    // 的文本会被这个后跑的 effect 抹掉。排队消息不清：队列在 App 按会话分桶，
-    // 这里显示的只是当前会话的那一份，切回来还在。工作段折叠态的清空在提交
-    // 阶段的会话边界 layout effect（下方）里做——这里清会把维护 effect 刚记录
-    // 的运行集合抹掉且同次提交不再重跑。
-    // 切换会话先重置旧附件，再把目标会话的待附加附件装入（避免「并入后被清空」）。
-    const pendingNow = pendingAttachmentsRef.current ?? [];
-    const unique = new Map<string, Attachment>();
-    for (const attachment of pendingNow) unique.set(attachment.rel, attachment);
-    setAttachments(Array.from(unique.values()));
+    // 正文、附件和排队消息由 App 按会话保存，切换时只重置本地编辑状态和未完成的上传。
+    uploadGeneration.current += 1;
+    setUploading(false);
+    if (fileRef.current) fileRef.current.value = "";
+    setGallery(null);
     setHistoryIndex(null);
     setQuote(null);
     setSelectIds(null);
@@ -1837,7 +1808,7 @@ export default function Chat({
       {
         text: string;
         rawText: string;
-        attachments: AttachmentInput[];
+        attachments: DraftAttachment[];
         quote: { who: string; text: string } | null;
         excerpts: ChatExcerpt[];
         recordEpoch: number;
@@ -1852,6 +1823,7 @@ export default function Chat({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      uploadGeneration.current += 1;
     };
   }, []);
   // 正文/附件/引用的**同步**镜像（R23-10）：effect 同步会晚一帧，异步回执可能
@@ -1943,16 +1915,17 @@ export default function Chat({
       return;
     }
     // 引用块：markdown 引用行拼在正文前，模型与会话历史文件都天然可读。
-    let body = content;
+    const files = standalone ? [] : [...attachments];
+    const { text: message, structured } = prepareAttachments(content, files);
+    let quotePrefix = "";
     if (sentQuote) {
       const quoted = sentQuote.text
         .split("\n")
         .map((l) => `> ${l}`)
         .join("\n");
-      body = `> 引用${sentQuote.who}消息：\n${quoted}\n\n${content}`;
+      quotePrefix = `> 引用${sentQuote.who}消息：\n${quoted}\n\n`;
     }
-    const structured: AttachmentInput[] = standalone ? [] : attachments.map((a) => a.identity);
-    const text = withExcerpts(body, sentExcerpts);
+    const text = withExcerpts(quotePrefix + message, sentExcerpts);
     // 立即发送带上「此刻所见」的选择身份；排队消息在出队时按当时状态重新提交。
     const expected: SendExpectation | undefined = llmState
       ? {
@@ -1966,12 +1939,19 @@ export default function Chat({
     // 点击时的记录代次（R20-09）：预览/确认/清稿都按这一份核对，await 之后
     // 再采样会把「切走会话/同键重建」后的新记录当成同一次发送。
     const epochAtClick = recordEpoch;
+    // /cancel 同时作废正在签票或核对文件的发送，避免清空后仍投递旧附件。
+    const generationAtClick = uploadGeneration.current;
     // 点击时的身份在本组件的异步回执里必须仍成立（R21-08）：切会话、同键换代、
     // 组件已卸载都不得继续投递或清草稿。
     const clickIdentityStale = () =>
       !aliveRef.current ||
       activeSessionRef.current !== sessionKey ||
+      uploadGeneration.current !== generationAtClick ||
       recordEpochRef.current !== epochAtClick;
+    // 核验或签票失败可能包含文件名，取消或切换会话后不再显示这些回执。
+    const reportSendError = (error: unknown) => {
+      if (!clickIdentityStale()) onError?.(String(error));
+    };
     let pendingPhoto: string | undefined;
     const dispatch = async (sendTicket?: string, sendId?: string, immediate = false) => {
       if (audioRel) {
@@ -1991,7 +1971,7 @@ export default function Chat({
         sendDraftsRef.current[sendId] = {
           text,
           rawText: content,
-          attachments: structured,
+          attachments: files,
           quote: sentQuote,
           excerpts: sentExcerpts,
           recordEpoch: epochAtClick,
@@ -2000,14 +1980,7 @@ export default function Chat({
       }
       // 只在编辑器仍是点击时那一份时清空（R22-08）：等待签票/预检期间用户
       // 改了正文/附件/引用，新输入保留（本次发送仍用点击快照）。
-      const currentAttachments = attachmentsRef.current;
-      const sameAttachments =
-        currentAttachments.length === attachments.length &&
-        currentAttachments.every(
-          (item, index) =>
-            item.identity.rel_path === structured[index]?.rel_path &&
-            (item.identity.sha256 ?? "") === (structured[index]?.sha256 ?? ""),
-        );
+      const sameAttachments = attachmentsRef.current === attachments;
       const currentQuote = quoteRef.current;
       const sameQuote =
         (currentQuote === null && !quote) ||
@@ -2033,8 +2006,12 @@ export default function Chat({
         onPhotoClose(image.rel);
       }
       if (!standalone) setHistoryIndex(null);
-      if (busyRef.current && !immediate) onQueueEnqueue(text, structured, expected, sendTicket, sendId);
-      else onSend(text, structured, expected, sendTicket, sendId);
+      if (busyRef.current && !immediate) {
+        onQueueEnqueue({
+          text, attachments: structured, expected, sendTicket, clientSendId: sendId,
+          draft: { text: quotePrefix + content, files, excerpts: sentExcerpts },
+        });
+      } else onSend(text, structured, expected, sendTicket, sendId);
       scrollListToBottom();
     };
     // 点击即签一次票：正文、附件与会话记录身份一起冻结，后续预检/确认只透传它。
@@ -2048,19 +2025,22 @@ export default function Chat({
         const [attachment] = await api.attachmentProbe([rel]);
         if (!attachment) throw new Error("读取采集附件失败");
         structured.push(attachment);
+        files.push({ rel, name: attachment.name ?? rel, identity: attachment });
       }
       // C2：先按只读分类分流——本地控制命令不依赖登录/入口/票据，绝不能因为
       // 保存着 Web 选择或阶段关闭而被登录弹窗或签票失败挡住。
       // 分类输入必须是**最终提交正文**（含引用前缀），与后端复核同一份字节。
       const commandClass = await api.classifyMessage(text);
-      if (clickIdentityStale()) {
-        onError?.("会话或记录已变化，消息未发送；请重新发送");
-        return;
-      }
+      if (clickIdentityStale()) return;
       if (commandClass === "pairing_code") {
         onError?.(
           "消息包含多端同步配对码，已拦截；配对码请只在「设置 → 多端同步」中使用",
         );
+        return;
+      }
+      // 路径行属于附件，不能被当成本地指令、目标或工作流的参数。
+      if (commandClass !== "ordinary" && files.some((file) => file.workspace)) {
+        onError?.("命令不支持工作区附件，请移除附件后再发送");
         return;
       }
       const localTurn =
@@ -2121,13 +2101,10 @@ export default function Chat({
         sendTicket = issued.ticketId;
         clientSendId = issued.sendId;
       } catch (error) {
-        onError?.(String(error));
+        reportSendError(error);
         return;
       }
-      if (clickIdentityStale()) {
-        onError?.("会话或记录已变化，消息未发送；请重新发送");
-        return;
-      }
+      if (clickIdentityStale()) return;
       // 首次向该厂商发送本会话历史：先确认接收方与范围（服务端仍会复核）。
       try {
         const status = await api.webEgressStatus(
@@ -2138,10 +2115,7 @@ export default function Chat({
           clientSendId,
         );
         // 预检回执先复核点击身份（R22-08）：期间切会话/换代时既不弹窗也不投递。
-        if (clickIdentityStale()) {
-          onError?.("会话或记录已变化，消息未发送；请重新发送");
-          return;
-        }
+        if (clickIdentityStale()) return;
         // 三态里的 retry：可接管资格成立但并发 CAS 失配——停止投递、保留草稿
         //（设计 §4.5；R3 P2-03），不再进入 preview/confirm。
         if (status && status.state === "retry") {
@@ -2159,10 +2133,7 @@ export default function Chat({
                 clientSendId,
               )
             : status;
-        if (clickIdentityStale()) {
-          onError?.("会话或记录已变化，消息未发送；请重新发送");
-          return;
-        }
+        if (clickIdentityStale()) return;
         if (preview && preview.state === "retry") {
           onError?.("会话记录或登录状态已变化，请重新发送");
           return;
@@ -2200,19 +2171,20 @@ export default function Chat({
       } catch (error) {
         // 预检失败即失败：保留正文与附件，不进入发送（服务端票据已单独签发，
         // 未消费即作废）。B6
-        onError?.(String(error));
+        reportSendError(error);
         return;
       }
-      if (clickIdentityStale()) {
-        onError?.("会话或记录已变化，消息未发送；请重新发送");
-        return;
+      if (clickIdentityStale()) return;
+      if (!standalone && structured.length) {
+        await verifyAttachments(attachments, api.attachmentProbe);
+        if (clickIdentityStale()) return;
       }
       return await dispatch(sendTicket, clientSendId);
     } catch (error) {
-      onError?.(String(error));
+      reportSendError(error);
     } finally {
       // 取消或预检失败后回收副本，重试时从可见画布重新导出。
-      if (pendingPhoto) void api.discardCapture(pendingPhoto).catch((e) => onError?.(String(e)));
+      if (pendingPhoto) void api.discardCapture(pendingPhoto).catch(reportSendError);
       sendingRef.current = false;
       setSending(false);
     }
@@ -2237,7 +2209,8 @@ export default function Chat({
   // 运行中仍允许为排队消息选引用，附件菜单里的文件和采集操作保持禁用。
   const mediaLocked = referencesLocked || busy || uploading;
   const captureDraftRef = useRef(false);
-  captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.processing || !!referenceView;
+  captureDraftRef.current = !!activePhoto || !!captureInFlight || recorder.active ||
+    recorder.processing || !!referenceView || sending || uploading;
 
   /** 「立即」发送排队消息：绕过 busy 直接投递（运行时把消息作为插队并入当前 turn）。
    *  §4.5：同样先走只读外发预检；需要重新授权时不投递、不丢队列项。 */
@@ -2249,24 +2222,14 @@ export default function Chat({
 
   /** 编辑排队消息：回填输入框并从队列移除。 */
   const editQueued = (item: QueueItem) => {
-    // 队列项已经包含发送时的完整引文，不能把另一份草稿的新摘录自动混进去。
-    if (excerpts.length) {
-      onError?.("当前草稿有引用，请先发送或移除引用后再编辑排队消息");
+    if (draft || attachments.length || hasQuote || captureDraftRef.current) {
+      onError?.("请先发送或清空当前草稿，再编辑排队消息");
       return;
     }
     onQueueRemove(item.id);
-    onDraftChange(item.text);
-    // 编辑回填保留附件身份（不再丢掉排队消息的附件）。
-    if (item.attachments?.length) {
-      setAttachments(
-        item.attachments.map((attachment) => ({
-          rel: attachment.rel_path,
-          abs: "",
-          name: attachment.name ?? attachment.rel_path,
-          identity: attachment,
-        })),
-      );
-    }
+    onDraftChange(item.draft.text);
+    setAttachments(item.draft.files);
+    onExcerptsChange(sessionKey, item.draft.excerpts);
     inputRef.current?.focus();
   };
 
@@ -2287,10 +2250,15 @@ export default function Chat({
     // 每次选择文件推进代次：`/cancel` 或更新的选择都会让本次回执失效。
     const generation = uploadGeneration.current + 1;
     uploadGeneration.current = generation;
-    const keyAtPick = sessionKeyRef.current;
-    const epochAtPick = recordEpochRef.current;
+    const keyAtPick = sessionKey;
+    const epochAtPick = recordEpoch;
     setUploading(true);
     for (const file of Array.from(files)) {
+      // 与 attachment_probe 的单文件上限一致，在分配 base64 和落盘前拒绝。
+      if (file.size > 20 * 1024 * 1024) {
+        onError?.(`附件「${file.name}」超过 20 MiB，未上传`);
+        continue;
+      }
       try {
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -2298,6 +2266,7 @@ export default function Chat({
           reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
           reader.readAsDataURL(file);
         });
+        if (!uploadReceiptStillApplies(generation, uploadGeneration.current)) break;
         const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
         const uploaded = await api.uploadFile(file.name, base64);
         // 上传期间点了停止 / 又选了新一批：回执作废（不能把附件挂回清空后的列表）。
@@ -2405,6 +2374,7 @@ export default function Chat({
 
   const stopOrSend = () => {
     if (busy) {
+      if (sendingRef.current) uploadGeneration.current += 1;
       onCancel();
     } else {
       send();
@@ -3370,6 +3340,7 @@ export default function Chat({
       {(onCapture || !isMobile) && <span>引用对话</span>}
     </button>
   );
+  const constrainComposer = !!activePhoto || !!attachments.length || uploading;
   const immediateGoal = !hasQuote && !attachments.length && !activePhoto &&
     /^\/\s*goal(?:\s+(?:pause|resume|clear|done|暂停|恢复|完成|清除))?$/i.test(draft.trim());
   // 待恢复草稿（R19-12/R20-09）：通知到达时编辑器忙则**逐条**保留任务（多条
@@ -3381,7 +3352,7 @@ export default function Chat({
       sendId: string;
       text: string;
       rawText: string;
-      attachments: AttachmentInput[];
+      attachments: DraftAttachment[];
       quote: { who: string; text: string } | null;
       excerpts: ChatExcerpt[];
       at: number;
@@ -3455,16 +3426,7 @@ export default function Chat({
             // 原样回填保存的原文（R21-09）：仅引用发送的 rawText 是空串，不能用
             // 已拼接引用的提交正文顶替，否则再次发送会重复拼一层引用。
             onDraftChange(task.rawText);
-            if (task.attachments.length > 0) {
-              setAttachments(
-                task.attachments.map((attachment) => ({
-                  rel: attachment.rel_path,
-                  abs: "",
-                  name: attachment.name ?? attachment.rel_path,
-                  identity: attachment,
-                })),
-              );
-            }
+            if (task.attachments.length) onAttachmentsChange(task.sessionKey, task.attachments, task.recordEpoch);
             // 引用原样恢复（R20-09：不能把引用栏丢掉）。
             setQuote(task.quote ?? null);
             onExcerptsChange(task.sessionKey, task.excerpts);
@@ -3474,7 +3436,7 @@ export default function Chat({
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [onDraftChange, onExcerptsChange]);
+  }, [onDraftChange, onExcerptsChange, onAttachmentsChange]);
 
   const runCaptcha = async () => {
     if (!captcha || captchaBusy) return;
@@ -4061,8 +4023,8 @@ export default function Chat({
 
       {/* 输入区（移动端贴底并让出手势条/安全区；桌面 p-4 不变）。 */}
       <div className="mx-auto w-full max-w-[74rem] p-4 max-md:px-2.5 max-md:pt-2 max-md:pb-[calc(env(safe-area-inset-bottom)+0.5rem)]"
-        style={activePhoto ? { display: "flex", flexDirection: "column", maxHeight: "100%" } : undefined}>
-        <div style={activePhoto ? { minHeight: 0, overflowY: "auto" } : undefined}>
+        style={constrainComposer ? { display: "flex", flexDirection: "column", maxHeight: "100%" } : undefined}>
+        <div style={constrainComposer ? { minHeight: 0, overflowY: "auto" } : undefined}>
 
         {/* 工作流运行卡片（status/进度/问题/hole/副作用裁决）。 */}
         <WorkflowCard onError={onError} />
@@ -4133,8 +4095,13 @@ export default function Chat({
                 >
                   {item.hold ? "⚠ 已暂停" : "⏳ 排队"}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-xs text-gray-300" title={item.text}>
-                  {item.text}
+                {item.draft.files.length > 0 && (
+                  <span className="shrink-0 text-[11px] text-gray-400" title={item.draft.files.map((file) => file.name).join("、")}>
+                    {item.draft.files.length} 个附件
+                  </span>
+                )}
+                <span className="min-w-0 flex-1 truncate text-xs text-gray-300" title={item.draft.text}>
+                  {item.draft.text || item.draft.files.map((file) => file.name).join("、") || item.text}
                 </span>
                 <button
                   onClick={() => sendQueuedNow(item)}
@@ -4327,34 +4294,6 @@ export default function Chat({
           </div>
         )}
 
-        {(attachments.length > 0 || uploading) && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            {uploading && (
-              <span className="flex items-center gap-1.5 rounded-full bg-[#1a2030] px-2.5 py-1 text-xs text-gray-400">
-                <span className="h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-indigo-400 border-t-transparent" />
-                上传中…
-              </span>
-            )}
-            {attachments.map((a, i) => (
-              <span
-                key={`${a.rel}-${i}`}
-                title={a.abs}
-                className="flex items-center gap-1.5 rounded-full bg-[#1a2030] px-2.5 py-1 text-xs text-gray-300"
-              >
-                📄 <span className="max-w-48 truncate">{a.name}</span>
-                <button
-                  onClick={() =>
-                    setAttachments((prev) => prev.filter((_, idx) => idx !== i))
-                  }
-                  title="移除附件"
-                  className="text-gray-500 transition hover:text-gray-200"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
         {photo && (
           <div hidden={!activePhoto}>
             <PhotoEditor
@@ -4371,7 +4310,6 @@ export default function Chat({
             />
           </div>
         )}
-        </div>
         {recorder.bar}
         <GoalBar
           key={`${sessionKey}:${recordEpoch}`}
@@ -4382,10 +4320,24 @@ export default function Chat({
           webOnly={webOnly}
           refreshKey={entries.length}
         />
+        </div>
         {/* 输入卡片：输入框独占整行；底排左侧为权限/附件工具钮，右侧为圆形
             发送/停止钮（同排右下角，主流 IM 布局，不再悬在卡片外）。 */}
-        <div className="chat-composer relative min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70">
+        <div className="chat-composer relative min-w-0 shrink-0 rounded-2xl border border-[#2a2f3a] bg-[#141821] shadow-md transition-colors focus-within:border-indigo-500/70"
+          style={attachments.length ? { display: "flex", flexDirection: "column", maxHeight: "100%" } : undefined}>
           {slash.menu}
+          <ComposerAttachments
+            key={sessionKey}
+            files={attachments}
+            onError={onError}
+            uploading={uploading}
+            sending={sending}
+            onRemove={(file) => setAttachments((prev) => prev.filter((item) => item !== file))}
+            onPreview={(item, seed) => setGallery({ items: [item], start: item.path, seed })}
+            onOpenFile={(file) => onOpenDoc?.({
+              path: file.rel, display: file.name, chatId: sessionKey, storageOnly: true,
+            })}
+          />
           {excerpts.length > 0 && <fieldset disabled={referencesLocked} className="min-w-0 disabled:opacity-50">
             <ExcerptStrip items={excerpts} review={() => setReferenceView("review")}
               remove={(item) => onExcerptsChange(sessionKey, toggleExcerpt(excerpts, item))} />
@@ -4405,8 +4357,16 @@ export default function Chat({
                 setHistoryIndex(null);
               }
             }}
+            onPaste={(event) => {
+              const files = event.clipboardData.files;
+              if (!files.length || mediaLocked) return;
+              // 表格等剪贴板可同时带有可编辑文本和图片，让原生粘贴保留文本和光标。
+              if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+              void onFilesPicked(files);
+            }}
             onKeyDown={onKeyDown}
             rows={Math.min(5, draft.split("\n").length)}
+            style={attachments.length ? { minHeight: "2.75rem", maxHeight: "26vh" } : undefined}
             placeholder={
               busy
                 ? isMobile
@@ -4568,7 +4528,7 @@ export default function Chat({
               ) : (
                 <button
                   onClick={pickFiles}
-                  disabled={busy || uploading}
+                  disabled={mediaLocked}
                   title="上传文件到 agent 工作区"
                   aria-label="上传文件"
                   className={`flex ${toolH} ${toolW} items-center justify-center rounded-lg text-gray-500 transition hover:bg-[#1a2030] hover:text-indigo-300 disabled:opacity-40`}
@@ -4629,6 +4589,7 @@ export default function Chat({
               />
             )}
             <input
+              key={sessionKey}
               ref={fileRef}
               type="file"
               multiple

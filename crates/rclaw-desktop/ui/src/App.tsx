@@ -1,6 +1,7 @@
 import { activeMemberGroup } from "./lib/multiSession";
 import { useSummaryJobs } from "./lib/useSummaryJobs";
 import type { ChatExcerpt } from "./lib/chatReferences";
+import { workspaceAttachment, type DraftAttachment } from "./lib/composerAttachments";
 import { watchPreferences } from "./lib/syncPreferences";
 import {
   useCallback,
@@ -11,6 +12,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type SetStateAction,
 } from "react";
 import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -1881,6 +1883,9 @@ ${event.payload.command}
   >(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
   const draftByChat = useRef<Map<string, string>>(new Map());
+  const [attachmentDrafts, setAttachmentDrafts] = useState(new Map<string, DraftAttachment[]>());
+  const attachmentDraftsRef = useRef(attachmentDrafts);
+  attachmentDraftsRef.current = attachmentDrafts;
   const [excerptDrafts, setExcerptDrafts] = useState(new Map<string, ChatExcerpt[]>());
   const excerptDraftsRef = useRef(excerptDrafts);
   excerptDraftsRef.current = excerptDrafts;
@@ -2165,7 +2170,7 @@ ${event.payload.command}
       setChatDraft("");
       setActiveRecordNonce((n) => n + 1);
     }
-    setPendingAttachmentsByChat((prev) => {
+    setAttachmentDrafts((prev) => {
       if (!prev.has(chatId)) return prev;
       const next = new Map(prev);
       next.delete(chatId);
@@ -2265,7 +2270,8 @@ ${event.payload.command}
             !c.archived &&
             ((localChatIds.current.has(c.chat_id) &&
               (c.chat_id === activeIdRef.current || c.chat_id === photoChatId.current ||
-                draftByChat.current.get(c.chat_id) || excerptDraftsRef.current.has(c.chat_id))) ||
+                draftByChat.current.get(c.chat_id) || excerptDraftsRef.current.has(c.chat_id) ||
+                attachmentDraftsRef.current.has(c.chat_id))) ||
               pendingFirstSend.current.has(c.chat_id)),
         )
         // 占位会话的**显式**标题以本地记账为准：在途回读比 React 提交先返回时，`prev`
@@ -4443,14 +4449,7 @@ ${event.payload.command}
   // 暂缓项会一直滞留。
   const [queueEvalTick, setQueueEvalTick] = useState(0);
   const enqueueQueued = useCallback(
-    (
-      chatId: string,
-      text: string,
-      attachments?: AttachmentInput[],
-      expected?: SendExpectation,
-      sendTicket?: string,
-      clientSendId?: string,
-    ) => {
+    (chatId: string, { text, attachments, expected, sendTicket, clientSendId, draft }: Omit<QueueItem, "id">) => {
       // 入队身份在第一处 await 之前冻结（R19 P1-07）：分类/补签期间会话可能
       // 被删除重建，晚采样会把旧材料挂到新 epoch 上。记录身份凭据 = 同步代次 +
       // 已知行主键（undefined = 首发排队）：出队与「立即」都凭它投递——代次不符
@@ -4463,7 +4462,7 @@ ${event.payload.command}
       void (async () => {
         try {
           // 点击方已签票时直接入队；没有票据的入口才补签一次。
-          const commandClass = await api.classifyMessage(text);
+          const commandClass = sendTicket ? "ordinary" : await api.classifyMessage(text);
           const ticketFree =
             commandClass === "local_only" || commandClass === "compact";
           const issued =
@@ -4490,6 +4489,7 @@ ${event.payload.command}
           queueIdRef.current += 1;
           const item: QueueItem = {
             id: queueIdRef.current,
+            draft,
             text,
             attachments,
             expected,
@@ -6872,13 +6872,46 @@ ${event.payload.command}
   const [chatDraft, setChatDraft] = useState("");
   const chatDraftRef = useRef(chatDraft);
   chatDraftRef.current = chatDraft;
+  // 空白工作会话没有侧栏行，放入附件、摘录、照片或转写结果后须能从侧栏找回。
+  const ensureDraftRow = useCallback((chatId: string) => {
+    if (seenChatIds.current.has(chatId) || deletedChatIds.current.has(chatId)) return;
+    localChatIds.current.add(chatId);
+    setChats((prev) => prev.some((c) => c.chat_id === chatId) ? prev : [
+      { chat_id: chatId, title: "新对话", updated_at: Date.now(), archived: false },
+      ...prev,
+    ]);
+  }, []);
+
+  const changeAttachments = useCallback((id: string, update: SetStateAction<DraftAttachment[]>, epoch?: number) => {
+    // 换代清桶与旧组件卸载之间仍可能收到上传回执，按同步代次拦在写回之前。
+    if (epoch !== undefined && epoch !== (chatEpochLiveRef.current.get(id) ?? 0)) return;
+    if (typeof update === "function" || update.length) ensureDraftRow(id);
+    setAttachmentDrafts((prev) => {
+      const files = typeof update === "function" ? update(prev.get(id) ?? []) : update;
+      const next = new Map(prev);
+      if (files.length) next.set(id, files);
+      else next.delete(id);
+      return next;
+    });
+  }, [ensureDraftRow]);
+
+  const appendAttachments = useCallback((id: string, files: DraftAttachment[]) => {
+    if (!files.length) return;
+    changeAttachments(id, (prev) => {
+      const merged = new Map(prev.map((file) => [file.rel, file]));
+      for (const file of files) if (!merged.has(file.rel)) merged.set(file.rel, file);
+      return Array.from(merged.values());
+    });
+  }, [changeAttachments]);
+
   // 系统分享待放置载荷队列：回执可能连续到达，确认期间新到的保留到下一轮。
-  const [shareQueue, setShareQueue] = useState<Array<{ id: number; text: string }>>([]);
+  type ShareItem = { id: number; text: string; files: string[] };
+  const [shareQueue, setShareQueue] = useState<ShareItem[]>([]);
   const shareQueueRef = useRef(shareQueue);
   shareQueueRef.current = shareQueue;
   const shareSeq = useRef(0);
-  const pushShare = useCallback((text: string) => {
-    const item = { id: ++shareSeq.current, text };
+  const pushShare = useCallback((files: string[], text: string) => {
+    const item = { id: ++shareSeq.current, files, text };
     const next = [...shareQueueRef.current, item];
     shareQueueRef.current = next;
     setShareQueue(next);
@@ -6992,12 +7025,8 @@ ${event.payload.command}
       for (let i = 0; i < 20; i += 1) {
         const share = await api.consumePendingShare().catch(() => null);
         if (!share) return;
-        const lines = share.files.map(
-          (f) => `[附件] ${f}（已放入 agent 工作区）`,
-        );
-        const draft = [...lines, share.text ?? ""].filter(Boolean).join("\n");
-        if (!draft) continue;
-        pushShare(draft);
+        if (!share.files.length && !share.text) continue;
+        pushShare(share.files, share.text ?? "");
         if (
           permQueueRef.current.length > 0 ||
           leaveHead.current ||
@@ -7044,14 +7073,18 @@ ${event.payload.command}
     shareChooserOpen,
   ]);
 
+  const appendShare = useCallback((chatId: string, items: ShareItem[]) => {
+    appendAttachments(chatId, items.flatMap((item) => item.files.map(workspaceAttachment)));
+    const text = items.map((item) => item.text).filter(Boolean).join("\n");
+    if (text) setChatDraft((prev) => (prev ? prev + "\n" + text : text));
+  }, [appendAttachments]);
+
   const placeShare = useCallback(
     (target: "new" | string) => {
       // 只处理选择器打开时绑定的批次；打开后新到的分享等下一轮。
       const ids = new Set(shareChooserIdsRef.current);
-      const items = shareQueueRef.current.filter((q) => ids.has(q.id));
-      if (items.length === 0) return;
+      if (!shareQueueRef.current.some((q) => ids.has(q.id))) return;
       let claimed = false;
-      const pending = items.map((q) => q.text).join("\n");
       const epochAtPick = target === "new" ? 0 : (chatEpoch.current.get(target) ?? 0);
       const recordAtPick =
         target === "new"
@@ -7086,7 +7119,6 @@ ${event.payload.command}
           claimed = true;
           return;
         }
-        const actualText = actual.map((q) => q.text).join("\n");
         // 「新会话」：许可与取消接纳都完成后再消费与建号（codex r1-r10）：
         // 拒绝/取消失败时保留载荷并恢复选择器，不把文本写进旧会话草稿。
         // 文档覆盖对比页时，投递到已有会话也要先取得离开对比页的许可。
@@ -7103,12 +7135,12 @@ ${event.payload.command}
             const latest = shareQueueRef.current.filter((q) => ids.has(q.id));
             if (latest.length === 0) return;
             claimed = true;
-            const latestText = latest.map((q) => q.text).join("\n");
             const remaining = consumeShare(new Set(latest.map((q) => q.id)));
             if (remaining > 0) setShareChooserPending(true);
-            if (target === "new") createChatPlain(freshChatId());
-            else void openChat(target, { preserveDraft: target === activeIdRef.current });
-            setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
+            const chatId = target === "new" ? freshChatId() : target;
+            if (target === "new") createChatPlain(chatId);
+            else void openChat(chatId, { preserveDraft: chatId === activeIdRef.current });
+            appendShare(chatId, latest);
           }, () => targetStillValid() && shareQueueRef.current.some((q) => ids.has(q.id)),
           makeFileLeaveGate(dirtyAtEntry, dirtyVerAtEntry)).then(
             (admitted) => {
@@ -7121,12 +7153,13 @@ ${event.payload.command}
         const remaining = consumeShare(new Set(actual.map((q) => q.id)));
         if (remaining > 0) setShareChooserPending(true);
         void openChat(target, { preserveDraft: target === activeIdRef.current });
-        setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
+        appendShare(target, actual);
       };
       // 设置里编辑文件未保存时先确认；取消则恢复选择器，载荷保留在队列里。
       leaveSettingsRef.current(commit, () => setShareChooserPending(true));
     },
     [
+      appendShare,
       consumeShare,
       createChatPlain,
       docBrowserOpen,
@@ -7139,40 +7172,16 @@ ${event.payload.command}
 
   // 消息选择「发送到会话」：与系统分享同款目标选择器；选中后把打包文本并入
   // 目标会话草稿（可检查/编辑后发送，不直接触发 turn）。
-  type ForwardAttachment = {
-    rel: string;
-    abs: string;
-    name: string;
-    identity: AttachmentInput;
-  };
   const [forwardQueue, setForwardQueue] = useState<
-    Array<{ id: number; text: string; attachment?: ForwardAttachment }>
+    Array<{ id: number; text: string; attachment?: DraftAttachment }>
   >([]);
   const forwardQueueRef = useRef(forwardQueue);
   forwardQueueRef.current = forwardQueue;
   const forwardSeq = useRef(0);
   const [forwardChooserPending, setForwardChooserPending] = useState(false);
   const forwardChooserIdsRef = useRef<Set<number>>(new Set());
-  // 文档浏览器/转发带来的待附加文件：按目标会话暂存，目标 Chat 挂载后并入附件条。
-  const [pendingAttachmentsByChat, setPendingAttachmentsByChat] = useState<
-    Map<string, ForwardAttachment[]>
-  >(new Map());
-  const queuePendingAttachments = useCallback(
-    (chatId: string, attachments: ForwardAttachment[]) => {
-      if (attachments.length === 0) return;
-      setPendingAttachmentsByChat((prev) => {
-        const next = new Map(prev);
-        const existing = next.get(chatId) ?? [];
-        const seen = new Set(existing.map((attachment) => attachment.rel));
-        const fresh = attachments.filter((attachment) => !seen.has(attachment.rel));
-        if (fresh.length > 0) next.set(chatId, [...existing, ...fresh]);
-        return next;
-      });
-    },
-    [],
-  );
   const enqueueForward = useCallback(
-    (item: { text: string; attachment?: ForwardAttachment }) => {
+    (item: { text: string; attachment?: DraftAttachment }) => {
       const queued = { id: ++forwardSeq.current, ...item };
       const next = [...forwardQueueRef.current, queued];
       forwardQueueRef.current = next;
@@ -7304,7 +7313,7 @@ ${event.payload.command}
         const actualText = actual.map((q) => q.text).filter(Boolean).join("\n");
         const actualAttachments = actual
           .map((q) => q.attachment)
-          .filter((attachment): attachment is ForwardAttachment => !!attachment);
+          .filter((attachment): attachment is DraftAttachment => !!attachment);
         // 「新会话」：同分享路径（codex r1-r10）——许可与取消接纳都完成后
         // 再消费与建号。
         // 文档覆盖对比页时，投递到已有会话也要先取得离开对比页的许可。
@@ -7321,13 +7330,13 @@ ${event.payload.command}
             const latestText = latest.map((q) => q.text).filter(Boolean).join("\n");
             const latestAttachments = latest
               .map((q) => q.attachment)
-              .filter((attachment): attachment is ForwardAttachment => !!attachment);
+              .filter((attachment): attachment is DraftAttachment => !!attachment);
             const remaining = consumeForward(new Set(latest.map((q) => q.id)));
             if (remaining > 0) setForwardChooserPending(true);
             const chatId = target === "new" ? freshChatId() : target;
             if (target === "new") createChatPlain(chatId);
             else void openChat(chatId, { preserveDraft: chatId === activeIdRef.current });
-            queuePendingAttachments(chatId, latestAttachments);
+            appendAttachments(chatId, latestAttachments);
             if (latestText) {
               setChatDraft((prev) => (prev ? prev + "\n" + latestText : latestText));
             }
@@ -7343,7 +7352,7 @@ ${event.payload.command}
         const remaining = consumeForward(new Set(actual.map((q) => q.id)));
         if (remaining > 0) setForwardChooserPending(true);
         void openChat(target, { preserveDraft: target === activeIdRef.current });
-        queuePendingAttachments(target, actualAttachments);
+        appendAttachments(target, actualAttachments);
         if (actualText) {
           setChatDraft((prev) => (prev ? prev + "\n" + actualText : actualText));
         }
@@ -7356,7 +7365,7 @@ ${event.payload.command}
       docBrowserOpen,
       makeFileLeaveGate,
       openChat,
-      queuePendingAttachments,
+      appendAttachments,
       refreshChats,
       requestMultiNav,
     ],
@@ -7383,16 +7392,6 @@ ${event.payload.command}
   // captureInFlight 的同步镜像（连点守卫读它，避免 setState 异步窗口）。
   const captureInFlightRef = useRef(false);
   useEffect(() => stopCapturePolling, [stopCapturePolling]);
-
-  // 空白工作会话没有侧栏行，放入摘录、照片或转写结果后须能从侧栏找回。
-  const ensureDraftRow = useCallback((chatId: string) => {
-    if (seenChatIds.current.has(chatId) || deletedChatIds.current.has(chatId)) return;
-    localChatIds.current.add(chatId);
-    setChats((prev) => prev.some((c) => c.chat_id === chatId) ? prev : [
-      { chat_id: chatId, title: "新对话", updated_at: Date.now(), archived: false },
-      ...prev,
-    ]);
-  }, []);
 
   const updateExcerptDraft = useCallback((id: string, items: ChatExcerpt[]) => {
     if (items.length) ensureDraftRow(id);
@@ -7453,24 +7452,26 @@ ${event.payload.command}
     [setErrorToast, ensureDraftRow],
   );
 
-  /** 采集/编辑产物 → 并入当前会话草稿（App 持有，切页不丢）。
-   *  运行目录有未保存编辑时先过守卫；取消则保留编辑器和本次采集结果。 */
+  /** 视频过离开守卫后并入当前会话，取消离开时保留采集结果。 */
   const prefillCapture = useCallback(
-    (draft: string, op?: number) => {
-      // 旧采集层的迟到回执：层已关闭/换了新操作，直接丢弃。
-      if (op !== undefined && op !== captureOpSeq.current) return;
-      // 用最新的离开守卫（旧闭包可能捕获了干净的 fileDirty）。
+    (rel: string, op: number) => {
+      if (op !== captureOpSeq.current) return;
+      const target = activeIdRef.current;
+      const epoch = chatEpochLiveRef.current.get(target) ?? 0;
       requestLeaveRef.current(() => {
-        // 排队期间该操作可能已被关闭/替换：第二个确认不能再次提交。
-        if (op !== undefined && op !== captureOpSeq.current) return;
+        if (op !== captureOpSeq.current) return;
+        if (target !== activeIdRef.current || epoch !== (chatEpochLiveRef.current.get(target) ?? 0)) {
+          setErrorToast("会话已变化，请重新确认视频要添加到的会话");
+          return;
+        }
         closeCaptureDialog();
-        setChatDraft((prev) => (prev ? prev + "\n" + draft : draft));
+        appendAttachments(target, [workspaceAttachment(rel)]);
         setSettings(null);
         setActivity(null);
         setRoomId(null);
       });
     },
-    [closeCaptureDialog],
+    [appendAttachments, closeCaptureDialog, setErrorToast],
   );
 
   // 切换会话与转写回执可能被 React 合并提交。等目标草稿就位，再按录音时的
@@ -8254,15 +8255,8 @@ ${event.payload.command}
                 olderLoading={olderLoadingByChat.get(activeId) ?? false}
                 onLoadOlder={() => void loadOlder(activeId)}
                 onRetryPersist={(entry) => void retryPersist(activeId, entry.id)}
-                pendingAttachments={pendingAttachmentsByChat.get(activeId) ?? []}
-                onPendingAttachmentsConsumed={() =>
-                  setPendingAttachmentsByChat((prev) => {
-                    if (!prev.has(activeId)) return prev;
-                    const next = new Map(prev);
-                    next.delete(activeId);
-                    return next;
-                  })
-                }
+                attachments={attachmentDrafts.get(activeId)}
+                onAttachmentsChange={changeAttachments}
                 onSend={handleSend}
                 onCancel={handleCancel}
                 onError={setErrorToast}
@@ -8291,22 +8285,7 @@ ${event.payload.command}
                 askPanel={askPanel}
                 workspaceDir={activeWorkspaceDir}
                 queue={queueByChat.get(activeId) ?? []}
-                onQueueEnqueue={(
-                  text,
-                  attachments,
-                  expected,
-                  sendTicket,
-                  clientSendId,
-                ) =>
-                  enqueueQueued(
-                    activeId,
-                    text,
-                    attachments,
-                    expected,
-                    sendTicket,
-                    clientSendId,
-                  )
-                }
+                onQueueEnqueue={(item) => enqueueQueued(activeId, item)}
                 onQueueRemove={(id) => removeQueued(activeId, id)}
                 onQueueSendNow={(item) => {
                   void dispatchQueuedItem(activeId, item, true);
@@ -9655,7 +9634,7 @@ ${event.payload.command}
       {captureDialog && (
         <CaptureDialog
           rel={captureDialog.rel}
-          onDraft={(draft) => prefillCapture(draft, captureDialog.op)}
+          onDraft={() => prefillCapture(captureDialog.rel, captureDialog.op)}
           onClose={closeCaptureDialog}
           onError={setErrorToast}
         />

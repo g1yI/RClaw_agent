@@ -9,16 +9,11 @@ export default function CaptureDialog({
   onError,
 }: {
   rel: string;
-  onDraft: (draft: string) => void;
+  onDraft: () => void;
   onClose: () => void;
   onError: (message: string) => void;
 }) {
   const [notice, setNotice] = useState<string | null>(null);
-  const attachmentLine = `[附件] ${rel}（已放入 agent 工作区）`;
-
-  const send = () => {
-    onDraft(attachmentLine);
-  };
 
   const discard = () => {
     void api.discardCapture(rel).catch(() => {});
@@ -60,10 +55,10 @@ export default function CaptureDialog({
         )}
         <div className="mt-4 space-y-2">
           <button
-            onClick={send}
+            onClick={onDraft}
             className="block w-full rounded-lg bg-indigo-500/10 px-3 py-2 text-left text-sm text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-40"
           >
-            ➡️ 发送到当前会话
+            添加到当前会话
           </button>
           <button
             onClick={() => void saveLocal()}
