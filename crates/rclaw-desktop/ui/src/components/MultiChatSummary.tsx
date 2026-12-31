@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import type { MultiChatSummary, SummaryPreview } from "../lib/api";
-import type { SummaryJob } from "../lib/useSummaryJobs";
+import type { MultiChatSummary } from "../lib/api";
 import { useFocusTrap } from "../lib/focusTrap";
 import { writeClipboard } from "../lib/syncUi";
 import { AssistantMarkdown } from "./Markdown";
@@ -15,13 +14,6 @@ const templates = [
 
 const panel = "rounded-xl border border-[#2a2f3a] bg-[#141821]";
 
-export function SummaryStatus({ job }: { job?: SummaryJob }) {
-  if (!job) return null;
-  return <span role="status" className={`shrink-0 text-xs ${job.state === "failed" ? "text-amber-400" : "text-indigo-300"}`}>
-    {job.state === "running" ? "正在总结" : job.state === "saved" ? "总结完成" : "总结失败"}
-  </span>;
-}
-
 export function SummaryIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
@@ -31,95 +23,40 @@ export function SummaryIcon() {
   );
 }
 
-interface Props {
-  template: string;
-  onTemplate: (value: string) => void;
-  model: string;
-  onModel: (value: string) => void;
-  options: { value: string; label: string }[];
+export function SummaryForm({ answers, total, pending, onChoose }: {
   answers: number;
   total: number;
-  preview?: SummaryPreview;
   pending: boolean;
-}
-
-export function SummaryForm({ template, onTemplate, model, onModel, options, answers, total, preview, pending }: Props) {
-  if (preview) {
-    const { sources, omitted } = preview;
-    return <>
-      <div className={panel + " p-4 text-sm"}>
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="font-semibold">接收方</h3>
-          <span className="text-xs text-indigo-300">{templates.find((t) => t.id === template)?.title}</span>
-        </div>
-        <div className="mt-2 break-all font-medium">{preview.model}</div>
-        <div className="mt-1 break-all text-xs text-gray-400">{preview.endpoint}</div>
-      </div>
-      <div className={panel + " px-4 text-sm"}>
-        <h3 className="flex items-center justify-between py-3 font-semibold">问答来源
-          <span className="text-xs font-normal text-gray-400">已选取 {sources.length} 份回答</span>
-        </h3>
-        {sources.map((source, i) => (
-          <div key={i} className="flex items-center gap-3 border-t border-[#2a2f3a] py-3">
-            <span className="min-w-0 flex-1 break-words">{source.label}</span>
-            <span className="shrink-0 text-xs tabular-nums text-gray-400">{source.chars.toLocaleString()} 字</span>
-          </div>
-        ))}
-      </div>
-      {omitted > 0 && <p role="status" className="text-sm text-amber-400">受模型输入长度限制，已省略 {omitted} 份回答。</p>}
-      {sources.length === 1 && <p className="text-xs text-gray-400">只有一份回答可用，本次只能总结这份回答。</p>}
-      <details className={panel + " px-4"}>
-        <summary className="cursor-pointer py-3 text-sm font-medium">查看完整发送内容</summary>
-        <pre className="select-text whitespace-pre-wrap border-t border-[#2a2f3a] py-3 font-sans text-xs leading-5 text-gray-300 [overflow-wrap:anywhere]">{preview.prompt}</pre>
-      </details>
-      <p className="text-xs leading-5 text-gray-400">
-        {pending ? "可以先返回分组，完成后在「总结记录」中查看。" : "确认后会将上述内容发送给所选模型。付费模型可能产生费用。"}
-      </p>
-    </>;
-  }
+  onChoose: (mode: string) => void;
+}) {
   return <>
-    <fieldset disabled={pending} className="min-w-0">
-      <legend className="mb-3 text-sm font-semibold">总结方式</legend>
-      <div className="grid grid-cols-2 gap-2 sm:gap-3">
-        {templates.map(({ id, title, hint, path }) => {
-          const selected = id === template;
-          return <label key={id} className={`cursor-pointer rounded-xl border p-3 has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 sm:p-4 ${selected
-            ? "border-indigo-500 bg-indigo-500/10" : "border-[#2a2f3a] bg-[#141821] hover:bg-[#1a2030]"}`}>
-            <input type="radio" name="summary-template" className="sr-only" aria-label={title} value={id}
-              checked={selected} onChange={() => onTemplate(id)} />
-            <span className={`flex items-center gap-1.5 text-sm font-semibold ${selected ? "text-indigo-200" : "text-gray-200"}`}>
-              {path ? <svg width="16" height="16" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor"
-                strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d={path} /></svg> : <SearchIcon />}
-              {title}
-              {selected && <svg width="16" height="16" className="ml-auto" viewBox="0 0 16 16" fill="none"
-                stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m3 8 3 3 7-7" /></svg>}
-            </span>
-            <span className="mt-2 block text-xs leading-5 text-gray-400">{hint}</span>
-          </label>;
-        })}
-      </div>
-    </fieldset>
-    <label className="mt-2 text-sm font-semibold">总结模型
-      <select className="mt-3 block w-full min-w-0 truncate rounded-xl border border-[#2a2f3a] bg-[#141821] px-3 py-3 text-sm font-normal"
-        aria-label="总结模型" disabled={pending} value={model} onChange={(e) => onModel(e.target.value)}>
-        <option value="paid">当前默认付费模型</option>
-        {!model && <option value="" disabled>原模型已不可用，请重新选择</option>}
-        {options.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-      </select>
-    </label>
-    <p className="text-xs leading-5 text-gray-400">
-      {answers ? `${total} 个会话，${answers} 份回答可用。每个会话只取最近一次在本机完成的问答，发送前可预览。`
+    <p className="text-sm leading-6 text-gray-300">
+      {answers ? `${total} 个会话中有 ${answers} 份回答可用。选择总结方式后，将在新会话中填入各会话最近的问答。`
         : "还没有可总结的回答。请先返回分组提问。"}
+    </p>
+    <div className="grid grid-cols-2 gap-2 sm:gap-3">
+      {templates.map(({ id, title, hint, path }) =>
+        <button key={id} className={panel + " min-w-0 p-3 text-left hover:border-indigo-400 disabled:opacity-50 sm:p-4"}
+          disabled={pending || !answers} onClick={() => onChoose(id)}>
+          <span className="flex items-center gap-2 text-sm font-semibold">
+            {path ? <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><path d={path} /></svg> : <SearchIcon />}
+            {title}
+          </span>
+          <span className="mt-1 block text-xs text-gray-400">{hint}</span>
+        </button>)}
+    </div>
+    <p role="status" className="text-xs leading-5 text-gray-400">
+      {pending ? "正在整理问答…" : "在新会话中选择模型、检查或修改内容，点击发送后才会请求模型。"}
     </p>
   </>;
 }
 
-const summaryTitle = (item: MultiChatSummary) => templates.find((t) => t.id === item.template)?.title ?? "对话总结";
+export const summaryModeTitle = (mode: string) => templates.find((t) => t.id === mode)?.title ?? "对话总结";
 const summaryInfo = (item: MultiChatSummary) => new Date(item.ts * 1000).toLocaleString() + " · " + item.model;
 
 function SummarySnippet({ item, latest }: { item: MultiChatSummary; latest?: boolean }) {
   return <span className="block min-w-0 flex-1 text-sm">
-    <span className="font-semibold">{summaryTitle(item)}</span>
+    <span className="font-semibold">{summaryModeTitle(item.template)}</span>
     {latest && <span className="ml-2 text-xs text-indigo-300">最新</span>}
     <span className="mt-1 block break-words text-xs text-gray-400">{summaryInfo(item)}</span>
     <span className="mt-2 line-clamp-2 break-words text-gray-300">{item.content.slice(0, 180)}</span>
@@ -159,7 +96,7 @@ export function SummaryRecord({ item, latest, selected, onToggle, onDelete, pend
             stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="m3 6 5 5 5-5" />
           </svg>
-          {summaryTitle(item)}
+          {summaryModeTitle(item.template)}
           {latest && <span className="text-xs font-normal text-indigo-300">最新</span>}
         </button>
         {expanded && <button className="flex min-h-11 shrink-0 items-center gap-1.5 text-xs font-medium text-indigo-300 hover:underline" aria-live="polite"
@@ -171,7 +108,7 @@ export function SummaryRecord({ item, latest, selected, onToggle, onDelete, pend
           {copied ? "已复制" : "复制总结"}
         </button>}
         {onDelete && <button className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-gray-400 hover:bg-[#1a2030] hover:text-red-400 disabled:opacity-50"
-          disabled={pending} aria-label={`删除总结 ${summaryTitle(item)} · ${summaryInfo(item)}`} title="删除这份总结"
+          disabled={pending} aria-label={`删除总结 ${summaryModeTitle(item.template)} · ${summaryInfo(item)}`} title="删除这份总结"
           onClick={onDelete}><TrashIcon /></button>}
       </div>
       <p className="break-words pb-3 text-xs text-gray-400">{summaryInfo(item)}</p>

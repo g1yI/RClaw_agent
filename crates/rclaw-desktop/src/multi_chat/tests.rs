@@ -1,15 +1,6 @@
 use super::*;
-use rclaw_llm::SwappableProvider;
+use rclaw_core::{Message, Role};
 use rclaw_store::{web_store::MessageMeta, Layout, SessionStore};
-fn registry(dir: &tempfile::TempDir, cfg: ProviderConfig) -> SlashRegistry {
-    let path = dir.path().join("rclaw.toml");
-    std::fs::write(&path, "test").unwrap();
-    SlashRegistry::new(
-        Arc::new(SwappableProvider::new(cfg).unwrap()),
-        path,
-        "deepseek".into(),
-    )
-}
 
 #[test]
 fn summary_record_includes_display_metadata_and_original_markdown() {
@@ -32,27 +23,10 @@ fn summary_record_includes_display_metadata_and_original_markdown() {
 }
 
 #[test]
-fn reasoning_only_summary_is_not_a_completed_answer() {
-    let outcome = rclaw_core::ChatOutcome {
-        text: " \n".into(),
-        reasoning: Some("still thinking".into()),
-        ..Default::default()
-    };
-    assert_eq!(
-        summary_text(outcome).unwrap_err(),
-        failure_reason("empty_answer")
-    );
-}
-
-#[test]
-fn summary_preview_and_prompt_share_safe_source_labels() {
+fn summary_draft_sanitizes_source_labels_without_resolving_a_provider() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
     let store = FreeMultiStore::new(sessions.clone());
-    let slash = registry(
-        &dir,
-        ProviderConfig::deepseek("test-key".to_string().into()),
-    );
     store.create_session_group("ms-test", "test", 2, 1).unwrap();
     let secret = "rclaw-pair-v1.abcdefghijklmnopqrstuvwxyz";
     for (id, model) in [
@@ -83,70 +57,10 @@ fn summary_preview_and_prompt_share_safe_source_labels() {
             )
             .unwrap();
     }
-    let (payload, prompt) =
-        summary_payload(&store, None, &slash, "ms-test", "standard", "paid").unwrap();
-    assert!(!canonical_json(&payload).unwrap().contains(secret));
-    assert_eq!(payload.sources[0].label, "会话 1 · 未知模型");
-    assert_eq!(payload.sources[1].label, "会话 2 · modelB");
-    for source in payload.sources {
-        assert!(prompt.contains(&source.label));
-    }
-}
-
-#[test]
-fn expired_web_credential_cannot_authorize_a_summary() {
-    use rclaw_llm::{MemoryWebCredentialStore, WebCredential, WebCredentialStore};
-    let dir = tempfile::tempdir().unwrap();
-    let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
-    let store = FreeMultiStore::new(sessions.clone());
-    let slash = registry(
-        &dir,
-        ProviderConfig::deepseek("test-key".to_string().into()),
-    );
-    store.create_session_group("ms-test", "test", 2, 1).unwrap();
-    sessions
-        .append_with_meta(
-            "desktop",
-            "ms-test-1",
-            &Message::plain(Role::User, "问题"),
-            &MessageMeta::user_chat(),
-        )
-        .unwrap();
-    sessions
-        .append_with_meta(
-            "desktop",
-            "ms-test-1",
-            &Message::plain(Role::Assistant, "回答"),
-            &MessageMeta::assistant_chat(),
-        )
-        .unwrap();
-    let vendor = WebVendor::Kimi;
-    let mut credential = WebCredential::new(
-        vendor,
-        [
-            ("token".into(), "token".into()),
-            ("user_id".into(), "user".into()),
-            ("refresh_token".into(), "refresh".into()),
-        ]
-        .into(),
-    );
-    let payload = |credential: &WebCredential| {
-        let credentials = Arc::new(MemoryWebCredentialStore::ephemeral());
-        credentials.save(vendor, credential).unwrap();
-        let web = WebModels::new(credentials);
-        let model = web.models(vendor).remove(0);
-        summary_payload(
-            &store,
-            Some(&web),
-            &slash,
-            "ms-test",
-            "standard",
-            &model.canonical,
-        )
-    };
-    assert!(payload(&credential).is_ok());
-    credential.expires_at = Some(now() - 1);
-    assert!(payload(&credential).is_err());
+    let draft = summary_draft(&store, "ms-test", "standard").unwrap();
+    assert!(!draft.prompt.contains(secret));
+    assert!(draft.prompt.contains("会话 1 · 未知模型"));
+    assert!(draft.prompt.contains("会话 2 · modelB"));
 }
 
 #[test]
@@ -154,10 +68,6 @@ fn independent_members_and_summary_follow_latest_answers() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
     let store = FreeMultiStore::new(sessions.clone());
-    let slash = registry(
-        &dir,
-        ProviderConfig::deepseek("test-key".to_string().into()),
-    );
     let id = "ms-test";
     assert!(store.create_session_group(id, "test", 1, 1).is_err());
     assert!(store.list_chat_briefs().unwrap().is_empty());
@@ -173,18 +83,18 @@ fn independent_members_and_summary_follow_latest_answers() {
             .append_with_meta("desktop", &ids[i], &Message::plain(role, text), &meta)
             .unwrap();
     };
-    let summary = || summary_payload(&store, None, &slash, id, "standard", "paid").unwrap();
+    let summary = || summary_draft(&store, id, "standard").unwrap().prompt;
+    assert!(summary_draft(&store, id, "standard").is_err());
     for i in 0..2 {
         append(i, Role::User, "共同问题");
     }
     append(0, Role::Assistant, "最初回答");
     append(1, Role::Assistant, "另一个回答");
-    let (first, prompt) = summary();
+    let prompt = summary();
     assert!(prompt.contains("会话 1") && prompt.contains("会话 2"));
     assert!(store.list_chat_briefs().unwrap()[0].updated_ts > 1);
-    assert_eq!(first.sources.len(), 2);
     append(0, Role::User, "后续问题");
-    assert_eq!(summary().0.sources.len(), 1);
+    assert!(summary().contains("[会话 1 无可用回答]"));
     sessions
         .append(
             "desktop",
@@ -193,18 +103,103 @@ fn independent_members_and_summary_follow_latest_answers() {
         )
         .unwrap();
     append(0, Role::Assistant, "后续回答");
-    let (last, body) = summary();
-    assert_ne!(first.prompt_sha256, last.prompt_sha256);
+    let body = summary();
+    assert_ne!(prompt, body);
     assert!(body.contains("后续问题") && body.contains("后续回答") && body.contains("另一个回答"));
     assert!(!body.contains("最初回答") && !body.contains("工具中间结果"));
     sessions.set_archived("desktop", &ids[1], true).unwrap();
-    assert!(!summary().1.contains("另一个回答"));
+    assert!(!summary().contains("另一个回答"));
     store.delete_chat(id).unwrap();
     assert!(store.list_chat_briefs().unwrap().is_empty());
     assert!(sessions
         .session_row_id("desktop", &ids[0])
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn drafts_are_independent_local_and_never_become_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
+    let store = FreeMultiStore::new(sessions.clone());
+    let id = "ms-1798683687-0123456789ab";
+    let copy = format!("{id}_copy_0123456789abcdef0123456789abcdef");
+    for group in [id, &copy] {
+        store.create_session_group(group, "分组", 2, 1).unwrap();
+    }
+    let source = format!("{id}-1");
+    let append = |chat: &str, answer: &str| {
+        sessions
+            .append_with_meta(
+                "desktop",
+                chat,
+                &Message::plain(Role::User, "问题"),
+                &MessageMeta::user_chat(),
+            )
+            .unwrap();
+        sessions
+            .append_with_meta(
+                "desktop",
+                chat,
+                &Message::plain(Role::Assistant, answer),
+                &MessageMeta::assistant_chat(),
+            )
+            .unwrap();
+    };
+    append(&source, "原始回答 {shared}");
+    let mut previous = String::new();
+    for (mode, marker) in [
+        ("standard", "结论摘要"),
+        ("concise", "精简"),
+        ("detailed", "详尽"),
+        ("comparison", "对比表"),
+    ] {
+        let draft = summary_draft(&store, &copy, mode).unwrap();
+        assert!(draft.prompt.contains(marker) && draft.prompt.contains("原始回答 {shared}"));
+        assert!(!draft.prompt.contains("上一份总结"));
+        assert_ne!(draft.chat_id, previous);
+        assert!(is_summary_chat(id, &draft.chat_id));
+        assert!(is_summary_chat(&copy, &draft.chat_id));
+        assert!(crate::agent::is_valid_chat_id(&draft.chat_id));
+        assert!(!sessions.session_exists("desktop", &draft.chat_id).unwrap());
+        append(&draft.chat_id, "上一份总结");
+        previous = draft.chat_id;
+    }
+    assert!(store.summaries(id).unwrap().is_empty());
+    assert_eq!(members(&store, id).unwrap().len(), 2);
+    append(&source, "rclaw-pair-v1.abcdefghijklmnopqrstuvwxyz");
+    assert!(summary_draft(&store, id, "standard")
+        .err()
+        .unwrap()
+        .contains("配对码"));
+}
+
+#[test]
+fn capped_model_offers_only_complete_answers_including_omission_notes() {
+    let limit =
+        rclaw_llm::web::projection::vendor_prompt_char_cap(rclaw_llm::web::WebVendor::Yuanbao);
+    let notes = vec!["[会话 4 无可用回答]".to_string()];
+    let rows = vec![
+        ("甲".into(), "答".repeat(limit / 2)),
+        ("乙".into(), "第二条".into()),
+        ("丙".into(), "末".repeat(limit / 2)),
+    ];
+    let alternative = |rows: &[(String, String)]| {
+        let full = build_summary_prompt_with_failures("standard", "问题", rows, &notes);
+        shorter_draft(&full, "standard", "问题", rows, &notes)
+    };
+    assert!(alternative(&rows[..2]).is_none());
+    let shorter = alternative(&rows).unwrap();
+    assert_eq!(shorter.provider, "yuanbao-web");
+    assert_eq!(shorter.omitted, 1);
+    let prompt = shorter.prompt.unwrap();
+    assert!(prompt.chars().count() <= limit);
+    assert!(prompt.contains("第二条") && !prompt.contains("末末"));
+    assert!(prompt.contains(&notes[0]) && prompt.contains("被省略 1 条"));
+    assert!(alternative(&[("甲".into(), "答".repeat(limit))])
+        .unwrap()
+        .prompt
+        .is_none());
 }
 
 #[test]
@@ -220,6 +215,13 @@ fn group_delete_accepts_only_distinct_members_including_shared_copies() {
         record_id: suffix,
     };
     for group in [id, copy] {
+        let summary = |prefix: &str| ChatsBulkChatRef {
+            chat_id: format!("{prefix}-s-comparison-1798683687-0123456789ab"),
+            record_id: 10,
+        };
+        assert!(check_delete_targets(&store, group, &[summary(id)]).is_ok());
+        assert!(check_delete_targets(&store, group, &[summary("ms-123-ab")]).is_err());
+        assert!(check_delete_targets(&store, group, &[summary(id), summary(id)]).is_err());
         assert!(check_delete_targets(&store, group, &[]).is_ok());
         assert!(check_delete_targets(&store, group, &[target(2), target(4)]).is_ok());
         assert!(check_delete_targets(&store, group, &[target(2), target(2)]).is_err());

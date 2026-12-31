@@ -1,5 +1,6 @@
 package ai.rclaw.app;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -37,6 +38,8 @@ public final class RClawService extends Service {
     private static final String CHANNEL_ID = "rclaw_runtime";
     private static final String FATAL_PROCESS_RESTART = "FATAL_PROCESS_RESTART:";
     private static final int NOTIFICATION_ID = 1001;
+    private static final boolean HUAWEI = "huawei".equalsIgnoreCase(Build.MANUFACTURER)
+            || "huawei".equalsIgnoreCase(Build.BRAND);
     private static final long HEALTH_CHECK_INTERVAL_SECONDS = 60L;
     /** 向导刚把 rclaw.toml 落盘、GUI 装配还没置位健康信号的宽限期。 */
     private static final long CONFIG_GRACE_MS = 120_000L;
@@ -65,6 +68,7 @@ public final class RClawService extends Service {
     private volatile String lifecycleText;
     private volatile String runtimeStatusText;
     private volatile boolean runtimeBusy;
+    private final AtomicBoolean statusPosted = new AtomicBoolean();
     private final android.os.Handler mainHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private Notification busyNotification;
@@ -643,9 +647,12 @@ public final class RClawService extends Service {
         }
         service.runtimeStatusText = text;
         service.runtimeBusy = busy;
+        // 并行会话可能同时推送进度。每批只发一次最新状态，避免重复通知挤掉图标更新。
+        if (!service.statusPosted.compareAndSet(false, true)) return;
         service.mainHandler.post(() -> {
+            service.statusPosted.set(false);
             if (activeInstance != service || service.stopping.get()) return;
-            service.updateTurnLocks(busy);
+            service.updateTurnLocks(service.runtimeBusy);
             service.renderForegroundNotification();
         });
     }
@@ -655,29 +662,29 @@ public final class RClawService extends Service {
         renderForegroundNotification();
     }
 
-    // 仅在显示器实际进入息屏显示状态时补帧。亮屏由 SystemUI 播放动画，
-    // 全黑、空闲或服务关闭均不刷新。Handler 不唤醒设备，不延长 turn 锁。
+    // 亮屏不等于解锁。切换显示状态后立即重算当前帧，Handler 本身不唤醒设备、不续锁。
     private synchronized void updateDisplayState() {
         Display display = getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         int state = display == null ? Display.STATE_UNKNOWN : display.getState();
         if (state == displayState) return;
         displayState = state;
         mainHandler.removeCallbacks(ambientFrame);
-        // DOZE_SUSPEND / OFF 不唤醒设备。重新亮屏时把静态抽帧切回连续动画。
-        if (state == Display.STATE_DOZE || state == Display.STATE_ON) advanceAmbientIcon();
+        if (HUAWEI || state != Display.STATE_OFF) advanceAmbientIcon();
     }
 
     private int iconFrame(long now) {
-        return displayState == Display.STATE_DOZE
-                ? (int) ((now - busySince) / ambientFrameMs) : AppNotifications.ANIMATED;
+        boolean locked = !HUAWEI && displayState == Display.STATE_ON
+                && getSystemService(KeyguardManager.class).isKeyguardLocked();
+        return AppNotifications.busyFrame(displayState, HUAWEI, locked, now - busySince, ambientFrameMs);
     }
 
     private void scheduleAmbientFrame() {
         mainHandler.removeCallbacks(ambientFrame);
-        if (displayState == Display.STATE_DOZE && busyNotification != null) {
-            // 固定在本轮会话的时间轴上，高频进度推送也不会反复推迟下一帧。
-            long now = SystemClock.uptimeMillis();
-            mainHandler.postAtTime(ambientFrame, now + ambientFrameMs - (now - busySince) % ambientFrameMs);
+        if (busyNotification != null && displayedFrame != AppNotifications.ANIMATED) {
+            // elapsedRealtime 包含深睡时间。给 Handler 相对延时，避免与其 uptime 时钟混用。
+            long elapsed = SystemClock.elapsedRealtime() - busySince;
+            mainHandler.postDelayed(ambientFrame,
+                    AppNotifications.nextFrameDelay(displayedFrame, elapsed, ambientFrameMs));
         }
     }
 
@@ -693,9 +700,8 @@ public final class RClawService extends Service {
 
     private synchronized void advanceAmbientIcon() {
         if (activeInstance != this || stopping.get() || !nativeStarted || !runtimeBusy
-                || busyNotification == null
-                || (displayState != Display.STATE_DOZE && displayState != Display.STATE_ON)) return;
-        int frame = iconFrame(SystemClock.uptimeMillis());
+                || busyNotification == null) return;
+        int frame = iconFrame(SystemClock.elapsedRealtime());
         if (displayedFrame == frame) {
             scheduleAmbientFrame();
             return;
@@ -744,7 +750,7 @@ public final class RClawService extends Service {
                 stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        long now = SystemClock.uptimeMillis();
+        long now = SystemClock.elapsedRealtime();
         if (busy && busyNotification == null) busySince = now;
         int frame = busy ? iconFrame(now) : AppNotifications.ANIMATED;
         Notification.Builder builder = AppNotifications.builder(this, CHANNEL_ID, busy, frame)
@@ -760,6 +766,10 @@ public final class RClawService extends Service {
                         stopIntent).build());
         if (busy) {
             builder.setProgress(0, 0, true);
+            // 首帧若被系统延后，补帧时会误以为常驻通知已被划掉。
+            if (Build.VERSION.SDK_INT >= 31) {
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+            }
         }
         Notification notification = builder.build();
 

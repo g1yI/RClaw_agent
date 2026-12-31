@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activeMemberGroup, groupOf, groupTargets, readGroup, sidebarSessions } from "./multiSession.ts";
+import { activeMemberGroup, groupOf, groupTargets, readGroup, sidebarSessions, summaryChats, summaryMode, updateBroadcastDraft } from "./multiSession.ts";
 import type { LlmState } from "./api";
 
 const members = [1, 2, 3].map((index) => ({
@@ -108,4 +108,45 @@ test("删除分组后未选成员回到原列表，冲突副本存在时仍归�
   const short = { ...group, participants: 2 };
   assert.deepEqual(sidebarSessions(chats, [short]).chats, [chats[2]]);
   assert.equal(activeMemberGroup(chats[2].chat_id, [short], null), undefined);
+});
+
+test("总结会话归拢到原分组和冲突副本，草稿可重开，已发消息可读，均不群发", () => {
+  const group = { id: "ms-123-abcdef", participants: 3, updated_ts: 1, title: "分组" };
+  const copy = { ...group, id: group.id + "_copy_" + "a".repeat(32) };
+  const other = { ...group, id: "ms-123-ffff" };
+  const sent = { ...chats[0], chat_id: group.id + "-s-standard-123-123456789abc",
+    record_id: 10, unread_reply_id: 5, updated_at: 2300 };
+  const draft = { ...sent, chat_id: group.id + "-s-comparison-234-123456789abc",
+    record_id: undefined, unread_reply_id: null, updated_at: 4200 };
+  const archived = { ...sent, chat_id: group.id + "-s-detailed-123-123456789abc",
+    record_id: 11, archived: true, unread_reply_id: null, updated_at: 1150 };
+  const unrelated = { ...chats[0], chat_id: sent.chat_id + "-copy" };
+  const rows = [...chats, sent, draft, unrelated, archived];
+  assert.deepEqual(summaryChats(group.id, rows), [draft, sent, archived]);
+  assert.deepEqual(summaryChats(copy.id, rows), [draft, sent, archived]);
+  assert.deepEqual(summaryChats(other.id, rows), []);
+  assert.equal(groupOf(unrelated.chat_id), undefined);
+  assert.equal(summaryMode(sent.chat_id), "standard");
+  assert.equal(summaryMode(draft.chat_id), "comparison");
+  assert.equal(activeMemberGroup(sent.chat_id, [group, copy], copy.id), copy);
+  assert.equal(activeMemberGroup(draft.chat_id, [group], null), group);
+  const grouped = sidebarSessions(rows, [group, copy]);
+  assert.deepEqual(grouped.chats, [unrelated]);
+  assert.deepEqual(grouped.groups.map((g) => g.unreadCount), [1, 1]);
+  assert.equal(grouped.groups[0].updated_at, draft.updated_at);
+  assert.equal(grouped.groups[0].participants, 3);
+  assert.deepEqual(sidebarSessions(rows, []).chats, rows);
+  const targets = groupTargets([...members, { ...members[0], id: sent.chat_id }],
+    rows, { ...models, [sent.chat_id]: models[members[0].id] });
+  assert.deepEqual(targets.map((t) => t.id), members.map((m) => m.id));
+});
+
+test("打开总结会话后返回，迟到的群发回执只清除对应分组已投递的草稿", () => {
+  const sent = "准备群发";
+  const before = new Map([["a", sent], ["b", sent]]);
+  const edited = updateBroadcastDraft(before, "a", "新问题");
+  assert.equal(updateBroadcastDraft(edited, "a", "", sent).get("a"), "新问题");
+  const delivered = updateBroadcastDraft(before, "a", "", sent);
+  assert.deepEqual([...delivered], [["b", sent]]);
+  assert.equal(updateBroadcastDraft(edited, "a", "").has("a"), false);
 });

@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.Drawable;
+import android.view.Display;
 
 /** 直接绘制通知资源，覆盖原色、单色轮廓和息屏抽帧。无需启动服务或发送通知。 */
 public final class NotificationIconTest {
@@ -66,8 +67,30 @@ public final class NotificationIconTest {
         verifyCycle(large, false);
 
         int stepMs = context.getResources().getInteger(R.integer.rclaw_ambient_ms);
+        long treeAt = 6L * stepMs;
+        if (AppNotifications.nextFrameDelay(5, treeAt - 5, stepMs) != 5
+                || AppNotifications.nextFrameDelay(5, treeAt + 5, stepMs) != 0
+                || AppNotifications.nextFrameDelay(6, treeAt + 5, stepMs) != stepMs - 5) {
+            throw new AssertionError("notification update skipped the full-grown tree");
+        }
+        // 华为状态栏 → 熄屏 / AOD → 亮屏仍锁定 → 解锁，不能中断或从嫩芽重播。
+        int[] states = {Display.STATE_ON, Display.STATE_OFF, Display.STATE_DOZE,
+                Display.STATE_DOZE_SUSPEND, Display.STATE_OFF, Display.STATE_ON, Display.STATE_ON};
+        for (int i = 0; i < states.length; i++) {
+            int frame = AppNotifications.busyFrame(states[i], true, i > 0 && i < 6,
+                    (long) i * stepMs + 1, stepMs);
+            if (frame != i) throw new AssertionError("Huawei icon stopped or restarted at " + i);
+        }
+        if (AppNotifications.busyFrame(Display.STATE_DOZE_SUSPEND, false, true, 3L * stepMs, stepMs) != 3
+                || AppNotifications.busyFrame(Display.STATE_ON, false, true, 4L * stepMs, stepMs) != 4
+                || AppNotifications.busyFrame(Display.STATE_ON, false, false, 0, stepMs) != AppNotifications.ANIMATED
+                || AppNotifications.busyFrame(Display.STATE_OFF, false, true, 0, stepMs) != AppNotifications.ANIMATED) {
+            throw new AssertionError("unexpected lock-screen or native animation mode");
+        }
         for (int step = 0; step <= 9100 / stepMs; step++) {
-            busy = AppNotifications.advanceBusyIcon(context, busy, step);
+            int frame = AppNotifications.busyFrame(Display.STATE_OFF, true, true,
+                    (long) step * stepMs, stepMs);
+            busy = AppNotifications.advanceBusyIcon(context, busy, frame);
             Notification lock = busy.publicVersion;
             int index = (step * stepMs % 9100) / small.getDuration(0);
             Bitmap expected = render(small.getFrame(index));
@@ -77,6 +100,7 @@ public final class NotificationIconTest {
                     || !lock.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE)
                     || !expected.sameAs(render(busy.getSmallIcon().loadDrawable(context)))
                     || !expected.sameAs(render(lock.getSmallIcon().loadDrawable(context)))
+                    || !render(large.getFrame(index)).sameAs(render(busy.getLargeIcon().loadDrawable(context)))
                     || !render(large.getFrame(index)).sameAs(render(lock.getLargeIcon().loadDrawable(context)))) {
                 throw new AssertionError("ambient frame or redacted lock-screen version");
             }

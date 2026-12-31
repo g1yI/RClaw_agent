@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.content.Context;
 import android.content.res.TypedArray;
 import android.graphics.drawable.Icon;
+import android.view.Display;
 
 final class AppNotifications {
     static final int ANIMATED = -1;
@@ -31,7 +32,19 @@ final class AppNotifications {
                 .setPublicVersion(redacted.build());
     }
 
-    // 亮屏固定一个动画资源 ID，更新进度文案时不改变动画。息屏取同一周期的静态帧。
+    // 华为的息屏显示不能只靠 DOZE 判断，状态栏和锁屏也可能只绘制动画首帧。
+    // 用同一轮的实际经过时间选取静态资源，显示状态变化和进度更新都不重置相位。
+    static int busyFrame(int state, boolean huawei, boolean locked, long elapsedMs, int stepMs) {
+        boolean sample = huawei || state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND
+                || state == Display.STATE_ON_SUSPEND || (state == Display.STATE_ON && locked);
+        return sample ? (int) (elapsedMs / stepMs) : ANIMATED;
+    }
+
+    // 进度通知发布期间如果跨过帧边界，立即追上当前帧，避免跳过长成的大树。
+    static long nextFrameDelay(int displayedFrame, long elapsedMs, int stepMs) {
+        return Math.max(0L, (displayedFrame + 1L) * stepMs - elapsedMs);
+    }
+
     private static int smallIcon(Context context, int frame) {
         return frame == ANIMATED ? R.drawable.ic_stat_rclaw_busy
                 : ambientIcon(context, R.array.ic_stat_rclaw_ambient, frame);

@@ -40,6 +40,8 @@ use rclaw_tools::{ToolRegistry, WebSearchControl};
 const TEXT_MAX_CHARS: usize = 100;
 /// 同文案推送节流：流式思考/过程输出一秒多条，重复内容不值得重发通知。
 const PUSH_THROTTLE: Duration = Duration::from_secs(2);
+/// RClawService 的 turn 唤醒锁租期为 15 分钟，给 30 秒轮询和系统调度留出余量。
+const BUSY_RENEW_AFTER: Duration = Duration::from_secs(10 * 60);
 /// 完成提醒摘录上限（字符）。
 const DONE_EXCERPT_CHARS: usize = 120;
 
@@ -97,6 +99,12 @@ impl StatusState {
     /// 清空全部活动计数（装配 runtime 时调用；每进程只装配一次，这里是防御性归零）。
     fn reset(&mut self) {
         self.active.clear();
+    }
+
+    fn busy_renewal_text(&self, now: Instant) -> Option<String> {
+        let (text, busy, at) = self.last_push.as_ref()?;
+        (*busy && !self.is_idle() && now.duration_since(*at) >= BUSY_RENEW_AFTER)
+            .then(|| text.clone())
     }
 
     /// 推送到前台服务通知（节流 + 截断；桌面平台 no-op）。持锁调用：节流判定、
@@ -447,7 +455,7 @@ fn push_if_idle(text: &str) {
     s.push(text, false);
 }
 
-/// 空闲态定时刷新（30s）：turn 进行中跳过（任务文案由过程输出驱动）。
+/// 每 30 秒刷新空闲态。长时间没有过程输出的活动 turn 在锁到期前续报一次忙碌态。
 /// 装配完成时经 [`install_idle_inputs`] 启动（每进程一次，幂等）。
 /// 桌面平台 no-op。
 pub fn spawn_idle_refresher() {
@@ -460,7 +468,14 @@ pub fn spawn_idle_refresher() {
         const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
         std::thread::spawn(move || loop {
             std::thread::sleep(IDLE_REFRESH_INTERVAL);
-            if lock_state().is_idle() {
+            let mut state = lock_state();
+            if let Some(text) = state.busy_renewal_text(Instant::now()) {
+                // 服务停止或 agent 心跳过期后不续锁。活动判定到推送之间不能插入 turn_ended。
+                if rclaw_android::is_healthy() {
+                    state.push(&text, true);
+                }
+            } else if state.is_idle() {
+                drop(state);
                 refresh_idle();
             }
         });
@@ -525,6 +540,28 @@ mod tests {
         s.begin("b");
         s.reset();
         assert!(s.is_idle());
+    }
+
+    #[test]
+    fn quiet_turn_renews_only_while_active_and_without_recent_progress() {
+        let mut s = StatusState::new();
+        s.begin("a");
+        s.begin("b");
+        s.push("思考中", true);
+        s.end("a");
+        let at = s.last_push.as_ref().unwrap().2;
+        let due = at + BUSY_RENEW_AFTER;
+        assert_eq!(s.busy_renewal_text(due - Duration::from_secs(1)), None);
+        assert_eq!(s.busy_renewal_text(due).as_deref(), Some("思考中"));
+
+        s.last_push = Some(("继续处理".into(), true, due));
+        assert_eq!(s.busy_renewal_text(due), None);
+        s.end("b");
+        // 空闲估算尚未返回，last_push 仍为忙碌态也不能续锁。
+        assert_eq!(s.busy_renewal_text(due + BUSY_RENEW_AFTER), None);
+        s.begin("c");
+        s.reset();
+        assert_eq!(s.busy_renewal_text(due + BUSY_RENEW_AFTER), None);
     }
 
     /// 参与过滤：grp- 内部编排会话与 heartbeat 自检不参与；用户 / cron / workflow

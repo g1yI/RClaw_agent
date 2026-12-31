@@ -19,8 +19,6 @@ import type {
 } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import { sidebarSessions, type SidebarGroup } from "../lib/multiSession";
-import type { SummaryJob } from "../lib/useSummaryJobs";
-import { SummaryStatus } from "./MultiChatSummary";
 import { formatRelativeTime } from "../lib/projectTime";
 import type { PendingProjects } from "../lib/projectView";
 import { syncTitle } from "../lib/syncUi";
@@ -166,7 +164,6 @@ export interface SidebarProps {
   onOpenMultiChat: () => void;
   /** 并行对话分组摘要（侧栏分组行；App 持有并刷新）。 */
   multiChats: MultiChatBrief[];
-  summaryJobs: ReadonlyMap<string, SummaryJob>;
   /** 打开某个已存对比会话（App 设目标并拉起对比页）。 */
   onOpenMultiChatSession: (id: string) => void;
   /** 删除某个对比会话（App 弹确认并级联删除）。 */
@@ -307,7 +304,6 @@ export default function Sidebar({
   onOpenGroupCreate,
   onOpenMultiChat,
   multiChats,
-  summaryJobs,
   onOpenMultiChatSession,
   onDeleteMultiChat,
   onRoomRename,
@@ -983,7 +979,7 @@ export default function Sidebar({
           title={`${item.title || "并行对话"}（${item.participants} 个会话，✎ 可重命名）`}
         >
           <span title="并行对话" className="shrink-0 text-indigo-400"><MultiChatIcon /></span>
-          {(summaryJobs.get(item.id)?.state === "running" || item.members.some((c) => isBusy(c.chat_id))) && <SessionStatusIndicator busy />}
+          {item.members.some((c) => isBusy(c.chat_id)) && <SessionStatusIndicator busy />}
           {item.members.some((c) => pendingAskChats.includes(c.chat_id)) && (
             <span title="有子会话等待应答" className="text-xs text-amber-400">?</span>
           )}
@@ -996,7 +992,6 @@ export default function Sidebar({
               className={item.unreadCount ? "min-w-0 flex-1 font-medium" : "min-w-0 flex-1"}
             />
           </span>
-          <SummaryStatus job={summaryJobs.get(item.id)} />
           <UnreadBadge count={item.unreadCount} />
         </button>
       )}
@@ -1016,7 +1011,6 @@ export default function Sidebar({
       </button>
       <button
         onClick={() => onDeleteMultiChat(item.id, item.title || "并行对话")}
-        disabled={summaryJobs.get(item.id)?.state === "running"}
         title="删除此分组"
         className="mr-1 shrink-0 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
       >

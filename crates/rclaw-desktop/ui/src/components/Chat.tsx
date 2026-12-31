@@ -8,7 +8,8 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { api, type AttachmentInput, type ChatMeta, type MultiChatBrief, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type UsageSnapshot } from "../lib/api";
+import { api, type AttachmentInput, type ChatMeta, type MultiChatBrief, type LlmState, type ModelInfo, type PermissionMode, type PlanStatus, type SendExpectation, type SummaryDraft, type UsageSnapshot } from "../lib/api";
+import { summaryMode } from "../lib/multiSession";
 import { prepareAttachments, verifyAttachments, type DraftAttachment } from "../lib/composerAttachments";
 import ComposerAttachments from "./ComposerAttachments";
 import type { ToolCallView } from "../lib/toolCalls";
@@ -122,6 +123,7 @@ interface Props {
   /** 外部预填草稿（系统分享进来的附件引用+文本）：变化时一次性写入输入框。 */
   /** 输入框草稿（App 持有：Chat 随页面切换卸载时未发送草稿不丢）。 */
   draft: string;
+  summaryDraft?: SummaryDraft;
   onDraftChange: (value: string) => void;
   referenceChats: ChatMeta[];
   referenceGroups: MultiChatBrief[];
@@ -632,6 +634,7 @@ export default function Chat({
   futureThinkingCollapsed,
   onToggleThinking,
   draft,
+  summaryDraft,
   onDraftChange,
   referenceChats,
   referenceGroups,
@@ -1914,6 +1917,11 @@ export default function Chat({
       scrollListToBottom();
       return;
     }
+    // 总结草稿一打开就有内容，快捷键也必须等用户能看到当前模型后才可发送。
+    if (waitingForSummaryModel) {
+      refreshLlm();
+      return;
+    }
     // 引用块：markdown 引用行拼在正文前，模型与会话历史文件都天然可读。
     const files = standalone ? [] : [...attachments];
     const { text: message, structured } = prepareAttachments(content, files);
@@ -2191,6 +2199,7 @@ export default function Chat({
   };
 
   const llmState = llm && llm.chatId === sessionKey ? llm.state : null;
+  const waitingForSummaryModel = !!summaryMode(sessionKey) && !llmState;
   const recorder = useRecording({
     model: llmState?.model,
     revision: llmState?.revision,
@@ -2320,6 +2329,8 @@ export default function Chat({
   const webOnly = !!llmState?.model.models.some((m) =>
     m.tier === "free" && m.model === llmState.model.model && m.provider === llmState.model.provider
   );
+  const shorter = webOnly && summaryDraft?.prompt === draft &&
+    summaryDraft.shorter?.provider === llmState?.model.provider ? summaryDraft.shorter : undefined;
   const slash = useSlashPicker(
     inputRef,
     draft,
@@ -3601,6 +3612,10 @@ export default function Chat({
         />
       )}
       </>
+    ) : waitingForSummaryModel ? (
+      <button type="button" className="text-xs text-amber-300" onClick={refreshLlm}>
+        模型未就绪，点击重试
+      </button>
     ) : null;
   // 轮次面板开合（安卓/窄窗形态）：触发钮在输入区工具条、面板在消息列表
   // wrapper，分居两个子树，状态只能放这里。fab 形态退场（切选择模式/切桌面
@@ -4311,6 +4326,17 @@ export default function Chat({
           </div>
         )}
         {recorder.bar}
+        {shorter && (
+          <div className="px-2 py-1 text-xs text-amber-300">
+            总结草稿超出当前模型的 {shorter.limit} 字上限，请编辑或切换模型。
+            {shorter.prompt && (
+              <button type="button" className="underline" disabled={sending}
+                onClick={() => onDraftChange(shorter.prompt!)}>
+                省略末尾 {shorter.omitted} 条回答
+              </button>
+            )}
+          </div>
+        )}
         <GoalBar
           key={`${sessionKey}:${recordEpoch}`}
           chatId={sessionKey}
@@ -4616,7 +4642,7 @@ export default function Chat({
               <button
                 onClick={stopOrSend}
                 disabled={
-                  !busy && (sending || recorder.active || uploading || (!draft.trim() && attachments.length === 0 && !hasQuote && !activePhoto))
+                  !busy && (waitingForSummaryModel || sending || recorder.active || uploading || (!draft.trim() && attachments.length === 0 && !hasQuote && !activePhoto))
                 }
                 title={busy ? "停止当前任务" : "发送"}
                 aria-label={busy ? "停止" : "发送"}

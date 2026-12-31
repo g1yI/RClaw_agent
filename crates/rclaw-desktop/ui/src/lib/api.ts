@@ -283,13 +283,10 @@ export interface MultiChatBrief {
   participants: number;
 }
 
-export interface SummaryPreview {
-  preview_id: string;
-  endpoint: string;
-  model: string;
-  sources: { label: string; chars: number }[];
-  omitted: number;
+export interface SummaryDraft {
+  chat_id: string;
   prompt: string;
+  shorter?: { provider: string; limit: number; omitted: number; prompt: string | null };
 }
 
 /** 登录窗口轮询结果。 */
@@ -1865,10 +1862,8 @@ export const api = {
     invoke<{ cleanup: ChatsBulkReport; group_error: string | null }>("multi_chat_delete", { id, targets }),
   multiChatRename: (id: string, title: string) =>
     invoke<void>("multi_chat_rename", { id, title }),
-  multiChatPreview: (chatId: string, summarizerModel: string, template: string) =>
-    invoke<SummaryPreview>("multi_chat_preview", { chatId, summarizerModel, template }),
-  multiChatSummarize: (chatId: string, summarizerModel: string, template: string, previewId: string) =>
-    invoke<MultiChatSummary>("multi_chat_summarize", { chatId, summarizerModel, template, previewId }),
+  multiChatSummaryDraft: (chatId: string, template: string) =>
+    invoke<SummaryDraft>("multi_chat_summary_draft", { chatId, template }),
   multiChatDeleteSummaries: (chatId: string, ids: string[]) =>
     invoke<void>("multi_chat_delete_summaries", { chatId, ids }),
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type ChatMeta, type ChatsBulkChatRef, type MultiChatBrief, type MultiChatDto } from "../lib/api";
 import { useFocusTrap } from "../lib/focusTrap";
-import { activeMemberGroup } from "../lib/multiSession";
+import { activeMemberGroup, summaryChats } from "../lib/multiSession";
 
 interface Props {
   id: string;
@@ -36,7 +36,10 @@ export default function MultiChatDeleteDialog({
         const detail = await api.multiChatGet(id);
         if (cancelled) return;
         setError("");
-        setMembers(detail.members.map((member) => ({
+        const summaries = summaryChats(id, snapshot).filter((chat) => chat.record_id).map((chat) => ({
+          id: chat.chat_id, label: "总结会话", preview: new Date(chat.updated_at).toLocaleString(),
+        }));
+        setMembers([...detail.members, ...summaries].map((member) => ({
           ...member,
           recordId: snapshot.find((chat) => chat.chat_id === member.id)?.record_id,
         })));
@@ -69,7 +72,7 @@ export default function MultiChatDeleteDialog({
         <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain">
           <h2 className="line-clamp-2 break-words font-semibold">删除「{title}」？</h2>
           {legacy ? <p>旧版对比记录和总结将一并删除。</p> : <>
-            <p className="text-gray-400">分组和总结将被删除。勾选要一起删除的子会话，未勾选的会保留。</p>
+            <p className="text-gray-400">分组和旧版总结将被删除。勾选要一起删除的子会话和总结会话，未勾选的会保留。</p>
             {error ? <p role="alert" className="break-words text-red-400">无法读取子会话，当前只能删除分组。{error}</p>
               : !members ? <p>正在读取子会话…</p> : <>
                 <label className="flex items-center gap-2">

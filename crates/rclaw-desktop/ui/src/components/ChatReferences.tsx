@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type ChatMeta, type MultiChatBrief } from "../lib/api";
 import { useBackClose } from "../lib/backNav";
 import { useFocusTrap } from "../lib/focusTrap";
-import { sidebarSessions } from "../lib/multiSession";
+import { sidebarSessions, summaryMode } from "../lib/multiSession";
 import { toggleExcerpt, type ChatExcerpt } from "../lib/chatReferences";
 import { ChatsIcon, SearchIcon } from "./NavIcons";
 
@@ -160,7 +160,7 @@ export function ChatReferencePicker({ chats, groups, current, items, review, onC
   const matches = (s: string) => s.toLowerCase().includes(search);
   const row = (chat: ChatMeta, group?: MultiChatBrief) => {
     const name = chat.title || "未命名对话";
-    const member = group ? "会话 " + chat.chat_id.split("-").pop() : "";
+    const member = !group ? "" : summaryMode(chat.chat_id) ? "总结会话" : "会话 " + chat.chat_id.split("-").pop();
     const title = group ? group.title + " · " + member : name;
     return <button key={chat.chat_id} className="flex w-full items-center gap-2 rounded-lg px-2 py-3 text-left hover:bg-[#1a2030]"
       onClick={() => setSource({ chat: chat.chat_id, record: chat.record_id!, title, kind: group ? "并行对话 · " + member : "助手回复" })}>
@@ -217,7 +217,7 @@ export function ChatReferencePicker({ chats, groups, current, items, review, onC
             {parallel ? grouped.map((g) => <section key={g.id} className={panel + " mb-2 p-2"}>
               <div className="flex items-center gap-1 border-b border-[#2a2f3a] pl-2">
                 <h3 className="min-w-0 flex-1 truncate font-semibold" title={g.title}>{g.title}</h3>
-                <button className={action} onClick={() => setSource({ group: g.id, title: g.title + " · 总结", kind: "并行对话总结" })}>查看总结</button>
+                <button className={action} onClick={() => setSource({ group: g.id, title: g.title + " · 总结", kind: "并行对话总结" })}>旧版总结</button>
               </div>
               {g.members.map((m) => row(m, g))}
             </section>) : plain.map((chat) => row(chat))}

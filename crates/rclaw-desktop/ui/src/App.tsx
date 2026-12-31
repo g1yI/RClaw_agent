@@ -1,5 +1,4 @@
-import { activeMemberGroup } from "./lib/multiSession";
-import { useSummaryJobs } from "./lib/useSummaryJobs";
+import { activeMemberGroup, updateBroadcastDraft } from "./lib/multiSession";
 import type { ChatExcerpt } from "./lib/chatReferences";
 import { workspaceAttachment, type DraftAttachment } from "./lib/composerAttachments";
 import { watchPreferences } from "./lib/syncPreferences";
@@ -33,6 +32,7 @@ import {
   type GroupRoom,
   type HistoryMsg,
   type MultiChatBrief,
+  type SummaryDraft,
   type PermissionRequest,
   type PlanStatus,
   type AskAnswer,
@@ -1008,6 +1008,7 @@ export default function App() {
   } | null>(null);
   /** 侧栏的对比会话摘要（multi_chat_list_brief；onSessionChanged 等时机刷新）。 */
   const [multiChats, setMultiChats] = useState<MultiChatBrief[]>([]);
+  const [broadcastDrafts, setBroadcastDrafts] = useState(new Map<string, string>());
   const multiBriefSeqRef = useRef(0);
   const multiBriefFailed = useRef(false);
   const loadMultiChats = useCallback(async () => {
@@ -1017,13 +1018,16 @@ export default function App() {
       // 旧请求的回执不覆盖新请求（请求序号防旧列表覆盖）。
       if (seq === multiBriefSeqRef.current) {
         multiBriefFailed.current = false;
+        setBroadcastDrafts((prev) => {
+          const live = new Map([...prev].filter(([id]) => briefs.some((group) => group.id === id)));
+          return live.size === prev.size ? prev : live;
+        });
         setMultiChats(briefs);
       }
     } catch {
       if (seq === multiBriefSeqRef.current) multiBriefFailed.current = true;
     }
   }, []);
-  const summaries = useSummaryJobs(loadMultiChats);
   const returnGroupRef = useRef<string | null>(null);
   const openMultiChatSession = useCallback((id: string | null) => {
     returnGroupRef.current = null;
@@ -1883,6 +1887,7 @@ ${event.payload.command}
   >(new Map());
   /** 每个会话的未发送草稿：切走时暂存，切回时恢复；记录换代时作废。 */
   const draftByChat = useRef<Map<string, string>>(new Map());
+  const summaryDrafts = useRef(new Map<string, SummaryDraft>());
   const [attachmentDrafts, setAttachmentDrafts] = useState(new Map<string, DraftAttachment[]>());
   const attachmentDraftsRef = useRef(attachmentDrafts);
   attachmentDraftsRef.current = attachmentDrafts;
@@ -2133,6 +2138,7 @@ ${event.payload.command}
     cursorByChat.current.delete(chatId);
     snapshotTokens.current.delete(chatId);
     draftByChat.current.delete(chatId);
+    summaryDrafts.current.delete(chatId);
     changeExcerpts(chatId, []);
     setPhoto((current) => current?.chatId === chatId ? null : current);
     // 旧记录的向前翻页游标/代次/进行中标记同样作废（新记录必须重新装载快照）。
@@ -4713,7 +4719,7 @@ ${event.payload.command}
   // 新建会话的公共部分：重置草稿/转录/占位标记并切换到对话页。是否在侧栏
   // 列表补条目由调用方决定（「＋」新建要补；删空后的裸工作会话不补）。
   const prepareChat = useCallback(
-    (id: string, keepForeground = false) => {
+    (id: string, keepForeground = false, draft = "") => {
       if (!keepForeground) {
         setSettings(null);
         setActivity(null);
@@ -4722,8 +4728,8 @@ ${event.payload.command}
         closeDrawer();
       }
       draftByChat.current.set(activeIdRef.current, chatDraftRef.current);
-      draftByChat.current.set(id, "");
-      setChatDraft("");
+      draftByChat.current.set(id, draft);
+      setChatDraft(draft);
       restoredChats.current.add(id);
       localChatIds.current.add(id);
       setEntriesByChat((prev) => new Map(prev).set(id, []));
@@ -4744,12 +4750,13 @@ ${event.payload.command}
    *  守卫的调用方复用（分享/转发「新会话」、归档接替）。建号 + prepareChat +
    *  列表插入；不做「仅本机」标记、不过任何确认。 */
   const createChatPlain = useCallback(
-    (id: string, keepForeground = false) => {
-      prepareChat(id, keepForeground);
-      setChats((prev) => [
-        { chat_id: id, title: "新对话", updated_at: Date.now(), archived: false },
-        ...prev.filter((c) => c.chat_id !== id),
-      ]);
+    (id: string, keepForeground = false, draft = "") => {
+      prepareChat(id, keepForeground, draft);
+      const row = { chat_id: id, title: "新对话", updated_at: Date.now(), archived: false };
+      const insert = (prev: ChatMeta[]) => [row, ...prev.filter((c) => c.chat_id !== id)];
+      // 总结草稿和列表回读可能在同一批次返回。让 refreshChats 在渲染前也能保留新占位。
+      if (draft) chatsRef.current = insert(chatsRef.current);
+      setChats(insert);
     },
     [prepareChat],
   );
@@ -6870,6 +6877,10 @@ ${event.payload.command}
   // 会话输入草稿（App 持有：Chat 随页面切换卸载重挂载时未发送内容不丢，
   // 分享/采集预填也直接写入这里）。
   const [chatDraft, setChatDraft] = useState("");
+  const changeChatDraft = useCallback((text: string) => {
+    if (!text) summaryDrafts.current.delete(activeId);
+    setChatDraft(text);
+  }, [activeId]);
   const chatDraftRef = useRef(chatDraft);
   chatDraftRef.current = chatDraft;
   // 空白工作会话没有侧栏行，放入附件、摘录、照片或转写结果后须能从侧栏找回。
@@ -8070,7 +8081,6 @@ ${event.payload.command}
                 }}
                 onOpenMultiChat={() => leaveSettings(openNewMultiChat)}
                 multiChats={multiChats}
-                summaryJobs={summaries.jobs}
                 onOpenMultiChatSession={(id) => leaveSettings(() => openMultiChatSession(id))}
                 onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
                 onRoomRename={renameRoom}
@@ -8170,7 +8180,6 @@ ${event.payload.command}
                 }}
               onOpenMultiChat={() => leaveSettings(openNewMultiChat)}
               multiChats={multiChats}
-              summaryJobs={summaries.jobs}
               onOpenMultiChatSession={(id) => leaveSettings(() => openMultiChatSession(id))}
               onDeleteMultiChat={(id, title) => void deleteMultiChat(id, title)}
               onRoomRename={renameRoom}
@@ -8267,7 +8276,8 @@ ${event.payload.command}
                 referenceGroups={multiChats}
                 excerpts={excerptDrafts.get(activeId)}
                 onExcerptsChange={updateExcerptDraft}
-                onDraftChange={setChatDraft}
+                summaryDraft={summaryDrafts.current.get(activeId)}
+                onDraftChange={changeChatDraft}
                 onCapture={isAndroidDevice() ? startCapture : undefined}
                 recordingBlocked={!askDialogAvailable}
                 captureInFlight={captureInFlight}
@@ -8318,7 +8328,27 @@ ${event.payload.command}
                 groupId={multiTarget}
                 visit={multiVisit}
                 briefs={multiChats}
-                summariesState={summaries}
+                text={multiTarget ? broadcastDrafts.get(multiTarget) ?? "" : ""}
+                onTextChange={(value, sent) => {
+                  if (!multiTarget) return;
+                  setBroadcastDrafts((prev) => updateBroadcastDraft(prev, multiTarget, value, sent));
+                }}
+                onDeleteSummary={(id, title, recordId) =>
+                  setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
+                onSummary={(summary) => {
+                  const { chat_id, prompt } = summary;
+                  if (fgEpochRef.current !== multiEpoch || !multiTarget) return;
+                  if (chatsRef.current.some((chat) => chat.chat_id === chat_id)) {
+                    setErrorToast("该会话已存在，请重新选择总结方式");
+                    return;
+                  }
+                  fgEpochRef.current++;
+                  void requestMultiNav(() => {
+                    returnGroupRef.current = multiTarget;
+                    if (summary.shorter) summaryDrafts.current.set(chat_id, summary);
+                    createChatPlain(chat_id, false, prompt);
+                  }, undefined, makeFileLeaveGate(fileDirtyRef.current, fileDirtyVersionRef.current));
+                }}
                 chats={chats}
                 pendingAskChats={pendingAskChats}
                 entries={entriesByChat}
@@ -8345,7 +8375,7 @@ ${event.payload.command}
                     { expectedRecordId: recordId },
                   ))
                 }
-                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible || !!groupDelete}
+                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible || !!groupDelete || !!deleteConfirm}
                 blockPointer={drawerOpen}
               />
             )}

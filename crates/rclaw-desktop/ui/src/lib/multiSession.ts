@@ -1,7 +1,20 @@
 import type { api, ChatMeta, LlmState, MultiChatBrief, MultiChatDto, SendExpectation } from "./api";
 
+// 与后端 is_summary_chat 共用格式。总结会话归入分组，但不属于群发成员。
+const summaryId = /^(ms-\d+-[a-f0-9]+)-s-(standard|concise|detailed|comparison)-\d+-[a-f0-9]{12}$/;
+
 export function groupOf(id: string) {
-  return /^(ms-\d+-[a-f0-9]+)-\d+$/.exec(id)?.[1];
+  return /^(ms-\d+-[a-f0-9]+)-\d+$/.exec(id)?.[1] ?? summaryId.exec(id)?.[1];
+}
+
+export function summaryMode(id: string) {
+  return summaryId.exec(id)?.[2];
+}
+
+export function summaryChats(group: string, chats: ChatMeta[]) {
+  const origin = groupOrigin(group);
+  return chats.filter((chat) => summaryId.exec(chat.chat_id)?.[1] === origin)
+    .sort((a, b) => b.updated_at - a.updated_at);
 }
 
 // 冲突副本与原分组共用成员，和 FreeMultiStore::session_group_origin 一致。
@@ -18,7 +31,8 @@ function memberIds(group: MultiChatBrief) {
 export function activeMemberGroup(id: string, groups: MultiChatBrief[], from: string | null) {
   const parent = groupOf(id);
   if (!parent) return;
-  const matches = groups.filter((g) => groupOrigin(g.id) === parent && memberIds(g).includes(id));
+  const matches = groups.filter((g) => groupOrigin(g.id) === parent &&
+    (summaryMode(id) ? memberIds(g).length > 0 : memberIds(g).includes(id)));
   return matches.find((g) => g.id === from) ?? matches.find((g) => g.id === parent) ?? matches[0];
 }
 
@@ -32,9 +46,19 @@ export interface SidebarGroup extends MultiChatBrief {
 // 未勾选的成员自动回到原来的项目、置顶或归档位置。
 export function sidebarSessions(all: ChatMeta[], briefs: MultiChatBrief[]) {
   const byId = new Map(all.map((chat) => [chat.chat_id, chat]));
+  const summaries = new Map<string, string[]>();
+  for (const chat of all) {
+    const parent = summaryId.exec(chat.chat_id)?.[1];
+    if (!parent) continue;
+    const ids = summaries.get(parent) ?? [];
+    ids.push(chat.chat_id);
+    summaries.set(parent, ids);
+  }
   const hidden = new Set<string>();
   const groups: SidebarGroup[] = briefs.map((brief) => {
-    const members = memberIds(brief).flatMap((id) => {
+    const ids = memberIds(brief);
+    if (ids.length) ids.push(...(summaries.get(groupOrigin(brief.id)) ?? []));
+    const members = ids.flatMap((id) => {
       const chat = byId.get(id);
       if (!chat) return [];
       hidden.add(id);
@@ -58,6 +82,15 @@ export async function readGroup(id: string, bridge: Pick<typeof api, "multiChatG
   return { group, models: Object.fromEntries(states) };
 }
 
+// 群发回执可能在离开分组、再次进入并编辑后才到，只清掉实际投递的草稿。
+export function updateBroadcastDraft(drafts: Map<string, string>, group: string, value: string, sent?: string) {
+  if (sent !== undefined && drafts.get(group) !== sent) return drafts;
+  const next = new Map(drafts);
+  if (value) next.set(group, value);
+  else next.delete(group);
+  return next;
+}
+
 export function groupTargets(
   members: MultiChatDto["members"],
   chats: ChatMeta[],
@@ -66,7 +99,7 @@ export function groupTargets(
   return members.flatMap(({ id, label }) => {
     const chat = chats.find((c) => c.chat_id === id);
     const state = models[id];
-    if (!chat?.record_id || chat.archived || !state) return [];
+    if (summaryMode(id) || !chat?.record_id || chat.archived || !state) return [];
     const expected: SendExpectation = {
       provider: state.model.provider,
       model: state.model.model,
