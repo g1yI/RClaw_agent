@@ -262,6 +262,7 @@ pub struct MultiChatBriefDto {
     pub title: String,
     pub updated_ts: i64,
     pub participants: usize,
+    pub member_ids: Vec<String>,
 }
 
 #[tauri::command]
@@ -279,6 +280,7 @@ pub async fn multi_chat_list_brief(
             title: row.title,
             updated_ts: row.updated_ts,
             participants: row.participants.max(0) as usize,
+            member_ids: row.member_ids,
         })
         .collect())
 }
@@ -317,30 +319,43 @@ impl From<MultiSummary> for SummaryDto {
     }
 }
 
-// A synced group must never be able to point at an unrelated local conversation.
 fn members(store: &FreeMultiStore, id: &str) -> Result<Vec<String>, String> {
     if !id.starts_with("ms-") {
         return Ok(Vec::new());
     }
-    let participants = store.participants(id).map_err(|e| e.to_string())?;
-    if !(2..=8).contains(&participants.len()) {
-        return Err("并行对话成员记录不完整".into());
-    }
-    participants
-        .into_iter()
-        .enumerate()
-        .map(|(index, p)| {
-            if p.id != format!("{id}-{}", index + 1) || p.vendor != "session" {
-                return Err("并行对话成员记录无效".into());
-            }
-            // 离线副本有独立的分组行，但仍关联原分组的普通会话。
-            Ok(format!(
-                "{}-{}",
-                FreeMultiStore::session_group_origin(id),
-                index + 1
-            ))
-        })
-        .collect()
+    store.session_member_ids(id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn multi_chat_add_members(
+    state: State<'_, AppState>,
+    id: String,
+    count: usize,
+) -> Result<(), String> {
+    let _guard = state
+        .multi_runs
+        .try_delete_guard(&id)
+        .ok_or("分组正在使用，请稍后重试")?;
+    group_store(&state)?
+        .add_session_members(&id, count, now())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+// 有本地记录的成员必须走 chat_delete，沿用会话锁、行主键校验和同步回收站。
+#[tauri::command]
+pub async fn multi_chat_remove_missing_member(
+    state: State<'_, AppState>,
+    id: String,
+    member: String,
+) -> Result<(), String> {
+    let _guard = state
+        .multi_runs
+        .try_delete_guard(&id)
+        .ok_or("分组正在使用，请稍后重试")?;
+    group_store(&state)?
+        .remove_missing_session_member(&id, &member)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -364,7 +379,7 @@ pub async fn multi_chat_get(state: State<'_, AppState>, id: String) -> Result<Gr
         });
     }
     let mut legacy = Vec::new();
-    if rows.is_empty() {
+    if !id.starts_with("ms-") {
         let participants = store.participants(&id).map_err(|e| e.to_string())?;
         for msg in store.messages(&id).map_err(|e| e.to_string())? {
             let name = if msg.role == "user" {
@@ -422,7 +437,7 @@ fn check_delete_targets(
 ) -> Result<(), String> {
     if !targets.is_empty() {
         let mut allowed: HashSet<_> = members(store, id)?.into_iter().collect();
-        if !allowed.is_empty() {
+        if id.starts_with("ms-") {
             allowed.extend(
                 targets
                     .iter()

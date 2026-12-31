@@ -577,7 +577,7 @@ export default function Sidebar({
   const bySearch = (c: ChatMeta) => match(c.title || c.chat_id) || match(c.chat_id);
   // 搜到成员也只展示其分组。
   const visibleMulti = !query ? groups : groups.filter(
-    (item) => match(item.title) || match(item.id) || item.members.some(bySearch),
+    (item) => match(item.title) || match(item.id) || item.sessions.some(bySearch),
   );
   const showMulti = visibleMulti.length > 0;
 
@@ -710,7 +710,8 @@ export default function Sidebar({
     sourceProjectId: number | null = null,
   ) => {
     const member = /^ms-\d+-[a-f0-9]+-(\d+)$/.exec(chat.chat_id);
-    const title = syncTitle(chat.title || (member ? "会话 " + member[1] : chat.chat_id), syncMarks[chat.chat_id]);
+    const fallback = !member ? chat.chat_id : member[1].length === 1 ? "会话 " + member[1] : "未命名会话";
+    const title = syncTitle(chat.title || fallback, syncMarks[chat.chat_id]);
     const busy = isBusy(chat.chat_id);
     return (
       <div
@@ -947,7 +948,7 @@ export default function Sidebar({
 
   /** 并行对话分组行（镜像 chatRow 的行样式；行尾 × 删除，2026-12-09 问题 6）。 */
   const multiRow = (item: SidebarGroup) => (
-    <div key={`multi:${item.id}`} className={rowClass(item.members.some((c) => c.chat_id === activeId))}>
+    <div key={`multi:${item.id}`} className={rowClass(item.sessions.some((c) => c.chat_id === activeId))}>
       {kindedRename?.kind === "multi" && kindedRename.id === item.id ? (
         <input
           ref={renameInputRef}
@@ -979,15 +980,15 @@ export default function Sidebar({
           title={`${item.title || "并行对话"}（${item.participants} 个会话，✎ 可重命名）`}
         >
           <span title="并行对话" className="shrink-0 text-indigo-400"><MultiChatIcon /></span>
-          {item.members.some((c) => isBusy(c.chat_id)) && <SessionStatusIndicator busy />}
-          {item.members.some((c) => pendingAskChats.includes(c.chat_id)) && (
+          {item.sessions.some((c) => isBusy(c.chat_id)) && <SessionStatusIndicator busy />}
+          {item.sessions.some((c) => pendingAskChats.includes(c.chat_id)) && (
             <span title="有子会话等待应答" className="text-xs text-amber-400">?</span>
           )}
           <span className="flex min-w-0 grow basis-8 items-center gap-1 truncate text-xs max-md:text-[13px]">
             <ScrollingTitle
               text={item.title || "并行对话"}
               enabled={titleScroll}
-              active={item.members.some((c) => c.chat_id === activeId)}
+              active={item.sessions.some((c) => c.chat_id === activeId)}
               engaged={focusedRow === `multi:${item.id}`}
               className={item.unreadCount ? "min-w-0 flex-1 font-medium" : "min-w-0 flex-1"}
             />

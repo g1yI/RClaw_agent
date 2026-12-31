@@ -220,6 +220,8 @@ pub fn run() {
             commands::chat_set_model,
             commands::chat_set_thinking,
             multi_chat::multi_chat_create,
+            multi_chat::multi_chat_add_members,
+            multi_chat::multi_chat_remove_missing_member,
             multi_chat::multi_chat_list_brief,
             multi_chat::multi_chat_get,
             multi_chat::multi_chat_delete,

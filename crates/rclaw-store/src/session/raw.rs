@@ -1392,6 +1392,24 @@ fn delete_session_tx(
         "DELETE FROM session WHERE channel = ?1 AND chat_id = ?2",
         params![channel, chat_id],
     )?;
+    // 主动删除才一并移除分组及副本中的席位。远端删除也可能是切换到「仅本机」，
+    // 这种情况下成员关系仍由分组同步决定。
+    if n > 0
+        && sync != SessionDeleteSync::Local
+        && channel == "desktop"
+        && chat_id.starts_with("ms-")
+    {
+        if let Some((origin, suffix)) = chat_id.rsplit_once('-').filter(|(id, _)| !id.contains('_'))
+        {
+            tx.execute(
+                "DELETE FROM free_multi_participants \
+                 WHERE vendor='session' AND id=chat_id||'-'||position AND CAST(position AS TEXT)=?2 \
+                   AND (chat_id=?1 OR (chat_id GLOB ?3 AND length(chat_id)=length(?1)+38 \
+                        AND substr(chat_id,-32) NOT GLOB '*[^0-9a-fA-F]*'))",
+                params![origin, suffix, format!("{}_copy_*", escape(origin))],
+            )?;
+        }
+    }
     Ok(n > 0)
 }
 

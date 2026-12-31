@@ -322,12 +322,28 @@ fn keep_followup(tx: &Connection, s: &Settings, chat: &str) -> Result<()> {
          )",
         rusqlite::params![chat, records::REGISTER],
     )?;
-    // 同一总结的新增和删除可能还一起留在发件箱。只为仍存在的新增保留分支。
+    if chat.starts_with("ms-") {
+        // sync_chat 先发布分组删除，随后才在同一设备发布级联的成员删除。
+        // 仅排除独立删除的成员。保留离线总结时，副本仍需关联原来的其余会话。
+        tx.execute(
+            "DELETE FROM free_multi_participants WHERE chat_id=?1 AND EXISTS (
+               SELECT 1 FROM sync_state m JOIN sync_state g ON g.scope=m.scope
+               WHERE m.scope=?2 AND g.key='comparison/chats/'||?1||'/'||?1
+                 AND m.key='comparison/participants/'||?1||'/'||free_multi_participants.id
+                 AND json_type(m.value,'$.op.value')='null'
+                 AND (substr(m.hlc,-16)<>substr(g.hlc,-16) OR m.hlc<g.hlc)
+             )",
+            rusqlite::params![chat, records::REGISTER],
+        )?;
+    }
+    // 同一成员或总结的新增和删除可能还一起留在发件箱。只为仍存在的新增保留分支。
     let mut changed = records::unseen_local(tx, s, "comparison", &format!("chats/{chat}/{chat}"))?
         || tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE json_extract(op,'$.domain')='comparison'
                AND json_extract(op,'$.key') GLOB ?1 AND (json_extract(op,'$.key') NOT GLOB 'summaries/*'
-               OR json_extract(op,'$.value[0]') IN (SELECT id FROM free_multi_summaries WHERE chat_id=?2)))",
+               OR json_extract(op,'$.value[0]') IN (SELECT id FROM free_multi_summaries WHERE chat_id=?2))
+               AND (json_extract(op,'$.key') NOT GLOB 'participants/ms-*'
+               OR json_extract(op,'$.value[0]') IN (SELECT id FROM free_multi_participants WHERE chat_id=?2)))",
             rusqlite::params![format!("*/{chat}/*"), chat],
             |r| r.get::<_, bool>(0),
         )?;
@@ -503,6 +519,67 @@ mod tests {
     }
 
     #[test]
+    fn edited_session_group_syncs_actual_members_and_rejects_stale_copies() {
+        use rclaw_store::web_store::FreeMultiStore;
+        let (mut a, mut b) = (Device::new(), Device::new());
+        a.settings.scopes.comparisons = true;
+        b.settings.scopes.comparisons = true;
+        let left = FreeMultiStore::new(a.sessions().clone());
+        let right = FreeMultiStore::new(b.sessions().clone());
+        let chat = "ms-123-abcdef";
+        left.create_session_group(chat, "比较", 4, 1).unwrap();
+        exchange(&a, &b);
+        let old = right.participants(chat).unwrap();
+        for i in [1, 3] {
+            assert!(a.sessions().delete_session("desktop", &old[i].id).unwrap());
+        }
+        let mut expected = vec![old[0].id.clone(), old[2].id.clone()];
+        expected.extend(left.add_session_members(chat, 3, 1_800_000_000).unwrap());
+        exchange(&a, &b);
+        assert_eq!(right.list_chat_briefs().unwrap()[0].member_ids, expected);
+        for id in &expected {
+            assert!(b.sessions().session_exists("desktop", id).unwrap());
+        }
+
+        // 旧设备恢复已删的成员行，不得把同名会话重新加入群发。
+        right.add_participant(&old[1]).unwrap();
+        exchange(&b, &a);
+        exchange(&a, &b);
+        for store in [left, right] {
+            assert_eq!(store.list_chat_briefs().unwrap()[0].member_ids, expected);
+        }
+    }
+
+    #[test]
+    fn removing_a_member_does_not_resurrect_a_concurrently_deleted_group() {
+        use rclaw_store::web_store::FreeMultiStore;
+        for sealed in [false, true] {
+            let (mut a, mut b) = (Device::new(), Device::new());
+            a.settings.scopes.comparisons = true;
+            b.settings.scopes.comparisons = true;
+            let left = FreeMultiStore::new(a.sessions().clone());
+            let right = FreeMultiStore::new(b.sessions().clone());
+            let chat = "ms-123-abcdef";
+            left.create_session_group(chat, "比较", 2, 1).unwrap();
+            exchange(&a, &b);
+            assert!(b
+                .sessions()
+                .delete_session("desktop", "ms-123-abcdef-1")
+                .unwrap());
+            reconcile(&b.ctx, &b.settings, &mut FilesReport::default()).unwrap();
+            if sealed {
+                crate::testing::seal_all(&b);
+            }
+            left.delete_chat(chat).unwrap();
+            exchange(&a, &b);
+            exchange(&b, &a);
+            for store in [left, right] {
+                assert!(store.list_chat_briefs().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn deleting_a_summary_preserves_concurrent_additions_and_rejects_stale_copies() {
         use rclaw_store::web_store::FreeMultiStore;
         let (mut a, mut b) = (Device::new(), Device::new());
@@ -596,6 +673,46 @@ mod tests {
         owner.delete_chat(chat).unwrap();
         exchange(&a, &b);
         assert!(writer.list_chat_briefs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_member_and_group_deletions_do_not_restore_the_member() {
+        use rclaw_store::web_store::FreeMultiStore;
+        for offline_summary in [false, true] {
+            let (mut a, mut b, mut c) = (Device::new(), Device::new(), Device::new());
+            for device in [&mut a, &mut b, &mut c] {
+                device.settings.scopes.comparisons = true;
+            }
+            c.settings.scopes.sessions = false;
+            let owner = FreeMultiStore::new(a.sessions().clone());
+            let writer = FreeMultiStore::new(b.sessions().clone());
+            let reader = FreeMultiStore::new(c.sessions().clone());
+            let chat = "ms-123-abcdef";
+            owner.create_session_group(chat, "比较", 2, 1).unwrap();
+            exchange(&a, &b);
+            exchange(&a, &c);
+            let original = writer.session_member_ids(chat).unwrap();
+            let added = writer.add_session_members(chat, 1, 2).unwrap();
+            exchange(&b, &c);
+            // C 只同步分组，未下载会话本身。这个成员在 B 仍有记录，A 未见过它。
+            reader
+                .remove_missing_session_member(chat, &added[0])
+                .unwrap();
+            reconcile(&c.ctx, &c.settings, &mut FilesReport::default()).unwrap();
+            crate::testing::ship(&c, &b);
+            if offline_summary {
+                writer.append_summary(&summary(chat, "draft", 3)).unwrap();
+            }
+            owner.delete_chat(chat).unwrap();
+            exchange(&a, &b);
+            let groups = writer.list_chat_briefs().unwrap();
+            if offline_summary {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].member_ids, original);
+            } else {
+                assert!(groups.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -23,32 +23,35 @@ export function SummaryIcon() {
   );
 }
 
-export function SummaryForm({ answers, total, pending, onChoose }: {
+export function SummaryForm({ answers, total, pending, running, onChoose }: {
   answers: number;
   total: number;
   pending: boolean;
+  running: boolean;
   onChoose: (mode: string) => void;
 }) {
-  return <>
-    <p className="text-sm leading-6 text-gray-300">
-      {answers ? `${total} 个会话中有 ${answers} 份回答可用。选择总结方式后，将在新会话中填入各会话最近的问答。`
-        : "还没有可总结的回答。请先返回分组提问。"}
-    </p>
-    <div className="grid grid-cols-2 gap-2 sm:gap-3">
+  return <section aria-label="新建总结">
+    <div className="mb-3 flex items-center justify-between gap-2">
+      <h3 className="text-sm font-semibold">新建总结</h3>
+      <span className="text-xs tabular-nums text-gray-400">{total} 个会话 · {answers} 份回答可用</span>
+    </div>
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
       {templates.map(({ id, title, hint, path }) =>
-        <button key={id} className={panel + " min-w-0 p-3 text-left hover:border-indigo-400 disabled:opacity-50 sm:p-4"}
-          disabled={pending || !answers} onClick={() => onChoose(id)}>
-          <span className="flex items-center gap-2 text-sm font-semibold">
+        <button key={id} className={panel + " min-w-0 p-3 text-left enabled:hover:border-indigo-400 enabled:hover:bg-indigo-500/10 disabled:opacity-50"}
+          disabled={pending || running || !answers} onClick={() => onChoose(id)}>
+          <span className="flex items-center gap-2 text-sm font-semibold text-indigo-200">
             {path ? <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true"><path d={path} /></svg> : <SearchIcon />}
             {title}
           </span>
           <span className="mt-1 block text-xs text-gray-400">{hint}</span>
         </button>)}
     </div>
-    <p role="status" className="text-xs leading-5 text-gray-400">
-      {pending ? "正在整理问答…" : "在新会话中选择模型、检查或修改内容，点击发送后才会请求模型。"}
+    <p role="status" className="mt-2 text-xs leading-5 text-gray-400">
+      {running ? "还有会话正在回复，完成后即可新建总结。"
+        : !answers ? "暂无可用回答。请先返回分组提问。"
+        : "选择方式后，会将最近的问答填入新会话。你可以修改草稿、选择模型，再点击发送。"}
     </p>
-  </>;
+  </section>;
 }
 
 export const summaryModeTitle = (mode: string) => templates.find((t) => t.id === mode)?.title ?? "对话总结";

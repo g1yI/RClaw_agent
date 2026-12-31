@@ -2,9 +2,10 @@ import type { api, ChatMeta, LlmState, MultiChatBrief, MultiChatDto, SendExpecta
 
 // 与后端 is_summary_chat 共用格式。总结会话归入分组，但不属于群发成员。
 const summaryId = /^(ms-\d+-[a-f0-9]+)-s-(standard|concise|detailed|comparison)-\d+-[a-f0-9]{12}$/;
+const memberId = /^(ms-\d+-[a-f0-9]+)-[1-9]\d*$/;
 
 export function groupOf(id: string) {
-  return /^(ms-\d+-[a-f0-9]+)-\d+$/.exec(id)?.[1] ?? summaryId.exec(id)?.[1];
+  return memberId.exec(id)?.[1] ?? summaryId.exec(id)?.[1];
 }
 
 export function summaryMode(id: string) {
@@ -22,22 +23,18 @@ function groupOrigin(id: string) {
   return id.replace(/_copy_[a-fA-F0-9]{32}$/, "");
 }
 
-function memberIds(group: MultiChatBrief) {
-  const origin = groupOrigin(group.id);
-  if (!/^ms-\d+-[a-f0-9]+$/.test(origin) || group.participants < 2 || group.participants > 8) return [];
-  return Array.from({ length: group.participants }, (_, i) => origin + "-" + (i + 1));
-}
-
 export function activeMemberGroup(id: string, groups: MultiChatBrief[], from: string | null) {
   const parent = groupOf(id);
   if (!parent) return;
   const matches = groups.filter((g) => groupOrigin(g.id) === parent &&
-    (summaryMode(id) ? memberIds(g).length > 0 : memberIds(g).includes(id)));
+    (summaryMode(id) || g.member_ids.includes(id)));
   return matches.find((g) => g.id === from) ?? matches.find((g) => g.id === parent) ?? matches[0];
 }
 
 export interface SidebarGroup extends MultiChatBrief {
   members: ChatMeta[];
+  summaries: ChatMeta[];
+  sessions: ChatMeta[]; // 侧栏状态、搜索覆盖普通成员与总结会话。
   updated_at: number;
   unreadCount: number;
 }
@@ -46,27 +43,28 @@ export interface SidebarGroup extends MultiChatBrief {
 // 未勾选的成员自动回到原来的项目、置顶或归档位置。
 export function sidebarSessions(all: ChatMeta[], briefs: MultiChatBrief[]) {
   const byId = new Map(all.map((chat) => [chat.chat_id, chat]));
-  const summaries = new Map<string, string[]>();
+  const byOrigin = new Map<string, ChatMeta[]>();
   for (const chat of all) {
     const parent = summaryId.exec(chat.chat_id)?.[1];
     if (!parent) continue;
-    const ids = summaries.get(parent) ?? [];
-    ids.push(chat.chat_id);
-    summaries.set(parent, ids);
+    const items = byOrigin.get(parent) ?? [];
+    items.push(chat);
+    byOrigin.set(parent, items);
   }
   const hidden = new Set<string>();
   const groups: SidebarGroup[] = briefs.map((brief) => {
-    const ids = memberIds(brief);
-    if (ids.length) ids.push(...(summaries.get(groupOrigin(brief.id)) ?? []));
-    const members = ids.flatMap((id) => {
+    // 删除成员会留下不连续的编号。即使删空分组，也仍能找到历史总结。
+    const origin = groupOrigin(brief.id);
+    const members = brief.member_ids.flatMap((id) => {
       const chat = byId.get(id);
-      if (!chat) return [];
-      hidden.add(id);
-      return [chat];
+      return chat && memberId.exec(id)?.[1] === origin ? [chat] : [];
     });
-    const updated_at = Math.max(brief.updated_ts * 1000, ...members.map((c) => c.updated_at));
-    const unreadCount = members.filter((c) => c.unread_reply_id).length;
-    return { ...brief, members, updated_at, unreadCount };
+    const summaries = byOrigin.get(origin) ?? [];
+    const sessions = [...members, ...summaries];
+    for (const chat of sessions) hidden.add(chat.chat_id);
+    const updated_at = Math.max(brief.updated_ts * 1000, ...sessions.map((c) => c.updated_at));
+    const unreadCount = sessions.filter((c) => c.unread_reply_id).length;
+    return { ...brief, members, summaries, sessions, updated_at, unreadCount };
   });
   groups.sort((a, b) => b.updated_at - a.updated_at);
   return { chats: all.filter((c) => !hidden.has(c.chat_id)), groups };

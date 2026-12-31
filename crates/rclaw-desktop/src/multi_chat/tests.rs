@@ -118,6 +118,61 @@ fn independent_members_and_summary_follow_latest_answers() {
 }
 
 #[test]
+fn summary_tracks_the_five_current_sessions_after_two_deletes_and_three_additions() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));
+    let store = FreeMultiStore::new(sessions.clone());
+    let id = "ms-123-abcdef";
+    store.create_session_group(id, "分组", 4, 1).unwrap();
+    let answer = |chat: &str, text: &str| {
+        for (role, content, meta) in [
+            (Role::User, "问题", MessageMeta::user_chat()),
+            (Role::Assistant, text, MessageMeta::assistant_chat()),
+        ] {
+            sessions
+                .append_with_meta("desktop", chat, &Message::plain(role, content), &meta)
+                .unwrap();
+        }
+    };
+    let initial = members(&store, id).unwrap();
+    for (i, member) in initial.iter().enumerate() {
+        answer(member, &format!("旧回答{i}"));
+    }
+    let history = summary_draft(&store, id, "standard").unwrap();
+    answer(&history.chat_id, "历史总结内容");
+    for i in [1, 3] {
+        sessions.delete_session("desktop", &initial[i]).unwrap();
+    }
+    let added = store.add_session_members(id, 3, 2).unwrap();
+    for (i, member) in added.iter().enumerate() {
+        answer(member, &format!("新回答{i}"));
+    }
+    let current = members(&store, id).unwrap();
+    assert_eq!(current.len(), 5);
+    assert_eq!(current, store.list_chat_briefs().unwrap()[0].member_ids);
+    let draft = summary_draft(&store, id, "standard").unwrap();
+    for text in ["旧回答0", "旧回答2", "新回答0", "新回答1", "新回答2"] {
+        assert_eq!(draft.prompt.matches(text).count(), 1);
+    }
+    for text in ["旧回答1", "旧回答3", "历史总结内容"] {
+        assert!(!draft.prompt.contains(text));
+    }
+    for member in current {
+        sessions.delete_session("desktop", &member).unwrap();
+    }
+    assert!(members(&store, id).unwrap().is_empty());
+    assert!(summary_draft(&store, id, "standard").is_err());
+    let target = ChatsBulkChatRef {
+        record_id: sessions
+            .session_row_id("desktop", &history.chat_id)
+            .unwrap()
+            .unwrap(),
+        chat_id: history.chat_id,
+    };
+    assert!(check_delete_targets(&store, id, &[target]).is_ok());
+}
+
+#[test]
 fn drafts_are_independent_local_and_never_become_sources() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionStore::new(Layout::new(dir.path().join("agent")));

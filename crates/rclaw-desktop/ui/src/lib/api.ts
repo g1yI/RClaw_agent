@@ -281,6 +281,7 @@ export interface MultiChatBrief {
   title: string;
   updated_ts: number;
   participants: number;
+  member_ids: string[];
 }
 
 export interface SummaryDraft {
@@ -1857,6 +1858,10 @@ export const api = {
   multiChatCreate: (count: number, title: string) =>
     invoke<string>("multi_chat_create", { count, title }),
   multiChatGet: (id: string) => invoke<MultiChatDto>("multi_chat_get", { id }),
+  multiChatAddMembers: (id: string, count: number) =>
+    invoke<void>("multi_chat_add_members", { id, count }),
+  multiChatRemoveMissingMember: (id: string, member: string) =>
+    invoke<void>("multi_chat_remove_missing_member", { id, member }),
   multiChatListBrief: () => invoke<MultiChatBrief[]>("multi_chat_list_brief"),
   multiChatDelete: (id: string, targets: ChatsBulkChatRef[]) =>
     invoke<{ cleanup: ChatsBulkReport; group_error: string | null }>("multi_chat_delete", { id, targets }),

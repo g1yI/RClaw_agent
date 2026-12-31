@@ -1,4 +1,4 @@
-import { activeMemberGroup, updateBroadcastDraft } from "./lib/multiSession";
+import { activeMemberGroup, groupOf, summaryMode, updateBroadcastDraft } from "./lib/multiSession";
 import type { ChatExcerpt } from "./lib/chatReferences";
 import { workspaceAttachment, type DraftAttachment } from "./lib/composerAttachments";
 import { watchPreferences } from "./lib/syncPreferences";
@@ -993,6 +993,7 @@ export default function App() {
     [readerId],
   );
   const [multiTarget, setMultiTarget] = useState<string | null>(null);
+  const [multiSummary, setMultiSummary] = useState(false);
   const [multiVisit, setMultiVisit] = useState(0);
   /** 前景导航代次（codex r2 P2）：所有**显式**前景入口（侧栏会话/Bot 行、
    *  新建对话、群聊、对比会话/新建对比）各 +1。异步回执（Bot revive、
@@ -1029,7 +1030,7 @@ export default function App() {
     }
   }, []);
   const returnGroupRef = useRef<string | null>(null);
-  const openMultiChatSession = useCallback((id: string | null) => {
+  const openMultiChatSession = useCallback((id: string | null, summary = false) => {
     returnGroupRef.current = null;
     setSettings(null);
     setDocBrowserOpen(false);
@@ -1038,6 +1039,7 @@ export default function App() {
     setRoomId(null);
     setDrawerOpen(false);
     setMultiTarget(id);
+    setMultiSummary(summary);
     setMultiVisit(fgEpochRef.current);
     setMultiOpen(true);
   }, []);
@@ -1422,8 +1424,7 @@ ${event.payload.command}
       return true;
     }
     if (returnGroupRef.current) {
-      openMultiChatSession(returnGroupRef.current);
-      returnGroupRef.current = null;
+      openMultiChatSession(returnGroupRef.current, !!summaryMode(activeIdRef.current));
       return true;
     }
     drawerViaBack.current = true;
@@ -5528,11 +5529,12 @@ ${event.payload.command}
           }
           bumpChatEpoch(chatId);
           deletedChatIds.current.add(chatId);
+          if (groupOf(chatId) && !summaryMode(chatId)) void loadMultiChats();
           await refreshChats();
         })();
       });
     },
-    [activeId, bumpChatEpoch, busyByChat, chats, openChat, prepareChat, refreshChats, requestLeave],
+    [activeId, bumpChatEpoch, busyByChat, chats, loadMultiChats, openChat, prepareChat, refreshChats, requestLeave],
   );
 
   // ---- 多端同步：别的设备带来的变化 ----
@@ -5629,6 +5631,7 @@ ${event.payload.command}
       }
       if (event.kind !== "sessions") return;
       void on().loadSyncMarks();
+      if (event.list) void on().loadMultiChats();
       const named = event.chats.filter((c) => c.channel === "desktop").map((c) => c.chat_id);
       // 已经在内存里装过转录的会话：按游标补读合入进来的新消息。
       named.forEach((chatId) => {
@@ -6188,7 +6191,6 @@ ${event.payload.command}
                 setMultiChats((groups) => groups.filter((g) => g.id !== groupId));
                 showNotice(doneCount ? `已删除分组及 ${doneCount} 个子会话` : "已删除分组");
               }
-              void loadMultiChats();
             } else if (doneCount === 0 && report.skipped_failed > 0) {
               setErrorToast(`批量${action === "delete" ? "清空" : "归档"}未完成${skippedNote}`);
             } else if (action === "delete") {
@@ -6196,6 +6198,7 @@ ${event.payload.command}
             } else {
               showNotice(`已归档 ${doneCount} 个会话${skippedNote}`);
             }
+            if (action === "delete") void loadMultiChats();
           } catch (e) {
             setErrorToast(String(e));
           } finally {
@@ -8211,9 +8214,9 @@ ${event.payload.command}
         {/* 主内容区：Chat 始终挂载（设置/活动/群聊为覆盖层）。 */}
         <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
           {!multiOpen && !otherOverlayOpen && !docsVisible && activeGroup && (
-            <button onClick={() => openMultiChatSession(activeGroup.id)}
+            <button onClick={() => openMultiChatSession(activeGroup.id, !!summaryMode(activeId))}
               className="truncate border-b border-[#2a2f3a] bg-[#141821] px-4 py-2 text-left text-xs text-indigo-300">
-              ← 返回并行对话 · {activeGroup.title}
+              ← 返回{summaryMode(activeId) ? "总结" : "并行对话"} · {activeGroup.title}
             </button>
           )}
           {!multiOpen && (
@@ -8326,6 +8329,7 @@ ${event.payload.command}
               <MultiChatView
                 key={multiTarget ?? "new"}
                 groupId={multiTarget}
+                showSummary={!!multiTarget && multiSummary}
                 visit={multiVisit}
                 briefs={multiChats}
                 text={multiTarget ? broadcastDrafts.get(multiTarget) ?? "" : ""}
@@ -8333,7 +8337,7 @@ ${event.payload.command}
                   if (!multiTarget) return;
                   setBroadcastDrafts((prev) => updateBroadcastDraft(prev, multiTarget, value, sent));
                 }}
-                onDeleteSummary={(id, title, recordId) =>
+                onDeleteChat={(id, title, recordId) =>
                   setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
                 onSummary={(summary) => {
                   const { chat_id, prompt } = summary;

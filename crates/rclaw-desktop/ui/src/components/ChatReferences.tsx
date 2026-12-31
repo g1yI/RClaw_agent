@@ -160,10 +160,14 @@ export function ChatReferencePicker({ chats, groups, current, items, review, onC
   const matches = (s: string) => s.toLowerCase().includes(search);
   const row = (chat: ChatMeta, group?: MultiChatBrief) => {
     const name = chat.title || "未命名对话";
-    const member = !group ? "" : summaryMode(chat.chat_id) ? "总结会话" : "会话 " + chat.chat_id.split("-").pop();
+    const summary = summaryMode(chat.chat_id);
+    const position = group ? group.member_ids.indexOf(chat.chat_id) + 1 : 0;
+    const member = summary ? "总结会话" : "会话 " + position;
     const title = group ? group.title + " · " + member : name;
+    // 跨端合并可能超过 8 人。引用表头必须是同步端能识别的格式，避免把引文中的路径当作附件。
+    const kind = !group || position > 8 ? "助手回复" : summary ? "并行对话总结" : "并行对话 · " + member;
     return <button key={chat.chat_id} className="flex w-full items-center gap-2 rounded-lg px-2 py-3 text-left hover:bg-[#1a2030]"
-      onClick={() => setSource({ chat: chat.chat_id, record: chat.record_id!, title, kind: group ? "并行对话 · " + member : "助手回复" })}>
+      onClick={() => setSource({ chat: chat.chat_id, record: chat.record_id!, title, kind })}>
       {group ? <span className="shrink-0 text-xs text-indigo-300">{member}</span> : <ChatsIcon />}
       <span className="min-w-0 flex-1 truncate" title={name}>{name}</span>
       {chat.archived && <span className="shrink-0 text-xs text-gray-400">已归档</span>}
@@ -171,7 +175,7 @@ export function ChatReferencePicker({ chats, groups, current, items, review, onC
     </button>;
   };
   const plain = sources.chats.filter((c) => matches(c.title || "未命名对话"));
-  const grouped = sources.groups.filter((g) => matches(g.title) || g.members.some((m) => matches(m.title)));
+  const grouped = sources.groups.filter((g) => matches(g.title) || g.sessions.some((m) => matches(m.title)));
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 sm:p-4"
     onTouchStart={(e) => e.stopPropagation()}
     onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -220,6 +224,10 @@ export function ChatReferencePicker({ chats, groups, current, items, review, onC
                 <button className={action} onClick={() => setSource({ group: g.id, title: g.title + " · 总结", kind: "并行对话总结" })}>旧版总结</button>
               </div>
               {g.members.map((m) => row(m, g))}
+              {g.summaries.length > 0 && <details className="border-t border-[#2a2f3a]" open={!!search}>
+                <summary className="cursor-pointer px-2 py-3 text-xs text-indigo-300">总结会话 · {g.summaries.length}</summary>
+                {g.summaries.map((m) => row(m, g))}
+              </details>}
             </section>) : plain.map((chat) => row(chat))}
             {!(parallel ? grouped : plain).length && <p className="py-10 text-center text-gray-400">{search ? "没有匹配的对话" : "暂无其他对话"}</p>}
           </div>

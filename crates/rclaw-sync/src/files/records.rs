@@ -88,16 +88,20 @@ pub(crate) fn enabled(range: &Range, domain: &str) -> bool {
     }
 }
 
-// 房间、对比分组及每份总结的标识都不可复用。迟到的写入不能复活旧记录。
+// 并行对话的每个席位和每份总结都使用独立、不可复用的标识。
+fn comparison_leaf(key: &str) -> bool {
+    key.starts_with("summaries/") || key.starts_with("participants/ms-")
+}
+
+// 迟到的写入不能复活已删除的房间、对比分组、并行会话成员或总结。
 fn final_delete(domain: &str, key: &str) -> bool {
     domain == "group"
-        || (domain == "comparison" && (key.starts_with("chats/") || key.starts_with("summaries/")))
+        || (domain == "comparison" && (key.starts_with("chats/") || comparison_leaf(key)))
 }
 
 // 只以本机确实落地的变更作为删除依据，收件箱及尚未写入群文件的发言不算。
 fn observed(conn: &Connection, domain: &str, key: &str, live_only: bool) -> Result<Vec<String>> {
-    // 总结是独立的叶子记录，没有需要保留为离线分支的子项。
-    if domain == "comparison" && key.starts_with("summaries/") {
+    if domain == "comparison" && comparison_leaf(key) {
         return Ok(Vec::new());
     }
     let (sql, pattern, filter) = if domain == "group" {
@@ -110,12 +114,15 @@ fn observed(conn: &Connection, domain: &str, key: &str, live_only: bool) -> Resu
             Some(format!("group/{key}")),
         )
     } else {
-        // 发送分组删除时记录曾见过的全部版本。接收删除时，已删的总结不算离线新增。
+        // 发送分组删除时记录曾见过的全部版本。接收删除时，已删的成员和总结不算离线新增。
         let chat = key.rsplit('/').next().unwrap_or_default();
         (
             "SELECT max(hlc) FROM sync_state WHERE scope='record-base' AND key GLOB ?1
              AND (?2 IS NULL OR key NOT GLOB 'comparison/summaries/*' OR key IN (
                SELECT 'comparison/summaries/'||chat_id||'/'||id FROM free_multi_summaries WHERE chat_id=?2
+             ))
+             AND (?2 IS NULL OR key NOT GLOB 'comparison/participants/ms-*' OR key IN (
+               SELECT 'comparison/participants/'||chat_id||'/'||id FROM free_multi_participants WHERE chat_id=?2
              ))
          GROUP BY substr(hlc,-16)",
             format!("comparison/*/{chat}/*"),

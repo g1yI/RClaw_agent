@@ -1129,6 +1129,7 @@ pub struct MultiChatBriefRow {
     pub title: String,
     pub updated_ts: i64,
     pub participants: i64,
+    pub member_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1232,6 +1233,49 @@ impl FreeMultiStore {
             .map_or(id, |(original, _)| original)
     }
 
+    // position 是身份的一部分，删除后不补号。0 表示非会话席位或不可信的同步记录，
+    // 仍计入旧版对比的席位数，但不能据此访问其他本机会话。
+    const POSITIONS: &str = "(SELECT json_group_array(CASE WHEN p.vendor='session' \
+        AND p.position>0 AND p.id=c.id||'-'||p.position THEN p.position ELSE 0 END) \
+        FROM free_multi_participants p WHERE p.chat_id=c.id)";
+
+    fn member_ids(id: &str, positions: &[i64]) -> Result<Vec<String>> {
+        let origin = Self::session_group_origin(id);
+        if !origin.starts_with("ms-")
+            || !origin
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || origin.contains("-s-")
+            || positions.contains(&0)
+        {
+            return Err(crate::StoreError::Other("并行对话成员记录无效".into()));
+        }
+        Ok(positions.iter().map(|p| format!("{origin}-{p}")).collect())
+    }
+
+    fn positions(tx: &rusqlite::Connection, id: &str) -> Result<Vec<i64>> {
+        let json: String = tx
+            .query_row(
+                &format!(
+                    "SELECT {} FROM free_multi_chats c WHERE c.id=?1",
+                    Self::POSITIONS
+                ),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| crate::StoreError::Other("分组不存在".into()))?;
+        let mut positions: Vec<i64> = serde_json::from_str(&json)?;
+        positions.sort_unstable();
+        Ok(positions)
+    }
+
+    pub fn session_member_ids(&self, id: &str) -> Result<Vec<String>> {
+        self.store
+            .db()
+            .read_snapshot(|tx| Self::member_ids(id, &Self::positions(tx, id)?))
+    }
+
     /// A group owns only its membership and summaries. Each member has a normal
     /// desktop session from creation, including before its first message.
     pub fn create_session_group(
@@ -1261,6 +1305,64 @@ impl FreeMultiStore {
                     params![member, id, format!("会话 {index}"), index as i64, now],
                 )?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn add_session_members(&self, id: &str, count: usize, now: i64) -> Result<Vec<String>> {
+        self.store.db().transaction(|tx| {
+            let positions = Self::positions(tx, id)?;
+            Self::member_ids(id, &positions)?;
+            if !(1..=8).contains(&count) || positions.len() + count > 8 {
+                return Err(crate::StoreError::Other("每组最多 8 个会话".into()));
+            }
+            let origin = Self::session_group_origin(id);
+            // 同一秒重加、离线多端同时添加都不能复用旧会话或同步墓碑的键。
+            let mut position = now
+                .saturating_mul(1_000_000_000)
+                .max(positions.last().copied().unwrap_or(8));
+            let mut members = Vec::with_capacity(count);
+            for index in positions.len() + 1..=positions.len() + count {
+                position = position
+                    .checked_add(i64::from(rand::random::<u32>()) + 1)
+                    .ok_or_else(|| crate::StoreError::Other("并行对话成员编号无效".into()))?;
+                let member = format!("{origin}-{position}");
+                if member.len() > 64
+                    || crate::session::session_id(tx, "desktop", &member)?.is_some()
+                    || crate::session::raw::commit_epoch_get_tx(tx, "desktop", &member)? != 0
+                {
+                    return Err(crate::StoreError::Other("会话标识无效或已存在，请重试".into()));
+                }
+                ensure_session(tx, "desktop", &member)?;
+                tx.execute(
+                    "INSERT INTO free_multi_participants(id,chat_id,vendor,model,label,position,created_ts) \
+                     VALUES (?1,?2,'session','',?3,?4,?5)",
+                    params![format!("{id}-{position}"), id, format!("会话 {index}"), position, now],
+                )?;
+                members.push(member);
+            }
+            Ok(members)
+        })
+    }
+
+    /// 只移除本机没有对应会话的席位。同步刚刚补齐了会话时必须重新走确认删除。
+    pub fn remove_missing_session_member(&self, id: &str, member: &str) -> Result<()> {
+        self.store.db().transaction(|tx| {
+            let positions = Self::positions(tx, id)?;
+            let ids = Self::member_ids(id, &positions)?;
+            let index = ids
+                .iter()
+                .position(|m| m == member)
+                .ok_or_else(|| crate::StoreError::Other("会话已不在分组中".into()))?;
+            if crate::session::session_id(tx, "desktop", member)?.is_some() {
+                return Err(crate::StoreError::Other(
+                    "会话记录已变化，请刷新后重试".into(),
+                ));
+            }
+            tx.execute(
+                "DELETE FROM free_multi_participants WHERE chat_id=?1 AND position=?2",
+                params![id, positions[index]],
+            )?;
             Ok(())
         })
     }
@@ -1339,7 +1441,7 @@ impl FreeMultiStore {
     /// 不做逐会话子查询——并发删除时多次查询可能各自来自不同数据库快照。
     pub fn list_chat_briefs(&self) -> Result<Vec<MultiChatBriefRow>> {
         self.store.db().read_snapshot(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT c.id, c.title, MAX(c.updated_ts, \
                         COALESCE((SELECT MAX(s.updated_at) / 1000 FROM free_multi_participants p \
                           JOIN session s ON s.channel='desktop' AND s.chat_id=CASE \
@@ -1347,20 +1449,23 @@ impl FreeMultiStore {
                             ELSE p.id END \
                           WHERE p.chat_id=c.id AND p.vendor='session'), 0), \
                         COALESCE((SELECT MAX(m.ts) FROM free_multi_summaries m WHERE m.chat_id=c.id), 0)) AS last_ts, \
-                        (SELECT COUNT(*) FROM free_multi_participants p WHERE p.chat_id = c.id) \
+                        {} \
                  FROM free_multi_chats c ORDER BY last_ts DESC, c.rowid DESC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(MultiChatBriefRow {
-                    id: row.get(0)?,
+                Self::POSITIONS,
+            ))?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let mut positions: Vec<i64> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+                positions.sort_unstable();
+                out.push(MultiChatBriefRow {
+                    member_ids: Self::member_ids(&id, &positions).unwrap_or_default(),
+                    id,
                     title: row.get(1)?,
                     updated_ts: row.get(2)?,
-                    participants: row.get(3)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
+                    participants: positions.len() as i64,
+                });
             }
             Ok(out)
         })
@@ -2438,6 +2543,115 @@ mod tests {
         assert_eq!(row.updated_ts, created.updated_ts);
         let err = multi.rename_chat("mc-404", "x").unwrap_err();
         assert!(err.to_string().contains("会话不存在"), "{err}");
+    }
+
+    #[test]
+    fn session_members_survive_sparse_edits_and_reopen() {
+        let (dir, sessions) = store();
+        let multi = FreeMultiStore::new(sessions.clone());
+        let id = "ms-123-abcdef";
+        multi.create_session_group(id, "分组", 4, 1).unwrap();
+        let original = multi.session_member_ids(id).unwrap();
+        let row = sessions.session_row_id("desktop", &original[2]).unwrap();
+        for i in [1, 3] {
+            assert!(sessions.delete_session("desktop", &original[i]).unwrap());
+        }
+        let added = multi.add_session_members(id, 3, 1_798_683_687).unwrap();
+        let mut expected = vec![original[0].clone(), original[2].clone()];
+        expected.extend(added);
+        assert_eq!(
+            sessions.session_row_id("desktop", &original[2]).unwrap(),
+            row
+        );
+        assert!(multi.add_session_members(id, 4, 2).is_err());
+        assert!(multi.add_session_members(id, 0, 2).is_err());
+        drop(multi);
+        drop(sessions);
+        let sessions = SessionStore::new(crate::Layout::new(dir.path().join("agent")));
+        let multi = FreeMultiStore::new(sessions.clone());
+        let brief = multi.list_chat_briefs().unwrap().pop().unwrap();
+        assert_eq!(brief.participants, 5);
+        assert_eq!(brief.member_ids, expected);
+        assert_eq!(multi.session_member_ids(id).unwrap(), expected);
+        for member in &expected {
+            assert!(sessions.delete_session("desktop", member).unwrap());
+        }
+        assert!(multi.session_member_ids(id).unwrap().is_empty());
+        let added = multi.add_session_members(id, 8, 1_798_683_687).unwrap();
+        assert_eq!(added.len(), 8);
+        assert!(added.iter().all(|m| !expected.contains(m)));
+        assert_eq!(multi.session_member_ids(id).unwrap(), added);
+    }
+
+    #[test]
+    fn deleting_a_session_detaches_shared_copies_only_after_checked_delete() {
+        let (_dir, sessions) = store();
+        let multi = FreeMultiStore::new(sessions.clone());
+        let id = "ms-123-abcdef";
+        let copy = "ms-123-abcdef_copy_0123456789abcdef0123456789abcdef";
+        for group in [id, copy] {
+            multi.create_session_group(group, "分组", 2, 1).unwrap();
+        }
+        let shared = format!("{id}-1");
+        assert!(sessions
+            .delete_session_with_checked(
+                "desktop",
+                &shared,
+                crate::session::SessionDeleteSync::Propagate,
+                Some(-1),
+            )
+            .is_err());
+        assert!(multi.remove_missing_session_member(copy, &shared).is_err());
+        assert_eq!(multi.session_member_ids(copy).unwrap().len(), 2);
+        assert!(sessions.delete_session("desktop", &shared).unwrap());
+        for group in [id, copy] {
+            assert_eq!(
+                multi.session_member_ids(group).unwrap(),
+                [format!("{id}-2")]
+            );
+        }
+        let added = multi.add_session_members(copy, 1, 10).unwrap();
+        assert!(added[0].starts_with(&format!("{id}-")));
+        assert!(sessions.session_exists("desktop", &added[0]).unwrap());
+        assert_eq!(multi.session_member_ids(id).unwrap().len(), 1);
+        assert_eq!(multi.session_member_ids(copy).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remote_session_removal_does_not_publish_a_membership_deletion() {
+        let (_dir, sessions) = store();
+        let multi = FreeMultiStore::new(sessions.clone());
+        let id = "ms-123-abcdef";
+        multi.create_session_group(id, "分组", 2, 1).unwrap();
+        let members = multi.session_member_ids(id).unwrap();
+        sessions
+            .delete_session_with(
+                "desktop",
+                &members[0],
+                crate::session::SessionDeleteSync::Local,
+            )
+            .unwrap();
+        assert_eq!(multi.session_member_ids(id).unwrap(), members);
+        multi
+            .remove_missing_session_member(id, &members[0])
+            .unwrap();
+        assert_eq!(multi.session_member_ids(id).unwrap(), members[1..]);
+    }
+
+    #[test]
+    fn missing_member_removal_checks_the_group_and_absence() {
+        let (_dir, sessions) = store();
+        let multi = FreeMultiStore::new(sessions);
+        let copy = "ms-123-abcdef_copy_0123456789abcdef0123456789abcdef";
+        multi.create_session_group(copy, "副本", 2, 1).unwrap();
+        assert!(multi.remove_missing_session_member(copy, "other").is_err());
+        let missing = "ms-123-abcdef-1";
+        multi.remove_missing_session_member(copy, missing).unwrap();
+        assert!(multi.remove_missing_session_member(copy, missing).is_err());
+        assert_eq!(multi.session_member_ids(copy).unwrap(), ["ms-123-abcdef-2"]);
+        multi.create_chat("mc-1", "对比", 1).unwrap();
+        assert!(multi.add_session_members("mc-1", 1, 1).is_err());
+        assert!(multi.add_session_members("ms-404", 1, 1).is_err());
     }
 
     #[test]
