@@ -18,15 +18,6 @@ val tauriProperties = Properties().apply {
 val repositoryRoot = rootProject.projectDir.parentFile.parentFile.parentFile.parentFile
 val privateSkillConfig = providers.environmentVariable("RCLAW_DEBUG_SKILL_CONFIG_DIR").orNull
     ?.takeIf { it.isNotBlank() }
-val notificationIcons = layout.buildDirectory.dir("generated/notificationIcons")
-val generateNotificationIcons = tasks.register("generateNotificationIcons") {
-    val logo = rootProject.file("../../icons/rclaw-tree.svg")
-    inputs.file(logo)
-    outputs.dir(notificationIcons)
-    doLast {
-        NotificationIcons.generate(logo, notificationIcons.get().asFile)
-    }
-}
 
 android {
     // 与 v0.2.0 工程一致的钉版（v1.5 review P2-3）：minSdk 26 起 WebView 自动更新。
@@ -54,7 +45,6 @@ android {
             )
         }
         getByName("main") {
-            res.directories.add(notificationIcons.get().asFile.absolutePath)
             // 内置 skill 资产（syncBundledSkills 产物）作为额外 assets 目录。
             assets.directories.add(
                 layout.buildDirectory.dir("generated/rclawAssets").get().asFile.absolutePath,
@@ -251,7 +241,7 @@ val verifyBundledSkills = tasks.register<Exec>("verifyBundledSkills") {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(verifyBundledSkills, generateNotificationIcons)
+    dependsOn(verifyBundledSkills)
 }
 
 dependencies {
