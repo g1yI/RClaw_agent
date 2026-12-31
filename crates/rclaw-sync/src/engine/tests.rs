@@ -171,6 +171,22 @@ async fn a_disabled_engine_starts_nothing_and_touches_nothing() {
     assert!(!tables);
 }
 
+#[test]
+fn bundle_export_rejects_a_recreated_session_with_the_same_chat_id() {
+    let a = rig_with(SyncConfig::default());
+    let chat = "mc-1-1";
+    say(&a, chat, Role::User, "original");
+    let export = |id| a.engine.export_session_checked("desktop", chat, Some(id));
+    let row_id = || a.sessions.session_row_id("desktop", chat).unwrap().unwrap();
+    let original = row_id();
+    assert!(export(original).unwrap().contains("original"));
+    assert!(a.engine.delete_session("desktop", chat, true).unwrap());
+    assert!(export(original).is_err());
+    say(&a, chat, Role::User, "replacement");
+    assert!(export(original).is_err());
+    assert!(export(row_id()).unwrap().contains("replacement"));
+}
+
 #[tokio::test]
 async fn two_devices_exchange_and_continue_a_session() {
     let storage = tempfile::tempdir().unwrap();
@@ -347,6 +363,125 @@ async fn new_scopes_catch_up_after_opt_in_and_daily_deletion_reaches_a_late_join
     .await;
     c.engine.sync_now().await.unwrap();
     assert!(mc.read_daily(day).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn parallel_members_and_summaries_sync_actions_and_respect_purge() {
+    use rclaw_store::session::{BulkOutcome, BulkPinGuard};
+    use rclaw_store::web_store::FreeMultiStore;
+    let storage = tempfile::tempdir().unwrap();
+    let (a, b) = paired(storage.path()).await;
+    for device in [&a, &b] {
+        let mut config = device.engine.config();
+        config
+            .scopes
+            .extend(["comparisons".into(), "recycle_bin".into()]);
+        device.engine.apply_config(config).unwrap();
+    }
+    let group = "ms-123-abcdef";
+    let member = "ms-123-abcdef-1";
+    let keep = "ms-123-abcdef-2";
+    let summary = "ms-123-abcdef-s-standard-456-abcdef012345";
+    let targets = [(member, "新成员名"), (summary, "新总结名")];
+    let members = |device: &Rig| {
+        FreeMultiStore::new(device.sessions.clone())
+            .participants(group)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+    };
+    FreeMultiStore::new(a.sessions.clone())
+        .create_session_group(group, "并行", 2, 1)
+        .unwrap();
+    for id in [member, keep, summary] {
+        say(&a, id, Role::User, id);
+    }
+    sync_until(
+        "分组和独立总结到达乙",
+        &[&a.engine, &b.engine],
+        || {
+            members(&b) == [member, keep]
+                && [member, keep, summary]
+                    .iter()
+                    .all(|&id| texts(&b, id) == [id])
+        },
+    )
+    .await;
+
+    for (id, title) in targets {
+        a.sessions.set_session_title("desktop", id, title).unwrap();
+    }
+    for (from, to, archived) in [(&a, &b, true), (&b, &a, false)] {
+        let stale = if archived { member } else { summary };
+        let row = to
+            .sessions
+            .session_row_id("desktop", stale)
+            .unwrap()
+            .unwrap();
+        for (id, _) in targets {
+            assert!(from.sessions.set_archived("desktop", id, archived).unwrap());
+        }
+        sync_until(
+            "改名、归档和恢复",
+            &[&from.engine, &to.engine],
+            || {
+                targets.iter().all(|&(id, title)| {
+                    to.sessions.session_title("desktop", id).unwrap().as_deref() == Some(title)
+                        && to
+                            .sessions
+                            .session_summary("desktop", id)
+                            .unwrap()
+                            .is_some_and(|s| s.archived == archived)
+                })
+            },
+        )
+        .await;
+        assert_eq!(members(to), [member, keep]);
+        // 归档或恢复已从另一台设备合入。同一行的旧删除确认不再有效，回收站也不留副本。
+        assert_eq!(
+            to.sessions.session_row_id("desktop", stale).unwrap(),
+            Some(row)
+        );
+        assert_eq!(
+            to.engine
+                .delete_session_bulk_checked(
+                    "desktop",
+                    stale,
+                    !archived,
+                    row,
+                    BulkPinGuard::ExpectedArchived(!archived),
+                    false,
+                )
+                .unwrap(),
+            BulkOutcome::Missing
+        );
+        assert!(to.engine.trash_list().is_empty());
+        assert_eq!(texts(to, stale), [stale]);
+    }
+
+    for (id, purge) in [(member, false), (summary, true)] {
+        let row = a.sessions.session_row_id("desktop", id).unwrap().unwrap();
+        assert!(a
+            .engine
+            .delete_session_checked("desktop", id, purge, row)
+            .unwrap());
+        sync_until("仅删除目标会话", &[&a.engine, &b.engine], || {
+            members(&b) == [keep] && !b.sessions.session_exists("desktop", id).unwrap()
+        })
+        .await;
+        for device in [&a, &b] {
+            assert_eq!(members(device), [keep]);
+            assert_eq!(texts(device, keep), [keep]);
+            assert_eq!(
+                device.sessions.session_exists("desktop", summary).unwrap(),
+                !purge
+            );
+            let trash = device.engine.trash_list();
+            assert_eq!(trash.len(), 1);
+            assert_eq!(trash[0].chat_id, member);
+        }
+    }
 }
 
 #[tokio::test]

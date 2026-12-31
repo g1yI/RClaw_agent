@@ -1,4 +1,4 @@
-/** 侧栏：会话列表（最近 / 智能体 / 群聊 / 归档）+ 搜索 + 新建分裂菜单 + 设置。
+/** 侧栏：会话列表（最近 / 智能体 / 群聊 / 并行对话）+ 搜索 + 新建分裂菜单 + 设置。
  *
  * 桌面常驻（可收起为图标栏）；移动端放进抽屉（compact=true 时不渲染收起逻辑与用量卡
  * 之外的桌面噪音）。聊天/房间/菜单状态仍由 App 持有，这里只负责呈现与触发。
@@ -129,8 +129,6 @@ export interface SidebarProps {
   /** 编辑结束（成功 / 记录换代 / Esc 取消）：按 token 让旧 retry 失效。 */
   onRenameEditEnd: (token: number) => void;
   onArchive: (chatId: string, recordId: number | undefined) => void;
-  onRestore: (chatId: string, recordId: number | undefined) => void;
-  onDeleteChat: (chatId: string, title: string, recordId: number | undefined) => void;
   /** 打开「清空 / 归档全部会话」确认框（对话框与执行在 App 持有）。 */
   onBulkCleanup: () => void;
   /** 批量勾选删除：把多选模式里勾中的会话清单交给 App（弹确认框并执行）。
@@ -209,7 +207,7 @@ export interface SidebarProps {
   pendingAskChats: string[];
 }
 
-type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "multi" | "archived";
+type GroupKey = "pinned" | "recent" | "bots" | "rooms" | "multi";
 
 function loadCollapsedGroups(): Record<string, boolean> {
   try {
@@ -290,8 +288,6 @@ export default function Sidebar({
   onRenameEditStart,
   onRenameEditEnd,
   onArchive,
-  onRestore,
-  onDeleteChat,
   onBulkCleanup,
   onBatchDelete,
   onBatchArchive,
@@ -497,29 +493,14 @@ export default function Sidebar({
   useEffect(() => {
     if (renamingId) renameInputRef.current?.scrollIntoView({ block: "nearest" });
   }, [renamingId]);
-  const [archivedOpen, setArchivedOpen] = useState(
-    () => localStorage.getItem("rclaw_sidebar_archived_open") === "1",
-  );
   useEffect(() => {
     const refresh = () => {
       setCollapsedGroups(loadCollapsedGroups());
       setSidebarView(localStorage.getItem("rclaw_sidebar_view") === "projects" ? "projects" : "type");
-      setArchivedOpen(localStorage.getItem("rclaw_sidebar_archived_open") === "1");
     };
     window.addEventListener("rclaw-sync-preferences", refresh);
     return () => window.removeEventListener("rclaw-sync-preferences", refresh);
   }, []);
-  const toggleArchived = () => {
-    setArchivedOpen((v) => {
-      const next = !v;
-      try {
-        localStorage.setItem("rclaw_sidebar_archived_open", next ? "1" : "0");
-      } catch {
-        /* localStorage 不可用时仅本次生效 */
-      }
-      return next;
-    });
-  };
   const inputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const newBtnRef = useRef<HTMLButtonElement>(null);
@@ -581,17 +562,14 @@ export default function Sidebar({
   );
   const showMulti = visibleMulti.length > 0;
 
-  const { pinned, recent, botChats, archived } = useMemo(() => {
+  const { pinned, recent, botChats } = useMemo(() => {
     // 置顶会话单独成区放在最前（跨「最近 / 智能体」分组，否则置顶的 bot 会话
     // 仍被压在全部普通会话之后）；组内顺序沿用后端的 pinned 优先 + updated_at。
     const pinned: ChatMeta[] = [];
     const recent: ChatMeta[] = [];
     const botChats: ChatMeta[] = [];
-    const archived: ChatMeta[] = [];
     for (const chat of chats) {
-      if (chat.archived) {
-        archived.push(chat);
-      } else if (chat.pinned) {
+      if (chat.pinned) {
         pinned.push(chat);
       } else if (chat.chat_id.startsWith("bot-")) {
         botChats.push(chat);
@@ -599,7 +577,7 @@ export default function Sidebar({
         recent.push(chat);
       }
     }
-    return { pinned, recent, botChats, archived };
+    return { pinned, recent, botChats };
   }, [chats]);
 
   const visible = (list: ChatMeta[]) => (query ? list.filter(bySearch) : list);
@@ -867,13 +845,13 @@ export default function Sidebar({
             >
               ⋯
             </button>
-            <button
+            {chat.record_id !== undefined && <button
               onClick={() => onArchive(chat.chat_id, chat.record_id)}
               title="归档此会话"
               className="mr-1 hidden rounded px-1 text-[10px] text-gray-500 transition hover:text-amber-300 group-hover:block"
             >
               归档
-            </button>
+            </button>}
           </>
         )}
       </div>
@@ -1039,7 +1017,6 @@ export default function Sidebar({
   const showRecent = shown(recent) > 0;
   const showBots = shown(botChats) > 0;
   const showRooms = query ? visibleRooms.length > 0 : rooms.length > 0;
-  const showArchived = shown(archived) > 0;
   // 多选操作条「全选」的作用范围：与逐行复选框【实际渲染】的可操作范围一致——
   // 分组按当前展开状态过滤，搜索命中自动展开；折叠分组里未显示的行看不见、也
   // 不可操作，不进全选（否则确认框数量与界面对不上，折叠行会被悄悄纳入清单）。
@@ -1049,7 +1026,6 @@ export default function Sidebar({
     ...rendered(pinned, "pinned"),
     ...rendered(recent, "recent"),
     ...rendered(botChats, "bots"),
-    ...(archivedOpen || query ? visible(archived) : []),
   ].filter((c) => c.record_id !== undefined && !isBusy(c.chat_id));
   const scopeAllSelected =
     visibleSelectable.length > 0 &&
@@ -1644,65 +1620,11 @@ export default function Sidebar({
             ) : null}
           </>
         )}
-        {showArchived && (
-          <>
-            <button
-              onClick={toggleArchived}
-              className="mt-2 flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] text-gray-500 transition hover:text-gray-300"
-            >
-              <span>已归档（{shown(archived)}）</span>
-              <span>{archivedOpen || query ? "▾" : "▸"}</span>
-            </button>
-            {(archivedOpen || query) && (
-              <div className="space-y-0.5">
-                {visible(archived).map((chat) => (
-                  <div key={chat.chat_id} className={rowClass(false)}>
-                    {bulkSelect.mode && chat.record_id !== undefined && (
-                      <input
-                        type="checkbox"
-                        checked={bulkSelect.selected.get(chat.chat_id) === chat.record_id}
-                        onChange={(e) => toggleSelect(chat, e.currentTarget.checked)}
-                        onClick={(e) => e.stopPropagation()}
-                        disabled={isBusy(chat.chat_id)}
-                        aria-label={`选择会话 ${chat.title || chat.chat_id}`}
-                        className="ml-2.5 h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:opacity-40"
-                      />
-                    )}
-                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-2 py-1.5">
-                      <ScrollingTitle
-                        text={chat.title || chat.chat_id}
-                        enabled={titleScroll}
-                        active={false}
-                        className="min-w-0 grow basis-8 text-xs text-gray-400"
-                      />
-                      {!!chat.unread_reply_id && <UnreadBadge />}
-                    </div>
-                    <button
-                      onClick={() => onRestore(chat.chat_id, chat.record_id)}
-                      title="恢复此会话"
-                      className="mr-1 rounded px-1 text-[10px] text-gray-500 transition hover:text-emerald-300"
-                    >
-                      恢复
-                    </button>
-                    <button
-                      onClick={() => onDeleteChat(chat.chat_id, chat.title || chat.chat_id, chat.record_id)}
-                      title="永久删除此会话"
-                      className="mr-1 rounded px-1 text-[10px] text-gray-500 transition hover:text-red-400"
-                    >
-                      删除
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        )}
         {!showPinned &&
           !showRecent &&
           !showBots &&
           !showMulti &&
-          !showRooms &&
-          !showArchived && (
+          !showRooms && (
           <div className="px-2 py-2 text-xs text-gray-600">
             {query ? "没有匹配的会话" : "暂无会话"}
           </div>

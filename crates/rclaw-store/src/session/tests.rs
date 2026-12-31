@@ -3172,6 +3172,71 @@ fn compaction_guarded_covers_cancel_watermark_and_session_identity() {
 }
 
 #[test]
+fn bulk_cleanup_skips_a_session_archived_or_restored_after_confirmation() {
+    let (_dir, sessions) = store();
+    let channel = "desktop";
+    for (chat, expected, mode) in [
+        ("member", false, SessionDeleteSync::Propagate),
+        ("summary", true, SessionDeleteSync::Purge),
+    ] {
+        sessions
+            .append(channel, chat, &Message::plain(Role::User, "保留"))
+            .unwrap();
+        sessions.set_archived(channel, chat, expected).unwrap();
+        let row = sessions.session_row_id(channel, chat).unwrap().unwrap();
+        let guard = BulkPinGuard::ExpectedArchived(expected);
+
+        // 另一台设备在清理前面的会话时改了归档状态，行主键不变。
+        sessions.set_archived(channel, chat, !expected).unwrap();
+        let delete = |guard| {
+            sessions
+                .delete_session_bulk_checked(channel, chat, mode, Some(row), guard, None)
+                .unwrap()
+        };
+        assert_eq!(delete(guard), BulkOutcome::Missing);
+        assert_eq!(
+            sessions
+                .set_archived_bulk_checked(channel, chat, expected, Some(row), guard)
+                .unwrap(),
+            BulkOutcome::Missing
+        );
+        assert_eq!(sessions.session_row_id(channel, chat).unwrap(), Some(row));
+        assert_eq!(texts(&sessions.load_all(channel, chat).unwrap()), ["保留"]);
+        assert_eq!(
+            delete(BulkPinGuard::ExpectedArchived(!expected)),
+            BulkOutcome::Applied
+        );
+    }
+}
+
+#[test]
+fn deleting_a_summary_draft_clears_its_title_but_spares_a_new_session() {
+    let (_g, s) = store();
+    let (channel, chat) = ("desktop", "ms-123-abcdef-s-standard-456-fedcba654321");
+    s.set_session_title_checked(channel, chat, "草稿", None)
+        .unwrap();
+    s.delete_session_placeholder_checked(channel, chat).unwrap();
+    assert_eq!(s.session_title(channel, chat).unwrap(), None);
+
+    // 删除确认还开着时，首条消息已经落库。过期的草稿删除不能清理这条新记录。
+    s.append(channel, chat, &Message::plain(Role::User, "首条"))
+        .unwrap();
+    let row = s.session_row_id(channel, chat).unwrap().unwrap();
+    s.set_session_title_checked(channel, chat, "已发送", Some(row))
+        .unwrap();
+    let err = s
+        .delete_session_placeholder_checked(channel, chat)
+        .unwrap_err();
+    assert!(err.to_string().contains("会话记录已变化"), "{err}");
+    assert_eq!(s.session_row_id(channel, chat).unwrap(), Some(row));
+    assert_eq!(
+        s.session_title(channel, chat).unwrap().as_deref(),
+        Some("已发送")
+    );
+    assert_eq!(texts(&s.load_all(channel, chat).unwrap()), vec!["首条"]);
+}
+
+#[test]
 fn title_checked_distinguishes_placeholder_record_and_rebuild() {
     let (_g, s) = store();
     // 占位（无 session 行）：允许先写 kv（首条消息落库后会话出现即带上它）。

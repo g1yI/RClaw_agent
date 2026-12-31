@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type ChatMeta, type LlmState, type MultiChatBrief, type MultiChatDto, type MultiChatSummary,
-  type SendExpectation, type SummaryDraft } from "../lib/api";
-import { activeMemberGroup, groupOf, groupTargets, readGroup, sidebarSessions, summaryChats, summaryMode } from "../lib/multiSession";
+  type SendExpectation, type SummaryDraft, type SyncSessionMark } from "../lib/api";
+import { groupOf, groupTargets, memberTitle, readGroup, sidebarSessions, summaryChats, summaryMode } from "../lib/multiSession";
 import { useBackClose } from "../lib/backNav";
 import { useFocusTrap } from "../lib/focusTrap";
 import type { Entry } from "./Chat";
@@ -9,6 +9,7 @@ import { AssistantMarkdown } from "./Markdown";
 import { ChatsIcon, FolderIcon, PlusIcon, TrashIcon } from "./NavIcons";
 import { SummaryDeleteDialog, SummaryForm, SummaryIcon, SummaryRecord, summaryModeTitle } from "./MultiChatSummary";
 import { UnreadBadge } from "./UnreadBadge";
+import { SyncMarkTags } from "./SyncBits";
 import ModelThinkingPicker from "./ModelThinkingPicker";
 import WebLoginDialog from "./WebLoginDialog";
 import GlmPhoneLoginDialog from "./GlmPhoneLoginDialog";
@@ -22,12 +23,12 @@ interface Props {
   text: string;
   onTextChange: (value: string, sent?: string) => void;
   onSummary: (draft: SummaryDraft) => void;
-  onDeleteChat: (id: string, title: string, recordId?: number) => void;
+  onChatMenu: (id: string, title: string, recordId: number | undefined, x: number, y: number, trigger: HTMLElement) => void;
+  syncMarks: Record<string, SyncSessionMark>;
   chats: ChatMeta[];
   pendingAskChats: readonly string[];
   entries: Map<string, Entry[]>;
   isBusy: (id: string) => boolean;
-  onRestore: (id: string, recordId?: number) => Promise<void>;
   onMember: (id: string) => void;
   onOpen: (id: string | null) => void;
   onDelete: (id: string, title: string) => void;
@@ -54,8 +55,8 @@ async function settleAll<T>(requests: Promise<T>[]) {
 }
 
 export default function MultiChatView({
-  groupId, showSummary, visit, briefs, text, onTextChange, onSummary, onDeleteChat, chats, pendingAskChats, entries, isBusy, onMember, onOpen, onRefresh, onSend,
-  onDelete, onClose, onError, onRestore, suspendBack, blockPointer,
+  groupId, showSummary, visit, briefs, text, onTextChange, onSummary, onChatMenu, syncMarks, chats, pendingAskChats, entries, isBusy, onMember, onOpen, onRefresh, onSend,
+  onDelete, onClose, onError, suspendBack, blockPointer,
 }: Props) {
   const [count, setCount] = useState(2);
   const [name, setName] = useState("");
@@ -79,21 +80,25 @@ export default function MultiChatView({
   const lock = useRef(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const members = detail?.members ?? [];
-  const targets = groupTargets(members, chats, models);
-  const modelsReady = !modelError && members.every((member) => !!models[member.id]);
+  // 归档保留分组关系和原编号。只有未归档成员进入当前列表和发送预检。
+  const activeMembers = members.filter((m) => !chats.some((c) => c.chat_id === m.id && c.archived));
+  const targets = groupTargets(activeMembers, chats, models);
+  const modelsReady = !modelError && activeMembers.every((member) => !!models[member.id]);
   const title = briefs.find((b) => b.id === groupId)?.title || "并行对话";
-  const busyIds = members.filter((m) => isBusy(m.id)).map((m) => m.id).join(",");
+  const busyIds = activeMembers.filter((m) => isBusy(m.id)).map((m) => m.id).join(",");
+  // 归档和恢复会改变可用于总结的回答，分组成员清单本身不变。
+  const archivedIds = members.filter((m) => chats.some((c) => c.chat_id === m.id && c.archived)).map((m) => m.id).join(",");
   const busy = !!busyIds || pending;
   const legacy = !!groupId && !groupId.startsWith("ms-");
   const summaries = detail?.summaries ?? [];
-  const history = groupId && !legacy ? summaryChats(groupId, chats) : [];
+  const history = groupId && !legacy ? summaryChats(groupId, chats).filter((c) => !c.archived) : [];
   const historyStatus = history.some((chat) => pendingAskChats.includes(chat.chat_id)) ? "待应答"
     : history.some((chat) => chat.unread_reply_id) ? "未读"
     : history.some((chat) => isBusy(chat.chat_id)) ? "回复中" : "";
   const summaryPage = page === "summary";
   const visible = summaryPage ? history.map((chat) => ({
-    id: chat.chat_id, label: summaryModeTitle(summaryMode(chat.chat_id)!), preview: chat.record_id ? chat.title : "",
-  })) : members;
+    id: chat.chat_id, label: summaryModeTitle(summaryMode(chat.chat_id)!), preview: chat.record_id && !chat.has_custom_title ? chat.title : "",
+  })) : activeMembers;
   const selected = selection ? summaries.filter((item) => selection.has(item.id)) : [];
   const allSelected = selected.length > 0 && selected.length === summaries.length;
   const current = deletion && new Map(summaries.map((item) => [item.id, item]));
@@ -120,7 +125,7 @@ export default function MultiChatView({
     if (!input) return;
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
-  }, [text, page, members.length]);
+  }, [text, page, activeMembers.length]);
 
   useEffect(() => {
     alive.current = true;
@@ -148,7 +153,7 @@ export default function MultiChatView({
         setDetail(group);
         if (!group.summaries.length) setSelection(undefined);
         setLoadError("");
-      });
+      }, (id) => !chats.some((c) => c.chat_id === id && c.archived));
       if (cancelled) return;
       setModels((current) => Object.fromEntries(Object.entries(states).map(([id, state]) =>
         [id, current[id]?.revision > state.revision ? current[id] : state])));
@@ -168,7 +173,7 @@ export default function MultiChatView({
       setLoadError(String(error));
     });
     return () => { cancelled = true; };
-  }, [groupId, reload, busyIds, briefs]);
+  }, [groupId, reload, busyIds, archivedIds, briefs]);
 
   useEffect(() => {
     if (!groupId) return;
@@ -266,7 +271,7 @@ export default function MultiChatView({
       if (!groupId) return;
       // 会话列表读取还会消费首发建行回执，必须由 App 统一处理。
       const rows = await onRefresh();
-      const live = await readGroup(groupId, api);
+      const live = await readGroup(groupId, api, undefined, (id) => !rows.some((c) => c.chat_id === id && c.archived));
       const current = groupTargets(live.group.members, rows, live.models);
       if (live.group.members.length !== members.length || members.some((m, i) => m.id !== live.group.members[i].id) ||
           JSON.stringify(current) !== JSON.stringify(targets)) {
@@ -315,7 +320,7 @@ export default function MultiChatView({
     await onRefresh();
   }
 
-  const answers = members.filter((m) => m.preview).length;
+  const answers = activeMembers.filter((m) => m.preview && chats.some((c) => c.chat_id === m.id && c.record_id)).length;
   const heading = page === "groups" ? "全部分组" : page === "records" ? `旧版总结 · ${summaries.length} 份`
     : summaryPage ? "对话总结" : groupId ? title : "新建并行对话";
   return (
@@ -386,7 +391,7 @@ export default function MultiChatView({
             {!summaries.length && <p className="text-sm text-gray-400">暂无总结记录</p>}
           </> : <>
             {summaryPage ? <>
-              <SummaryForm answers={answers} total={members.length} pending={pending} running={!!busyIds}
+              <SummaryForm answers={answers} total={activeMembers.length} pending={pending} running={!!busyIds}
                 onChoose={(mode) => void run(() => summary(mode))} />
               <div className="mt-1 flex items-center gap-2 border-t border-[#2a2f3a] pt-4">
                 <h3 className="text-sm font-semibold">历史总结</h3>
@@ -399,13 +404,15 @@ export default function MultiChatView({
               </p>}
             </> : !legacy && <>
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold">子会话 <span className="ml-1 text-xs font-normal tabular-nums text-gray-400">{members.length} / {maxMembers}</span></h3>
+                <h3 className="text-sm font-semibold">子会话 <span className="ml-1 text-xs font-normal tabular-nums text-gray-400">{activeMembers.length}{archivedIds ? " 个" : " / " + maxMembers}</span></h3>
                 <button className={button + " flex items-center gap-1 text-indigo-300"} disabled={pending || members.length >= maxMembers}
                   onClick={() => setEdit({ count: 1 })}><PlusIcon />添加会话</button>
               </div>
-              {!members.length && <p className="rounded-xl border border-dashed border-[#2a2f3a] px-4 py-8 text-center text-sm text-gray-400">
-                添加会话后即可群发消息，历史总结仍可查看。
+              {!activeMembers.length && <p className="rounded-xl border border-dashed border-[#2a2f3a] px-4 py-8 text-center text-sm text-gray-400">
+                {members.length ? "所有子会话均已归档，可在「设置 → 已归档的会话」恢复。" : "添加会话后即可群发消息，历史总结仍可查看。"}
               </p>}
+              {!!activeMembers.length && members.length >= maxMembers && archivedIds &&
+                <p className="text-xs text-gray-400">分组已满，已归档的会话仍占用名额。可在「设置 → 已归档的会话」管理。</p>}
               {modelError && <button className={button} onClick={refresh}>模型读取失败 · {modelError} · 重试</button>}
             </>}
             {legacy && <p className="text-xs text-gray-400">旧版对比记录 · 只读</p>}
@@ -415,10 +422,15 @@ export default function MultiChatView({
             {visible.map(({ id, label, preview }) => {
               const chat = chats.find((c) => c.chat_id === id);
               const timestamp = summaryPage && chat ? new Date(chat.updated_at).toLocaleString() : "";
-              const name = summaryPage ? label + " · " + timestamp : label + (models[id] ? " · " + models[id].model.model : "");
+              const fallback = summaryPage ? label : label + (models[id] ? " · " + models[id].model.model : "");
+              const name = chat?.has_custom_title ? chat.title : fallback;
+              const actionName = memberTitle(chat, timestamp ? label + " · " + timestamp : chat?.has_custom_title ? label : fallback);
+              const canManage = chat && (summaryPage || chat.record_id);
+              const openMenu = (trigger: HTMLElement, x: number, y: number) =>
+                onChatMenu(id, actionName, chat?.record_id, x, y, trigger);
               const state = models[id];
               const running = isBusy(id);
-              const missing = !chat || chat.archived;
+              const missing = !chat;
               const waiting = !missing && pendingAskChats.includes(id);
               const log = entries.get(id) ?? [];
               const latest = log[log.length - 1];
@@ -437,29 +449,38 @@ export default function MultiChatView({
                 setModels((prev) => prev[id]?.revision > next.revision ? prev : { ...prev, [id]: next });
               });
               return <article key={id} className="rounded-xl border border-[#2a2f3a] bg-[#141821] p-3 hover:border-[#40485a]">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2" data-chat-row
+                  onContextMenu={(e) => {
+                    if (!canManage || running || pending) return;
+                    e.preventDefault();
+                    openMenu(e.currentTarget.querySelector("button:last-child") ?? e.currentTarget, e.clientX, e.clientY);
+                  }}>
                   <button className="min-w-0 flex-1 text-left" disabled={missing} onClick={() => onMember(id)}>
                     <span className="flex items-center gap-2 text-sm">
-                      <strong className="min-w-0 flex-1 truncate">{summaryPage ? label : name}</strong>
+                      <strong className="min-w-0 flex-1 truncate" title={name}>{name}</strong>
                       {!!chat?.unread_reply_id && <UnreadBadge />}
                       <span className={waiting ? "font-medium text-amber-400" : running ? "text-indigo-300" : "text-gray-400"}>
-                        {missing ? chat ? "已归档" : "不在本机" : waiting ? "点此应答" : running ? "回复中…" : failedSend ? "投递失败" : unsaved ? "未保存" : chat?.unread_reply_id ? "" : idleStatus} ›
+                        {missing ? "不在本机" : waiting ? "点此应答" : running ? "回复中…" : failedSend ? "投递失败" : unsaved ? "未保存" : chat?.unread_reply_id ? "" : idleStatus} ›
                       </span>
                     </span>
-                    <span className="mt-1 block truncate text-xs text-gray-400">{running ? latest?.content || "正在处理…" : snippet || (summaryPage ? "打开总结会话" : chat ? "打开独立会话" : "可移除此会话位置")}</span>
-                    {timestamp && <span className="mt-1 block text-xs tabular-nums text-gray-400">{timestamp}</span>}
+                    <span className="mt-1 flex items-center gap-2 text-xs text-gray-400">
+                      <span className="min-w-0 flex-1 truncate">{running ? latest?.content || "正在处理…" : snippet || (summaryPage ? "打开总结会话" : chat ? "打开独立会话" : "可移除此会话位置")}</span>
+                      <SyncMarkTags mark={syncMarks[id]} />
+                    </span>
+                    {(chat?.has_custom_title || timestamp) && <span className="mt-1 block truncate text-xs tabular-nums text-gray-400">
+                      {[chat?.has_custom_title && label, timestamp].filter(Boolean).join(" · ")}
+                    </span>}
                   </button>
-                  <button type="button"
+                  {canManage ? <button type="button" title="会话操作" aria-label={actionName + " 的更多操作"}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-xl text-gray-400 hover:bg-[#222938] hover:text-gray-100 disabled:opacity-40"
+                    disabled={running || pending} onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      openMenu(e.currentTarget, rect.right - 176, rect.bottom + 4);
+                    }}>⋯</button> : <button type="button"
                     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-gray-400 hover:bg-red-500/10 hover:text-red-400 disabled:opacity-40"
-                    aria-label={(chat ? "删除" : "移除") + name} title={summaryPage ? "删除总结会话" : chat ? "删除子会话" : "从分组移除"}
-                    disabled={running || pending} onClick={() => {
-                      if (!summaryPage && !chat?.record_id) return setEdit({ id, label });
-                      const shared = activeMemberGroup(id, briefs.filter((g) => g.id !== groupId), null);
-                      onDeleteChat(id, name + (shared ? "（与其他分组共用）" : ""), chat?.record_id);
-                    }}><TrashIcon /></button>
+                    aria-label={"移除" + name} title="从分组移除"
+                    disabled={running || pending} onClick={() => setEdit({ id, label })}><TrashIcon /></button>}
                 </div>
-                {chat?.archived && <button className={button} disabled={running || pending}
-                  onClick={() => void run(async () => { await onRestore(id, chat.record_id); refresh(); })}>恢复此会话</button>}
                 {/* 保存时只暂时禁用控件。busy 会收起菜单，只在会话真的运行时传入。 */}
                 {!summaryPage && state && !missing && <fieldset disabled={pending} className="mt-2 flex min-w-0 items-center justify-between border-t border-[#2a2f3a] pt-1">
                   <ModelThinkingPicker state={state} busy={running} compact={false} suspended={suspendBack || !!login || phone}
@@ -492,7 +513,7 @@ export default function MultiChatView({
             disabled={!selected.length || pending} onClick={() => setDeletion(selected.slice().reverse())}>删除所选</button>
         </div>
       </div>}
-      {page === "group" && members.length > 0 && <footer className="shrink-0 border-t border-[#2a2f3a]">
+      {page === "group" && activeMembers.length > 0 && <footer className="shrink-0 border-t border-[#2a2f3a]">
         <div className="mx-auto w-full max-w-3xl px-4 py-3">
           <div className="chat-composer flex items-end gap-3 rounded-2xl border border-[#2a2f3a] bg-[#141821] py-2.5 pl-3.5 pr-2.5 shadow-md transition-colors focus-within:border-indigo-500/70">
             <label className="flex min-w-0 flex-1 cursor-text flex-col gap-1">
@@ -528,8 +549,8 @@ export default function MultiChatView({
             </div>
             <p className="text-xs leading-5 text-gray-400" aria-live="polite">{members.length + edit.count > maxMembers
               ? "成员已变化，请重新选择数量。"
-              : `添加后共 ${members.length + edit.count} 个会话。新会话从空白开始，可单独选择模型，参与之后的群发和总结。`}</p>
-          </> : <p className="text-xs leading-5 text-gray-400">本机没有该会话的记录。移除后它将不再参与群发和总结，其他设备上的聊天记录会保留。</p>}
+              : `添加后共 ${activeMembers.length + edit.count} 个会话。新会话从空白开始，可单独选择模型，参与之后的群发和总结。`}</p>
+          </> : <p className="text-xs leading-5 text-gray-400">本机没有该会话的记录。移除后它将不再参与群发和总结。分组变动会随分组同步，其他设备上的聊天记录会保留。</p>}
           <div className="flex justify-end gap-2">
             <button className={button} disabled={pending} onClick={back}>取消</button>
             <button className={primary} disabled={pending || ("count" in edit && members.length + edit.count > maxMembers)}

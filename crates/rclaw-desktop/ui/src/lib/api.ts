@@ -88,6 +88,7 @@ export interface ChatMeta {
   /** 本机首发的 client_ref，建行后首次回读携带。 */
   created_by?: string;
   title: string;
+  has_custom_title?: boolean;
   updated_at: number;
   archived: boolean;
   /** 是否置顶（chat_pin 写入，置顶排在列表最前；跟着会话同步）。 */
@@ -1863,8 +1864,8 @@ export const api = {
   multiChatRemoveMissingMember: (id: string, member: string) =>
     invoke<void>("multi_chat_remove_missing_member", { id, member }),
   multiChatListBrief: () => invoke<MultiChatBrief[]>("multi_chat_list_brief"),
-  multiChatDelete: (id: string, targets: ChatsBulkChatRef[]) =>
-    invoke<{ cleanup: ChatsBulkReport; group_error: string | null }>("multi_chat_delete", { id, targets }),
+  multiChatDelete: (id: string, targets: ChatsBulkChatRef[], purge = false) =>
+    invoke<{ cleanup: ChatsBulkReport; group_error: string | null }>("multi_chat_delete", { id, targets, purge }),
   multiChatRename: (id: string, title: string) =>
     invoke<void>("multi_chat_rename", { id, title }),
   multiChatSummaryDraft: (chatId: string, template: string) =>
@@ -2114,8 +2115,8 @@ export const api = {
 
   /** 删除会话（state.sqlite 里的会话记录 + 自定义标题；前端先弹确认）。参与同步的
    *  会话：删除会传播到其他设备，各端先留一份在回收站；purge = 彻底删除，都不留。 */
-  chatDelete: (chatId: string, purge = false, expectedRecordId?: number) =>
-    invoke<void>("chat_delete", { chatId, purge, expectedRecordId }),
+  chatDelete: (chatId: string, purge = false, expectedRecordId?: number, expectedArchived?: boolean) =>
+    invoke<void>("chat_delete", { chatId, purge, expectedRecordId, expectedArchived }),
 
   /** 同键新身份入口（导入 / 回收站恢复 /「与智能体对话」重开）打开运行时的
    *  未绑定首发门并清「未知被删行」登记（已知被删行的登记保留——绑定旧行的
@@ -2228,10 +2229,12 @@ export const api = {
     action: "archive" | "delete",
     includePinned: boolean,
     targets?: ChatsBulkChatRef[],
+    purge = false,
+    expectedArchived?: boolean,
   ) =>
     invoke<ChatsBulkReport>(
       "chats_bulk_cleanup",
-      targets ? { action, includePinned, targets } : { action, includePinned },
+      { action, includePinned, targets: targets ?? null, purge, expectedArchived },
     ),
 
   /** 导出完整聊天记录为文档（fmt: "md" / "docx" 含图片 / "html" 折叠块+轮次导航
@@ -3224,8 +3227,8 @@ export const api = {
 
   /** 把一个会话导出成会话包（明文，含这个会话的全部内容）：落在 output/exports/，
    *  返回工作区相对路径；去向经 saveMedia / shareMedia 决定。不需要开启同步。 */
-  sessionExportBundle: (chatId: string, title: string) =>
-    invoke<string>("session_export_bundle", { chatId, title }),
+  sessionExportBundle: (chatId: string, title: string, expectedRecordId?: number) =>
+    invoke<string>("session_export_bundle", { chatId, title, expectedRecordId: expectedRecordId ?? null }),
 
   /** 导入一个会话包：总是新建一个会话，从不覆盖已有的。 */
   sessionImportBundle: (text: string) =>

@@ -1783,13 +1783,14 @@ pub async fn session_export_bundle(
     state: State<'_, AppState>,
     chat_id: String,
     title: String,
+    expected_record_id: Option<i64>,
 ) -> Result<String, String> {
     check_chat_id(&chat_id)?;
     let engine = handle(&state)?;
     let home = state.home.clone();
     run_blocking("导出会话包", move || {
         let text = engine
-            .export_session(CHANNEL_DESKTOP, &chat_id)
+            .export_session_checked(CHANNEL_DESKTOP, &chat_id, expected_record_id)
             .map_err(|e| format!("导出会话包失败: {e}"))?;
         write_bundle_file(&home, &title, text.as_bytes())
     })
@@ -1809,23 +1810,39 @@ fn write_bundle_file(home: &Path, title: &str, bytes: &[u8]) -> Result<String, S
         title.trim().chars().take(60).collect()
     };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let agent_root = home.join("agent");
-    let rel = crate::export::export_rel_path(&title, &stamp, BUNDLE_EXTENSION);
-    let abs = crate::export::export_abs_path(&agent_root, &rel);
-    if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    }
-    // 先写临时文件再改名：中断不留半截的包。
-    let tmp = abs.with_file_name(format!(
-        "{}.tmp",
-        abs.file_name().and_then(|n| n.to_str()).unwrap_or("bundle")
-    ));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &abs));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入会话包失败: {e}"));
-    }
-    Ok(rel)
+    write_export_bytes(&home.join("agent"), &title, &stamp, BUNDLE_EXTENSION, bytes)
+}
+
+/// 同秒导出同名会话时，每次独立暂存并无覆盖发布。返回实际落点供分享和文档索引使用。
+pub(super) fn write_export_bytes(
+    agent_root: &Path,
+    title: &str,
+    stamp: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let rel = crate::export::export_rel_path(title, stamp, extension);
+    let (dir_rel, name) = rel.rsplit_once('/').ok_or("导出路径异常")?;
+    let stem = name
+        .strip_suffix(&format!(".{extension}"))
+        .ok_or("导出路径异常")?;
+    let dir = crate::export::export_abs_path(agent_root, dir_rel);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let tmp = super::write_fresh_file(
+        &dir,
+        "写入导出文件失败",
+        |_| format!(".rclaw-export-{}.tmp", rclaw_sync::ids::random_hex::<8>()),
+        |file| std::io::Write::write_all(file, bytes),
+    )?;
+    let dest = publish_staged(&tmp, &dir, |n| match n {
+        1 => name.to_string(),
+        _ => format!("{stem}-{n}.{extension}"),
+    })?;
+    let file = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("导出路径异常")?;
+    Ok(format!("{dir_rel}/{file}"))
 }
 
 fn base36(mut value: u64) -> String {
@@ -2519,6 +2536,38 @@ mod tests {
         // 不在三个引用目录下的路径一律拒绝。
         assert!(save_snapshot(home, "config/SOUL.md", &cached).is_err());
         assert!(!home.join("agent/config").exists());
+    }
+
+    #[test]
+    fn simultaneous_exports_keep_each_file_and_its_full_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stamp = "20261231-120000";
+        for ext in [BUNDLE_EXTENSION, "md"] {
+            let save = |bytes: &[u8]| write_export_bytes(root, "同名", stamp, ext, bytes).unwrap();
+            let first = save(b"original");
+            assert_eq!(first, format!("output/exports/{stamp}-同名.{ext}"));
+            let (left, right) = std::thread::scope(|scope| {
+                let left = scope.spawn(|| save(b"left"));
+                let right = save(b"right");
+                (left.join().unwrap(), right)
+            });
+            let mut paths = [left.clone(), right.clone()];
+            paths.sort();
+            assert_eq!(
+                paths,
+                [2, 3].map(|n| format!("output/exports/{stamp}-同名-{n}.{ext}"))
+            );
+            assert_eq!(std::fs::read(root.join(first)).unwrap(), b"original");
+            assert_eq!(std::fs::read(root.join(left)).unwrap(), b"left");
+            assert_eq!(std::fs::read(root.join(right)).unwrap(), b"right");
+        }
+        assert_eq!(
+            std::fs::read_dir(root.join("output/exports"))
+                .unwrap()
+                .count(),
+            6
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { useFocusTrap } from "../lib/focusTrap";
 import { isAndroidDevice } from "../lib/useIsMobile";
 
 import {
+  ArchiveIcon,
   BotIcon,
   BrainIcon,
   ClockIcon,
@@ -32,6 +33,7 @@ import type {
 import type { ThemeId } from "../lib/themeTypes";
 import AccountsPanel from "./AccountsPanel";
 import AppearanceSection, { type ThemeChoice } from "./AppearanceSection";
+import ArchivePanel, { type ArchivePanelProps } from "./ArchivePanel";
 import BotsPanel from "./BotsPanel";
 import ConfigPanel from "./ConfigPanel";
 import CronPanel from "./CronPanel";
@@ -52,6 +54,7 @@ export type SettingsSection =
   | "memory"
   | "cron"
   | "sync"
+  | "archive"
   | "projects"
   | "files"
   | "about";
@@ -76,6 +79,7 @@ const SECTION_META: Array<{
   { id: "memory", label: "记忆与自进化", desc: "长期记忆、用户画像、每日笔记与会话摘要", icon: BrainIcon },
   { id: "cron", label: "定时任务", desc: "cron 任务列表与编辑", icon: ClockIcon },
   { id: "sync", label: "多端同步", desc: "设备、空间与回收站", icon: SyncIcon },
+  { id: "archive", label: "已归档的会话", desc: "查找、恢复或删除普通会话和并行会话", icon: ArchiveIcon },
   { id: "projects", label: "项目管理", desc: "管理侧栏项目分组、工作目录和已移除的项目", icon: FolderIcon },
   { id: "files", label: "运行目录", desc: "Agent 数据与产物（<home>/agent）", icon: FolderIcon },
   { id: "about", label: "关于", desc: "版本、路径与说明", icon: InfoIcon },
@@ -103,6 +107,7 @@ export default function SettingsOverlay({
   onRoomsChanged,
   onDeleteRoom,
   onFactoryReset,
+  archive,
   projects,
   onEditProject,
   onDeleteProject,
@@ -145,6 +150,7 @@ export default function SettingsOverlay({
   onRoomsChanged: () => void;
   onDeleteRoom: (room: GroupRoom) => void;
   onFactoryReset: (name: string) => Promise<void>;
+  archive: ArchivePanelProps;
   // ---- 侧栏项目分组（docs/projects-sidebar-design.md §5.7）----
   projects: ProjectMeta[];
   onEditProject: (id: number) => void;
@@ -237,6 +243,8 @@ export default function SettingsOverlay({
             onRestoreIntent={onSyncRestoreIntent}
           />
         ) : null;
+      case "archive":
+        return ready ? <ArchivePanel {...archive} /> : <p className="p-4 text-sm text-gray-400">服务启动后可查看归档。</p>;
       case "projects":
         return ready ? (
           <SettingsProjects

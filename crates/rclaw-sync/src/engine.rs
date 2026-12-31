@@ -2507,7 +2507,21 @@ impl SyncEngine {
 
     /// 把一个会话导出成会话包（§6）。不需要开启同步。
     pub fn export_session(&self, channel: &str, chat_id: &str) -> Result<String> {
-        let text = bundle::export_session(&self.inner.ctx.env, channel, chat_id)?;
+        self.export_session_checked(channel, chat_id, None)
+    }
+
+    /// 在读取会话的同一事务内核对行主键，避免导出同键重建的另一份会话。
+    pub fn export_session_checked(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        expected_row_id: Option<i64>,
+    ) -> Result<String> {
+        let text =
+            bundle::export_session_checked(&self.inner.ctx.env, channel, chat_id, expected_row_id)?
+                .ok_or_else(|| {
+                    SyncError::invalid(format!("会话 {channel}/{chat_id} 不存在或已变化，导出中止"))
+                })?;
         // 导出给还没发布的行分配了身份：让下一次发布扫描把它们捡起来。
         self.notify(Trigger::LocalChange);
         Ok(text)

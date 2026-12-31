@@ -898,6 +898,18 @@ impl SessionStore {
         self.delete_session_with_checked(channel, chat_id, sync, None)
     }
 
+    /// 清理尚未落库的草稿（包括标题、模型和发送票据）。若首发或同步已建行，
+    /// 旧的草稿确认失效，不能删除真实会话。
+    pub fn delete_session_placeholder_checked(&self, channel: &str, chat_id: &str) -> Result<()> {
+        self.db.transaction(|tx| {
+            if session_id(tx, channel, chat_id)?.is_some() {
+                return Err(StoreError::Other("会话记录已变化，请刷新列表后再试".into()));
+            }
+            delete_session_tx(tx, channel, chat_id, SessionDeleteSync::Local)?;
+            Ok(())
+        })
+    }
+
     /// 同 [`Self::delete_session_with`]，但可在事务内校验会话行主键：确认框打开后
     /// 同 chat_id 被重建（同步恢复/导入）时拒绝删除，避免旧确认删到新记录。会话不
     /// 存在或行主键已不一致时返回 `Err`（与历史语义一致——调用方按「记录已变化」
@@ -941,7 +953,7 @@ impl SessionStore {
     ///   事务里也没有其他写语句，所以 `Superseded` 退出时什么都没改；把它放在任何
     ///   写语句之后、或让钩子自己写库，都会让 `Superseded` 路径带着已提交的副作用
     ///   返回。
-    /// - 会话不存在或行主键已不一致 → [`BulkOutcome::Missing`]（结构化「无事可做」，
+    /// - 会话不存在、行主键或确认时的归档状态已变化 → [`BulkOutcome::Missing`]（结构化「无事可做」，
     ///   与旧 checked 接口的 `Err` 语义有意区分：批量逐条失败按条跳过，不中断整批）。
     pub fn delete_session_bulk_checked(
         &self,
@@ -956,10 +968,11 @@ impl SessionStore {
             if pin_blocked(tx, channel, chat_id, pin_guard)? {
                 return Ok(BulkOutcome::PinBlocked);
             }
-            if let Some(expected) = expected_row_id {
-                if session_id(tx, channel, chat_id)? != Some(expected) {
-                    return Ok(BulkOutcome::Missing);
-                }
+            if (expected_row_id.is_some() || matches!(pin_guard, BulkPinGuard::ExpectedArchived(_)))
+                && checked_archive_state(tx, channel, chat_id, expected_row_id, pin_guard)?
+                    .is_none()
+            {
+                return Ok(BulkOutcome::Missing);
             }
             if let Some(check) = before_delete {
                 if !check(tx)? {
@@ -999,27 +1012,12 @@ impl SessionStore {
             if pin_blocked(tx, channel, chat_id, pin_guard)? {
                 return Ok(BulkOutcome::PinBlocked);
             }
-            let row: Option<(i64, i64)> = match expected_row_id {
-                Some(expected) => tx
-                    .query_row(
-                        "SELECT id, archived_at IS NOT NULL FROM session WHERE channel = ?1 AND chat_id = ?2",
-                        params![channel, chat_id],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                    )
-                    .optional()?
-                    .filter(|(id, _)| *id == expected),
-                None => tx
-                    .query_row(
-                        "SELECT id, archived_at IS NOT NULL FROM session WHERE channel = ?1 AND chat_id = ?2",
-                        params![channel, chat_id],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                    )
-                    .optional()?,
-            };
-            let Some((_id, already_archived)) = row else {
+            let Some(already_archived) =
+                checked_archive_state(tx, channel, chat_id, expected_row_id, pin_guard)?
+            else {
                 return Ok(BulkOutcome::Missing);
             };
-            if already_archived == i64::from(archived) {
+            if already_archived == archived {
                 return Ok(BulkOutcome::AlreadyApplied);
             }
             let n = match expected_row_id {
@@ -1175,15 +1173,15 @@ fn titles_from_conn(conn: &Connection, channel: &str) -> Result<HashMap<String, 
     Ok(out)
 }
 
-/// 批量清理（一键清空 / 归档全部会话）的逐条置顶守卫：在**写事务内**核对置顶状态，
-/// 与命令入口读的列表快照解耦——快照之后刚被置顶（同进程操作或同步合入）的会话
-/// 不会被误处理。
+/// 会话清理的逐条守卫。全量清理保护置顶，显式选择保护确认时的归档状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkPinGuard {
     /// 不核对置顶（`include_pinned = true` 或单会话操作）。
     Ignore,
     /// 要求会话此刻未置顶；已置顶时拒绝应用，返回 [`BulkOutcome::PinBlocked`]。
     NotPinned,
+    /// 归档或恢复不改变行主键，写入时还需核对是否仍在用户确认的列表中。
+    ExpectedArchived(bool),
 }
 
 /// [`SessionStore::delete_session_bulk_checked`] / [`SessionStore::set_archived_bulk_checked`]
@@ -1192,7 +1190,7 @@ pub enum BulkPinGuard {
 pub enum BulkOutcome {
     /// 已应用（删除 / 归档成功）。
     Applied,
-    /// 会话不存在或行主键已不一致（幂等：无事可做，调用方按「记录已变化」跳过）。
+    /// 会话不存在、行主键或归档状态已变化，调用方按「记录已变化」跳过。
     Missing,
     /// 置顶守卫命中：会话在事务内核对时已置顶，按「不动置顶」跳过，什么都没改。
     PinBlocked,
@@ -1202,6 +1200,28 @@ pub enum BulkOutcome {
     /// 删除事务内的前置校验（`before_delete`）报告状态已变化：事务回滚、什么都没改，
     /// 调用方换路径重试（如未封段快速路径撞上刚封段 → 重走回收站分支）。
     Superseded,
+}
+
+/// 在写事务里核对行身份和归档状态，过期的确认与记录不存在一样处理。
+fn checked_archive_state(
+    conn: &Connection,
+    channel: &str,
+    chat_id: &str,
+    expected_row_id: Option<i64>,
+    guard: BulkPinGuard,
+) -> Result<Option<bool>> {
+    let archived: Option<bool> = conn
+        .query_row(
+            "SELECT archived_at IS NOT NULL FROM session
+             WHERE channel = ?1 AND chat_id = ?2 AND (?3 IS NULL OR id = ?3)",
+            params![channel, chat_id, expected_row_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match guard {
+        BulkPinGuard::ExpectedArchived(expected) => archived.filter(|&actual| actual == expected),
+        _ => archived,
+    })
 }
 
 /// 置顶守卫的核对实现：会话此刻置顶（pin kv 值为 JSON `true`）且守卫为

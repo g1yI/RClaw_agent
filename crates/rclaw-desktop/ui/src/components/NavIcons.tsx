@@ -100,6 +100,15 @@ export function SyncIcon() {
   );
 }
 
+export function ArchiveIcon() {
+  return (
+    <svg {...base}>
+      <rect x="1.7" y="2.4" width="12.6" height="3" rx="0.8" />
+      <path d="M2.8 5.4v6.7a1.3 1.3 0 0 0 1.3 1.3h7.8a1.3 1.3 0 0 0 1.3-1.3V5.4M6.2 8.4h3.6" />
+    </svg>
+  );
+}
+
 export function FolderIcon() {
   return (
     <svg {...base}>

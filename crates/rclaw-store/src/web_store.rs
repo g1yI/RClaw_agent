@@ -1367,6 +1367,14 @@ impl FreeMultiStore {
         })
     }
 
+    /// 区分归档与缺失/未回答，生成总结时不列出已归档的会话。
+    pub fn session_member_archived(&self, member: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .session_summary("desktop", member)?
+            .is_some_and(|row| row.archived))
+    }
+
     /// Read only final user-facing text. Never forward tool output, reasoning,
     /// imported history or the previous answer after an unanswered follow-up.
     /// Tool results and media also use Role::User but have no user_chat provenance.
@@ -1447,7 +1455,7 @@ impl FreeMultiStore {
                           JOIN session s ON s.channel='desktop' AND s.chat_id=CASE \
                             WHEN instr(c.id,'_copy_')>0 THEN substr(c.id,1,instr(c.id,'_copy_')-1)||'-'||p.position \
                             ELSE p.id END \
-                          WHERE p.chat_id=c.id AND p.vendor='session'), 0), \
+                          WHERE p.chat_id=c.id AND p.vendor='session' AND s.archived_at IS NULL), 0), \
                         COALESCE((SELECT MAX(m.ts) FROM free_multi_summaries m WHERE m.chat_id=c.id), 0)) AS last_ts, \
                         {} \
                  FROM free_multi_chats c ORDER BY last_ts DESC, c.rowid DESC",

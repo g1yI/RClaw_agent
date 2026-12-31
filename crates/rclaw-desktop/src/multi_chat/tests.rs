@@ -109,6 +109,9 @@ fn independent_members_and_summary_follow_latest_answers() {
     assert!(!body.contains("最初回答") && !body.contains("工具中间结果"));
     sessions.set_archived("desktop", &ids[1], true).unwrap();
     assert!(!summary().contains("另一个回答"));
+    assert!(!summary().contains("会话 2"));
+    sessions.set_archived("desktop", &ids[1], false).unwrap();
+    assert!(summary().contains("另一个回答"));
     store.delete_chat(id).unwrap();
     assert!(store.list_chat_briefs().unwrap().is_empty());
     assert!(sessions

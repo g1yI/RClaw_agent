@@ -344,6 +344,15 @@ function replyVisible(root: HTMLElement | null, id: number): boolean {
   return reply.contains(document.elementFromPoint(row.left + row.width / 2, (top + bottom) / 2));
 }
 
+interface ChatActionTarget {
+  chatId: string;
+  title: string;
+  epoch: number;
+  recordId?: number;
+  surface?: "parallel" | "archive";
+  slot?: { groupId: string; index: number };
+}
+
 /** 应用壳：向导模式 / agent 启动中 / 主界面三态。
  *
  * 会话转录与忙碌状态按 chat_id 提升到本层持有——切换页面 / 会话都不会丢失；
@@ -2285,7 +2294,7 @@ ${event.payload.command}
         // 里还是旧标题，直接用会把用户刚改的名字覆盖回去。`null` 标记（用户清空）不覆盖。
         .map((c) => {
           const local = localTitles.current[c.chat_id];
-          return typeof local === "string" ? { ...c, title: local } : c;
+          return typeof local === "string" ? { ...c, title: local, has_custom_title: true } : c;
         });
       // 置顶优先，其余按最后修改时间倒序。
       const next = [...locals, ...rows].sort(
@@ -2469,7 +2478,7 @@ ${event.payload.command}
   // 多端同步：会话列表的角标（仅本机 / 已同步 / 分支 / 正在别的设备上运行，按 chat_id）
   // 与「多端同步」栏目上的待处理事项数。没开同步时两者都很便宜：角标只扫「仅本机」标记，
   // 状态直接返回 off。
-  const [syncMarks, setSyncMarks] = useState<Record<string, SyncSessionMark>>({});
+  const [syncMarks, setSyncMarks] = useState<Record<string, SyncSessionMark>>(() => Object.create(null));
   const [syncPending, setSyncPending] = useState(0);
   // 多端同步是不是开着：只对同步有意义的入口（「仅本机对话」）据此显示。
   const [syncOn, setSyncOn] = useState(false);
@@ -2500,7 +2509,7 @@ ${event.payload.command}
       const sig = JSON.stringify(marks);
       if (sig === syncMarksSig.current) return;
       syncMarksSig.current = sig;
-      const byChat: Record<string, SyncSessionMark> = {};
+      const byChat: Record<string, SyncSessionMark> = Object.create(null);
       marks.forEach((mark) => {
         byChat[mark.chat_id] = mark;
       });
@@ -5380,6 +5389,10 @@ ${event.payload.command}
 
   const archiveChat = useCallback(
     (chatId: string, expectedRecordId?: number) => {
+      if (expectedRecordId === undefined) {
+        setErrorToast("发送首条消息后可归档");
+        return;
+      }
       // 运行目录有未保存编辑时先过守卫；确认后才真正归档并自动切换。
       requestLeave(() => {
         void (async () => {
@@ -5388,49 +5401,30 @@ ${event.payload.command}
             setErrorToast("会话正在工作中，请先停止任务再归档");
             return;
           }
-          if (
-            expectedRecordId !== undefined &&
-            chatsRef.current.find((c) => c.chat_id === chatId)?.record_id !== expectedRecordId
-          ) {
+          if (chatsRef.current.find((c) => c.chat_id === chatId)?.record_id !== expectedRecordId) {
             setErrorToast("会话记录已变化，请刷新列表后再试");
-            void refreshChats();
-            return;
-          }
-          if (!chatsRef.current.some((c) => c.chat_id === chatId)) {
-            setErrorToast("会话已经不存在了");
             void refreshChats();
             return;
           }
           try {
             await api.chatArchive(chatId, expectedRecordId);
-      } catch (e) {
-        setErrorToast(String(e));
-        return;
-      }
-      await refreshChats();
-          if (chatId === activeIdRef.current) {
-            // 归档接替在更新器外执行（codex r1 P1-3）：updater 里带副作用既
-            // 不纯，也会让守卫版 newChat 在归档时误关前景对比页。接替是自动
-            // 切换：对比页开着时不该拉走它——走无守卫直建/直开。
-            const next = mostRecentChat(
-              chatsRef.current.filter(
-                (c) => !c.archived && c.chat_id !== chatId,
-              ),
-            );
-            if (next) {
-              // 归档接替是自动切换：keepForeground 只换底层会话，不关闭用户
-              // 后来打开的设置/活动（codex r5 基线 P1）。
-              void openChat(next.chat_id, { keepForeground: true });
-            } else {
-              // 无接替时的空白工作会话同样保留前景（codex r6 基线 P1）：
-              // 否则归档 IPC 期间打开并编辑的文件会被卸载。
-              createChatPlain(freshChatId(), true);
+          } catch (e) {
+            setErrorToast(String(e));
+            return;
+          }
+          if (groupOf(chatId)) void loadMultiChats();
+          try {
+            const rows = await refreshChats({ throwOnError: true });
+            if (rows.some((c) => c.record_id === expectedRecordId && c.archived)) {
+              showNotice("已归档，可在「设置 → 已归档的会话」中恢复");
             }
+          } catch (e) {
+            setErrorToast(`已归档，但会话列表刷新失败，请重新刷新。\n${String(e)}`);
           }
         })();
       });
     },
-    [activeId, busyByChat, createChatPlain, openChat, refreshChats, requestLeave],
+    [loadMultiChats, refreshChats, requestLeave],
   );
 
   const restoreChat = useCallback(
@@ -5443,9 +5437,11 @@ ${event.payload.command}
       }
       // 取消归档只改 archived_at，不换代；若列表发现同键 record_id 变化，
       // refreshChats 会自行推进代次并重装历史。
-      await refreshChats();
+      if (groupOf(chatId)) void loadMultiChats();
+      await refreshChats({ throwOnError: true }).catch((e) =>
+        setErrorToast(`已恢复，但会话列表刷新失败，请重新刷新。\n${String(e)}`));
     },
-    [bumpChatEpoch, refreshChats],
+    [loadMultiChats, refreshChats],
   );
 
   // 删除会话（不可恢复，入口先弹确认）：正在工作的会话禁止删除（turn 收尾会
@@ -5453,9 +5449,12 @@ ${event.payload.command}
   // 重开时拼回已删除的历史。
   // purge（多端同步的「彻底删除」）：已同步的会话默认先进各台设备的回收站，purge 则都不留。
   const deleteChat = useCallback(
-    (chatId: string, purge = false, expectedEpoch?: number, expectedRecordId?: number) => {
+    (target: ChatActionTarget, purge = false) => {
+      const { chatId, recordId: expectedRecordId, epoch: expectedEpoch } = target;
       requestLeave(() => {
         void (async () => {
+          // 占位改名也会落盘，等已提交的改名完成后再清理草稿和标题。
+          if (expectedRecordId === undefined) await renameQueues.current.get(chatId);
           // 守卫确认后重新核对最新状态；列表/忙碌标记/记录代次可能已变化。
           if (
             expectedEpoch !== undefined &&
@@ -5465,10 +5464,8 @@ ${event.payload.command}
             void refreshChats();
             return;
           }
-          if (
-            expectedRecordId !== undefined &&
-            chatsRef.current.find((c) => c.chat_id === chatId)?.record_id !== expectedRecordId
-          ) {
+          const row = chatsRef.current.find((c) => c.chat_id === chatId);
+          if (!row || row.record_id !== expectedRecordId || row.archived !== (target.surface === "archive")) {
             setErrorToast("会话记录已变化，请刷新列表后再试");
             void refreshChats();
             return;
@@ -5481,13 +5478,8 @@ ${event.payload.command}
             setErrorToast("会话正在工作中，请先停止任务再删除");
             return;
           }
-          if (!chatsRef.current.some((c) => c.chat_id === chatId)) {
-            setErrorToast("会话已经不存在了");
-            void refreshChats();
-            return;
-          }
           try {
-            await api.chatDelete(chatId, purge, expectedRecordId);
+            await api.chatDelete(chatId, purge, expectedRecordId, target.surface === "archive");
       } catch (e) {
         setErrorToast(String(e));
         return;
@@ -5662,15 +5654,13 @@ ${event.payload.command}
   }, [agentState]);
 
   // 删除确认弹窗载荷（WebView 无原生 confirm，不可恢复操作走应用内弹窗）。
-  const [deleteConfirm, setDeleteConfirm] = useState<{
-    chatId: string;
-    title: string;
-    epoch: number;
-    recordId?: number;
-  } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<ChatActionTarget | null>(null);
   // 删除已同步的会话时的「彻底删除」勾选。弹窗每次打开、关闭都复位（不管是怎么关的，
   // 包括返回键）：这个勾选不能从上一次带到下一次删除。
   const [deletePurge, setDeletePurge] = useState(false);
+  const parallelDelete = !!deleteConfirm && !!groupOf(deleteConfirm.chatId);
+  const allowPurge = !!deleteConfirm && deleteConfirm.recordId !== undefined &&
+    (parallelDelete || !!deleteConfirm.surface || !!syncMarks[deleteConfirm.chatId]?.published);
   useEffect(() => {
     setDeletePurge(false);
   }, [deleteConfirm]);
@@ -5685,9 +5675,6 @@ ${event.payload.command}
   // 到」的键（seenChatIds/墓碑都没有）无法与真首发区分——队列投递的第 3 级先按
   // 此闸门暂缓，等回执登记墓碑后再定性。归档不动行身份，不需要这道闸。
   const bulkDeleteInFlightRef = useRef(false);
-  // 快捷键层读的镜像：批量对话框可见时暂停背景快捷键（Ctrl+K 会把焦点移进被
-  // 对话框盖住的背景搜索框）。
-  const bulkOpenRef = useRef(false);
   useEffect(() => {
     if (bulkCleanupOpen) {
       setBulkAction("archive");
@@ -5702,12 +5689,15 @@ ${event.payload.command}
   // 不继承旧勾选。
   const [batchDeleteConfirm, setBatchDeleteConfirm] = useState<{
     targets: ChatsBulkChatRef[];
+    archive?: boolean;
+    purge?: boolean;
   } | null>(null);
+  const archiveBatchChanged = batchDeleteConfirm?.archive && batchDeleteConfirm.targets.some(
+    (target) => !chats.some((c) => c.archived && c.chat_id === target.chat_id && c.record_id === target.record_id),
+  );
   const [batchArchiveConfirm, setBatchArchiveConfirm] = useState<{
     targets: ChatsBulkChatRef[];
   } | null>(null);
-  bulkOpenRef.current =
-    bulkCleanupOpen || batchDeleteConfirm !== null || batchArchiveConfirm !== null || !!groupDelete;
   // 模式与勾选收在同一个状态对象里：回执收敛、侧栏勾选、自动退出都以函数式
   // 更新排队（React 按 `prev` 合并），交错更新不再整对象互相覆盖。round 是选择
   // 轮次：手动「取消」/重新进入多选各 +1，批量请求发起时捕获——回执只收敛发起
@@ -5928,7 +5918,9 @@ ${event.payload.command}
   // forgetChat 清的是同一批东西，按行主键匹配——批量期间同键重建的会话不动），
   // 当前会话被删/被归档时在刷新后的列表里选下一条。
   const runBulkCleanup = useCallback(
-    (action: "archive" | "delete", includePinned: boolean, targets?: ChatsBulkChatRef[], groupId?: string) => {
+    (action: "archive" | "delete", includePinned: boolean, targets?: ChatsBulkChatRef[],
+      options?: { groupId?: string; purge?: boolean; archive?: boolean }) => {
+      const { groupId, purge = false, archive = false } = options ?? {};
       // 轮次在【点击确认的同一刻】固定（与调用方固定 targets 同步）：requestLeave
       // 可能因「未保存修改」确认框延后执行，若等放行后才读镜像，等待期间用户
       // 取消/重进多选会让旧清单绑定到新轮次，迟到回执又会清掉新一轮的勾选。
@@ -5963,8 +5955,9 @@ ${event.payload.command}
           setBulkBusy(true);
           try {
             const { cleanup: report, group_error } = groupId
-              ? await api.multiChatDelete(groupId, targets ?? [])
-              : { cleanup: await api.chatsBulkCleanup(action, includePinned, targets), group_error: null };
+              ? await api.multiChatDelete(groupId, targets ?? [], purge)
+              : { cleanup: await api.chatsBulkCleanup(action, includePinned, targets, purge,
+                  action === "delete" && targets ? archive : undefined), group_error: null };
             const done = action === "delete" ? report.deleted : report.archived;
             const doneSet = new Set(done.map((e) => e.chat_id));
             // 记录身份复核：只清理「仍是回执那一行」的本地状态（列表里已无该会话
@@ -6198,7 +6191,7 @@ ${event.payload.command}
             } else {
               showNotice(`已归档 ${doneCount} 个会话${skippedNote}`);
             }
-            if (action === "delete") void loadMultiChats();
+            if (action === "delete" || report.archived.some((c) => groupOf(c.chat_id))) void loadMultiChats();
           } catch (e) {
             setErrorToast(String(e));
           } finally {
@@ -6308,6 +6301,7 @@ ${event.payload.command}
   // 批量对话框焦点接管（aria-modal）：对话框挂载/重挂载时焦点移入，卸载时还原
   // 触发器焦点。挂载与否取决于「请求打开 && 没有权限弹窗挡着」，key 挂在实际
   // 可见性上——权限弹窗打断后重挂载也会重新接管焦点。
+  const deleteDialogRef = useFocusTrap<HTMLDivElement>(!!deleteConfirm && permQueue.length === 0);
   const bulkDialogRef = useFocusTrap<HTMLDivElement>(
     bulkCleanupOpen && permQueue.length === 0 ? "bulk-cleanup" : "closed",
   );
@@ -6596,13 +6590,13 @@ ${event.payload.command}
         const displayTitle = title || "新对话";
         chatsRef.current = chatsRef.current.map((c) =>
           c.chat_id === id && c.record_id === undefined
-            ? { ...c, title: displayTitle }
+            ? { ...c, title: displayTitle, has_custom_title: !!title }
             : c,
         );
         setChats((prevChats) =>
           prevChats.map((c) =>
             c.chat_id === id && c.record_id === undefined
-              ? { ...c, title: displayTitle }
+              ? { ...c, title: displayTitle, has_custom_title: !!title }
               : c,
           ),
         );
@@ -6614,21 +6608,50 @@ ${event.payload.command}
   );
 
   // 会话右键菜单：记录目标会话与弹出行位置。
-  const [chatMenu, setChatMenu] = useState<{
-    chatId: string;
-    title: string;
-    /** 打开菜单时那一行的记录主键/代次：刷新后同键重建时菜单立即失效。 */
-    recordId?: number;
+  const [chatMenu, setChatMenu] = useState<ChatActionTarget & {
     /** 打开菜单那一刻该 chat 是否本地占位：与 recordId **成对**捕获——点击「重命名」
      *  之前首条消息可能已建行并清掉 `localChatIds`，点击时再读会丢占位快照。 */
     wasLocal: boolean;
-    epoch: number;
     x: number;
     y: number;
     // 打开菜单的触发元素（「···」钮 / 会话行）：菜单卸载后键盘/读屏焦点
     // 的返还锚点（导出对话框关闭时用）。
     trigger: HTMLElement | null;
   } | null>(null);
+  const openChatMenu = (
+    chatId: string, title: string, recordId: number | undefined,
+    x: number, y: number, trigger: HTMLElement, surface?: ChatActionTarget["surface"],
+  ) => {
+    const group = activeMemberGroup(chatId, multiChats, surface === "parallel" ? multiTarget : null);
+    setChatMenu({
+      chatId, title, recordId, x, y, trigger, surface,
+      slot: group && !summaryMode(chatId) ? { groupId: group.id, index: group.member_ids.indexOf(chatId) } : undefined,
+      wasLocal: localChatIds.current.has(chatId),
+      epoch: chatEpoch.current.get(chatId) ?? 0,
+    });
+  };
+  const menuChat = chatMenu && chats.find((c) => c.chat_id === chatMenu.chatId);
+  const parallelDraft = chatMenu?.surface === "parallel" && chatMenu.recordId === undefined;
+  // 并行会话没有可供行内编辑的侧栏行。弹窗仍复用同一写队列和记录身份校验。
+  const [memberRename, setMemberRename] = useState<ChatActionTarget & { draft: string } | null>(null);
+  const [memberRenaming, setMemberRenaming] = useState(false);
+  const saveMemberName = async () => {
+    if (!memberRename || memberRenaming) return;
+    const { chatId, recordId, draft } = memberRename;
+    const current = chatsRef.current.find((c) => c.chat_id === chatId);
+    if (!current || !menuIdentityStillValid(memberRename, current.record_id, chatEpoch.current.get(chatId) ?? 0)) {
+      setMemberRename(null);
+      setErrorToast("会话记录已变化，请重新打开会话操作");
+      return;
+    }
+    setMemberRenaming(true);
+    try {
+      const result = await renameChat(chatId, draft.trim(), recordId);
+      if (result !== "retry") setMemberRename(null);
+    } finally {
+      setMemberRenaming(false);
+    }
+  };
   // 菜单定位收口（Chat 消息菜单同款 place() 模式）：菜单高度随「移到项目」等
   // 行数浮动，打开入口只按点击点粗夹了上下界（远小于实际高度），高菜单会探出
   // 视口下沿——容器内没有可滚动的溢出时，越界的项既看不见也够不到（长按菜单
@@ -6636,7 +6659,7 @@ ${event.payload.command}
   // top/left 只由本 effect 管理（style prop 不含它们，重渲染不会把打开时的旧
   // 公式写回）；视口变化（缩窗/转屏）时按新宽高重测。useLayoutEffect 绘制前
   // 生效，无首帧跳位。真放不下时贴边，由容器 max-h + overflow-y-auto 兜底滚动。
-  const chatMenuRef = useRef<HTMLDivElement | null>(null);
+  const chatMenuRef = useFocusTrap<HTMLDivElement>(permQueue.length ? null : chatMenu);
   useLayoutEffect(() => {
     const el = chatMenuRef.current;
     if (!el || !chatMenu) return;
@@ -6654,18 +6677,6 @@ ${event.payload.command}
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
   }, [chatMenu]);
-  // 刷新后同键记录已变化（或消失）：旧菜单失效，避免用旧标题删到新记录。
-  useEffect(() => {
-    if (!chatMenu) return;
-    const current = chats.find((c) => c.chat_id === chatMenu.chatId);
-    const epoch = chatEpoch.current.get(chatMenu.chatId) ?? 0;
-    if (
-      !current ||
-      !menuIdentityStillValid(chatMenu, current.record_id, epoch)
-    ) {
-      setChatMenu(null);
-    }
-  }, [chatMenu, chats]);
   // 菜单外按下或 Esc 关闭；菜单内点击交给菜单项自己的 onClick。
   // 在会话行上右键时不关闭——行处理器会把菜单移到新位置。
   useEffect(() => {
@@ -6697,11 +6708,7 @@ ${event.payload.command}
   // output/exports/ → 结果条（保存到本地 / 转发(仅安卓) / 打开）。取代旧的
   // Blob + <a download> 前端下载——安卓 WebView 对该下载原语静默 no-op（用户
   // 表现为点了没反应），且 Blob 拿不到带图 docx。
-  const [exportFmtTarget, setExportFmtTarget] = useState<{
-    chatId: string;
-    title: string;
-    recordId?: number;
-  } | null>(null);
+  const [exportFmtTarget, setExportFmtTarget] = useState<ChatActionTarget | null>(null);
   const [exportFullBusy, setExportFullBusy] = useState(false);
   const [exportedFull, setExportedFull] = useState<string | null>(null);
   // 保存完成的行内反馈（保持结果条打开，成功态换按钮文案；错误才走 toast）。
@@ -6714,12 +6721,16 @@ ${event.payload.command}
   // 导出中全部按钮禁用时把焦点收进对话框容器（tabIndex=-1），Tab 不再逃出。
   const exportDialogRef = useRef<HTMLDivElement | null>(null);
   const exportReturnFocusRef = useRef<HTMLElement | null>(null);
+  const exportDialogVisible = exportFmtTarget !== null && permQueue.length === 0;
   useEffect(() => {
-    if (exportFmtTarget && exportFullBusy) exportDialogRef.current?.focus();
-  }, [exportFmtTarget, exportFullBusy]);
+    if (!exportDialogVisible) return;
+    // 等菜单卸载并返还焦点后，再把键盘焦点交给导出弹窗。
+    if (exportFullBusy) exportDialogRef.current?.focus();
+    else exportDialogRef.current?.querySelector("button")?.focus();
+  }, [exportDialogVisible, exportFullBusy]);
   const closeExportDialog = () => {
     setExportFmtTarget(null);
-    exportReturnFocusRef.current?.focus();
+    if (!permQueueRef.current.length) exportReturnFocusRef.current?.focus();
     exportReturnFocusRef.current = null;
   };
   const runChatExportFull = (fmt: "md" | "docx" | "html") => {
@@ -6736,9 +6747,7 @@ ${event.payload.command}
         ),
       )
       .then((rel) => {
-        setExportFmtTarget(null);
-        exportReturnFocusRef.current?.focus();
-        exportReturnFocusRef.current = null;
+        closeExportDialog();
         setExportFullSaved(false);
         setExportedFull(rel);
       })
@@ -6749,9 +6758,9 @@ ${event.payload.command}
   // ---- 多端同步：会话包与「仅本机」 ----
   // 导出会话包：完整、可移植的一份（另一台设备上「导入会话包」能原样接回来）。落盘在
   // output/exports/，结果条与「导出完整聊天记录」共用。不需要开启同步。
-  const exportBundle = (chatId: string, title: string) => {
+  const exportBundle = (chatId: string, title: string, recordId?: number) => {
     api
-      .sessionExportBundle(chatId, title)
+      .sessionExportBundle(chatId, title, recordId)
       .then((rel) => {
         setExportFullSaved(false);
         setExportedFull(rel);
@@ -6760,25 +6769,36 @@ ${event.payload.command}
   };
   // 「仅本机」：这个会话不同步到其他设备。给已经同步过的会话打标记等于在其他设备上把它
   // 删掉，所以那种情况先弹应用内确认（localOnlyConfirm）。
-  const [localOnlyConfirm, setLocalOnlyConfirm] = useState<{
-    chatId: string;
-    title: string;
-    recordId?: number;
-  } | null>(null);
+  const [localOnlyConfirm, setLocalOnlyConfirm] = useState<ChatActionTarget | null>(null);
   const localOnlyBusyRef = useRef(false);
-  const setLocalOnly = (
-    chatId: string,
-    on: boolean,
-    expectedRecordId?: number,
-    confirmed = false,
-  ) => {
+  // 同步可能改动成员顺序、归档状态或替换同键记录。原序号已指向别的会话时必须重新选择。
+  useLayoutEffect(() => {
+    const stale = (m: ChatActionTarget) => {
+      const current = chats.find((c) => c.chat_id === m.chatId);
+      const slot = m.slot;
+      return !current || current.archived !== (m.surface === "archive") ||
+        !menuIdentityStillValid(m, current.record_id, chatEpoch.current.get(m.chatId) ?? 0) ||
+        (!!slot && multiChats.find((g) => g.id === slot.groupId)?.member_ids[slot.index] !== m.chatId);
+    };
+    if (chatMenu && (permQueue.length || !chatMenu.trigger?.isConnected || stale(chatMenu))) setChatMenu(null);
+    if (memberRename && !memberRenaming && stale(memberRename)) setMemberRename(null);
+    if (deleteConfirm && stale(deleteConfirm)) setDeleteConfirm(null);
+    if (exportFmtTarget && !exportFullBusy && stale(exportFmtTarget)) setExportFmtTarget(null);
+    if (localOnlyConfirm && stale(localOnlyConfirm)) {
+      localOnlyBusyRef.current = false;
+      setLocalOnlyConfirm(null);
+    }
+  }, [chats, multiChats, chatMenu, permQueue.length, memberRename, memberRenaming, deleteConfirm,
+    exportFmtTarget, exportFullBusy, localOnlyConfirm]);
+  const setLocalOnly = (target: ChatActionTarget, on: boolean, confirmed = false) => {
+    const { chatId, recordId } = target;
     if (localOnlyBusyRef.current) {
       setErrorToast("上一个「仅本机」操作还在处理中，请稍候");
       return;
     }
     localOnlyBusyRef.current = true;
     api
-      .syncSetLocalOnly(chatId, on, expectedRecordId, confirmed)
+      .syncSetLocalOnly(chatId, on, recordId, confirmed)
       .then(() => {
         loadSyncMarks();
         localOnlyBusyRef.current = false;
@@ -6795,12 +6815,7 @@ ${event.payload.command}
               setErrorToast("无法确认要操作的会话记录，请刷新列表后重试");
               return;
             }
-            const row = chatsRef.current.find((c) => c.chat_id === chatId);
-            setLocalOnlyConfirm({
-              chatId,
-              title: row?.title || chatId,
-              recordId: rowId,
-            });
+            setLocalOnlyConfirm({ ...target, recordId: rowId });
             // 占用保留到用户确认/取消，避免另一条请求替换确认目标。
             return;
           }
@@ -7104,8 +7119,8 @@ ${event.payload.command}
         target === "new"
           ? undefined
           : chatsRef.current.find((c) => c.chat_id === target)?.record_id;
-      if (target !== "new" && !chatsRef.current.some((c) => c.chat_id === target)) {
-        setErrorToast("目标会话已经不存在了，请重新选择");
+      if (target !== "new" && !chatsRef.current.some((c) => c.chat_id === target && !c.archived)) {
+        setErrorToast("目标会话已归档或不存在，请重新选择");
         void refreshChats();
         return;
       }
@@ -7120,10 +7135,10 @@ ${event.payload.command}
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
         const targetStillValid = () => target === "new" || (
           (chatEpoch.current.get(target) ?? 0) === epochAtPick &&
-          chatsRef.current.some((c) => c.chat_id === target && c.record_id === recordAtPick)
+          chatsRef.current.some((c) => c.chat_id === target && !c.archived && c.record_id === recordAtPick)
         );
         if (!targetStillValid()) {
-          setErrorToast("目标会话已经不存在了，请重新选择");
+          setErrorToast("目标会话已变化，请重新选择");
           void refreshChats();
           setShareChooserPending(true);
           return;
@@ -7295,8 +7310,8 @@ ${event.payload.command}
         target === "new"
           ? undefined
           : chatsRef.current.find((c) => c.chat_id === target)?.record_id;
-      if (target !== "new" && !chatsRef.current.some((c) => c.chat_id === target)) {
-        setErrorToast("目标会话已经不存在了，请重新选择");
+      if (target !== "new" && !chatsRef.current.some((c) => c.chat_id === target && !c.archived)) {
+        setErrorToast("目标会话已归档或不存在，请重新选择");
         void refreshChats();
         return;
       }
@@ -7311,10 +7326,10 @@ ${event.payload.command}
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
         const targetStillValid = () => target === "new" || (
           (chatEpoch.current.get(target) ?? 0) === epochAtPick &&
-          chatsRef.current.some((c) => c.chat_id === target && c.record_id === recordAtPick)
+          chatsRef.current.some((c) => c.chat_id === target && !c.archived && c.record_id === recordAtPick)
         );
         if (!targetStillValid()) {
-          setErrorToast("目标会话已经不存在了，请重新选择");
+          setErrorToast("目标会话已变化，请重新选择");
           void refreshChats();
           setForwardChooserPending(true);
           return;
@@ -7522,8 +7537,8 @@ ${event.payload.command}
     },
   );
   useBackClose(
-    exportFmtTarget !== null && !exportFullBusy,
-    () => closeExportDialog(),
+    exportDialogVisible,
+    () => { if (!exportFullBusy) closeExportDialog(); },
   );
   useBackClose(deleteConfirm !== null && permQueue.length === 0, () => setDeleteConfirm(null));
   useBackClose(bulkCleanupOpen && permQueue.length === 0, () => setBulkCleanupOpen(false));
@@ -7538,7 +7553,7 @@ ${event.payload.command}
   useBackClose(permQueue.length > 0, () => answerPermission(false));
   // 原生 dialog 位于应用所有覆盖层之上。其它操作未结束时保留卡片与草稿，先让出焦点。
   const askDialogAvailable = !drawerOpen && !permQueue.length && !leaveConfirm &&
-    !shareChooserOpen && !forwardChooserOpen && !chatMenu && !roomMenu &&
+    !shareChooserOpen && !forwardChooserOpen && !chatMenu && !memberRename && !roomMenu &&
     !projectEditor && !projectDeleteConfirm && !exportFmtTarget && !deleteConfirm &&
     !bulkCleanupOpen && !batchDeleteConfirm && !batchArchiveConfirm &&
     !groupCreateOpen && !roomDeleteConfirm && !groupDelete && !localOnlyConfirm &&
@@ -7571,15 +7586,21 @@ ${event.payload.command}
       },
     ) => {
       // 通知可能跨进程保留，旧通知不能打开同名重建的新记录。
-      const targetExists = () => opts?.notificationRecord
-        ? chatsRef.current.some((c) => c.chat_id === id && c.record_id === opts.notificationRecord)
-        : id.startsWith("bot-") || chatsRef.current.some((c) => c.chat_id === id);
+      const targetRow = () => chatsRef.current.find((c) => c.chat_id === id);
+      const targetExists = () => {
+        const row = targetRow();
+        if (row?.archived) return false;
+        if (opts?.notificationRecord) return row?.record_id === opts.notificationRecord;
+        return !!row || id.startsWith("bot-");
+      };
+      const unavailable = () => setErrorToast(targetRow()?.archived
+        ? "该会话已归档，请先在「设置 → 已归档的会话」中恢复" : "会话已经不存在了");
       // 显式前景导航：推进代次（receive 回执用它判断导航意图是否已被更新
       // 的点击取代；codex r2 P2）。递归重入再 +1 无副作用（回执在递归前
       // 已结算）。
       fgEpochRef.current += 1;
       if (!targetExists()) {
-        setErrorToast("会话已经不存在了");
+        unavailable();
         void refreshChats();
         return;
       }
@@ -7589,7 +7610,7 @@ ${event.payload.command}
         const dirtyAtEntry = fileDirtyRef.current;
         const dirtyVerAtEntry = fileDirtyVersionRef.current;
         if (!targetExists()) {
-          setErrorToast("会话已经不存在了");
+          unavailable();
           void refreshChats();
           return;
         }
@@ -7647,7 +7668,7 @@ ${event.payload.command}
           if (!admitted) {
             // 终判/许可失败时目标可能已消失（codex r13 dsh P2）：可见提示。
             if (!targetExists()) {
-              setErrorToast("会话已经不存在了");
+              unavailable();
               void refreshChats();
             }
             return;
@@ -7655,7 +7676,7 @@ ${event.payload.command}
           // 等待取消回执期间目标可能已被删除（codex r11 P2）：提交导航前
           // 重新核对身份。
           if (!targetExists()) {
-            setErrorToast("会话已经不存在了");
+            unavailable();
             void refreshChats();
             return;
           }
@@ -7729,17 +7750,19 @@ ${event.payload.command}
         if (!list || disposed || fgEpochRef.current !== epoch) return;
         if (target) {
           const chat = list.find((c) => c.chat_id === target.chat_id);
-          if (chat && target.record_id > 0 && chat.record_id === target.record_id) {
+          if (chat && !chat.archived && target.record_id > 0 && chat.record_id === target.record_id) {
             openChatCheckedRef.current(target.chat_id, { notificationRecord: chat.record_id });
             return;
           }
-          setErrorToast("通知对应的会话已不存在");
+          setErrorToast(chat?.archived ? "该会话已归档，请在「设置 → 已归档的会话」中恢复" : "通知对应的会话已不存在");
         }
         if (!initial) return;
         const active = activeIdRef.current;
-        const latest = !list.some((c) => c.chat_id === active) && mostRecentChat(list);
+        const current = list.find((c) => c.chat_id === active);
+        const latest = current && !current.archived ? current : mostRecentChat(list.filter((c) => !c.archived));
         // 启动定位不受置顶排序影响，空库也需要初始化默认会话游标。
-        void openChatRef.current?.(latest ? latest.chat_id : active);
+        if (!latest && current?.archived) createChatPlain(freshChatId(), true);
+        else void openChatRef.current?.(latest?.chat_id ?? active);
       } finally {
         locating = false;
         openingNotification.current--;
@@ -7762,9 +7785,16 @@ ${event.payload.command}
   }, [agentState]);
 
   const currentChat = chats.find((c) => c.chat_id === activeId);
+  // 本机归档和跨端归档共用接替逻辑。只切换底层会话，保留草稿和已打开的设置或分组。
+  useEffect(() => {
+    if (!currentChat?.archived || bulkBusy || isBusyTrue(busyByChat, activeId)) return;
+    const next = mostRecentChat(chats.filter((c) => !c.archived));
+    if (next) void openChat(next.chat_id, { keepForeground: true });
+    else createChatPlain(freshChatId(), true);
+  }, [activeId, currentChat?.archived, chats, busyByChat, bulkBusy, openChat, createChatPlain]);
   const unreadReply = currentChat?.unread_reply_id;
   const currentRecord = currentChat?.record_id;
-  const canRead = agentState === "ready" && askDialogAvailable && !otherOverlayOpen && !docsVisible;
+  const canRead = agentState === "ready" && !currentChat?.archived && askDialogAvailable && !otherOverlayOpen && !docsVisible;
   useEffect(() => {
     if (!unreadReply || !currentRecord || !canRead) return;
     // 仅在本会话有未读时检查。回复连续可见后再确认，避免切页、遮罩和快速滚过误读。
@@ -7934,6 +7964,9 @@ ${event.payload.command}
   }, [roomDeleteConfirm, refreshRooms, setErrorToast]);
 
   // 桌面快捷键：Ctrl+K 搜索会话、Ctrl+N 新建、Ctrl+, 设置（输入框内不劫持 N）。
+  const chatActionOpen = useRef(false);
+  chatActionOpen.current = bulkCleanupOpen || !!batchDeleteConfirm || !!batchArchiveConfirm ||
+    !!groupDelete || !!chatMenu || !!memberRename || !!deleteConfirm || !!exportFmtTarget || !!localOnlyConfirm;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
@@ -7941,7 +7974,7 @@ ${event.payload.command}
       if (docsVisibleRef.current) return;
       // 授权弹窗在顶层时不让快捷键打开背景抽屉/新会话/设置；批量确认框同理
       // （Ctrl+K 会把焦点移进被对话框盖住的背景搜索框）。
-      if (permQueueRef.current.length > 0 || bulkOpenRef.current) return;
+      if (permQueueRef.current.length > 0 || chatActionOpen.current) return;
       const key = event.key.toLowerCase();
       if (key === "k") {
         if (settingsRef.current || activityRef.current || roomIdRef.current) return;
@@ -7951,6 +7984,7 @@ ${event.payload.command}
           setDrawerOpen(true);
         }
         setTimeout(() => {
+          if (permQueueRef.current.length > 0 || chatActionOpen.current) return;
           document
             .querySelector<HTMLInputElement>('input[placeholder="搜索会话"]')
             ?.focus();
@@ -8046,26 +8080,13 @@ ${event.payload.command}
                 onOpenRoom={(id) =>
                   leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))
                 }
-                onChatMenu={(chatId, title, recordId, x, y, trigger) =>
-                  setChatMenu({
-                    chatId,
-                    title,
-                    recordId,
-                    wasLocal: localChatIds.current.has(chatId),
-                    epoch: chatEpoch.current.get(chatId) ?? 0,
-                    x,
-                    y,
-                    trigger,
-                  })
-                }
+                onChatMenu={openChatMenu}
                 onRoomMenu={(room, x, y) => setRoomMenu({ room, x, y })}
                 onRename={renameChat}
                 onRenameRetry={retryRename}
                 onRenameEditStart={beginRenameEdit}
                 onRenameEditEnd={endRenameEdit}
                 onArchive={(id, recordId) => void archiveChat(id, recordId)}
-                onRestore={(id, recordId) => void restoreChat(id, recordId)}
-                onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
                 onBulkCleanup={() => setBulkCleanupOpen(true)}
                 onBatchDelete={(targets) => setBatchDeleteConfirm({ targets })}
                 onBatchArchive={(targets) => setBatchArchiveConfirm({ targets })}
@@ -8145,26 +8166,13 @@ ${event.payload.command}
               onOpenRoom={(id) =>
                 leaveSettings(() => openRoom(id, { skipLeaveGuard: true }))
               }
-              onChatMenu={(chatId, title, recordId, x, y, trigger) =>
-                  setChatMenu({
-                    chatId,
-                    title,
-                    recordId,
-                    wasLocal: localChatIds.current.has(chatId),
-                    epoch: chatEpoch.current.get(chatId) ?? 0,
-                    x,
-                    y,
-                    trigger,
-                  })
-                }
+              onChatMenu={openChatMenu}
               onRoomMenu={(room, x, y) => setRoomMenu({ room, x, y })}
               onRename={renameChat}
               onRenameRetry={retryRename}
               onRenameEditStart={beginRenameEdit}
               onRenameEditEnd={endRenameEdit}
               onArchive={(id, recordId) => void archiveChat(id, recordId)}
-              onRestore={(id, recordId) => void restoreChat(id, recordId)}
-              onDeleteChat={(id, title, recordId) => setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
               onBulkCleanup={() => setBulkCleanupOpen(true)}
               onBatchDelete={(targets) => setBatchDeleteConfirm({ targets })}
               onBatchArchive={(targets) => setBatchArchiveConfirm({ targets })}
@@ -8337,8 +8345,8 @@ ${event.payload.command}
                   if (!multiTarget) return;
                   setBroadcastDrafts((prev) => updateBroadcastDraft(prev, multiTarget, value, sent));
                 }}
-                onDeleteChat={(id, title, recordId) =>
-                  setDeleteConfirm({ chatId: id, title, epoch: chatEpoch.current.get(id) ?? 0, recordId })}
+                syncMarks={syncMarks}
+                onChatMenu={(...args) => openChatMenu(...args, "parallel")}
                 onSummary={(summary) => {
                   const { chat_id, prompt } = summary;
                   if (fgEpochRef.current !== multiEpoch || !multiTarget) return;
@@ -8357,7 +8365,6 @@ ${event.payload.command}
                 pendingAskChats={pendingAskChats}
                 entries={entriesByChat}
                 isBusy={(id) => isBusyTrue(busyByChat, id)}
-                onRestore={restoreChat}
                 onClose={backFromMulti}
                 onError={setErrorToast}
                 onOpen={(id) => {
@@ -8379,7 +8386,8 @@ ${event.payload.command}
                     { expectedRecordId: recordId },
                   ))
                 }
-                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible || !!groupDelete || !!deleteConfirm}
+                suspendBack={settings !== null || activity !== null || drawerOpen || docsVisible || !!groupDelete ||
+                  !!deleteConfirm || !!chatMenu || !!memberRename || !!exportFmtTarget || !!localOnlyConfirm}
                 blockPointer={drawerOpen}
               />
             )}
@@ -8390,6 +8398,12 @@ ${event.payload.command}
                 <SettingsOverlay
                 compact={compactLayout}
                 state={settings}
+                archive={{
+                  chats, groups: multiChats, syncMarks, busy: bulkBusy,
+                  onRestore: restoreChat,
+                  onMenu: (...args) => openChatMenu(...args, "archive"),
+                  onBatchDelete: (targets) => setBatchDeleteConfirm({ targets, archive: true }),
+                }}
                 agentState={agentState}
                 themes={THEMES}
                 theme={theme}
@@ -8830,28 +8844,54 @@ ${event.payload.command}
           </div>
         </div>
       )}
+      {memberRename && !permQueue.length && (
+        <SyncConfirm title="重命名会话" confirmText="保存" busy={memberRenaming}
+          onConfirm={() => void saveMemberName()} onCancel={() => setMemberRename(null)}>
+          <input aria-label="会话名称" maxLength={120} value={memberRename.draft}
+            placeholder={memberRename.title} disabled={memberRenaming}
+            className="w-full rounded-lg border border-[#353e50] bg-[#0f131b] px-3 py-2 text-sm text-gray-100 outline-none focus:border-indigo-400"
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setMemberRename({ ...memberRename, draft: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                void saveMemberName();
+              }
+            }} />
+          <p>最多 120 个字符。清空名称后恢复默认显示。</p>
+        </SyncConfirm>
+      )}
       {/* 会话右键菜单（置顶 / 重命名 / 刷新 / 导出 / 归档 / 删除）。打开后按
           实际尺寸把位置夹回视口（见 chatMenuRef 的 useLayoutEffect）；视口比
           菜单还矮时容器内部滚动兜底。max-h 用 vh：安卓 WebView 83 不认 dvh，
           整条 max-height 会被丢弃，菜单原样探出屏幕且内部无可滚动溢出。 */}
-      {chatMenu && (
+      {chatMenu && !permQueue.length && (
         <div
           data-chat-menu
           ref={chatMenuRef}
-          className="fixed z-50 min-w-40 max-h-[calc(100vh-16px)] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl"
+          className={`fixed z-50 min-w-40 max-h-[calc(100vh-16px)] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-[#2a2f3a] bg-[#141821] py-1 shadow-xl ${chatMenu.surface ? "w-44 [&>button]:min-h-10 [&>button]:text-sm" : ""}`}
         >
+          {chatMenu.surface && (
+            <div className="mb-1 truncate border-b border-[#2a2f3a] px-3 py-2 text-xs text-gray-400" title={chatMenu.title}>
+              {chatMenu.title}
+            </div>
+          )}
           <button
             className={CHAT_MENU_ITEM}
             onClick={() => {
               const m = chatMenu;
               setChatMenu(null);
-              requestRename(m.chatId, m.title, m.recordId, m.wasLocal);
+              if (m.surface) {
+                setMemberRename({ ...m, draft: menuChat?.has_custom_title ? menuChat.title : "" });
+              } else {
+                requestRename(m.chatId, m.title, m.recordId, m.wasLocal);
+              }
             }}
           >
             重命名
           </button>
           {/* 置顶：本地空占位（还没有落库记录）不给这一项。 */}
-          {chatMenu.recordId !== undefined && (
+          {!chatMenu.surface && chatMenu.recordId !== undefined && (
             <button
               className={CHAT_MENU_ITEM}
               onClick={() => {
@@ -8875,7 +8915,7 @@ ${event.payload.command}
                 : "置顶"}
             </button>
           )}
-          <button
+          {!chatMenu.surface && <button
             className={CHAT_MENU_ITEM}
             onClick={() => {
               setChatMenu(null);
@@ -8883,7 +8923,10 @@ ${event.payload.command}
             }}
           >
             刷新列表
-          </button>
+          </button>}
+          {parallelDraft ? (
+            <p className="border-y border-[#2a2f3a] px-3 py-2 text-xs leading-5 text-gray-400">发送首条消息后可导出、归档和设置同步。</p>
+          ) : <>
           <button
             className={CHAT_MENU_ITEM}
             onClick={() => {
@@ -8892,11 +8935,7 @@ ${event.payload.command}
               // 对它 focus() 是 no-op）。
               exportReturnFocusRef.current = m.trigger;
               setChatMenu(null);
-              setExportFmtTarget({
-                chatId: m.chatId,
-                title: m.title,
-                recordId: m.recordId,
-              });
+              setExportFmtTarget(m);
             }}
           >
             导出完整聊天记录
@@ -8906,7 +8945,7 @@ ${event.payload.command}
             onClick={() => {
               const m = chatMenu;
               setChatMenu(null);
-              exportBundle(m.chatId, m.title);
+              exportBundle(m.chatId, m.title, m.recordId);
             }}
           >
             导出会话包
@@ -8919,12 +8958,7 @@ ${event.payload.command}
                 const m = chatMenu;
                 const mark = syncMarks[m.chatId];
                 setChatMenu(null);
-                if (mark && mark.local_only) {
-                  setLocalOnly(m.chatId, false, m.recordId);
-                } else {
-                  // 先按未确认提交；后端在写事务里判断是否已发布，需要时返回并补弹确认。
-                  setLocalOnly(m.chatId, true, m.recordId);
-                }
+                setLocalOnly(m, !mark?.local_only);
               }}
             >
               {syncMarks[chatMenu.chatId] && syncMarks[chatMenu.chatId].local_only
@@ -8936,7 +8970,7 @@ ${event.payload.command}
               归属**时给普通会话（r3 P2：最后一个软删项目的成员也能直接移出）；
               当前归属行打 ✓（禁用）。expectedSource = resolveChatSource（全量
               口径，r2 P1-3）。占位会话走 pending 迁移（recordId 缺省）。 */}
-          {!chatMenu.chatId.startsWith("bot-") &&
+          {!chatMenu.surface && !chatMenu.chatId.startsWith("bot-") &&
             (projects.length > 0 || resolveChatSource(chatMenu.chatId) !== null) && (
             <>
               <div className="max-h-40 overflow-y-auto" data-chat-menu-projects>
@@ -8986,35 +9020,26 @@ ${event.payload.command}
               <div className="my-1 border-t border-[#252b36]" />
             </>
           )}
-          <button
+          {chatMenu.surface !== "archive" && chatMenu.recordId !== undefined && <button
             className={CHAT_MENU_ITEM}
             onClick={() => {
               const m = chatMenu;
               setChatMenu(null);
-              if (
-                m.recordId !== undefined &&
-                chatsRef.current.find((c) => c.chat_id === m.chatId)?.record_id !== m.recordId
-              ) {
-                setErrorToast("会话记录已变化，请刷新列表后再试");
-                void refreshChats();
-                return;
-              }
-              void archiveChat(m.chatId, m.recordId);
+              archiveChat(m.chatId, m.recordId);
             }}
           >
             归档
-          </button>
+          </button>}
+          </>}
+          {chatMenu.surface && <div className="my-1 border-t border-[#2a2f3a]" />}
           <button
             className={`${CHAT_MENU_ITEM} text-red-400 hover:bg-red-500/10 hover:text-red-300`}
             onClick={() => {
               const m = chatMenu;
               setChatMenu(null);
-              setDeleteConfirm({
-                chatId: m.chatId,
-                title: m.title,
-                epoch: m.epoch,
-                recordId: m.recordId,
-              });
+              const group = activeMemberGroup(m.chatId, multiChats, multiTarget);
+              const shared = group && activeMemberGroup(m.chatId, multiChats.filter((g) => g !== group), null);
+              setDeleteConfirm({ ...m, title: m.title + (shared ? "（与其他分组共用）" : "") });
             }}
           >
             删除
@@ -9088,7 +9113,7 @@ ${event.payload.command}
       )}
 
       {/* 导出完整聊天记录：格式选择（md 纯文本 / docx 内嵌图片 / html 折叠+导航）。 */}
-      {exportFmtTarget && (
+      {exportDialogVisible && (
         <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
           <div
             ref={exportDialogRef}
@@ -9097,10 +9122,6 @@ ${event.payload.command}
             aria-modal="true"
             aria-label="导出完整聊天记录"
             onKeyDown={(e) => {
-              if (e.key === "Escape" && !exportFullBusy) {
-                closeExportDialog();
-                return;
-              }
               // 简易 focus trap：Tab/Shift+Tab 在对话框内首尾循环（aria-modal 语义）；
               // busy 全按钮禁用时焦点收在对话框容器上，不逃出。
               if (e.key !== "Tab") return;
@@ -9125,7 +9146,7 @@ ${event.payload.command}
                 first.focus();
               }
             }}
-            className="mx-4 w-[20rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 shadow-2xl focus:ring-2 focus:ring-indigo-500/30 max-md:w-[calc(100%-2rem)]"
+            className="mx-4 max-h-[90vh] w-[20rem] overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#141821] p-4 shadow-2xl focus:ring-2 focus:ring-indigo-500/30 max-md:w-[calc(100%-2rem)]"
           >
             <h2 className="text-sm font-semibold text-gray-100">导出完整聊天记录</h2>
             <p className="mt-1 truncate text-[11px] text-gray-500">
@@ -9133,7 +9154,6 @@ ${event.payload.command}
             </p>
             <div className="mt-3 space-y-2">
               <button
-                autoFocus
                 onClick={() => runChatExportFull("md")}
                 disabled={exportFullBusy}
                 className="block w-full rounded-lg bg-indigo-500/10 px-3 py-2 text-left text-sm text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
@@ -9255,26 +9275,29 @@ ${event.payload.command}
           groups={multiChats} chats={chats} refreshChats={refreshChats}
           busy={bulkBusy} isBusy={(id) => isBusyTrue(busyByChat, id)}
           onCancel={() => setGroupDelete(null)}
-          onConfirm={(targets) => {
+          onConfirm={(targets, purge) => {
             setGroupDelete(null);
-            runBulkCleanup("delete", true, targets, groupDelete.id);
+            runBulkCleanup("delete", true, targets, { groupId: groupDelete.id, purge });
           }}
         />
       )}
       {/* 删除会话确认（不可恢复；区别于可撤销的「归档」）。 */}
       {deleteConfirm && permQueue.length === 0 && (
         <div className="fixed bottom-0 left-0 right-0 top-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]">
-            <h2 className="text-sm font-semibold text-gray-100">删除会话</h2>
-            {syncMarks[deleteConfirm.chatId] && syncMarks[deleteConfirm.chatId].published ? (
+          <div ref={deleteDialogRef} role="alertdialog" aria-modal="true" aria-labelledby="chat-delete-title"
+            className="mx-4 max-h-[85vh] w-[24rem] overflow-y-auto break-words rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]">
+            <h2 id="chat-delete-title" className="text-sm font-semibold text-gray-100">
+              {parallelDelete ? (summaryMode(deleteConfirm.chatId) ? "删除总结会话" : "删除子会话") : "删除会话"}
+            </h2>
+            {allowPurge ? (
               <>
-                {/* 已经传出去过的会话：删除会传到其他设备，默认各台设备先留在回收站。
-                    只是排着队、还没传出去的（synced 而不是 published）删了就是本机的事，
-                    后端不留回收站副本，所以走下面「不可恢复」的那段话。 */}
-                <p className="mt-2 text-xs leading-relaxed text-gray-400">
-                  「{deleteConfirm.title}」已经同步到你的其他设备：删除后，其他设备上的也会删除。
-                  各台设备会先把它放进回收站（保留天数见「多端同步」的设置），期间可以在那里恢复。
-                  如只是暂时收起，请改用「归档」。
+                <p className="mt-3 text-sm text-gray-200">「{deleteConfirm.title}」</p>
+                {deleteConfirm.slot && (
+                  <p className="mt-2 text-xs leading-5 text-gray-400">删除后会从所属分组移除，不再参与群发和总结。成员变动会随分组同步。</p>
+                )}
+                <p className="mt-2 text-xs leading-5 text-gray-300">
+                  已同步的会话会从所有设备删除，默认按各设备回收站设置保留（0 天不保留）。
+                  仅本机或尚未完成首次同步的记录不进回收站，无法恢复。
                 </p>
                 <label className="mt-3 flex cursor-pointer items-start gap-2">
                   <input
@@ -9284,10 +9307,12 @@ ${event.payload.command}
                     className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-500"
                   />
                   <span className="text-xs leading-relaxed text-gray-300">
-                    彻底删除：各台设备都不进回收站，不可恢复。
+                    彻底删除，所有设备都跳过回收站，无法恢复。
                   </span>
                 </label>
               </>
+            ) : parallelDelete ? (
+              <p className="mt-2 text-xs leading-5 text-gray-400">将永久删除本机草稿「{deleteConfirm.title}」，无法恢复。此操作不会删除其他设备上的记录。</p>
             ) : (
               <p className="mt-2 text-xs leading-relaxed text-gray-400">
                 将永久删除「{deleteConfirm.title}」的完整聊天记录，不可恢复。
@@ -9307,16 +9332,15 @@ ${event.payload.command}
               <button
                 onClick={() => {
                   const m = deleteConfirm;
-                  const mark = syncMarks[m.chatId];
-                  // 勾选只对已经传出去过的会话有意义；其余照旧是普通的本机删除。
-                  const purge = deletePurge && Boolean(mark && mark.published);
+                  // 同步标记可能落后于实际发布状态。并行会话把用户选择交给删除事务判断。
+                  const purge = deletePurge && allowPurge;
                   setDeleteConfirm(null);
                   setDeletePurge(false);
-                  void deleteChat(m.chatId, purge, m.epoch, m.recordId);
+                  void deleteChat(m, purge);
                 }}
                 className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-red-500"
               >
-                删除
+                {deletePurge && allowPurge ? "彻底删除" : "删除"}
               </button>
             </div>
           </div>
@@ -9426,7 +9450,7 @@ ${event.payload.command}
           >
             <h2 className="text-sm font-semibold text-gray-100">清空 / 归档全部会话</h2>
             <p className="mt-1 text-[11px] leading-relaxed text-gray-500">
-              范围包括并行对话中的子会话。分组及总结需单独删除。
+              范围包括并行对话中的子会话和总结会话。分组及旧版总结记录需单独删除。
             </p>
             <div className="mt-3 space-y-1.5">
               <label className="flex cursor-pointer items-start gap-2">
@@ -9438,7 +9462,7 @@ ${event.payload.command}
                   className="mt-0.5 h-4 w-4 shrink-0 accent-indigo-500"
                 />
                 <span className="text-xs leading-relaxed text-gray-300">
-                  归档全部会话：移入「已归档」分组，消息保留、可随时恢复（已归档的保持不变）。
+                  归档全部会话，消息保留，可在「设置 → 已归档的会话」恢复。已归档的保持不变。
                 </span>
               </label>
               <label className="flex cursor-pointer items-start gap-2">
@@ -9513,16 +9537,25 @@ ${event.payload.command}
             aria-modal="true"
             aria-label="批量删除会话"
             ref={batchDialogRef}
-            className="mx-4 w-[24rem] rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
+            className="mx-4 max-h-[85vh] w-[24rem] overflow-y-auto rounded-xl border border-[#2a2f3a] bg-[#141821] p-5 shadow-2xl max-md:w-[calc(100%-2rem)]"
           >
             <h2 className="text-sm font-semibold text-gray-100">
               删除选中的 {batchDeleteConfirm.targets.length} 个会话？
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-gray-400">
-              将删除选中的会话（含置顶的会话）。从未同步发布过的会话直接删除、不可恢复；
-              已同步发布过的会话删除会传到其他设备，各端先按「多端同步」的回收站保留
-              天数留档，期间可在那里恢复（保留天数为 0 则不留）。正在工作的会话会跳过。
+              已同步的会话会从所有设备删除，按各端回收站设置保留（0 天不保留）。仅本机或尚未完成首次同步的记录无法恢复。正在工作的会话会跳过。
             </p>
+            {batchDeleteConfirm.archive && (archiveBatchChanged ? (
+              <p role="alert" className="mt-2 text-xs text-red-400">所选归档会话已变化，请重新选择。</p>
+            ) : <>
+              <p className="mt-2 text-xs leading-5 text-gray-400">并行子会话也会从所属分组移除，共用该会话的其他分组将无法再访问它。</p>
+              <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs leading-5 text-red-400">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0 accent-red-500"
+                  checked={!!batchDeleteConfirm.purge}
+                  onChange={(e) => setBatchDeleteConfirm({ ...batchDeleteConfirm, purge: e.target.checked })} />
+                彻底删除，所有设备都跳过回收站，无法恢复。
+              </label>
+            </>)}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 onClick={() => setBatchDeleteConfirm(null)}
@@ -9532,14 +9565,14 @@ ${event.payload.command}
               </button>
               <button
                 onClick={() => {
-                  const targets = batchDeleteConfirm.targets;
+                  const { targets, purge, archive } = batchDeleteConfirm;
                   setBatchDeleteConfirm(null);
-                  runBulkCleanup("delete", true, targets);
+                  runBulkCleanup("delete", true, targets, { purge, archive });
                 }}
-                disabled={bulkBusy}
+                disabled={bulkBusy || archiveBatchChanged}
                 className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-red-500 disabled:opacity-60"
               >
-                {bulkBusy ? "处理中…" : "删除"}
+                {bulkBusy ? "处理中…" : batchDeleteConfirm.purge ? "彻底删除" : "删除"}
               </button>
             </div>
           </div>
@@ -9561,7 +9594,7 @@ ${event.payload.command}
               归档选中的 {batchArchiveConfirm.targets.length} 个会话？
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-gray-400">
-              将把选中的会话移入「已归档」分组：消息保留、可随时恢复。已归档的会话
+              将把选中的会话移入「设置 → 已归档的会话」，消息保留、可随时恢复。已归档的会话
               保持不变；正在工作的会话会跳过。
             </p>
             <div className="mt-4 flex justify-end gap-2">
@@ -9620,7 +9653,7 @@ ${event.payload.command}
       )}
 
       {/* 把已经同步过的会话设为「仅本机」：等于在其他设备上把它删掉，先确认。 */}
-      {localOnlyConfirm && (
+      {localOnlyConfirm && !permQueue.length && (
         <SyncConfirm
           title="设为仅本机"
           confirmText="设为仅本机"
@@ -9640,7 +9673,7 @@ ${event.payload.command}
               return;
             }
             localOnlyBusyRef.current = false;
-            setLocalOnly(m.chatId, true, m.recordId, true);
+            setLocalOnly(m, true, true);
           }}
           onCancel={() => {
             localOnlyBusyRef.current = false;

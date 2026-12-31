@@ -490,6 +490,17 @@ fn delete_held_bulk_checked(
         }
     }
     let copy = if stash {
+        // 归档状态已变化的会话不导出回收站。导出期间再变化由写事务拦截并清理副本。
+        if let BulkPinGuard::ExpectedArchived(expected) = pin_guard {
+            if !ctx
+                .env
+                .sessions
+                .session_summary(channel, chat_id)?
+                .is_some_and(|row| row.archived == expected)
+            {
+                return Ok(BulkOutcome::Missing);
+            }
+        }
         trash::stash_checked(ctx, channel, chat_id, expected_row_id).map_err(|error| {
             SyncError::other(format!(
                 "删除前把会话放进回收站失败（{error}），没有删除。不需要保留的话可以用「彻底删除」"

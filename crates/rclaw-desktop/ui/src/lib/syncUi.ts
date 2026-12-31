@@ -60,7 +60,7 @@ export const SYNC_SCOPES: Array<{ name: string; label: string; hint: string }> =
     hint: "各设备的任务互相看得到；任务仍在原来的设备上执行，可以移到这台设备。",
   },
   { name: "projects", label: "项目分组", hint: "项目、排序和会话归属，目录路径保留在本机。" },
-  { name: "comparisons", label: "并行对话", hint: "分组、总结和旧对比记录。成员对话需同时勾选会话。" },
+  { name: "comparisons", label: "并行对话", hint: "分组、成员列表和旧版总结记录。同步子会话和总结会话的内容需同时勾选「会话」。" },
   { name: "bot_chats", label: "智能体私聊与群聊", hint: "私聊历史、群聊房间和聊天记录。需同时同步会话和智能体定义。" },
   { name: "documents", label: "文档状态", hint: "收藏、隐藏和删除状态。不会远程删除磁盘文件。" },
   { name: "summaries", label: "会话摘要副本", hint: "同步会话对应的 Markdown 摘要及删除。" },

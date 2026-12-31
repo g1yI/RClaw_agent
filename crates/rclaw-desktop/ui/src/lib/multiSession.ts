@@ -39,12 +39,13 @@ export interface SidebarGroup extends MultiChatBrief {
   unreadCount: number;
 }
 
-// 只在侧栏归拢，发送、同步和删除仍使用完整的会话列表。最后一个分组删除后，
-// 未勾选的成员自动回到原来的项目、置顶或归档位置。
+// 归档会话统一在设置中管理。分组保留完整的 member_ids 以便恢复及定位，
+// 侧栏的搜索、最近活动和未读计数只使用未归档会话。
 export function sidebarSessions(all: ChatMeta[], briefs: MultiChatBrief[]) {
   const byId = new Map(all.map((chat) => [chat.chat_id, chat]));
   const byOrigin = new Map<string, ChatMeta[]>();
   for (const chat of all) {
+    if (chat.archived) continue;
     const parent = summaryId.exec(chat.chat_id)?.[1];
     if (!parent) continue;
     const items = byOrigin.get(parent) ?? [];
@@ -55,27 +56,31 @@ export function sidebarSessions(all: ChatMeta[], briefs: MultiChatBrief[]) {
   const groups: SidebarGroup[] = briefs.map((brief) => {
     // 删除成员会留下不连续的编号。即使删空分组，也仍能找到历史总结。
     const origin = groupOrigin(brief.id);
+    let participants = brief.participants;
     const members = brief.member_ids.flatMap((id) => {
       const chat = byId.get(id);
-      return chat && memberId.exec(id)?.[1] === origin ? [chat] : [];
+      if (!chat || memberId.exec(id)?.[1] !== origin) return [];
+      if (!chat.archived) return [chat];
+      participants--;
+      return [];
     });
     const summaries = byOrigin.get(origin) ?? [];
     const sessions = [...members, ...summaries];
     for (const chat of sessions) hidden.add(chat.chat_id);
     const updated_at = Math.max(brief.updated_ts * 1000, ...sessions.map((c) => c.updated_at));
     const unreadCount = sessions.filter((c) => c.unread_reply_id).length;
-    return { ...brief, members, summaries, sessions, updated_at, unreadCount };
+    return { ...brief, participants, members, summaries, sessions, updated_at, unreadCount };
   });
   groups.sort((a, b) => b.updated_at - a.updated_at);
-  return { chats: all.filter((c) => !hidden.has(c.chat_id)), groups };
+  return { chats: all.filter((c) => !c.archived && !hidden.has(c.chat_id)), groups };
 }
 
 export async function readGroup(id: string, bridge: Pick<typeof api, "multiChatGet" | "chatLlmState">,
-  onDetail?: (group: MultiChatDto) => void) {
+  onDetail?: (group: MultiChatDto) => void, shouldLoadModel: (id: string) => boolean = () => true) {
   const group = await bridge.multiChatGet(id);
   // 总结记录不依赖子会话当前的模型。展示时先交付分组，广播预检仍要等所有模型读完。
   onDetail?.(group);
-  const states = await Promise.all(group.members.map(async ({ id }) =>
+  const states = await Promise.all(group.members.filter(({ id }) => shouldLoadModel(id)).map(async ({ id }) =>
     [id, await bridge.chatLlmState(id)] as const));
   return { group, models: Object.fromEntries(states) };
 }
@@ -87,6 +92,11 @@ export function updateBroadcastDraft(drafts: Map<string, string>, group: string,
   if (value) next.set(group, value);
   else next.delete(group);
   return next;
+}
+
+// 自动标题通常是相同的群发问题或总结提示词。同名会话也要能凭序号或日期区分。
+export function memberTitle(chat: ChatMeta | undefined, fallback: string) {
+  return chat?.has_custom_title && chat.title ? fallback + " · " + chat.title : fallback;
 }
 
 export function groupTargets(
@@ -103,6 +113,6 @@ export function groupTargets(
       model: state.model.model,
       revision: state.revision,
     };
-    return [{ id, label, recordId: chat.record_id, expected }];
+    return [{ id, label: memberTitle(chat, label), recordId: chat.record_id, expected }];
   });
 }

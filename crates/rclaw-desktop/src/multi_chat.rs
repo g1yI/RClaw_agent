@@ -459,6 +459,7 @@ pub async fn multi_chat_delete(
     state: State<'_, AppState>,
     id: String,
     targets: Option<Vec<ChatsBulkChatRef>>,
+    purge: Option<bool>,
 ) -> Result<GroupDeleteReport, String> {
     let store = group_store(&state)?;
     let _guard = state
@@ -469,7 +470,15 @@ pub async fn multi_chat_delete(
     check_delete_targets(&store, &id, &targets)?;
     let selected = targets.len();
     // 必须传 Some，空清单表示仅删除分组。复用普通会话的行主键校验、工作锁和同步删除。
-    let cleanup = chats_bulk_cleanup(state.clone(), "delete".into(), true, Some(targets)).await?;
+    let cleanup = chats_bulk_cleanup(
+        state.clone(),
+        "delete".into(),
+        true,
+        Some(targets),
+        purge,
+        Some(false),
+    )
+    .await?;
     // 已经删除的成员始终回执给 UI。部分失败时保留分组，用户可以重试剩余成员。
     let group_error = if cleanup.deleted.len() != selected {
         Some("部分子会话未删除，已保留分组，请稍后重试".into())
@@ -618,7 +627,12 @@ fn summary_draft(
                 continue;
             }
         }
-        failures.push(format!("[{label} 无可用回答]"));
+        if !store
+            .session_member_archived(&member)
+            .map_err(|e| e.to_string())?
+        {
+            failures.push(format!("[{label} 无可用回答]"));
+        }
     }
     if responses.is_empty() {
         return Err("没有可总结的本机回答".into());

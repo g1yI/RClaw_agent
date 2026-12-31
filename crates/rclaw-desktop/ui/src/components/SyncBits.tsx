@@ -124,7 +124,10 @@ export function SyncMarkTags({ mark }: { mark: SyncSessionMark | undefined }) {
           {mark.running_on.length > 1 ? ` 等 ${mark.running_on.length} 台` : ""}运行中
         </span>
       )}
-      {mark.synced && (
+      {mark.synced && !mark.published && (
+        <span title="正在等待首次同步" className="text-[10px] leading-4 text-gray-400">待同步</span>
+      )}
+      {mark.synced && mark.published && (
         <span title="已同步到你的其他设备" aria-label="已同步" className="text-gray-500">
           <svg
             width="12"

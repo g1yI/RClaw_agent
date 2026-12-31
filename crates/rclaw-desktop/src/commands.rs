@@ -2664,6 +2664,8 @@ pub struct ChatDto {
     /// 用户自定义名（存在库里，经 chat_rename 写入，跟着会话同步）优先；
     /// 无自定义名时 = 首条用户消息截断。
     pub title: String,
+    /// 并行会话自动标题通常是相同的群发内容，只有自定义名称替代卡片标签。
+    pub has_custom_title: bool,
     /// 最后修改时间（unix 毫秒；每次追加消息时刷新）。
     pub updated_at: u64,
     pub archived: bool,
@@ -2796,7 +2798,8 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
                     derived = format!("🤖 {}", def.title);
                 }
             }
-            let title = custom_titles.get(&chat_id).cloned().unwrap_or(derived);
+            let custom_title = custom_titles.get(&chat_id);
+            let title = custom_title.cloned().unwrap_or(derived);
             let pinned = pins.contains_key(&chat_id);
             out.push(ChatDto {
                 chat_id,
@@ -2804,6 +2807,7 @@ pub async fn chat_list(state: State<'_, AppState>) -> Result<Vec<ChatDto>, Strin
                 record_id: summary.row_id,
                 created_by: None,
                 title,
+                has_custom_title: custom_title.is_some(),
                 updated_at: summary.updated_at.max(0) as u64,
                 archived: summary.archived,
                 pinned,
@@ -3358,8 +3362,6 @@ fn write_export_file(
     };
     let stamp = chrono::Local::now();
     let agent_root = home.join("agent");
-    let rel =
-        crate::export::export_rel_path(&title, &stamp.format("%Y%m%d-%H%M%S").to_string(), fmt);
     let bytes = match fmt {
         "docx" => crate::export::render_docx(
             &title,
@@ -3384,24 +3386,13 @@ fn write_export_file(
         .into_bytes(),
         other => return Err(format!("不支持的导出格式: {other}")),
     };
-    let abs = crate::export::export_abs_path(&agent_root, &rel);
-    if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    }
-    // 先写临时文件再原子替换：中断不留半截文档；同秒导出同名时也是完整替换。
-    let tmp = abs.with_file_name(format!(
-        "{}.tmp",
-        abs.file_name().and_then(|n| n.to_str()).unwrap_or("export")
-    ));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入导出文件失败: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &abs) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写入导出文件失败: {e}"));
-    }
-    Ok(rel)
+    sync::write_export_bytes(
+        &agent_root,
+        &title,
+        &stamp.format("%Y%m%d-%H%M%S").to_string(),
+        fmt,
+        &bytes,
+    )
 }
 
 /// 导出落盘成功后登记进内置文档索引（完整导出与多选导出共用）。
@@ -5627,7 +5618,8 @@ pub async fn session_revive_lifecycle(
 /// 删除会话：删掉会话记录（消息、文件 checkpoint、用量锚点、自定义标题一并级联），
 /// 再清掉 agent loop 里该会话的运行期状态（内存 usage 锚点、压缩防抖 / 冷却 / 地板）——
 /// 库与内存一起归零，不给同名会话留下旧历史形态的判断。
-/// 正在工作的会话由前端拦截（turn 收尾还会向该会话追加）；会话已不在 = 幂等成功。
+/// 正在工作的会话由前端拦截（turn 收尾还会向该会话追加）。
+/// 未传行主键仅允许删除未落库的草稿，首发或同步建行后需重新确认。
 ///
 /// 参与多端同步的会话：删除会传到其他设备（§7.5），各设备（包括本机）先留一份在回收站，
 /// 保留期内可以恢复。`purge`（「彻底删除」）不留：本机不进回收站，其他设备也直接删掉。
@@ -5638,12 +5630,14 @@ pub async fn chat_delete(
     chat_id: String,
     purge: Option<bool>,
     expected_record_id: Option<i64>,
+    expected_archived: Option<bool>,
 ) -> Result<(), String> {
     delete_desktop_chat(
         &state,
         chat_id,
         purge.unwrap_or(false),
         expected_record_id,
+        expected_archived,
         None,
     )
     .await
@@ -5656,6 +5650,7 @@ async fn delete_desktop_chat(
     chat_id: String,
     purge: bool,
     expected_record_id: Option<i64>,
+    expected_archived: Option<bool>,
     reset_bot: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 ) -> Result<(), String> {
     if !is_valid_chat_id(&chat_id) {
@@ -5663,6 +5658,12 @@ async fn delete_desktop_chat(
     }
     let engine = state.sync().ok_or("agent 尚未启动")?;
     let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
+    // 只有界面单删把缺省行主键视为草稿。出厂重置保留原来的非绑定删除语义。
+    let placeholder = if expected_record_id.is_none() && reset_bot.is_none() {
+        Some(state.session().ok_or("agent 尚未启动")?)
+    } else {
+        None
+    };
     let cascade_chat_id = chat_id.clone();
     let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let deleted_in = deleted.clone();
@@ -5692,32 +5693,36 @@ async fn delete_desktop_chat(
         // 的组合等价。
         let (marked, revoked_deferred, revoked_deferred_free) = lifecycle
             .mark_session_deleted_undoable(CHANNEL_DESKTOP, &chat_id, expected_record_id, true);
-        // 经同步引擎删。守卫已由本调用持有：走 bulk-checked 的 caller-holds
+        // 已落库的会话经同步引擎删。守卫已由本调用持有：走 bulk-checked 的 caller-holds
         // 变体，引擎不再重复申请同键占用（否则自等两秒必报忙）。记录级前置
         // 条件在删除事务内核对：确认框打开后同 chat_id 可能已重建（同步恢复/
         // 导入），旧确认不能删到新记录。删除失败按快照回滚登记——假墓碑
         // 会封禁仍然存在的会话。
-        let outcome = engine
-            .delete_session_bulk_checked_opt(
-                CHANNEL_DESKTOP,
-                &chat_id,
-                purge,
-                expected_record_id,
-                rclaw_store::session::BulkPinGuard::Ignore,
-                true,
-            )
-            .map_err(|e| format!("删除会话失败: {e}"))
-            .and_then(|outcome| match outcome {
-                rclaw_store::session::BulkOutcome::Applied => Ok(()),
-                // 带行绑定的 Missing = 确认后同键重建（保留原「记录已变化」
-                // 语义）；无行绑定的 Missing = 未落库占位本就无行——幂等成功
-                //（原 delete_session 的 Ok(false) 语义，前端据此摘除占位）。
-                rclaw_store::session::BulkOutcome::Missing if expected_record_id.is_some() => {
-                    Err("会话记录已变化，请刷新列表后再试".to_string())
-                }
-                rclaw_store::session::BulkOutcome::Missing => Ok(()),
-                other => Err(format!("删除会话失败: {other:?}")),
-            });
+        let outcome = if let Some(session) = placeholder {
+            session
+                .delete_session_placeholder_checked(CHANNEL_DESKTOP, &chat_id)
+                .map_err(|e| format!("删除会话失败: {e}"))
+        } else {
+            use rclaw_store::session::{BulkOutcome, BulkPinGuard};
+            engine
+                .delete_session_bulk_checked_opt(
+                    CHANNEL_DESKTOP,
+                    &chat_id,
+                    purge,
+                    expected_record_id,
+                    expected_archived.map_or(BulkPinGuard::Ignore, BulkPinGuard::ExpectedArchived),
+                    true,
+                )
+                .map_err(|e| format!("删除会话失败: {e}"))
+                .and_then(|outcome| match outcome {
+                    BulkOutcome::Applied => Ok(()),
+                    BulkOutcome::Missing if expected_record_id.is_some() => {
+                        Err("会话记录已变化，请刷新列表后再试".to_string())
+                    }
+                    BulkOutcome::Missing => Ok(()),
+                    other => Err(format!("删除会话失败: {other:?}")),
+                })
+        };
         if let Err(error) = outcome {
             lifecycle.restore_deleted_mark_with_deferred(
                 CHANNEL_DESKTOP,
@@ -5818,14 +5823,14 @@ pub struct ChatsBulkReport {
 ///   消息不动、可恢复）。已归档的会话保持不变。
 /// - `action = "delete"`：删除会话（全量模式含已归档的）。走单会话删除同一条管线
 ///   （`chat_delete` → 同步引擎）：参与多端同步的会话删除会传播到其他设备，各端按
-///   回收站保留天数留档；批量不提供 purge（「彻底删除」），要逐个删。
+///   回收站保留天数留档。只有明确勾选的非空清单可传 `purge = true`，各端均跳过回收站。
 /// - `targets = None`（全量模式）：作用于全部会话。`include_pinned = false`（默认）
 ///   时置顶会话保持不动——确认框的置顶询问默认不勾选；置顶核对在每条的写事务里
 ///   再做一次（[`BulkPinGuard::NotPinned`]），快照之后刚被置顶的会话同样不动，
 ///   计入 `skipped_pinned`。
 /// - `targets = Some(…)`（显式清单模式）：只作用于用户勾选的清单——置顶与普通都
-///   可以勾，勾选即意图，置顶守卫按 [`BulkPinGuard::Ignore`] 执行（不做「默认不动
-///   置顶」的过滤与守卫，`include_pinned` 在此模式被忽略）。
+///   可以勾，`include_pinned` 在此模式被忽略。传入 `expected_archived` 时，写事务
+///   内核对确认时的归档状态，跳过已归档或已恢复的记录。
 /// - 正在工作的会话（活动 turn 未结束）一律跳过：单会话删除/归档此时在前端禁用，
 ///   批量也不能为一个会话中断整批，跳过数写进报告由前端提示。
 ///
@@ -5837,9 +5842,16 @@ pub async fn chats_bulk_cleanup(
     action: String,
     include_pinned: bool,
     targets: Option<Vec<ChatsBulkChatRef>>,
+    purge: Option<bool>,
+    expected_archived: Option<bool>,
 ) -> Result<ChatsBulkReport, String> {
     if action != "archive" && action != "delete" {
         return Err(format!("未知的批量操作: {action}"));
+    }
+    // 彻底删除不能因清单缺失而回落到全量模式。
+    let purge = purge.unwrap_or(false);
+    if purge && (action != "delete" || targets.as_ref().is_none_or(Vec::is_empty)) {
+        return Err("彻底删除需要明确选择要删除的会话".into());
     }
     let session = state.session().ok_or("agent 尚未启动")?;
     let lifecycle = state.session_lifecycle().ok_or("agent 尚未启动")?;
@@ -5862,7 +5874,9 @@ pub async fn chats_bulk_cleanup(
             }
             worklist.push((target.chat_id, target.record_id));
         }
-        (worklist, rclaw_store::session::BulkPinGuard::Ignore)
+        use rclaw_store::session::BulkPinGuard;
+        let guard = expected_archived.map_or(BulkPinGuard::Ignore, BulkPinGuard::ExpectedArchived);
+        (worklist, guard)
     } else {
         let snapshot_session = session.clone();
         let (pins, summaries) = run_blocking("读取会话列表", move || {
@@ -5934,7 +5948,7 @@ pub async fn chats_bulk_cleanup(
                         .delete_session_bulk_checked(
                             CHANNEL_DESKTOP,
                             &chat_id,
-                            false,
+                            purge,
                             record_id,
                             pin_guard,
                             true,
@@ -8130,6 +8144,7 @@ mod tests {
             record_id,
             created_by: None,
             title: id.into(),
+            has_custom_title: false,
             archived: false,
             pinned: false,
             updated_at: 0,
@@ -10964,6 +10979,7 @@ pub async fn bot_factory_reset(
         rclaw_runtime::bot_inbox_chat_id(&name),
         true,
         expected_record_id,
+        None,
         Some(Box::new(move || {
             let _activity = activity;
             reset_builtin_files(&session, &registry, search.as_deref(), &name)
